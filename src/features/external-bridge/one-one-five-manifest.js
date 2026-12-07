@@ -7,7 +7,7 @@ import { ONE115_CHOOSER_STYLES } from "../../ui/detail/one115-chooser.js";
 
 export default defineFeature({
     id: "one-one-five", kind: "feature", disableable: true, sites: ["javdb", "javbus"], routes: ["list", "detail", "owned-detail"], startup: "idle",
-    requires: [PORT.host, PORT.style, SERVICE.dialog, SERVICE.settings, SERVICE.events, SERVICE.offline, SERVICE.notifications, SERVICE.domUi, SERVICE.clipboard],
+    requires: [PORT.host, PORT.style, SERVICE.dialog, SERVICE.settings, SERVICE.events, SERVICE.offline, SERVICE.state, SERVICE.subtitle, SERVICE.notifications, SERVICE.domUi, SERVICE.clipboard],
     contributionRoutes: ["list", "detail", "owned-detail"],
     contributes: ["external-bridge.115-match"], providesCommands: [],
     activate: async (/** @type {any} */ deps, /** @type {any} */ runtime) => {
@@ -21,6 +21,7 @@ export default defineFeature({
             runtime.scope.addCleanup(deps[PORT.style].register("jhs-115-chooser", ONE115_CHOOSER_STYLES));
             controller = new OneOneFiveMatchController({
                 document, window, route: runtime.route, host: deps[PORT.host], offline: deps[SERVICE.offline].api, match: deps[SERVICE.offline].match,
+                offlineTasks: deps[SERVICE.offline].tasks, state: deps[SERVICE.state], subtitleUpload: deps[SERVICE.subtitle]?.upload,
                 settings: deps[SERVICE.settings], events: deps[SERVICE.events], dialog: deps[SERVICE.dialog],
                 ui: deps[SERVICE.domUi], notifications: deps[SERVICE.notifications], clipboard: deps[SERVICE.clipboard],
                 openSubtitle: (/** @type {any} */ payload) => runtime.isCommandAvailable?.("subtitle.open")

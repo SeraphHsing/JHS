@@ -19,13 +19,52 @@ import { escapeHtml } from "../../core/constants.js";
 import { readListItem } from "../../core/list-item-reader.js";
 import { mapLimit, parseBooleanSetting } from "../../core/feature-helpers.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
+import { normalizeCarNum } from "../../core/movie-identity.js";
+import { extract115BadgeMeta } from "../../core/one-one-five-file-identity.js";
 import { format115Size, normalize115Keyword, preview115Rename } from "./one-one-five-utils.js";
 
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
+const FILTER_LABELS = Object.freeze({
+    all: "全部",
+    matched: "115 已有",
+    unmatched: "115 未匹配",
+    unknown: "待查/失败",
+});
+const FILTER_BATCH_SIZE = 24;
+
+/** @param {Element} card */
+function isCardDomDownloaded(card) {
+    try {
+        const raw = card.getAttribute("data-jhs-flags");
+        return raw ? JSON.parse(raw).downloaded === true : false;
+    } catch {
+        return false;
+    }
+}
+
+/** @param {unknown} error */
+function isAuthCircuitError(error) {
+    const code = /** @type {any} */ (error)?.code;
+    return code === "AUTH_REQUIRED" || code === "LOGIN_REQUIRED";
+}
+
+/** @param {readonly any[]} matches @param {{tags: string[]}} meta @param {boolean} hasSub */
+function buildBadgeTooltip(matches, meta, hasSub) {
+    const lines = matches.slice(0, 6).map((item, index) => {
+        const size = format115Size(item?.size);
+        const low = item?.lowPriorityReason ? ` [${item.lowPriorityReason}]` : "";
+        return `${index + 1}. ${item?.name || "未命名"} (${size})${low}`;
+    });
+    if (matches.length > 6) lines.push(`…共 ${matches.length} 个候选`);
+    const allTags = [...meta.tags, ...(hasSub ? ["字幕"] : [])];
+    if (allTags.length) lines.push(`标签：${allTags.join(" / ")}`);
+    lines.push("右键打开 115 匹配管理窗");
+    return lines.join("\n");
+}
 
 /** Own optional 115 file matching on supported list and detail surfaces. */
 export class OneOneFiveMatchController {
-    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
+    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, offlineTasks?: any, state?: any, subtitleUpload?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
     constructor(options) {
         this.document = options.document;
         this.window = options.window;
@@ -33,6 +72,9 @@ export class OneOneFiveMatchController {
         this.host = options.host;
         this.offline = options.offline;
         this.match = options.match ?? new OneOneFiveMatchService(options.offline);
+        this.offlineTasks = options.offlineTasks ?? null;
+        this.state = options.state ?? null;
+        this.subtitleUpload = options.subtitleUpload ?? null;
         this.settings = options.settings;
         this.events = options.events;
         this.dialog = options.dialog;
@@ -52,6 +94,16 @@ export class OneOneFiveMatchController {
         this.flushTimer = null;
         this.flushTimerCleanup = null;
         this.pendingCards = new Set();
+        /** @type {Map<Element, {carNum: string, status: string, result: any, started: boolean}>} */ this.listCards = new Map();
+        /** @type {Map<Element, any>} */ this.detailSurfaces = new Map();
+        this.filter = "all";
+        /** @type {HTMLElement | null} */ this.filterStatus = null;
+        this.queryingFilter = false;
+        /** @type {Set<string>} */ this.uploadedSubtitleCarNums = new Set();
+        this.uploadedSubtitleLoadedAccount = "";
+        /** @type {any} */ this.offlineTasksState = null;
+        /** @type {Set<string>} */ this.downloadedCarNums = new Set();
+        this.downloadedLoaded = false;
         /** @type {LifecycleScope | null} */ this.renameScope = null;
         /** @type {LifecycleScope | null} */ this.chooserScope = null;
         /** @type {Set<string>} */ this.activeFileRenames = new Set();
@@ -79,13 +131,126 @@ export class OneOneFiveMatchController {
                 void this.configureMatching().catch((error) => this.report("115 匹配设置更新失败", error));
             }
         });
-        if (this.events?.on) this.scope.addCleanup(this.events.on("subtitle.uploaded", () => {
-            this.match.clear();
-            return this.configureMatching().catch(error => this.report("115 字幕状态刷新失败", error));
-        }));
+        if (this.events?.on) {
+            this.scope.addCleanup(this.events.on("subtitle.uploaded", () => {
+                this.match.clear();
+                this.uploadedSubtitleLoadedAccount = "";
+                return this.configureMatching().catch(error => this.report("115 字幕状态刷新失败", error));
+            }));
+            this.scope.addCleanup(this.events.on("offline-history-changed", (/** @type {any} */ payload) => {
+                void this.handleOfflineHistoryChanged(payload).catch(error => this.report("115 离线记录刷新失败", error));
+            }));
+            this.scope.addCleanup(this.events.on("car-state-changed", () => {
+                this.downloadedLoaded = false;
+            }));
+        }
         this.scope.addCleanup(() => this.dispose());
         void this.configureMatching().catch((error) => this.report("115 匹配启动失败", error));
         return true;
+    }
+
+    /** Invalidate cached 115 results when a 115 offline submission succeeds and refresh affected cards/details.
+     * @param {any} payload
+     */
+    async handleOfflineHistoryChanged(payload) {
+        if (typeof this.offlineTasks?.read === "function") {
+            try { this.offlineTasksState = await this.offlineTasks.read(); }
+            catch (error) { this.report("读取离线任务状态失败", error); }
+        }
+        if (payload?.removed || typeof this.state?.getOfflineHistory !== "function") return;
+        const history = await this.state.getOfflineHistory();
+        if (this.disposed || this.scope.disposed) return;
+        const ids = Array.isArray(payload?.ids) && payload.ids.length ? new Set(payload.ids) : null;
+        /** @type {string[]} */
+        const carNums = [];
+        for (const item of Array.isArray(history) ? history : []) {
+            if (ids && !ids.has(item?.id)) continue;
+            if (item?.providerId !== "one115") continue;
+            if (!["submitted", "success"].includes(item?.status) && item?.submissionOutcome !== "exists") continue;
+            if (item.carNum) carNums.push(item.carNum);
+        }
+        if (!carNums.length) return;
+        this.match.invalidateMovies?.(carNums);
+        const normalizedSet = new Set(carNums.map(code => normalizeCarNum(code)).filter(Boolean));
+        const scope = this.lifecycleScope;
+        if (!scope || !this.isCurrent(scope)) return;
+        for (const [element, entry] of this.listCards) {
+            const code = normalizeCarNum(entry.carNum);
+            if (!code || !normalizedSet.has(code)) continue;
+            entry.started = false;
+            entry.status = "unknown";
+            entry.result = null;
+            element.removeAttribute("data-jhs115-state");
+            if (element.isConnected) void this.matchCard(element, scope);
+        }
+        for (const ctx of [...this.detailSurfaces.values()]) {
+            const code = normalizeCarNum(ctx.carNum);
+            if (code && normalizedSet.has(code) && ctx.owner && !ctx.owner.disposed) {
+                void this.mountDetailMatching(ctx.scope, null, ctx.surface);
+            }
+        }
+    }
+
+    /** Load reused local state (car_list.down & jhs_extension_offline_tasks_v1) into memory without network/storage writes.
+     * @param {LifecycleScope} scope
+     */
+    async ensureLocalStatesLoaded(scope) {
+        if (!this.downloadedLoaded && typeof this.state?.getCarMap === "function") {
+            try {
+                const carMap = await this.state.getCarMap();
+                if (scope.disposed) return;
+                const next = new Set();
+                if (carMap instanceof Map) {
+                    for (const [carNum, record] of carMap) {
+                        if (record?.stateFlags?.downloaded === true || record?.status === "down") next.add(carNum);
+                    }
+                }
+                this.downloadedCarNums = next;
+                this.downloadedLoaded = true;
+            } catch (error) {
+                this.report("读取已下载状态失败", error);
+            }
+        }
+        if (typeof this.offlineTasks?.read === "function") {
+            try {
+                const state = await this.offlineTasks.read();
+                if (!scope.disposed) this.offlineTasksState = state;
+            } catch (error) {
+                this.report("读取离线任务状态失败", error);
+            }
+        }
+    }
+
+    /** @param {LifecycleScope} scope @param {string} [accountId] */
+    async refreshUploadedSubtitles(scope, accountId = this.match.accountId) {
+        if (typeof this.subtitleUpload?.records !== "function") return;
+        const resolvedAccount = String(accountId || this.match.accountId || "").trim();
+        if (!resolvedAccount || this.uploadedSubtitleLoadedAccount === resolvedAccount) return;
+        try {
+            const next = await this.match.readUploadedSubtitleCarNums?.(this.subtitleUpload, { accountId: resolvedAccount, scope });
+            if (scope.disposed || !(next instanceof Set)) return;
+            this.uploadedSubtitleCarNums = next;
+            this.uploadedSubtitleLoadedAccount = resolvedAccount;
+        } catch (error) {
+            if (!scope.disposed) this.report("读取字幕上传记录失败", error);
+        }
+    }
+
+    /** @param {unknown} carNum @param {readonly any[]} matches */
+    hasSubtitleAsset(carNum, matches) {
+        const normalized = normalizeCarNum(carNum);
+        const meta = extract115BadgeMeta(matches);
+        if (meta.hasHardSubtitle) return true;
+        if (normalized && this.uploadedSubtitleCarNums.has(normalized)) return true;
+        if (this.match.hasSessionExternalSubtitle?.(matches)) return true;
+        return false;
+    }
+
+    notifyAuthPausedIfNeeded() {
+        const circuit = this.match.getAuthCircuitState?.();
+        if (!circuit?.noticePending) return;
+        this.match.dismissAuthNotice?.();
+        this.notifications.error("115 未登录或授权已失效，已暂停自动匹配 10 分钟（可在详情页或徽章手动重试解除）", { duration: 10_000, close: true });
     }
 
     async configureMatching() {
@@ -112,9 +277,23 @@ export class OneOneFiveMatchController {
         this.flushTimerCleanup = null;
         this.flushTimer = null;
         this.pendingCards.clear();
+        this.listCards.clear();
+        this.detailSurfaces.clear();
+        this.filter = "all";
+        this.filterStatus = null;
+        this.queryingFilter = false;
         this.observer?.disconnect();
         this.observer = null;
-        for (const node of this.document.querySelectorAll(".jhs-115-match,.jhs-115-list-match")) node.remove();
+        for (const node of this.document.querySelectorAll(".jhs-115-match,.jhs-115-list-match,.jhs-115-filter,[data-jhs-115-slot-item],[data-jhs-115-sub-badge]")) node.remove();
+        for (const slot of this.document.querySelectorAll(".jhs-card-match-slot")) {
+            if (slot.children.length === 0) slot.remove();
+        }
+        let clearedFilter = false;
+        for (const filtered of this.document.querySelectorAll("[data-jhs-115-filtered]")) {
+            filtered.removeAttribute("data-jhs-115-filtered");
+            clearedFilter = true;
+        }
+        if (clearedFilter) this.document.dispatchEvent(new this.window.Event("jhs-card-visibility-changed"));
         for (const card of this.document.querySelectorAll("[data-jhs115-observed],[data-jhs115-state]")) {
             card.removeAttribute("data-jhs115-observed");
             card.removeAttribute("data-jhs115-state");
@@ -172,9 +351,13 @@ export class OneOneFiveMatchController {
             const cacheMinutes = this.readCacheMinutes();
             const result = await this.match.matchMovie(movie, { scope: owner, ttlMs: cacheMinutes * 60_000, continuation, force });
             if (!current()) return;
+            await this.refreshUploadedSubtitles(owner);
+            if (!current()) return;
             this.renderDetailBlock({ block, label, result, carNum, scope, owner, surface });
         } catch (error) {
             if (!current()) return;
+            this.syncDetailSubtitleButtons(false, surface);
+            if (isAuthCircuitError(error)) this.notifyAuthPausedIfNeeded();
             block.replaceChildren(label, this.document.createTextNode("匹配失败，请登录后重试 "));
             const login = this.document.createElement("a");
             login.className = "jhs-btn jhs-btn--ghost";
@@ -197,6 +380,11 @@ export class OneOneFiveMatchController {
     renderDetailBlock({ block, label, result, carNum, scope, owner, surface }) {
         const matches = result.matches;
         const current = () => this.isCurrent(scope) && !owner.disposed && block.isConnected;
+        const surfaceKey = surface?.summary ?? block.parentElement ?? this.document.body;
+        this.detailSurfaces.set(surfaceKey, { block, label, result, carNum, scope, owner, surface });
+        const meta = extract115BadgeMeta(matches);
+        const hasSub = this.hasSubtitleAsset(carNum, matches);
+        this.syncDetailSubtitleButtons(hasSub, surface);
         if (!matches.length) {
             block.replaceChildren(label);
             if (!result.complete) {
@@ -223,8 +411,20 @@ export class OneOneFiveMatchController {
         const badge = this.document.createElement("span");
         badge.className = "jhs-115-detail-badge";
         badge.textContent = matches.length > 1 ? `${PRODUCT_NAMES.one115} ×${matches.length}` : PRODUCT_NAMES.one115;
-        badge.title = matches[0]?.name || "";
+        badge.title = buildBadgeTooltip(matches, meta, hasSub);
         left.append(badge);
+        for (const tag of meta.visibleTags) {
+            const tagEl = this.document.createElement("span");
+            tagEl.className = "jhs-115-badge__tag";
+            tagEl.textContent = tag;
+            left.append(tagEl);
+        }
+        if (hasSub) {
+            const subEl = this.document.createElement("span");
+            subEl.className = "jhs-115-badge__sub";
+            subEl.textContent = "字幕";
+            left.append(subEl);
+        }
         if (matches[0]?.lowPriorityReason) {
             const pill = this.document.createElement("span");
             pill.className = "jhs-badge jhs-badge--neutral";
@@ -279,6 +479,24 @@ export class OneOneFiveMatchController {
         actions.append(split.group, manageBtn);
         bar.append(left, actions);
         block.replaceChildren(bar);
+    }
+
+    /** Idempotently attach or remove a low-saturation subtitle badge on detail subtitle action buttons.
+     * @param {boolean} hasSub @param {{summary: Element}} [surface]
+     */
+    syncDetailSubtitleButtons(hasSub, surface) {
+        const scopeRoot = surface?.summary?.closest?.(".jhs-fc2-workspace") || this.document;
+        const buttons = scopeRoot.querySelectorAll('#xunLeiSubtitleBtn, [data-jhs-action="subtitles"]');
+        for (const button of buttons) {
+            button.querySelectorAll("[data-jhs-115-sub-badge]").forEach(node => node.remove());
+            if (!hasSub) continue;
+            const badge = this.document.createElement("span");
+            badge.className = "jhs-115-badge__sub";
+            badge.setAttribute("data-jhs-115-sub-badge", "true");
+            badge.setAttribute("aria-hidden", "true");
+            badge.textContent = "字幕";
+            button.append(badge);
+        }
     }
 
     /** Open UI-03 "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete.
@@ -646,6 +864,7 @@ export class OneOneFiveMatchController {
         if (typeof Observer !== "function") throw new Error("当前浏览器不支持 115 卡片懒匹配");
         this.concurrency = this.readConcurrency();
         this.cacheMinutes = this.readCacheMinutes();
+        this.localStateReady = this.ensureLocalStatesLoaded(scope);
         this.observer = new Observer((/** @type {IntersectionObserverEntry[]} */ entries) => {
             if (!this.isCurrent(scope)) return;
             for (const entry of entries) {
@@ -656,7 +875,15 @@ export class OneOneFiveMatchController {
             if (this.pendingCards.size) this.scheduleFlush(scope);
         }, { rootMargin: "200px" });
         this.registerCards([...root.querySelectorAll(".item")]);
-        this.unsubscribeItems = this.events.on("list-items-added", (/** @type {any} */ payload) => this.registerCards(payload.items || []));
+        this.mountFilter(scope);
+        observeDocumentElements(scope, this.document.body, () => {
+            if (this.isCurrent(scope)) this.mountFilter(scope);
+        }, records => records.some(record => [...record.addedNodes, ...record.removedNodes].some(node =>
+            node.nodeType === 1 && !/** @type {Element} */ (node).matches(".jhs-115-filter,.jhs-card-match-slot,.jhs-115-badge,[data-jhs-115-slot-item],[data-jhs-115-sub-badge]"))));
+        this.unsubscribeItems = this.events.on("list-items-added", (/** @type {any} */ payload) => {
+            this.registerCards(payload.items || []);
+            void this.runFilterQueries(scope);
+        });
         scope.ownObserver(this.observer);
         scope.addCleanup(() => {
             this.unsubscribeItems?.();
@@ -668,10 +895,38 @@ export class OneOneFiveMatchController {
         });
     }
 
+    /** Ensure shared fixed-height 22px slot exists directly above .video-title (never inside it).
+     * @param {Element} card
+     */
+    ensureCardSlot(card) {
+        const titleNode = card.querySelector(".video-title");
+        if (!titleNode || !titleNode.parentElement) return null;
+        const previous = titleNode.previousElementSibling;
+        if (previous?.classList?.contains("jhs-card-match-slot")) return /** @type {HTMLElement} */ (previous);
+        const existing = card.querySelector(".jhs-card-match-slot");
+        if (existing) {
+            titleNode.before(existing);
+            return /** @type {HTMLElement} */ (existing);
+        }
+        const slot = this.document.createElement("div");
+        slot.className = "jhs-card-match-slot jhs-ui";
+        titleNode.before(slot);
+        return slot;
+    }
+
     /** @param {Element[]} cards */
     registerCards(cards) {
         for (const card of cards) {
             if (!(card instanceof this.window.HTMLElement)) continue;
+            if (this.host.isMovieListItem?.(card) === false) continue;
+            let carNum = "";
+            try { carNum = String(readListItem(card, this.ui.jquery)?.carNum || ""); } catch { continue; }
+            if (!carNum) continue;
+            this.ensureCardSlot(card);
+            if (!this.listCards.has(card)) {
+                this.listCards.set(card, { carNum, status: "unknown", result: null, started: false });
+            }
+            this.applyFilter(card);
             const listCard = /** @type {HTMLElement} */ (card);
             if (listCard.dataset.jhs115Observed === "true" || listCard.dataset.jhs115State === "matched") continue;
             listCard.dataset.jhs115Observed = "true";
@@ -683,12 +938,33 @@ export class OneOneFiveMatchController {
     scheduleFlush(scope) {
         if (this.flushTimer || !this.isCurrent(scope)) return;
         this.flushTimer = setTimeout(() => {
-            this.flushTimer = null;
-            this.flushTimerCleanup?.();
-            this.flushTimerCleanup = null;
-            const cards = [...this.pendingCards];
-            this.pendingCards.clear();
-            void mapLimit(cards, this.concurrency, (card) => this.isCurrent(scope) ? this.matchCard(card, scope) : undefined);
+            void (async () => {
+                this.flushTimer = null;
+                this.flushTimerCleanup?.();
+                this.flushTimerCleanup = null;
+                const pending = [...this.pendingCards];
+                this.pendingCards.clear();
+                if (!pending.length || !this.isCurrent(scope)) return;
+                await this.localStateReady;
+                if (!this.isCurrent(scope)) return;
+                if (this.match.isAuthPaused?.()) {
+                    this.notifyAuthPausedIfNeeded();
+                    return;
+                }
+                const prioritized = this.match.prioritizeDownloadedCards?.(pending, {
+                    getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
+                    downloadedCarNums: this.downloadedCarNums,
+                    isDomDownloaded: isCardDomDownloaded,
+                }) ?? pending;
+                await mapLimit(prioritized, this.concurrency, (card) => {
+                    if (!this.isCurrent(scope)) return undefined;
+                    if (this.match.isAuthPaused?.()) {
+                        this.notifyAuthPausedIfNeeded();
+                        return undefined;
+                    }
+                    return this.matchCard(card, scope);
+                });
+            })().catch((error) => this.report("115 列表批量匹配失败", error));
         }, 50);
         this.flushTimerCleanup = scope.ownTimeout(this.flushTimer);
     }
@@ -698,63 +974,278 @@ export class OneOneFiveMatchController {
         if (!this.isCurrent(scope)) return;
         const { carNum } = readListItem(element, this.ui.jquery);
         if (!carNum || element.getAttribute("data-jhs115-state") === "pending") return;
+        if (!force && this.match.isAuthPaused?.()) {
+            this.notifyAuthPausedIfNeeded();
+            return;
+        }
+        this.ensureCardSlot(element);
+        let entry = this.listCards.get(element);
+        if (!entry) {
+            entry = { carNum, status: "unknown", result: null, started: false };
+            this.listCards.set(element, entry);
+        }
+        entry.started = true;
         const restoreFocus = trigger === this.document.activeElement;
         const release = trigger && acquireButtonBusy(trigger);
         if (trigger && !release) return;
         try {
             element.setAttribute("data-jhs115-state", "pending");
+            await this.localStateReady;
             const result = await this.match.matchMovie({ carNum }, { scope, ttlMs: this.cacheMinutes * 60_000, force, continuation });
             if (!this.isCurrent(scope) || !element.isConnected) return;
-            const matches = result.matches;
-            element.querySelector(".jhs-115-list-match")?.remove();
-            const badge = this.document.createElement("button");
-            badge.type = "button";
-            badge.className = "jhs-btn jhs-btn--ghost jhs-115-list-match";
-            badge.textContent = result.complete ? matches.length ? `匹配${matches.length}个` : "未匹配" : `结果未完整 · 已匹配${matches.length}个 · 继续加载`;
-            badge.addEventListener("click", (/** @type {MouseEvent} */ event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (!this.isCurrent(scope)) return;
-                if (!result.complete) return void this.matchCard(element, scope, false, result.continuation, badge);
-                if (!matches.length) return void this.matchCard(element, scope, true, null, badge);
-                if (matches.length === 1) {
-                    const url = this.safePlayUrl(matches[0]);
-                    if (url) { this.window.open(url, "_blank", "noopener,noreferrer"); return; }
-                }
-                this.openMatchesDialog(carNum, matches);
-            });
-            element.querySelector(".video-title")?.prepend(badge);
+            await this.refreshUploadedSubtitles(scope);
+            if (!this.isCurrent(scope) || !element.isConnected) return;
+            entry.result = result;
+            entry.status = result.matches.length ? "matched" : result.complete ? "unmatched" : "incomplete";
             element.setAttribute("data-jhs115-state", "matched");
+            this.renderCardSlot(element, scope, entry);
+            this.applyFilter(element);
         } catch (error) {
             if (!this.isCurrent(scope) || !element.isConnected) return;
+            if (isAuthCircuitError(error)) this.notifyAuthPausedIfNeeded();
+            entry.status = "failed";
+            entry.result = null;
             element.setAttribute("data-jhs115-state", "failed");
-            element.querySelector(".jhs-115-list-match")?.remove();
-            const retry = this.document.createElement("button");
-            retry.type = "button";
-            retry.className = "jhs-btn jhs-btn--ghost jhs-115-list-match";
-            retry.textContent = "失败·重试";
-            retry.addEventListener("click", (/** @type {MouseEvent} */ event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (this.isCurrent(scope)) void this.matchCard(element, scope, true, null, retry);
-            });
-            element.querySelector(".video-title")?.prepend(retry);
+            this.renderCardSlot(element, scope, entry);
+            this.applyFilter(element);
             this.report("115 单卡匹配失败", error);
         } finally {
             release?.();
             if (restoreFocus && this.isCurrent(scope) && this.document.activeElement === this.document.body) {
-                /** @type {HTMLButtonElement | null} */ (element.querySelector("button.jhs-115-list-match"))?.focus({ preventScroll: true });
+                /** @type {HTMLButtonElement | null} */ (element.querySelector(".jhs-card-match-slot [data-jhs-115-slot-item]"))?.focus({ preventScroll: true });
             }
         }
     }
 
-    /** @param {string} carNum @param {any[]} matches */
-    openMatchesDialog(carNum, matches) {
-        const links = matches.map((/** @type {any} */ match) => {
-            const url = this.safePlayUrl(match);
-            return url ? `<a class="jhs-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(match.name)}</a>` : `<span>${escapeHtml(match.name)} · 不可播放</span>`;
-        }).join("<br>");
-        this.dialog.open({ type: 1, title: `${carNum} ${PRODUCT_NAMES.one115} 匹配`, ui: { size: "md", body: "scroll" }, content: `<div class="jhs-dialog-content jhs-ui">${links}</div>` });
+    /** Render Q21 / UI-04 list slot: blank when unmatched, soft offline badge when downloading, compact neutral badge when matched.
+     * @param {Element} element @param {LifecycleScope} scope @param {{carNum: string, status: string, result: any}} entry
+     */
+    renderCardSlot(element, scope, entry) {
+        const slot = this.ensureCardSlot(element);
+        if (!slot) return;
+        slot.querySelector('[data-jhs-115-slot-item="true"]')?.remove();
+        element.querySelector(".jhs-115-list-match")?.remove();
+
+        const { carNum, status, result } = entry;
+        if (status === "failed") {
+            const retry = this.document.createElement("button");
+            retry.type = "button";
+            retry.className = "jhs-115-badge jhs-115-badge--error";
+            retry.setAttribute("data-jhs-115-slot-item", "true");
+            retry.setAttribute("data-jhs-115-status", "failed");
+            retry.textContent = "失败·重试";
+            retry.title = "115 匹配失败，点击重试";
+            const onRetry = (/** @type {MouseEvent} */ event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (this.isCurrent(scope)) void this.matchCard(element, scope, true, null, retry);
+            };
+            retry.addEventListener("click", onRetry);
+            retry.addEventListener("contextmenu", onRetry);
+            slot.append(retry);
+            return;
+        }
+
+        const matches = result?.matches || [];
+        if (!matches.length) {
+            if (result && !result.complete) {
+                const more = this.document.createElement("button");
+                more.type = "button";
+                more.className = "jhs-115-badge jhs-115-badge--muted";
+                more.setAttribute("data-jhs-115-slot-item", "true");
+                more.setAttribute("data-jhs-115-status", "incomplete");
+                more.textContent = "结果未完整·继续加载";
+                more.addEventListener("click", (/** @type {MouseEvent} */ event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (this.isCurrent(scope)) void this.matchCard(element, scope, false, result.continuation, more);
+                });
+                more.addEventListener("contextmenu", (/** @type {MouseEvent} */ event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                });
+                slot.append(more);
+                return;
+            }
+            if (this.match.hasActiveOfflineTask?.(this.offlineTasksState, carNum)) {
+                const offlineBtn = this.document.createElement("button");
+                offlineBtn.type = "button";
+                offlineBtn.className = "jhs-115-badge jhs-115-badge--offline";
+                offlineBtn.setAttribute("data-jhs-115-slot-item", "true");
+                offlineBtn.setAttribute("data-jhs-115-status", "offline");
+                offlineBtn.textContent = `${PRODUCT_NAMES.one115} 离线中`;
+                offlineBtn.title = "115 正在离线下载，点击重新检查";
+                const recheck = (/** @type {MouseEvent} */ event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (this.isCurrent(scope)) void this.matchCard(element, scope, true, null, offlineBtn);
+                };
+                offlineBtn.addEventListener("click", recheck);
+                offlineBtn.addEventListener("contextmenu", recheck);
+                slot.append(offlineBtn);
+            }
+            // Unmatched cards remain cleanly blank inside the fixed 22px slot.
+            return;
+        }
+
+        const meta = extract115BadgeMeta(matches);
+        const hasSub = this.hasSubtitleAsset(carNum, matches);
+        const badge = this.document.createElement("button");
+        badge.type = "button";
+        badge.className = "jhs-115-badge";
+        badge.setAttribute("data-jhs-115-slot-item", "true");
+        badge.setAttribute("data-jhs-115-status", "matched");
+        badge.title = buildBadgeTooltip(matches, meta, hasSub);
+
+        const label = this.document.createElement("span");
+        label.className = "jhs-115-badge__label";
+        label.textContent = matches.length > 1 ? `${PRODUCT_NAMES.one115} ×${matches.length}` : PRODUCT_NAMES.one115;
+        badge.append(label);
+
+        meta.visibleTags.forEach((tag, index) => {
+            const tagEl = this.document.createElement("span");
+            tagEl.className = index > 0 ? "jhs-115-badge__tag jhs-115-badge__tag--secondary" : "jhs-115-badge__tag";
+            tagEl.textContent = tag;
+            badge.append(tagEl);
+        });
+        if (hasSub) {
+            const subEl = this.document.createElement("span");
+            subEl.className = "jhs-115-badge__sub";
+            subEl.textContent = "字幕";
+            badge.append(subEl);
+        }
+
+        const openChooser = () => {
+            if (!this.isCurrent(scope)) return;
+            this.openChooserDialog({
+                carNum,
+                matches,
+                trigger: badge,
+                parent: scope,
+                onSyncMatches: (nextMatches) => {
+                    if (!this.isCurrent(scope) || !element.isConnected) return;
+                    entry.result = { ...(entry.result || { complete: true, continuation: null }), matches: nextMatches };
+                    entry.status = nextMatches.length ? "matched" : "unmatched";
+                    this.renderCardSlot(element, scope, entry);
+                    this.applyFilter(element);
+                },
+            });
+        };
+
+        badge.addEventListener("click", (/** @type {MouseEvent} */ event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!this.isCurrent(scope)) return;
+            if (matches.length === 1) {
+                const mode = this.readPlayerMode();
+                const playable = (mode === "potplayer" && !this.isMobile()) || Boolean(this.safePlayUrl(matches[0]));
+                if (playable) {
+                    void this.openPlayback(matches[0], { mode, trigger: badge });
+                    return;
+                }
+            }
+            openChooser();
+        });
+        badge.addEventListener("contextmenu", (/** @type {MouseEvent} */ event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            openChooser();
+        });
+        slot.append(badge);
+    }
+
+    /** @param {Element} element */
+    applyFilter(element) {
+        const entry = this.listCards.get(element);
+        if (!entry) return;
+        let filtered = false;
+        if (this.filter === "matched") filtered = entry.status !== "matched";
+        else if (this.filter === "unmatched") filtered = entry.status !== "unmatched";
+        else if (this.filter === "unknown") filtered = entry.status === "matched" || entry.status === "unmatched";
+        if (element.hasAttribute("data-jhs-115-filtered") === filtered) return;
+        element.toggleAttribute("data-jhs-115-filtered", filtered);
+        this.document.dispatchEvent(new this.window.Event("jhs-card-visibility-changed"));
+    }
+
+    /** @param {LifecycleScope} scope */
+    mountFilter(scope) {
+        const existing = this.document.querySelector(".jhs-115-filter");
+        const menu = this.document.documentElement.classList.contains("jhs-fab-mounted")
+            ? this.document.querySelector(".jhs-mobile-filter-menu")
+            : this.document.querySelector(".jhs-quick-filter__menu");
+        if (existing) {
+            if (menu && existing.parentElement !== menu) menu.append(existing);
+            return;
+        }
+        const list = this.host.locateListRoot?.();
+        if (!list) return;
+        const root = this.document.createElement("div");
+        root.className = "jhs-115-filter jhs-ui";
+        root.setAttribute("role", "group");
+        root.setAttribute("aria-label", "115 匹配筛选");
+        const label = this.document.createElement("span");
+        label.className = "jhs-115-filter__label";
+        label.textContent = PRODUCT_NAMES.one115;
+        const buttons = this.document.createElement("div");
+        buttons.className = "jhs-115-filter__buttons";
+        for (const [value, text] of Object.entries(FILTER_LABELS)) {
+            const button = this.document.createElement("button");
+            button.type = "button";
+            button.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+            button.dataset["115Filter"] = value;
+            button.setAttribute("aria-pressed", String(this.filter === value));
+            button.textContent = text;
+            scope.listen(button, "click", () => {
+                this.filter = value;
+                buttons.querySelectorAll("button").forEach(node => node.setAttribute("aria-pressed", String(node === button)));
+                for (const card of this.listCards.keys()) this.applyFilter(card);
+                void this.runFilterQueries(scope);
+            });
+            buttons.append(button);
+        }
+        const hint = this.document.createElement("span");
+        hint.className = "jhs-115-filter__status";
+        hint.setAttribute("role", "status");
+        this.filterStatus = hint;
+        root.append(label, buttons, hint);
+        (menu || this.document.querySelector("#jhs-quick-filter") || list.parentElement).append(root);
+        scope.addCleanup(() => {
+            root.remove();
+            if (this.filterStatus === hint) this.filterStatus = null;
+        });
+    }
+
+    /** @param {LifecycleScope} scope */
+    async runFilterQueries(scope) {
+        if (this.queryingFilter || !["matched", "unmatched"].includes(this.filter) || !this.isCurrent(scope)) return;
+        this.queryingFilter = true;
+        try {
+            await this.localStateReady;
+            while (this.isCurrent(scope) && ["matched", "unmatched"].includes(this.filter)) {
+                if (this.match.isAuthPaused?.()) {
+                    this.notifyAuthPausedIfNeeded();
+                    break;
+                }
+                const cards = [...this.listCards.entries()].filter(([element]) => element.isConnected);
+                const pending = cards
+                    .filter(([, entry]) => !entry.started && entry.status === "unknown")
+                    .map(([element]) => element);
+                if (!pending.length) break;
+                if (this.filterStatus) this.filterStatus.textContent = `筛选 115: ${cards.length - pending.length}/${cards.length}`;
+                const prioritized = this.match.prioritizeDownloadedCards?.(pending, {
+                    getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
+                    downloadedCarNums: this.downloadedCarNums,
+                    isDomDownloaded: isCardDomDownloaded,
+                }) ?? pending;
+                await mapLimit(prioritized.slice(0, FILTER_BATCH_SIZE), this.concurrency, (card) => this.matchCard(card, scope));
+            }
+        } finally {
+            this.queryingFilter = false;
+            if (this.filterStatus) this.filterStatus.textContent = "";
+            if (this.lifecycleScope && scope !== this.lifecycleScope && this.isCurrent(this.lifecycleScope)) {
+                void this.runFilterQueries(this.lifecycleScope);
+            }
+        }
     }
 
     /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent @param {() => void} [onComplete] */

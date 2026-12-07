@@ -208,25 +208,114 @@ test("115 desktop PotPlayer failure shows 1-click official fallback toast", asyn
     assertZeroErrors();
 });
 
-test("115 list count and dialog contain only the exact movie", async ({ page, context }) => {
-    await boot(page, context, "list");
-    const badge = page.locator(".jhs-115-list-match");
-    await expect(badge).toHaveText("匹配2个");
+test("115 list slot renders compact neutral badge with version and subtitle tags and opens UI-03 chooser", async ({ page, context }, info) => {
+    await boot(page, context, "list", candidates, true);
+    const slot = page.locator(".jhs-card-match-slot").first();
+    await expect(slot).toBeVisible();
+    const slotBox = await slot.boundingBox();
+    expect(slotBox.height).toBeCloseTo(22, 1);
+
+    const badge = slot.locator(".jhs-115-badge");
+    await expect(badge.locator(".jhs-115-badge__label")).toHaveText("115 ×2");
+    await expect(badge.locator(".jhs-115-badge__tag")).toHaveText(["C"]);
+    await expect(badge.locator(".jhs-115-badge__sub")).toHaveText("字幕");
     await badge.click();
-    const links = page.locator('.layui-layer a[href^="https://115.com/?fixture="]');
-    await expect(links).toHaveText(["start_657-C.mp4", "START657-CD2.mkv"]);
+
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (2)" });
+    await expect(chooser).toBeVisible();
+    await expect(chooser.locator(".jhs-115-chooser__row .jhs-115-match-filename")).toHaveText(["start_657-C.mp4", "START657-CD2.mkv"]);
+    await expect(chooser).not.toContainText("START-651");
+    expect(page.url()).toBe("https://javdb.com/");
+    await slot.screenshot({ path: info.outputPath("115-list-slot.png") });
+});
+
+test("115 unmatched list card keeps fixed 22px slot cleanly blank without buttons", async ({ page, context }) => {
+    await boot(page, context, "list", candidates.slice(0, 5), true);
+    const slot = page.locator(".jhs-card-match-slot").first();
+    await expect(slot).toBeVisible();
+    await expect(page.locator('.item[data-jhs115-state="matched"]')).toHaveCount(1);
+    await expect(slot.locator(".jhs-115-badge")).toHaveCount(0);
+    const slotBox = await slot.boundingBox();
+    expect(slotBox.height).toBeCloseTo(22, 1);
     expect(page.url()).toBe("https://javdb.com/");
 });
 
-test("115 empty filtered list retries without navigating", async ({ page, context }) => {
-    await boot(page, context, "list", candidates.slice(0, 5));
-    const badge = page.locator(".jhs-115-list-match");
-    await expect(badge).toHaveText("未匹配");
-    await badge.click();
-    await expect.poll(() => page.evaluate(() => window.matchCalls)).toBe(4);
-    await expect(badge).toHaveText("未匹配");
-    expect(page.url()).toBe("https://javdb.com/");
+test("115 single-match list badge right-click opens UI-03 chooser without triggering coverContextMenu", async ({ page, context }) => {
+    await boot(page, context, "list", [{ name: "start_657-C.mp4", fileId: "correct-c", videoId: "pick-c", folderId: "10" }], true);
+    const badge = page.locator(".jhs-card-match-slot .jhs-115-badge").first();
+    await expect(badge.locator(".jhs-115-badge__label")).toHaveText("115");
+    await badge.click({ button: "right" });
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (1)" });
+    await expect(chooser).toBeVisible();
+    await expect(page.locator(".layui-layer-dialog")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(chooser).toHaveCount(0);
 });
+
+for (const theme of ["light", "dark"]) {
+    test(`115 list 4-state filter updates visibility, dispatches event, and avoids mobile overflow (${theme})`, async ({ page, context }, info) => {
+        const { assertZeroErrors } = await boot(page, context, "list", candidates, true, {
+            settingOverrides: {
+                enable115Match: false,
+                themeMode: theme,
+                autoPage: "no",
+                enableLoadReview: "no",
+                enableLoadRelated: "no",
+                enableLoadPreviewVideo: "no",
+                defaultQuickFilterTab: "all",
+            },
+        });
+        await page.evaluate(async () => {
+            document.querySelector(".pagination-next")?.remove();
+            window.__jhsVisibilityEvents = 0;
+            document.addEventListener("jhs-card-visibility-changed", () => { window.__jhsVisibilityEvents++; });
+            const listRoot = document.querySelector(".movie-list");
+            for (const code of ["MISS-101", "MISS-102"]) {
+                const card = document.createElement("div");
+                card.className = "item";
+                card.innerHTML = `<a href="/v/${code.toLowerCase()}"><div class="video-title"><strong>${code}</strong> Unmatched Fixture</div></a>`;
+                listRoot.append(card);
+            }
+            const plugin = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+            const offline = plugin.getRuntimeService("offline");
+            const origSearch = offline.searchFilePage;
+            offline.searchFilePage = async (_p, kw, opts) => kw.includes("657")
+                ? origSearch(_p, kw, opts)
+                : { items: [], hasMore: false, nextOffset: 0 };
+            plugin.match.clear();
+            await plugin.configureMatching();
+        });
+
+        if (info.project.name === "mobile") {
+            await page.locator("#jhs-fab").click();
+            await page.locator('.jhs-fab-menu [data-action="quickFilter"]').click();
+            await expect(page.locator(".jhs-mobile-filter-menu")).toBeVisible();
+        } else {
+            await page.locator(".jhs-quick-filter__toggle").click();
+            await expect(page.locator(".jhs-quick-filter__menu")).toBeVisible();
+        }
+
+        const filter = page.getByRole("group", { name: "115 匹配筛选" });
+        await expect(filter).toBeVisible();
+        if (info.project.name === "mobile") {
+            const overflow = await page.locator(".jhs-mobile-filter-menu").evaluate(node => node.scrollWidth > node.clientWidth + 1);
+            expect(overflow).toBe(false);
+            const firstFilterBox = await filter.getByRole("button", { name: "115 已有" }).boundingBox();
+            expect(firstFilterBox.height).toBeGreaterThanOrEqual(44);
+        }
+
+        await filter.getByRole("button", { name: "115 已有" }).click();
+        await expect(page.locator(".movie-list .item:not([data-jhs-115-filtered])")).toHaveCount(1);
+        expect(await page.evaluate(() => window.__jhsVisibilityEvents)).toBeGreaterThan(0);
+
+        await filter.getByRole("button", { name: "115 未匹配" }).click();
+        await expect(page.locator(".movie-list .item:not([data-jhs-115-filtered])")).toHaveCount(2);
+
+        await filter.getByRole("button", { name: "全部" }).click();
+        await expect(page.locator(".movie-list .item:not([data-jhs-115-filtered])")).toHaveCount(3);
+        assertZeroErrors();
+    });
+}
 
 for (const theme of ["light", "dark"]) test(`115 batch rename preselects eligible files and retains disc and quality suffixes ${theme}`, async ({ page, context }, info) => {
     await boot(page, context, "detail", [{ name: "start00657-3-4K-C.mp4", fileId: "rename-one" }, { name: "START657-CD2.mkv", fileId: "rename-two" }], true);
@@ -301,4 +390,86 @@ test("115 saves cloud settings as a draft and previews the custom filename", asy
     const preview = page.getByRole("dialog", { name: "START-657 115 重命名预览" });
     await expect(preview).toContainText("→ START-657START-657 Browser Fixture-3-4K-C.mp4");
     await preview.screenshot({ path: info.outputPath("rename-template.png") });
+});
+
+test("115 disabled leaves zero card slots and narrow <=185px cards collapse secondary tags on one 22px row", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "deterministic narrow container and disabled baseline check");
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await injectUserscriptRuntime(page, {
+        settingOverrides: { enable115Match: false, enableMediaLibraryMatch: false, autoPage: "no" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+    await expect(page.locator(".jhs-card-match-slot")).toHaveCount(0);
+
+    await page.evaluate(async () => {
+        const node = document.querySelector(".video-title strong");
+        node.textContent = "START-657";
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async () => ({
+            items: [{ name: "START-657-4K-C-LTX.mp4", fileId: "c1", videoId: "p1", folderId: "10" }],
+            hasMore: false,
+            nextOffset: 1,
+        });
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+    await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveCount(1);
+
+    // Constrain card width <= 185px to verify @container (max-width: 185px) hides secondary tags without wrapping
+    await page.addStyleTag({ content: ".movie-list .item { width: 170px !important; max-width: 170px !important; }" });
+    const slot = page.locator(".jhs-card-match-slot").first();
+    const secondaryTags = slot.locator(".jhs-115-badge__tag--secondary");
+    await expect(slot.locator(".jhs-115-badge__tag").first()).toBeVisible();
+    await expect(secondaryTags).toHaveCount(2);
+    await expect(secondaryTags.nth(0)).toBeHidden();
+    await expect(secondaryTags.nth(1)).toBeHidden();
+    const box = await slot.boundingBox();
+    expect(box.height).toBeCloseTo(22, 1);
+    await slot.screenshot({ path: info.outputPath("115-narrow-slot.png") });
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});
+
+test("115 list slot renders soft offline badge for active jhs_extension_offline_tasks_v1 without matches", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "deterministic offline badge state reuse check");
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".video-title strong").textContent = "OFF-777";
+    });
+    await injectUserscriptRuntime(page, {
+        settingOverrides: { enable115Match: false, autoPage: "no" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+    await page.evaluate(async () => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async () => ({ items: [], hasMore: false, nextOffset: 0 });
+        controller.offlineTasks = {
+            read: async () => ({ one115: { enabled: true, items: [{ id: "o1", name: "OFF-777.mp4", status: 0 }] } }),
+        };
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+    const offlineBadge = page.locator(".jhs-card-match-slot .jhs-115-badge--offline").first();
+    await expect(offlineBadge).toBeVisible();
+    await expect(offlineBadge).toHaveText("115 离线中");
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
 });

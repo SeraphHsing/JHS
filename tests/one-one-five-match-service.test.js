@@ -5,6 +5,7 @@ import {
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
     build115SearchVariants,
+    extract115BadgeMeta,
     findSiblingAssets,
     get115LowPriorityReason,
     matches115FileName,
@@ -108,6 +109,38 @@ describe("115 file identity pure core", () => {
         expect(siblings.subtitles.map(item => item.fileId)).toEqual(["s1", "s2"]);
         expect(siblings.covers.map(item => item.fileId)).toEqual(["c1"]);
         expect(siblings.all.map(item => item.fileId)).toEqual(["s1", "s2", "c1"]);
+    });
+
+    it("extracts deduplicated C/破解/4K/LTX badge tags in priority order and detects hard subtitles", () => {
+        expect(extract115BadgeMeta([])).toEqual({ tags: [], visibleTags: [], hasHardSubtitle: false });
+        expect(extract115BadgeMeta([
+            { name: "ABC-123-LTX-4K.mkv" },
+            { name: "ABC-123-UC.mp4" },
+            { name: "ABC-123-4K-C.mp4" },
+        ])).toEqual({
+            tags: ["C", "破解", "4K", "LTX"],
+            visibleTags: ["C", "破解", "4K"],
+            hasHardSubtitle: true,
+        });
+        expect(extract115BadgeMeta([
+            { name: "START-657.2160p.无码流出.mp4" },
+            { name: "START-657-LTX.mp4" },
+        ], { maxTags: 2 })).toEqual({
+            tags: ["破解", "4K", "LTX"],
+            visibleTags: ["破解", "4K"],
+            hasHardSubtitle: false,
+        });
+        // Avoid false positives on studio prefixes or disc numbers like C-123 / CD1 / UHD-less names
+        expect(extract115BadgeMeta([{ name: "C-123-CD1.mp4" }])).toEqual({
+            tags: [],
+            visibleTags: [],
+            hasHardSubtitle: false,
+        });
+        expect(extract115BadgeMeta([{ name: "ABC-123 中字.mp4" }])).toEqual({
+            tags: ["C"],
+            visibleTags: ["C"],
+            hasHardSubtitle: true,
+        });
     });
 });
 
@@ -333,5 +366,158 @@ describe("115 shared matching", () => {
             template: "${code} - ${title} [${actors}]${suffix}", title: 'A/B:C*D?E"F<G>H|I\\J', actors: "A/B",
         })).toBe("MDVR-317 - ABCDEFGHIJ [AB]-3-4K-C.mp4");
         expect(preview115Rename(name, "mdvr-317", { template: "${title}" })).toBe("MDVR-317-3-4K-C.mp4");
+    });
+
+    it("trips a 10-minute auth circuit breaker on AUTH_REQUIRED and lifts on successful forced rematch", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-07T00:00:00Z"));
+            const offline = {
+                getAccountIdentity: vi.fn()
+                    .mockRejectedValueOnce(Object.assign(new Error("请先登录 115"), { code: "AUTH_REQUIRED" }))
+                    .mockResolvedValue({ accountId: "1" }),
+                searchFilePage: vi.fn(async () => page([file("DEF-456.mp4", "v2", { size: 1024 ** 3 })])),
+            };
+            const service = new OneOneFiveMatchService(offline);
+
+            await expect(service.matchMovie({ carNum: "ABC-123" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+            expect(service.isAuthPaused()).toBe(true);
+            expect(service.getAuthCircuitState()).toMatchObject({ paused: true, noticePending: true });
+            service.dismissAuthNotice();
+            expect(service.getAuthCircuitState().noticePending).toBe(false);
+
+            // Non-forced auto queries pause without hitting 115 API during 10-minute cooldown
+            await expect(service.matchMovie({ carNum: "DEF-456" })).rejects.toMatchObject({ authPaused: true });
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(offline.searchFilePage).not.toHaveBeenCalled();
+
+            // Forced rematch bypasses pause and resets circuit upon success
+            const forced = await service.matchMovie({ carNum: "DEF-456" }, { force: true });
+            expect(forced.matches).toHaveLength(1);
+            expect(service.isAuthPaused()).toBe(false);
+
+            // Auto-expires after 10 minutes as well
+            offline.getAccountIdentity.mockRejectedValueOnce(Object.assign(new Error("expired"), { code: "LOGIN_REQUIRED" }));
+            await expect(service.matchMovie({ carNum: "GHI-789" }, { force: true })).rejects.toMatchObject({ code: "LOGIN_REQUIRED" });
+            expect(service.isAuthPaused()).toBe(true);
+            vi.advanceTimersByTime(10 * 60_000);
+            expect(service.isAuthPaused()).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("clears unmatched memory cache on 115 offline submission without touching unrelated cache or IDB", async () => {
+        const openSpy = vi.fn(() => { throw new Error("unexpected indexedDB access"); });
+        vi.stubGlobal("indexedDB", { open: openSpy });
+        try {
+            const { service, offline } = setup(async (_id, kw) => kw === "ABC-123" ? page([]) : page([file("DEF-456.mp4", "v2", { size: 1024 ** 3 })]));
+            await service.matchMovie({ carNum: "ABC-123" });
+            await service.matchMovie({ carNum: "DEF-456" });
+            expect(service.cache.size).toBe(2);
+
+            const cleared = service.invalidateMovies(["abc-123"], { unmatchedOnly: true });
+            expect(cleared).toBe(1);
+            expect(service.cache.has("1:ABC-123")).toBe(false);
+            expect(service.cache.has("1:DEF-456")).toBe(true);
+
+            // Calling invalidateMovies with unmatchedOnly: true leaves matched entries intact
+            expect(service.invalidateMovies(["DEF-456"], { unmatchedOnly: true })).toBe(0);
+            expect(service.cache.has("1:DEF-456")).toBe(true);
+
+            offline.searchFilePage.mockResolvedValueOnce(page([file("ABC-123.mp4", "v1", { size: 1024 ** 3 })]));
+            const refreshed = await service.matchMovie({ carNum: "ABC-123" });
+            expect(refreshed.matches).toHaveLength(1);
+            expect(openSpy).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("prioritizes down-flagged cards, filters uploaded subtitle records by accountId, and detects active offline tasks", async () => {
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            listDirectory: vi.fn(async () => ({
+                items: [
+                    { fileId: "v1", name: "ABC-123.mp4", isFolder: false },
+                    { fileId: "s1", name: "ABC-123.chs.srt", isFolder: false },
+                ],
+                hasMore: false,
+            })),
+        };
+        const service = new OneOneFiveMatchService(offline);
+
+        // 1. Prioritize car_list.down cards first stably
+        const cards = [
+            { carNum: "AAA-111", down: false },
+            { carNum: "BBB-222", down: false },
+            { carNum: "CCC-333", down: false },
+            { carNum: "DDD-444", down: true },
+        ];
+        const sorted = service.prioritizeDownloadedCards(cards, {
+            getCarNum: (c) => c.carNum,
+            downloadedCarNums: new Set(["BBB-222"]),
+            isDomDownloaded: (c) => c.down,
+        });
+        expect(sorted.map(c => c.carNum)).toEqual(["BBB-222", "DDD-444", "AAA-111", "CCC-333"]);
+
+        // 2. Read jhs_subtitle_upload_v1_* filtered by accountId and state === "success"
+        const subtitleUpload = {
+            records: vi.fn(async ({ accountId }) => [
+                { accountId, carNum: "ABC-123", state: "success" },
+                { accountId, carNum: "DEF-456", state: "pending" },
+                { accountId: "other", carNum: "GHI-789", state: "success" },
+            ].filter(r => r.accountId === accountId)),
+        };
+        const uploadedSet = await service.readUploadedSubtitleCarNums(subtitleUpload, { accountId: "1" });
+        expect([...uploadedSet]).toEqual(["ABC-123"]);
+
+        // 3. Session external subtitle cache from findMatchSiblings
+        const match = { fileId: "v1", folderId: "f1", accountId: "1", name: "ABC-123.mp4" };
+        expect(service.hasSessionExternalSubtitle([match])).toBe(false);
+        await service.findMatchSiblings(match);
+        expect(service.hasSessionExternalSubtitle([match])).toBe(true);
+
+        // 4. Read jhs_extension_offline_tasks_v1 active tasks (0:等待 / 1:下载中)
+        const offlineTasks = {
+            read: vi.fn(async () => ({
+                one115: {
+                    enabled: true,
+                    items: [
+                        { id: "1", name: "ZZZ-999.mp4", status: "等待" },
+                        { id: "2", name: "YYY-888-C.mkv", status: 1 },
+                        { id: "3", name: "DONE-111.mp4", status: "完成" },
+                        { id: "4", name: "FAIL-222.mp4", status: -1 },
+                    ],
+                },
+            })),
+        };
+        const tasksState = await offlineTasks.read();
+        expect(service.hasActiveOfflineTask(tasksState, "ZZZ-999")).toBe(true);
+        expect(service.hasActiveOfflineTask(tasksState, "YYY-888")).toBe(true);
+        expect(service.hasActiveOfflineTask(tasksState, "DONE-111")).toBe(false);
+        expect(service.hasActiveOfflineTask(tasksState, "FAIL-222")).toBe(false);
+        expect(service.hasActiveOfflineTask({
+            one115: {
+                items: [
+                    { id: "5", name: "WAIT-001", carNum: "wait-001", status: 0 },
+                    { id: "6", name: "WAIT-002.mp4", status: "0" },
+                    { id: "7", name: "DL-003.mp4", status: "下载中" },
+                ],
+            },
+        }, "WAIT-001")).toBe(true);
+        expect(service.hasActiveOfflineTask({ one115: { items: [{ id: "6", name: "WAIT-002.mp4", status: "0" }] } }, "WAIT-002")).toBe(true);
+        expect(service.hasActiveOfflineTask({ one115: { items: [{ id: "7", name: "DL-003.mp4", status: "下载中" }] } }, "DL-003")).toBe(true);
+    });
+
+    it("clears both matched and unmatched entries on full invalidateMovies while keeping other movies intact", async () => {
+        const { service } = setup(async (_id, kw) => page([file(`${kw}.mp4`, `id-${kw}`, { size: 1024 ** 3 })]));
+        await service.matchMovie({ carNum: "AAA-111" });
+        await service.matchMovie({ carNum: "BBB-222" });
+        expect(service.cache.size).toBe(2);
+
+        expect(service.invalidateMovies(["aaa-111"])).toBe(1);
+        expect(service.cache.has("1:AAA-111")).toBe(false);
+        expect(service.cache.has("1:BBB-222")).toBe(true);
     });
 });

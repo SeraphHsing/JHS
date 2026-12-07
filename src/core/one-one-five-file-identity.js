@@ -50,6 +50,11 @@ const SUBTITLE_LANG_SUFFIX = /^(\.(?:chs|cht|jpn|eng|zh|cn|sc|tc))$/i;
 const TRAILER_KEYWORD_PATTERN = /(?:^|[.\-_\s])(?:tp|trailer|sample|preview|pv|cm|予告|预告|試看|试看)(?:[.\-_\s]|$)/i;
 const SMALL_FEATURE_THRESHOLD_BYTES = 180 * 1024 * 1024;
 const KNOWN_UNCENSORED_SOURCES = new Set(Object.keys(ONE115_UNCENSORED_SOURCE_ALIASES));
+const BADGE_TAG_PRIORITY = Object.freeze(["C", "破解", "4K", "LTX"]);
+const BADGE_SUBTITLE_PATTERN = /(?:[-_.\s\[](?:UC|C))(?=$|[-_.\s\]\)])(?![-_]?\d)|中字|中文|简中|繁中|双语|硬字幕|内嵌字幕|(?:^|[-_.\s\[])(?:CHS|CHT|CN)(?=$|[-_.\s\]])/i;
+const BADGE_UNCENSORED_PATTERN = /(?:[-_.\s\[](?:UC|U))(?=$|[-_.\s\]\)])(?![-_]?\d)|破解|无码|無碼|流出|uncensored|leaked/i;
+const BADGE_4K_PATTERN = /(?:^|[-_.\s\[])(?:4K|2160P|UHD)(?=$|[-_.\s\]\)])/i;
+const BADGE_LTX_PATTERN = /(?:^|[-_.\s\[])LTX(?=$|[-_.\s\]\)])/i;
 
 /** @param {string} value */
 function escapeRegex(value) {
@@ -307,6 +312,32 @@ export function build115PotPlayerCommand(directUrl, options = {}) {
 }
 
 export function format115Size(/** @type {unknown} */ bytes) { const value = Number(bytes) || 0; if (!value) return "0 B"; const units = ["B", "KB", "MB", "GB", "TB"], index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024))); return `${(value / 1024 ** index).toFixed(index ? 2 : 0)} ${units[index]}`; }
+
+/** Extract deduplicated version micro-tags (C / 破解 / 4K / LTX) and hard-subtitle state from matched 115 filenames.
+ * @param {unknown} matches
+ * @param {{maxTags?: number}} [options]
+ * @returns {{tags: string[], visibleTags: string[], hasHardSubtitle: boolean}}
+ */
+export function extract115BadgeMeta(matches, options = {}) {
+    const list = Array.isArray(matches) ? matches : matches ? [matches] : [];
+    const found = new Set();
+    for (const item of list) {
+        const raw = typeof item === "string" ? item : item?.name;
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const stem = raw.normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-").replace(/\.[^.]{1,6}$/, "");
+        if (BADGE_SUBTITLE_PATTERN.test(stem)) found.add("C");
+        if (BADGE_UNCENSORED_PATTERN.test(stem)) found.add("破解");
+        if (BADGE_4K_PATTERN.test(stem)) found.add("4K");
+        if (BADGE_LTX_PATTERN.test(stem)) found.add("LTX");
+    }
+    const tags = BADGE_TAG_PRIORITY.filter((tag) => found.has(tag));
+    const maxTags = Math.max(1, Math.min(BADGE_TAG_PRIORITY.length, Math.trunc(Number(options?.maxTags ?? 3) || 3)));
+    return {
+        tags,
+        visibleTags: tags.slice(0, maxTags),
+        hasHardSubtitle: found.has("C"),
+    };
+}
 /** @param {string} fileName @param {string} carNum @param {{uppercase?: boolean, keepTitle?: boolean, keepSuffix?: boolean, maxLength?: number, template?: string, title?: string, actors?: string}} [options] */
 export function preview115Rename(fileName, carNum, options = {}) {
     const extension = fileName.match(/\.[^.]+$/)?.[0] || "", tags = fileName.match(/-(?:U|UC|C|4K|8K|H265|HEVC|CN|CHS|CHT)\b/gi) || [];

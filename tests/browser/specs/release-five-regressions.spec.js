@@ -98,10 +98,10 @@ test("115 OFF legacy value never matches a detail with a valid movie identity", 
     expect(await page.evaluate(()=>window.__jhsBrowserDiagnostics.requests.filter(r=>new URL(r.url).hostname.endsWith("115.com")))).toEqual([]);
     await expect(page.locator(".jhs-115-match")).toHaveCount(0);
 });
-test("115 matching retry stays on the list", async ({page,context}) => {
+test("115 matching failure retry stays on the list", async ({page,context}) => {
     await fulfillHostFixtures(context);await boot(page,{enable115Match:true},"https://javdb.com/");
-    await page.locator(".jhs-115-list-match").click();
-    await expect(page.locator(".jhs-115-list-match")).toBeVisible();
+    await page.locator(".jhs-card-match-slot .jhs-115-badge--error").click();
+    await expect(page.locator(".jhs-card-match-slot .jhs-115-badge--error")).toBeVisible();
     expect(page.url()).toBe("https://javdb.com/");await expect(page.locator("iframe")).toHaveCount(0);
 });
 test("related expansion synchronizes across tabs while reviews remain page-local", async ({page,context}) => {
@@ -151,14 +151,20 @@ for(const count of [0,1,2]) test(`115 ${count} matches isolate their card action
         window.matchCalls=0;window.playLinks=[];
         window.open=url=>window.playLinks.push(url);
         offline.getAccountIdentity=async()=>({accountId:"1"});
-        offline.searchFilePage=async()=>{window.matchCalls++;const items=Array.from({length:count},(_,id)=>({name:`ABC-123-CD${id+1}.mp4`,fileId:String(id)}));return {items,hasMore:false,nextOffset:items.length};};
+        offline.searchFilePage=async()=>{window.matchCalls++;const items=Array.from({length:count},(_,id)=>({name:`ABC-123-CD${id+1}.mp4`,fileId:String(id),videoId:`pc${id}`}));return {items,hasMore:false,nextOffset:items.length};};
         offline.getPlayUrl=(_id,match)=>`https://115.com/?fixture=${match.fileId}`;
         await plugin.getRuntimeService("settings").set("enable115Match",true);
     },count);
-    await page.locator(".jhs-115-list-match").click();
-    if(count===0) await expect.poll(()=>page.evaluate(()=>window.matchCalls)).toBe(4);
-    if(count===1) expect(await page.evaluate(()=>window.playLinks)).toEqual(["https://115.com/?fixture=0"]);
-    if(count===2) await expect(page.locator('.layui-layer a[href^="https://115.com/"]')).toHaveCount(2);
+    await expect(page.locator('.item[data-jhs115-state="matched"]')).toHaveCount(1);
+    if(count===0){
+        await expect(page.locator(".jhs-card-match-slot")).toHaveCount(1);
+        await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveCount(0);
+    }else{
+        const badge=page.locator(".jhs-card-match-slot .jhs-115-badge");
+        await badge.click();
+        if(count===1) expect(await page.evaluate(()=>window.playLinks)).toEqual(["https://115.com/?fixture=0"]);
+        if(count===2) await expect(page.locator(".jhs-115-chooser__row")).toHaveCount(2);
+    }
     expect(page.url()).toBe("https://javdb.com/");await expect(page.locator("iframe")).toHaveCount(0);
 });
 

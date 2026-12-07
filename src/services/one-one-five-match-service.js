@@ -15,8 +15,10 @@ import {
 /** @typedef {{ matches: any[], complete: boolean, continuation: MatchContinuation | null }} MatchResult */
 
 const DEFAULT_ACCOUNT_TTL_MS = 15_000;
+const AUTH_CIRCUIT_BREAKER_MS = 10 * 60_000;
 const INVALID_FILENAME_CHARS = /[\\/:*?"<>|\x00-\x1f]/;
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
+const ACTIVE_OFFLINE_STATUSES = new Set([0, 1, "0", "1", "等待", "下载中"]);
 
 /** @param {unknown} error */
 function isAbortError(error) {
@@ -24,9 +26,15 @@ function isAbortError(error) {
 }
 
 /** @param {unknown} error */
+function isAuthCircuitError(error) {
+    const code = /** @type {any} */ (error)?.code;
+    return code === "AUTH_REQUIRED" || code === "LOGIN_REQUIRED";
+}
+
+/** @param {unknown} error */
 function isAuthError(error) {
     const code = /** @type {any} */ (error)?.code;
-    return code === "AUTH_REQUIRED" || code === "LOGIN_REQUIRED" || code === "SUBMISSION_ACCOUNT_CHANGED";
+    return isAuthCircuitError(error) || code === "SUBMISSION_ACCOUNT_CHANGED";
 }
 
 /** @param {unknown} rawUrl */
@@ -42,34 +50,87 @@ function sanitizeHttpUrl(rawUrl) {
 
 /** Shared, account-bound matching, playback resolution, and sibling-aware file actions for 115. */
 export class OneOneFiveMatchService {
-    /** @param {any} offline */
-    constructor(offline) {
+    /** @param {any} offline @param {{clock?: () => number}} [options] */
+    constructor(offline, options = {}) {
         this.offline = offline;
+        this.clock = options.clock ?? (() => Date.now());
         /** @type {Map<string, {expires: number, result: MatchResult}>} */ this.cache = new Map();
         /** @type {Map<string, string>} */ this.folderPathCache = new Map();
+        /** @type {Map<string, boolean>} */ this.folderSubtitleCache = new Map();
+        /** @type {Map<string, number>} */ this.movieGenerations = new Map();
         this.accountId = "";
         this.accountTtlMs = DEFAULT_ACCOUNT_TTL_MS;
         this.accountVerifiedAt = 0;
+        this.authPausedUntil = 0;
+        this.authNoticeDismissed = false;
         this.generation = 0;
     }
 
     clear() {
         this.cache.clear();
         this.folderPathCache.clear();
+        this.folderSubtitleCache.clear();
+        this.movieGenerations.clear();
         this.accountVerifiedAt = 0;
         this.generation++;
     }
 
+    isAuthPaused() {
+        return this.authPausedUntil > this.clock();
+    }
+
+    getAuthCircuitState() {
+        const paused = this.isAuthPaused();
+        return { paused, pausedUntil: this.authPausedUntil, noticePending: paused && !this.authNoticeDismissed };
+    }
+
+    dismissAuthNotice() {
+        this.authNoticeDismissed = true;
+    }
+
+    tripAuthCircuit() {
+        this.authPausedUntil = this.clock() + AUTH_CIRCUIT_BREAKER_MS;
+        this.authNoticeDismissed = false;
+    }
+
+    resetAuthCircuit() {
+        this.authPausedUntil = 0;
+        this.authNoticeDismissed = false;
+    }
+
+    /** Invalidate in-memory cached matches for one or more carNums without affecting unrelated movies or touching L2 storage.
+     * @param {unknown | readonly unknown[]} carNums
+     * @param {{unmatchedOnly?: boolean}} [options]
+     */
+    invalidateMovies(carNums, { unmatchedOnly = false } = {}) {
+        const list = Array.isArray(carNums) ? carNums : [carNums];
+        const targets = new Set(list.map(item => normalizeCarNum(item)).filter(Boolean));
+        if (!targets.size) return 0;
+        let removed = 0;
+        for (const target of targets) {
+            this.movieGenerations.set(/** @type {string} */ (target), (this.movieGenerations.get(/** @type {string} */ (target)) || 0) + 1);
+        }
+        for (const [key, entry] of [...this.cache.entries()]) {
+            const sep = key.indexOf(":");
+            const carNum = sep >= 0 ? key.slice(sep + 1) : key;
+            if (!targets.has(carNum)) continue;
+            if (unmatchedOnly && entry.result.matches.length > 0) continue;
+            this.cache.delete(key);
+            removed++;
+        }
+        return removed;
+    }
+
     /** @param {{scope?: any, force?: boolean}} [options] */
     async resolveReadOnlyAccount(options = {}) {
-        const now = Date.now();
+        const now = this.clock();
         if (!options.force && this.accountId && this.accountVerifiedAt > 0 && now - this.accountVerifiedAt < this.accountTtlMs) {
             return { accountId: this.accountId, refreshed: false };
         }
         const identity = await this.offline.getAccountIdentity("one115", { scope: options.scope });
         options.scope?.assertActive();
         const accountId = String(identity?.accountId || "");
-        if (!accountId) throw new Error("115 账号身份尚未确认");
+        if (!accountId) throw Object.assign(new Error("115 账号身份尚未确认"), { code: "AUTH_REQUIRED" });
         if (this.accountId !== accountId) {
             this.clear();
             this.accountId = accountId;
@@ -98,81 +159,97 @@ export class OneOneFiveMatchService {
         const carNum = /** @type {string} */ (normalizeCarNum(movie.carNum));
         const keyword = /** @type {string} */ (normalize115Keyword(carNum));
         options.scope?.assertActive();
-        if (typeof this.offline.searchFilePage !== "function") {
-            const files = await this.offline.searchFiles("one115", keyword, options);
-            return {
-                matches: rank115Candidates(files.filter((/** @type {any} */ file) => matches115FileName(file.name, carNum))),
-                complete: true,
-                continuation: null,
-            };
+        if (!options.force && this.isAuthPaused()) {
+            throw Object.assign(new Error("115 登录已失效，已暂停自动匹配"), {
+                code: "AUTH_REQUIRED",
+                authPaused: true,
+                pausedUntil: this.authPausedUntil,
+            });
         }
-        const { accountId, refreshed } = await this.resolveReadOnlyAccount({ scope: options.scope, force: Boolean(options.force) });
-        const key = `${accountId}:${carNum}`;
-        if (options.force) {
-            this.cache.delete(key);
-            this.generation++;
-        }
-        const cached = this.cache.get(key);
-        if (!options.force && !options.continuation && cached && cached.expires > Date.now()) {
-            if (refreshed) this.accountVerifiedAt = Date.now();
-            return structuredClone(cached.result);
-        }
-        const generation = this.generation;
-        const keywords = build115SearchVariants(carNum);
-        const cursor = options.continuation;
-        if (cursor && (cursor.accountId !== accountId || cursor.carNum !== carNum)) throw new Error("115 账号或影片已变化，请重新匹配");
-        if (cursor && (!Number.isInteger(cursor.stage) || cursor.stage < 0 || cursor.stage >= keywords.length || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0)) {
-            throw new TypeError("115 匹配进度无效");
-        }
-        let stage = cursor?.stage ?? 0, offset = cursor?.offset ?? 0;
-        const matches = new Map((cursor?.matches || []).map(file => [file.fileId || `${file.folderId}:${file.name}`, file]));
-        const seenPages = new Set();
-        let complete = false;
-        for (let pages = 0; pages < 10; pages++) {
-            options.scope?.assertActive();
-            const page = await this.offline.searchFilePage("one115", keywords[stage], { scope: options.scope, offset, limit: 100, force: options.force });
-            options.scope?.assertActive();
-            const fingerprint = `${stage}:` + JSON.stringify(page.items.map((/** @type {any} */ file) => file.fileId || `${file.folderId}:${file.name}`));
-            if (page.items.length && seenPages.has(fingerprint)) throw new Error("115 返回了重复分页，请稍后重试");
-            seenPages.add(fingerprint);
-            for (const file of page.items) {
-                if (matches115FileName(file.name, carNum)) matches.set(file.fileId || `${file.folderId}:${file.name}`, { ...file, accountId });
+        try {
+            if (typeof this.offline.searchFilePage !== "function") {
+                const files = await this.offline.searchFiles("one115", keyword, options);
+                this.resetAuthCircuit();
+                return {
+                    matches: rank115Candidates(files.filter((/** @type {any} */ file) => matches115FileName(file.name, carNum))),
+                    complete: true,
+                    continuation: null,
+                };
             }
-            if (page.hasMore) {
-                if (!(page.nextOffset > offset)) throw new Error("115 分页未推进");
-                offset = page.nextOffset;
-            } else {
-                const hasMainFeature = [...matches.values()].some(item => !get115LowPriorityReason(item));
-                if (!hasMainFeature && stage + 1 < keywords.length) {
-                    stage++;
-                    offset = 0;
+            const { accountId, refreshed } = await this.resolveReadOnlyAccount({ scope: options.scope, force: Boolean(options.force) });
+            const key = `${accountId}:${carNum}`;
+            if (options.force) {
+                this.cache.delete(key);
+                this.generation++;
+            }
+            const cached = this.cache.get(key);
+            if (!options.force && !options.continuation && cached && cached.expires > this.clock()) {
+                if (refreshed) this.accountVerifiedAt = this.clock();
+                this.resetAuthCircuit();
+                return structuredClone(cached.result);
+            }
+            const generation = this.generation;
+            const movieGeneration = this.movieGenerations.get(carNum) || 0;
+            const keywords = build115SearchVariants(carNum);
+            const cursor = options.continuation;
+            if (cursor && (cursor.accountId !== accountId || cursor.carNum !== carNum)) throw new Error("115 账号或影片已变化，请重新匹配");
+            if (cursor && (!Number.isInteger(cursor.stage) || cursor.stage < 0 || cursor.stage >= keywords.length || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0)) {
+                throw new TypeError("115 匹配进度无效");
+            }
+            let stage = cursor?.stage ?? 0, offset = cursor?.offset ?? 0;
+            const matches = new Map((cursor?.matches || []).map(file => [file.fileId || `${file.folderId}:${file.name}`, file]));
+            const seenPages = new Set();
+            let complete = false;
+            for (let pages = 0; pages < 10; pages++) {
+                options.scope?.assertActive();
+                const page = await this.offline.searchFilePage("one115", keywords[stage], { scope: options.scope, offset, limit: 100, force: options.force });
+                options.scope?.assertActive();
+                const fingerprint = `${stage}:` + JSON.stringify(page.items.map((/** @type {any} */ file) => file.fileId || `${file.folderId}:${file.name}`));
+                if (page.items.length && seenPages.has(fingerprint)) throw new Error("115 返回了重复分页，请稍后重试");
+                seenPages.add(fingerprint);
+                for (const file of page.items) {
+                    if (matches115FileName(file.name, carNum)) matches.set(file.fileId || `${file.folderId}:${file.name}`, { ...file, accountId });
+                }
+                if (page.hasMore) {
+                    if (!(page.nextOffset > offset)) throw new Error("115 分页未推进");
+                    offset = page.nextOffset;
                 } else {
-                    complete = true;
-                    break;
+                    const hasMainFeature = [...matches.values()].some(item => !get115LowPriorityReason(item));
+                    if (!hasMainFeature && stage + 1 < keywords.length) {
+                        stage++;
+                        offset = 0;
+                    } else {
+                        complete = true;
+                        break;
+                    }
                 }
             }
-        }
-        if (refreshed) {
-            const current = await this.offline.getAccountIdentity("one115", { scope: options.scope });
-            options.scope?.assertActive();
-            if (String(current?.accountId || "") !== accountId) {
-                this.clear();
-                throw new Error("115 账号已切换，请重新匹配");
+            if (refreshed) {
+                const current = await this.offline.getAccountIdentity("one115", { scope: options.scope });
+                options.scope?.assertActive();
+                if (String(current?.accountId || "") !== accountId) {
+                    this.clear();
+                    throw new Error("115 账号已切换，请重新匹配");
+                }
+                this.accountVerifiedAt = this.clock();
             }
-            this.accountVerifiedAt = Date.now();
+            this.resetAuthCircuit();
+            const ranked = rank115Candidates([...matches.values()]);
+            const result = {
+                matches: ranked,
+                complete,
+                continuation: complete ? null : { accountId, carNum, stage, offset, matches: ranked },
+            };
+            if (complete && generation === this.generation && movieGeneration === (this.movieGenerations.get(carNum) || 0) && this.accountId === accountId) {
+                const ttl = Math.min(86_400_000, Math.max(0, options.ttlMs ?? 3_600_000));
+                this.cache.set(key, { expires: this.clock() + ttl, result: structuredClone(result) });
+                while (this.cache.size > 1000) this.cache.delete(/** @type {string} */ (this.cache.keys().next().value));
+            }
+            return result;
+        } catch (error) {
+            if (isAuthCircuitError(error)) this.tripAuthCircuit();
+            throw error;
         }
-        const ranked = rank115Candidates([...matches.values()]);
-        const result = {
-            matches: ranked,
-            complete,
-            continuation: complete ? null : { accountId, carNum, stage, offset, matches: ranked },
-        };
-        if (complete && generation === this.generation && this.accountId === accountId) {
-            const ttl = Math.min(86_400_000, Math.max(0, options.ttlMs ?? 3_600_000));
-            this.cache.set(key, { expires: Date.now() + ttl, result: structuredClone(result) });
-            while (this.cache.size > 1000) this.cache.delete(/** @type {string} */ (this.cache.keys().next().value));
-        }
-        return result;
     }
 
     /** Synchronously resolve a web play URL (auto-downgrading mobile potplayer to official).
@@ -282,7 +359,84 @@ export class OneOneFiveMatchService {
             if (!dir?.hasMore || !(dir.nextOffset > offset)) break;
             offset = dir.nextOffset;
         }
-        return findSiblingAssets(entries, match.name);
+        const siblings = findSiblingAssets(entries, match.name);
+        const accountId = String(match?.accountId || this.accountId || "default");
+        this.folderSubtitleCache.set(`${accountId}:${folderId}`, siblings.subtitles.length > 0);
+        return siblings;
+    }
+
+    /** Check whether a matched file's directory was already scanned and found to have external subtitles in this session.
+     * @param {unknown} matchOrMatches
+     */
+    hasSessionExternalSubtitle(matchOrMatches) {
+        const list = Array.isArray(matchOrMatches) ? matchOrMatches : matchOrMatches ? [matchOrMatches] : [];
+        return list.some((item) => {
+            const folderId = String(item?.folderId ?? "").trim();
+            if (!folderId) return false;
+            const accountId = String(item?.accountId || this.accountId || "default");
+            return this.folderSubtitleCache.get(`${accountId}:${folderId}`) === true;
+        });
+    }
+
+    /** Read jhs_subtitle_upload_v1_* records for the current accountId and return carNums with state === "success".
+     * @param {any} subtitleUpload @param {{accountId?: string, scope?: any}} [options]
+     * @returns {Promise<Set<string>>}
+     */
+    async readUploadedSubtitleCarNums(subtitleUpload, { accountId, scope } = {}) {
+        if (typeof subtitleUpload?.records !== "function") return new Set();
+        let targetAccountId = String(accountId || this.accountId || "").trim();
+        if (!targetAccountId && typeof subtitleUpload.currentAccount === "function") {
+            try {
+                const identity = await subtitleUpload.currentAccount({ scope });
+                targetAccountId = String(identity?.accountId || "").trim();
+            } catch (error) {
+                if (scope?.disposed || isAbortError(error)) throw error;
+                return new Set();
+            }
+        }
+        if (!targetAccountId) return new Set();
+        const records = await subtitleUpload.records({ accountId: targetAccountId });
+        const result = new Set();
+        for (const record of Array.isArray(records) ? records : []) {
+            if (record?.accountId !== targetAccountId || record?.state !== "success") continue;
+            const carNum = normalizeCarNum(record.carNum);
+            if (carNum) result.add(carNum);
+        }
+        return result;
+    }
+
+    /** Check jhs_extension_offline_tasks_v1 state for active (waiting / downloading) 115 offline tasks matching carNum.
+     * @param {any} tasksState @param {unknown} carNum
+     */
+    hasActiveOfflineTask(tasksState, carNum) {
+        const target = normalizeCarNum(carNum);
+        const items = tasksState?.one115?.items;
+        if (!target || !Array.isArray(items) || !items.length) return false;
+        return items.some((/** @type {any} */ item) => {
+            if (!ACTIVE_OFFLINE_STATUSES.has(item?.status)) return false;
+            if (item.carNum && normalizeCarNum(item.carNum) === target) return true;
+            const name = typeof item?.name === "string" ? item.name.trim() : "";
+            if (!name) return false;
+            return matches115FileName(name, target) || matches115FileName(`${name}.mp4`, target);
+        });
+    }
+
+    /** Stably sort car_list.down items ahead of non-downloaded items so list batching prioritizes downloaded works.
+     * @template T
+     * @param {readonly T[]} items
+     * @param {{getCarNum?: (item: T) => unknown, downloadedCarNums?: ReadonlySet<string>, isDomDownloaded?: (item: T) => boolean}} [options]
+     * @returns {T[]}
+     */
+    prioritizeDownloadedCards(items, { getCarNum, downloadedCarNums, isDomDownloaded } = {}) {
+        const prioritized = [];
+        const others = [];
+        for (const item of Array.isArray(items) ? items : []) {
+            const carNum = getCarNum ? normalizeCarNum(getCarNum(item)) : "";
+            const isDown = Boolean((carNum && downloadedCarNums?.has(carNum)) || isDomDownloaded?.(item));
+            if (isDown) prioritized.push(item);
+            else others.push(item);
+        }
+        return [...prioritized, ...others];
     }
 
     /** Rename a matched video and automatically sync same-stem sibling subtitles/covers.
@@ -335,6 +489,10 @@ export class OneOneFiveMatchService {
             for (const id of extraIds) if (!idsToDelete.includes(id)) idsToDelete.push(id);
         }
         await this.offline.deleteFiles("one115", idsToDelete, { scope, expectedAccountId: match.accountId });
+        const folderId = String(match?.folderId ?? "").trim();
+        if (deleteSiblings && folderId) {
+            this.folderSubtitleCache.delete(`${String(match.accountId || this.accountId || "default")}:${folderId}`);
+        }
         this.patchCachedMatch(match.accountId, fileId, null);
         return { success: true, deletedIds: idsToDelete, deletedSiblingsCount: idsToDelete.length - 1 };
     }
