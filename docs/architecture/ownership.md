@@ -15,13 +15,14 @@ Android 各 `feature:*` 的 ViewModel 管理界面状态与事件，`design-syst
 | 职责 | 归属 |
 | --- | --- |
 | 依赖装配、贡献启停与命令 | `createAppContext`、`FeatureRuntime`、`CommandRegistry` |
-| 番号身份、原生页面与外部协议 | `movie-identity`、HostAdapter、Integration 和 Provider |
+| 番号身份、原生页面与外部协议 | `movie-identity`、`one-one-five-file-identity`、HostAdapter、Integration（含 `one115` 读写与直链协议）和 Provider |
+| 云盘匹配、字幕直传与状态协调 | `OneOneFiveMatchService`、`SubtitleUploadService`（`RECORD_VERSION = 2` 事务覆盖）与 `ResourceSettingsService` |
 | 作品标记、演员、黑名单、评分与崩溃恢复 | `StateService`、领域仓库与 `StorageMutationCoordinator` |
 | 生命周期、请求取消、缓存与 URL 信任 | `LifecycleScope`、`HttpService`、`CacheService`、`ExternalUrlPolicy` |
 | 设置、规则和备份 | `SettingsService`、`KeywordRulesService`、`PortableBackupService` |
 | 连接凭证与跨站连接配置 | `CredentialService`、`WebDavSharedProfile` 和平台加密存储 |
 | WebDAV 合并、同步计算和传输 | `WebDavSyncStore`、`SyncComputation`、`WebDavSyncService` |
-| 宿主详情、独立详情、弹窗和浮层 | `HostedDetailSurface`、FC2 工作区、平台对话框端口、`OwnedPopover` |
+| 宿主详情、独立详情、弹窗和浮层 | `HostedDetailSurface`、FC2 工作区、平台对话框端口、`OwnedPopover`、115 匹配选择器与云盘二级配置弹窗底座 |
 | 响应式布局和诊断 | `ProfileService`、Settings Effects Feature、`DiagnosticsService` |
 
 作品与设置写入各自由 StateService 和 SettingsService 管理。跨端存储通过 StorageService 端口，原子导入与状态修改共用业务锁。端口提供原生事务时，业务变更和相应同步回执一起提交；事务日志在启动或下一次写入前恢复。可移植备份包含业务数据及其可移植偏好，凭证由当前安装的加密存储管理。见 [存储与迁移](adr/009-storage-migration.md)、[WebDAV 同步](adr/013-webdav-sync-recovery.md) 和 [原子保存与计算](adr/014-atomic-state-and-sync-computation.md)。

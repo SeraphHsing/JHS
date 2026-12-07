@@ -65,14 +65,38 @@ describe("SettingsRegistry canonical descriptors", () => {
         expect(cloud.map((descriptor) => descriptor.key)).toEqual([
             "enableSubtitle115Upload", "enable123Offline", "enable115Offline", "oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "offlineProviderMode", "enable115Match",
             "enable115LoginRedirect", "oneOneFiveConcurrency", "oneOneFiveCacheMinutes",
+            "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix",
         ]);
         const normalizers = registry.normalizers();
         expect(normalizers.oneOneFiveConcurrency(99)).toBe(10);
         expect(normalizers.oneOneFiveConcurrency(-5)).toBe(1);
         expect(normalizers.oneOneFiveCacheMinutes("4.8")).toBe(5);
         expect(normalizers.offlineProviderMode("invalid")).toBe("ask");
+        expect(registry.get("oneOneFivePlayerMode").defaultValue).toBe("official");
+        expect(registry.get("oneOneFiveSubtitleDefaultDir").defaultValue).toBe("");
+        expect(registry.get("oneOneFiveSubtitleLangSuffix").defaultValue).toBe("");
+        expect(normalizers.oneOneFivePlayerMode("invalid")).toBe("official");
+        expect(normalizers.oneOneFivePlayerMode("115master")).toBe("115master");
+        expect(normalizers.oneOneFiveSubtitleDefaultDir(" /字幕/中字 ")).toBe("/字幕/中字");
+        expect(normalizers.oneOneFiveSubtitleLangSuffix(" .JPN ")).toBe(".jpn");
+        expect(normalizers.oneOneFiveSubtitleLangSuffix(".unknown")).toBe("");
         expect(registry.validateSync("oneOneFiveOfflineFolderId", "")).toBe(true);
         expect(() => registry.validateSync("oneOneFiveOfflineFolderId", "12/34")).toThrow("115 离线目录 ID");
+        for (const mode of ["official", "115master", "potplayer"]) {
+            expect(registry.validateSync("oneOneFivePlayerMode", mode)).toBe(true);
+        }
+        expect(() => registry.validateSync("oneOneFivePlayerMode", "vlc")).toThrow("oneOneFivePlayerMode");
+        expect(registry.validateSync("oneOneFiveSubtitleDefaultDir", "")).toBe(true);
+        expect(registry.validateSync("oneOneFiveSubtitleDefaultDir", "/字幕/中字")).toBe(true);
+        expect(() => registry.validateSync("oneOneFiveSubtitleDefaultDir", "../bad")).toThrow("115 字幕默认目录");
+        expect(() => registry.validateSync("oneOneFiveSubtitleDefaultDir", "bad\u0000dir")).toThrow("115 字幕默认目录");
+        expect(() => registry.validateSync("oneOneFiveSubtitleDefaultDir", "bad\u0007dir")).toThrow("115 字幕默认目录");
+        expect(() => registry.validateSync("oneOneFiveSubtitleDefaultDir", "a".repeat(241))).toThrow("115 字幕默认目录");
+        for (const suffix of ["", ".chs", ".cht", ".jpn", ".eng"]) {
+            expect(registry.validateSync("oneOneFiveSubtitleLangSuffix", suffix)).toBe(true);
+        }
+        expect(() => registry.validateSync("oneOneFiveSubtitleLangSuffix", ".CHS")).toThrow("oneOneFiveSubtitleLangSuffix");
+        expect(() => registry.validateSync("oneOneFiveSubtitleLangSuffix", ".kor")).toThrow("oneOneFiveSubtitleLangSuffix");
     });
 
     it("reports an invalid synchronized setting as a field-specific TypeError", () => {

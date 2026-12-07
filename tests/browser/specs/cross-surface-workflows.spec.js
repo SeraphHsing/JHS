@@ -240,12 +240,17 @@ test("cloud settings dependency status belongs only to the 115 sibling section",
   })();
   await expect(dialog.locator("#one-one-five-state")).toBeVisible();
   await expect(dialog.locator("#check-one-one-five-login")).toBeVisible();
-  await expect(dialog.locator("#cloud-settings-catalog .jhs-setting-row")).toHaveCount(10);
+  await expect(dialog.locator("#cloud-settings-catalog .jhs-setting-row")).toHaveCount(13);
   const one115 = dialog.locator('[data-jhs-cloud-group="115"]');
-  await expect(one115.locator(".jhs-setting-row")).toHaveCount(8);
+  await expect(one115.locator(".jhs-setting-row")).toHaveCount(11);
   await expect(one115.locator("#one-one-five-state")).toHaveCount(1);
   await expect(one115.locator("#oneOneFiveOfflineFolderId")).toBeVisible();
   await expect(one115.locator("#oneOneFiveRenameTemplate")).toBeVisible();
+  await expect(one115.locator('[data-jhs-setting="oneOneFivePlayerMode"] .jhs-select-trigger')).toBeVisible();
+  await expect(one115.locator("#oneOneFiveSubtitleDefaultDir")).toBeVisible();
+  await expect(one115.locator('[data-jhs-setting="oneOneFiveSubtitleLangSuffix"] .jhs-select-trigger')).toBeVisible();
+  await one115.evaluate(node => node.scrollIntoView({ block: "center" }));
+  await expect(one115).toBeInViewport({ ratio: 1 });
   await expect(dialog.locator('[data-jhs-cloud-group="123"] #enable123Offline')).toHaveCount(1);
   await expect(dialog.locator('[data-jhs-cloud-group="general"] #offlineProviderMode')).toHaveCount(1);
 });
@@ -317,4 +322,116 @@ test("cloud settings retain the draft and committed value when saving fails", as
   await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
   await clickSettingsCategory(dialog.locator('.side-menu-item[data-panel="cloud-panel"]'));
   await expect(dialog.locator("#oneOneFiveConcurrency")).toHaveValue("4");
+});
+
+test("115 cloud field validation blocks invalid subtitle dir and subdialog Esc/draft sync leaves main settings intact", async ({ context, page }, testInfo) => {
+  test.skip(!["desktop-wide", "mobile"].includes(testInfo.project.name), "desktop and mobile cover layout and subdialog workflow");
+  await fulfillHostFixtures(context);
+  await page.goto("https://javdb.com/", { waitUntil: "domcontentloaded" });
+  await injectUserscriptRuntime(page);
+  await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog("cloud-panel"));
+  const dialog = page.locator(".layui-layer").filter({ has: page.locator("#saveBtn") });
+  await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
+  const one115 = dialog.locator('[data-jhs-cloud-group="115"]');
+  if (testInfo.project.name === "desktop-wide") {
+    await one115.evaluate(node => node.scrollIntoView({ block: "center" }));
+    await expect(one115).toBeInViewport({ ratio: 1 });
+  } else {
+    const overflow = await dialog.locator(".jhs-setting-body").evaluate(node => node.scrollWidth > node.clientWidth + 1);
+    expect(overflow).toBe(false);
+    for (const selector of [
+      "#check-one-one-five-login",
+      "#oneOneFiveSubtitleDefaultDir",
+      '[data-jhs-setting="oneOneFivePlayerMode"] .jhs-select-trigger',
+      '[data-jhs-setting="oneOneFiveSubtitleLangSuffix"] .jhs-select-trigger',
+    ]) {
+      const box = await one115.locator(selector).boundingBox();
+      expect(box?.height ?? 0, `${selector} mobile touch height >= 44px`).toBeGreaterThanOrEqual(44);
+    }
+  }
+  const dirInput = dialog.locator("#oneOneFiveSubtitleDefaultDir");
+  await dirInput.fill("../forbidden");
+  await dialog.locator("#saveBtn").click();
+  await expect(dirInput).toHaveAttribute("aria-invalid", "true");
+  await expect(dirInput).toBeFocused();
+  await expect(dialog.locator("#jhs-cloud-error-oneOneFiveSubtitleDefaultDir")).toBeVisible();
+  await dirInput.fill("/字幕/中字");
+  await dirInput.press("Tab");
+  await expect(dirInput).not.toHaveAttribute("aria-invalid", "true");
+
+  // Exercise UI-02 subdialog shell inside the live full-settings dialog (Esc only closes subdialog + restores trigger focus, cancel discards, validation blocks, apply updates draft only until save).
+  await page.evaluate(() => {
+    const plugin = window.unsafeWindow.pluginManager.getBean("SettingPlugin");
+    const root = plugin._settingsDialog.root;
+    root.data("jhsOne115SubdialogEntries", [{
+      id: "demo-115-advanced",
+      title: "高级配置测试",
+      keys: ["oneOneFiveSubtitleDefaultDir"],
+      summary: (snap) => snap.oneOneFiveSubtitleDefaultDir || "未设置",
+      renderBody: ({ document: doc, body, draft }) => {
+        const input = doc.createElement("input");
+        input.type = "text";
+        input.className = "jhs-field";
+        input.setAttribute("data-test-sub-dir", "");
+        input.value = draft.oneOneFiveSubtitleDefaultDir || "";
+        input.addEventListener("input", () => { draft.oneOneFiveSubtitleDefaultDir = input.value; });
+        body.append(input);
+        return {
+          validate: (d) => String(d.oneOneFiveSubtitleDefaultDir || "").includes("..")
+            ? { valid: false, message: "目录不能包含 ..", field: input }
+            : null,
+        };
+      },
+    }]);
+    plugin._cloudSettingBinding.dispose();
+    plugin._cloudSettingBinding = null;
+    root.find("#cloud-settings-catalog").empty();
+    plugin.renderCloudSettings(root, plugin.fullResources.getCloudSettings());
+  });
+  const subBtn = dialog.locator('[data-jhs-115-subdialog="demo-115-advanced"]');
+  if (testInfo.project.name === "mobile") {
+    await subBtn.scrollIntoViewIfNeeded();
+    const subBtnBox = await subBtn.boundingBox();
+    expect(subBtnBox?.height ?? 0, "subdialog trigger mobile touch height >= 44px").toBeGreaterThanOrEqual(44);
+    const mobileOverflow = await dialog.locator(".jhs-setting-body").evaluate(node => node.scrollWidth > node.clientWidth + 1);
+    expect(mobileOverflow).toBe(false);
+  }
+  await subBtn.focus();
+  await subBtn.click();
+  const subShell = page.locator('[data-jhs-115-subdialog-shell]');
+  await expect(subShell).toBeVisible();
+  if (testInfo.project.name === "mobile") {
+    const subOverflow = await subShell.locator(".jhs-115-subdialog__body").evaluate(node => node.scrollWidth > node.clientWidth + 1);
+    expect(subOverflow).toBe(false);
+    for (const btnSelector of ["[data-jhs-115-subdialog-cancel]", "[data-jhs-115-subdialog-apply]"]) {
+      const btnBox = await subShell.locator(btnSelector).boundingBox();
+      expect(btnBox?.height ?? 0, `${btnSelector} mobile touch height >= 44px`).toBeGreaterThanOrEqual(44);
+    }
+  }
+  await subShell.locator("[data-test-sub-dir]").fill("../sub-invalid");
+  await expect(subShell.locator('[role="alert"]')).toContainText("目录不能包含 ..");
+  await subShell.locator("[data-jhs-115-subdialog-apply]").click();
+  await expect(subShell).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(subShell).toHaveCount(0);
+  await expect(dialog.locator("#saveBtn")).toBeVisible();
+  await expect(subBtn).toBeFocused();
+  await expect(dialog.locator("#oneOneFiveSubtitleDefaultDir")).toHaveValue("/字幕/中字");
+
+  await subBtn.click();
+  await expect(subShell).toBeVisible();
+  await subShell.locator("[data-test-sub-dir]").fill("/将被取消的草稿");
+  await subShell.locator("[data-jhs-115-subdialog-cancel]").click();
+  await expect(subShell).toHaveCount(0);
+  await expect(dialog.locator("#oneOneFiveSubtitleDefaultDir")).toHaveValue("/字幕/中字");
+
+  await subBtn.click();
+  await expect(subShell).toBeVisible();
+  await subShell.locator("[data-test-sub-dir]").fill("/草稿同步目录");
+  await subShell.locator("[data-jhs-115-subdialog-apply]").click();
+  await expect(subShell).toHaveCount(0);
+  await expect(dialog.locator("#oneOneFiveSubtitleDefaultDir")).toHaveValue("/草稿同步目录");
+  await expect(dialog.locator("#discardSettingsBtn")).toBeVisible();
+  await dialog.locator("#saveBtn").click();
+  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveSubtitleDefaultDir)).toBe("/草稿同步目录");
 });

@@ -3,8 +3,9 @@
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 import { escapeHtml } from "../../core/constants.js";
 import { JhsSelect } from "../../core/ui-primitives.js";
-import { BUILT_IN_NATIVE_MAGNET_SOURCES, buildCustomMagnetSource, validateRule } from "../../services/resource-settings-service.js";
+import { BUILT_IN_NATIVE_MAGNET_SOURCES, buildCustomMagnetSource, normalizeCloudSetting, validateRule } from "../../services/resource-settings-service.js";
 import { BUILT_IN_SCREENSHOT_SOURCES } from "../../services/screenshot-sources.js";
+import { createOne115SubdialogEntriesHost, ensureOne115SubdialogStyles, getRegisteredOne15SubdialogEntries, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
 import { bindSettingRows, enhanceSettingRows, renderSettingRow } from "../../ui/settings/setting-control-renderer.js";
 import { acquireButtonBusy } from "../../core/button-busy.js";
 import { JhsError } from "../../core/jhs-error.js";
@@ -81,10 +82,14 @@ export async function loadResourceSettings(owner, /** @type {any} */ layerRoot =
 export function renderCloudSettings(owner, root, cloud) {
     const host = root.find("#cloud-settings-catalog");
     if (!host.length) return;
+    const doc = root[0]?.ownerDocument || owner.document;
+    ensureOne115SubdialogStyles(doc, owner._settingsDialog?.scope);
     const registry = owner.getRuntimeService("settingsRegistry"), settings = owner.fullSettings;
     const descriptors = registry.list({ surfaces: [ "full" ] }).filter((/** @type {any} */ descriptor) => descriptor.section === "cloud");
     if (owner._cloudSettingBinding && host.find("[data-jhs-setting]").length) {
         owner._cloudSettingBinding.sync(settings.snapshot());
+        root.data("jhsCloudValidationSync")?.();
+        root.data("jhsOne115SubdialogRefresh")?.(settings.snapshot());
         return;
     }
     host.empty();
@@ -95,13 +100,83 @@ export function renderCloudSettings(owner, root, cloud) {
         if (key === "115") group.append(owner.jquery('<div class="jhs-toolbar"></div>').append(owner.jquery("<span></span>").text("登录状态：").append(owner.jquery('<span id="one-one-five-state" class="jhs-badge" role="status"></span>').text("未知")), '<button type="button" id="check-one-one-five-login" class="jhs-btn jhs-btn--secondary">检测登录</button>'));
         host.append(group); groups.set(key,group);
     }
+    const one115Grid = owner.jquery('<div class="jhs-cloud-115-grid"></div>');
+    groups.get("115").append(one115Grid);
+    /** @type {Array<() => void>} */
+    const validators = [];
     const valueFor = (/** @type {string} */ key) => key === "offlineProviderMode" ? cloud.providerMode : key === "oneOneFiveConcurrency" ? cloud.concurrency : key === "oneOneFiveCacheMinutes" ? cloud.cacheMinutes : cloud[key];
     descriptors.forEach((/** @type {any} */ descriptor) => {
         const rendered = renderSettingRow(descriptor, { jquery: owner.jquery, deferred: true, value: valueFor(descriptor.key) });
         rendered.root.attr("id", descriptor.key);
         if (descriptor.key === "oneOneFiveOfflineFolderId") rendered.root.attr({ inputmode: "numeric", pattern: "[0-9]*" });
-        groups.get(descriptor.key === "offlineProviderMode" ? "general" : descriptor.key === "enable123Offline" ? "123" : "115").append(rendered.row);
+        if (descriptor.key === "oneOneFiveRenameTemplate") rendered.row.addClass("jhs-cloud-115-row--wide");
+        if (["oneOneFiveOfflineFolderId", "oneOneFiveSubtitleDefaultDir"].includes(descriptor.key)) {
+            const input = /** @type {HTMLInputElement | undefined} */ (rendered.root[0]);
+            if (input) {
+                const errorId = `jhs-cloud-error-${descriptor.key}`;
+                const existingDescribedBy = input.getAttribute("aria-describedby") || "";
+                input.setAttribute("aria-describedby", existingDescribedBy ? `${existingDescribedBy} ${errorId}` : errorId);
+                const errorNode = doc.createElement("p");
+                errorNode.id = errorId;
+                errorNode.className = "jhs-cloud-field-error";
+                errorNode.setAttribute("role", "alert");
+                errorNode.hidden = true;
+                rendered.row.append(errorNode);
+                const validateField = () => {
+                    try {
+                        normalizeCloudSetting(descriptor.key, input.value);
+                        input.setCustomValidity("");
+                        input.removeAttribute("aria-invalid");
+                        errorNode.textContent = "";
+                        errorNode.hidden = true;
+                    } catch (error) {
+                        const message = error instanceof Error ? error.message : "设置格式无效";
+                        input.setCustomValidity(message);
+                        input.setAttribute("aria-invalid", "true");
+                        errorNode.textContent = message;
+                        errorNode.hidden = false;
+                    }
+                };
+                rendered.root.on("input.jhsCloudValidate change.jhsCloudValidate", validateField);
+                validateField();
+                validators.push(validateField);
+            }
+        }
+        const target = descriptor.key === "offlineProviderMode" ? groups.get("general") : descriptor.key === "enable123Offline" ? groups.get("123") : one115Grid;
+        target.append(rendered.row);
     });
+    root.data("jhsCloudValidationSync", () => validators.forEach(fn => fn()));
+    const subdialogEntries = root.data("jhsOne115SubdialogEntries") || getRegisteredOne15SubdialogEntries();
+    const subdialogHost = createOne115SubdialogEntriesHost({
+        document: doc,
+        entries: subdialogEntries,
+        getSnapshot: () => settings.snapshot(),
+        scope: owner._settingsDialog?.scope || null,
+        onOpenEntry: (entry, trigger) => {
+            const opener = root.data("jhsOne115SubdialogOpener");
+            if (typeof opener === "function") return opener(entry, trigger);
+            return openOne115Subdialog({
+                document: doc,
+                dialog: owner.getRuntimeService("dialog"),
+                ui: owner.utils,
+                jquery: owner.jquery,
+                parentScope: owner._settingsDialog?.scope || null,
+                session: settings,
+                title: entry.dialogTitle || entry.title,
+                trigger,
+                keys: entry.keys,
+                renderBody: entry.renderBody,
+                validate: entry.validate,
+                onApplied: () => {
+                    root.data("jhsSettingsDraft")?.refresh();
+                    owner._cloudSettingBinding?.sync(settings.snapshot());
+                    subdialogHost.sync(settings.snapshot());
+                },
+            });
+        },
+    });
+    root.data("jhsOne115SubdialogRefresh", subdialogHost.sync);
+    groups.get("115").append(subdialogHost.root);
     owner._cloudSettingBinding = bindSettingRows(host, descriptors, { settings, onWriteError: () => owner.notifications.error("设置保存失败，已恢复原设置") });
     host.find("#check-one-one-five-login").on("click.jhsResource", () => owner.checkOneOneFiveLogin(root));
 }

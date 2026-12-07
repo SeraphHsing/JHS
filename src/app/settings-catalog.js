@@ -14,7 +14,7 @@ import { parseBooleanSetting } from "../core/feature-helpers.js";
 import { MANUAL_SETTINGS } from "../contracts/manual-settings.js";
 import { stringList, booleanMap, resourceValidators } from "./settings-sync-validation.js";
 import { DEFAULT_TRANSLATION_PROMPT, normalizeTranslationPrompt } from "../core/translation-model.js";
-import { normalizeCloudSetting } from "../services/resource-settings-service.js";
+import { ONE115_PLAYER_MODES, SUBTITLE_LANG_SUFFIXES, normalizeCloudSetting } from "../services/resource-settings-service.js";
 
 /** @param {import("./settings-registry.js").SettingsRegistry} registry */
 export function registerDefaultSettings(registry) {
@@ -198,5 +198,29 @@ export function registerDefaultSettings(registry) {
         key: "oneOneFiveCacheMinutes", owner: "OfflineFeature", label: "匹配缓存（分钟）", description: "范围 1–1440 分钟",
         type: "number", defaultValue: 60, effect: "live", surfaces: ["full"], section: "cloud",
         min: 1, max: 1440, step: 1, normalize: (/** @type {unknown} */ value) => normalizeInteger(value, 60, 1, 1440),
+    });
+    registry.register({
+        key: "oneOneFivePlayerMode", owner: "OfflineFeature", label: "115 播放器", description: "匹配影片的默认播放方式",
+        type: "select", defaultValue: "official", effect: "live", surfaces: ["full"], section: "cloud",
+        options: Object.freeze([{ value: "official", label: "115 官方新版 (115vod)" }, { value: "115master", label: "115 旧版 Master" }, { value: "potplayer", label: "本地 PotPlayer" }]),
+        normalize: (/** @type {unknown} */ value) => ONE115_PLAYER_MODES.includes(String(value)) ? String(value) : "official",
+        validateSync: (/** @type {unknown} */ value) => typeof value === "string" && ONE115_PLAYER_MODES.includes(value),
+    });
+    registry.register({
+        key: "oneOneFiveSubtitleDefaultDir", owner: "SubtitleFeature", label: "字幕默认目录", description: "留空仅匹配作品目录，例 /字幕",
+        type: "text", defaultValue: "", effect: "live", surfaces: ["full"], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => typeof value === "string" ? value.trim() : "",
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveSubtitleDefaultDir", value);
+            return true;
+        },
+    });
+    registry.register({
+        key: "oneOneFiveSubtitleLangSuffix", owner: "SubtitleFeature", label: "字幕语言后缀", description: "直传到 115 时附加的文件后缀",
+        type: "select", defaultValue: "", effect: "live", surfaces: ["full"], section: "cloud",
+        options: Object.freeze([{ value: "", label: "无后缀" }, { value: ".chs", label: "简体 (.chs)" }, { value: ".cht", label: "繁体 (.cht)" }, { value: ".jpn", label: "日文 (.jpn)" }, { value: ".eng", label: "英文 (.eng)" }]),
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveSubtitleLangSuffix", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "string" && SUBTITLE_LANG_SUFFIXES.includes(value),
     });
 }

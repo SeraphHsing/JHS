@@ -1,7 +1,13 @@
 // @ts-check
 
 import { parseBooleanSetting as parseBooleanSettingValue } from "../core/feature-helpers.js";
+import { normalizeSubtitleLangSuffix, SUBTITLE_LANG_SUFFIXES } from "../core/subtitle-asset.js";
 import { MAGNET_SOURCE_IDS, validateCustomMagnetSource, validateHttpsBaseUrl } from "./magnet-source-registry.js";
+
+export const ONE115_PLAYER_MODES = Object.freeze(["official", "115master", "potplayer"]);
+export const ONE115_SUBTITLE_DIR_MAX_LENGTH = 240;
+const INVALID_115_DIR_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const INVALID_115_DIR_NAME_CHARS = /[\\:*?"<>|]/;
 
 export const BUILT_IN_NATIVE_MAGNET_SOURCES = Object.freeze([
     { id: "native-javdb", name: "JavDB 本站", type: "本站资源", domain: "javdb.com", priority: 10, enabled: true, testMode: "host-page" },
@@ -40,6 +46,22 @@ export function parseFiniteNumberSetting(value, fallback, bounds = {}) {
     return rounded;
 }
 
+/** Normalize and validate the optional 115 subtitle fallback directory path.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveSubtitleDefaultDir(value) {
+    if (value == null) return "";
+    if (typeof value !== "string") throw new TypeError("115 字幕默认目录必须是文本");
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (INVALID_115_DIR_CONTROL_CHARS.test(trimmed)) throw new TypeError("115 字幕默认目录不能包含控制字符");
+    if (trimmed.length > ONE115_SUBTITLE_DIR_MAX_LENGTH) throw new TypeError(`115 字幕默认目录长度不能超过 ${ONE115_SUBTITLE_DIR_MAX_LENGTH} 个字符`);
+    if (trimmed.includes("..") || INVALID_115_DIR_NAME_CHARS.test(trimmed)) throw new TypeError("115 字幕默认目录包含非法路径字符");
+    const segments = trimmed.split("/").map(segment => segment.trim()).filter(Boolean);
+    if (!segments.length || segments.some(segment => segment === "." || segment === "..")) throw new TypeError("115 字幕默认目录路径无效");
+    return trimmed;
+}
+
 /** Normalize one canonical cloud setting before it reaches storage. */
 /** @param {string} key @param {unknown} value */
 export function normalizeCloudSetting(key, value) {
@@ -53,8 +75,13 @@ export function normalizeCloudSetting(key, value) {
         return folderId;
     }
     if (key === "oneOneFiveRenameTemplate") return typeof value === "string" ? value.trim() : "";
+    if (key === "oneOneFivePlayerMode") return ONE115_PLAYER_MODES.includes(String(value)) ? String(value) : "official";
+    if (key === "oneOneFiveSubtitleDefaultDir") return normalizeOneOneFiveSubtitleDefaultDir(value);
+    if (key === "oneOneFiveSubtitleLangSuffix") return normalizeSubtitleLangSuffix(value);
     throw new TypeError(`未知云盘设置: ${key}`);
 }
+
+export { SUBTITLE_LANG_SUFFIXES };
 
 export class ResourceSettingsService {
     /** @param {Pick<import("./settings-service.js").SettingsService, "snapshot" | "set" | "update" | "patch">} settings */
@@ -96,6 +123,9 @@ export class ResourceSettingsService {
     }
     getCloudSettings() {
         const settings = this.settings.snapshot();
+        let subtitleDefaultDir = "";
+        try { subtitleDefaultDir = normalizeOneOneFiveSubtitleDefaultDir(settings.oneOneFiveSubtitleDefaultDir); }
+        catch { subtitleDefaultDir = ""; }
         return {
             enable123Offline: parseBooleanSetting(settings.enable123Offline, true),
             enable115Offline: parseBooleanSetting(settings.enable115Offline),
@@ -106,6 +136,9 @@ export class ResourceSettingsService {
             cacheMinutes: parseFiniteNumberSetting(settings.oneOneFiveCacheMinutes, 60, { min: 1, max: 1440 }),
             oneOneFiveOfflineFolderId: normalizeCloudSetting("oneOneFiveOfflineFolderId", settings.oneOneFiveOfflineFolderId),
             oneOneFiveRenameTemplate: normalizeCloudSetting("oneOneFiveRenameTemplate", settings.oneOneFiveRenameTemplate),
+            oneOneFivePlayerMode: normalizeCloudSetting("oneOneFivePlayerMode", settings.oneOneFivePlayerMode),
+            oneOneFiveSubtitleDefaultDir: subtitleDefaultDir,
+            oneOneFiveSubtitleLangSuffix: normalizeCloudSetting("oneOneFiveSubtitleLangSuffix", settings.oneOneFiveSubtitleLangSuffix),
         };
     }
     async saveCloudSetting(/** @type {string} */ key, /** @type {unknown} */ value) {
@@ -115,7 +148,7 @@ export class ResourceSettingsService {
     }
     saveCloudSettings(/** @type {ResourceRecord} */ value) {
         const normalized = { enable123Offline: normalizeCloudSetting("enable123Offline", value.enable123Offline), enable115Offline: normalizeCloudSetting("enable115Offline", value.enable115Offline), enable115Match: normalizeCloudSetting("enable115Match", value.enable115Match), enable115LoginRedirect: normalizeCloudSetting("enable115LoginRedirect", value.enable115LoginRedirect), offlineProviderMode: normalizeCloudSetting("offlineProviderMode", value.providerMode || "ask"), oneOneFiveConcurrency: normalizeCloudSetting("oneOneFiveConcurrency", value.concurrency), oneOneFiveCacheMinutes: normalizeCloudSetting("oneOneFiveCacheMinutes", value.cacheMinutes) };
-        for (const key of /** @type {const} */ (["oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate"])) {
+        for (const key of /** @type {const} */ (["oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix"])) {
             if (Object.hasOwn(value, key)) Object.assign(normalized, { [key]: normalizeCloudSetting(key, value[key]) });
         }
         return this.settings.patch(normalized);

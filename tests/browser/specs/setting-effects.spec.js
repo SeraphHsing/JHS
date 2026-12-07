@@ -639,7 +639,11 @@ test("cloud settings use the canonical catalog and persist normalized numeric va
     await expect(page.locator(".layui-layer #cloud-settings-catalog")).toBeVisible();
   };
   await openCloud();
-  await expect(page.locator(".layui-layer #cloud-settings-catalog .jhs-setting-row")).toHaveCount(10);
+  await expect(page.locator(".layui-layer #cloud-settings-catalog .jhs-setting-row")).toHaveCount(13);
+  await page.locator(".layui-layer #oneOneFivePlayerMode").selectOption("115master", { force: true });
+  await page.locator(".layui-layer #oneOneFiveSubtitleDefaultDir").fill("/字幕/默认");
+  await page.locator(".layui-layer #oneOneFiveSubtitleDefaultDir").press("Tab");
+  await page.locator(".layui-layer #oneOneFiveSubtitleLangSuffix").selectOption(".chs", { force: true });
   await page.locator(".layui-layer #oneOneFiveConcurrency").fill("99");
   await page.locator(".layui-layer #oneOneFiveConcurrency").press("Tab");
   await expect(page.locator(".layui-layer #oneOneFiveConcurrency")).toHaveValue("10");
@@ -650,9 +654,15 @@ test("cloud settings use the canonical catalog and persist normalized numeric va
   await page.locator(".layui-layer #saveBtn").click();
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveConcurrency)).toBe(10);
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveCacheMinutes)).toBe(5);
+  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFivePlayerMode)).toBe("115master");
+  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveSubtitleDefaultDir)).toBe("/字幕/默认");
+  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveSubtitleLangSuffix)).toBe(".chs");
   await page.evaluate(() => window.layer.closeAll());
   await expect(page.locator(".layui-layer")).toHaveCount(0);
   await openCloud();
   await expect(page.locator(".layui-layer #oneOneFiveConcurrency")).toHaveValue("10");
   await expect(page.locator(".layui-layer #oneOneFiveCacheMinutes")).toHaveValue("5");
+  await expect(page.locator(".layui-layer #oneOneFivePlayerMode")).toHaveValue("115master");
+  await expect(page.locator(".layui-layer #oneOneFiveSubtitleDefaultDir")).toHaveValue("/字幕/默认");
+  await expect(page.locator(".layui-layer #oneOneFiveSubtitleLangSuffix")).toHaveValue(".chs");
 });

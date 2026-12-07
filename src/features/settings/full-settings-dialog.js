@@ -10,6 +10,7 @@ import { loadSettingForm } from "./setting-forms.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { bindShortcutRecorder } from "../../ui/settings/shortcut-recorder.js";
 import { FullSettingsSession } from "../../ui/settings/full-settings-session.js";
+import { ensureOne115SubdialogStyles, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
 
 /** @typedef {import("./settings-controller.js").SettingPlugin} SettingPlugin */
 /** @typedef {import("./settings-controller.js").JQueryHandle} JQueryHandle */
@@ -82,8 +83,28 @@ export async function loadSettingDialog(owner, /** @type {SettingsDialog} */ ins
             owner._carImportRevision++;
             const layerRoot = owner.jquery(e);
             instance.root = layerRoot;
+            ensureOne115SubdialogStyles(owner.document, instance.scope);
             layerRoot.find(".jhs-setting-body").prop("inert", true);
             layerRoot.data("jhsFullSettingsSession", instance.session);
+            layerRoot.data("jhsOne115SubdialogOpener", (/** @type {any} */ entry, /** @type {HTMLElement | null} */ trigger) => openOne115Subdialog({
+                document: owner.document,
+                dialog: owner.getRuntimeService("dialog"),
+                ui: owner.utils,
+                jquery: owner.jquery,
+                parentScope: instance.scope,
+                session: instance.session,
+                title: entry.dialogTitle || entry.title,
+                trigger,
+                keys: entry.keys,
+                renderBody: entry.renderBody,
+                validate: entry.validate,
+                onApplied: () => {
+                    owner._cloudSettingBinding?.sync(instance.session.snapshot());
+                    layerRoot.data("jhsCloudValidationSync")?.();
+                    layerRoot.data("jhsOne115SubdialogRefresh")?.(instance.session.snapshot());
+                    layerRoot.data("jhsSettingsDraft")?.refresh();
+                },
+            }));
             owner._settingsFocusCleanup?.();
             owner._settingsFocusCleanup = owner.utils.trapFocus(layerRoot[0], layerRoot.find(".side-menu-item.active")[0]);
             instance.scope.addCleanup(owner._settingsFocusCleanup);
@@ -107,7 +128,14 @@ export async function loadSettingDialog(owner, /** @type {SettingsDialog} */ ins
             if (sharedProfile) instance.scope.listen(sharedProfile, "changed", connectionChanged);
             instance.scope.listen(instance.session, "settings.changed", rawEvent => {
                 const event = /** @type {CustomEvent<{external: boolean, names: string[]}>} */ (rawEvent);
-                if (!event.detail.external || !instance.formReady || !instance.resourcesReady) return;
+                if (!instance.formReady || !instance.resourcesReady) return;
+                if (!event.detail.external) {
+                    layerRoot.data("jhsSettingsDraft")?.refresh();
+                    layerRoot.data("jhsOne115SubdialogRefresh")?.(instance.session.snapshot());
+                    return;
+                }
+                layerRoot.data("jhsCloudValidationSync")?.();
+                layerRoot.data("jhsOne115SubdialogRefresh")?.(instance.session.snapshot());
                 if (event.detail.names.some((/** @type {string} */ name) => ["disabledPlugins", "enableSubtitle115Upload", "enableMediaLibrary"].includes(name)) && layerRoot.find("#advanced-panel").hasClass("active")) void panels.renderPluginMgmtPanel(owner.getRuntimeService("diagnostics"), instance.session, owner.getFormDependencies());
                 if (event.detail.names.some((/** @type {string} */ key) => ["customMagnetSources", "magnetTagRules", "magnetFilterRules", "magnetBuiltInSources", "screenshotMode", "screenshotProviders"].includes(key))) {
                     void owner.loadResourceSettings(layerRoot, generation).catch(error => owner.logger.error("资源设置同步失败", error));

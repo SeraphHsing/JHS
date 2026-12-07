@@ -35,8 +35,9 @@
 | `scheduler` | feature | javdb, javbus | list | idle | `discovery.scheduler` |
 | `translation` | feature | javdb, javbus | all | eager | `external-bridge.translation` |
 | `external-bridge` | feature | javdb, javbus, 123pan, javtrailers, subtitlecat | all | eager | `external-bridge.offline`, `external-bridge.123pan`, `external-bridge.javtrailers`, `external-bridge.subtitle`, `detail.external-magnets` |
+| `magnet-dialog` | feature | javdb, javbus | list, detail, owned-detail | on-command | — |
 | `fc2-catalog` | feature | javdb | all | idle | `detail.fc2-lookup` |
-| `one-one-five` | feature | javdb, javbus | list, detail | idle | `external-bridge.115-match` |
+| `one-one-five` | feature | javdb, javbus | list, detail, owned-detail | idle | `external-bridge.115-match` |
 | `external-sites` | feature | javdb, javbus | detail, owned-detail | eager | `detail.external-sites` |
 | `compatibility` | feature | javdb, javbus | all | eager | `compatibility.enhancements` |
 
@@ -64,5 +65,7 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 | JavBus Detail | `detail` | Vitest + real-origin Edge/Chromium fixture | 登录态内容可能变化 |
 | FC2 Owned Detail | `list` / `detail` / `owned-detail` | Vitest owned-surface contract + browser fixture | 弹窗与独立工作区分别验证；第三方资源可能变化 |
 | Compact / landscape | profile-driven | Edge/Chromium fixture viewport matrix | 设备字体和浏览器 UI 可能不同 |
+
+`magnet-dialog` 通过 `magnet.open` 命令为列表卡片、详情及 FC2 工作区按需提供磁力聚合弹窗（受 `detail.external-magnets` 贡献开关门控）。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由上负责 115 匹配、列表占位槽紧凑徽章、列表 115 四态筛选条、详情单行匹配栏及「115 匹配选择器」弹窗，严格保持页内内存缓存而不落入 L2 持久存储。
 
 性能与请求预算由 `performance-budget.json` 管理，模块边界由 `npm run check:architecture` 校验。自动检查使用同一个独立 Dev 产物。正式发布验收另行记录登录实站结果和正式构建产物。
