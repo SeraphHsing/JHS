@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { createOne115Adapter, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
+import { JhsError } from "../../src/core/jhs-error.js";
+import { classify115OfflineError, createOne115Adapter, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
 
 it("rejects malformed 115 search responses", () => {
     expect(() => normalize115SearchResults({ state: true })).toThrow(/搜索响应无效/);
@@ -212,4 +213,43 @@ it("normalizes AUTH_REQUIRED mutation errors and validates searchFolders paginat
         items: [{ folderId: "30", parentFolderId: "0", name: "有效目录" }],
         hasMore: false,
     });
+});
+
+it("classifies 115 auth error codes/redirects as AUTH_REQUIRED and never turns transient errors into AUTH_REQUIRED", async () => {
+    expect(classify115OfflineError("", { errNo: 99 })).toBe("AUTH_REQUIRED");
+    expect(classify115OfflineError("", { errno: 990001 })).toBe("AUTH_REQUIRED");
+    expect(classify115OfflineError("errNo: 990002")).toBe("AUTH_REQUIRED");
+
+    const allAuthFailed = createOne115Adapter({
+        request: vi.fn(async (options) => {
+            if (options.url.includes("ct=offline&ac=space")) return { data: { state: false, errNo: 990001 } };
+            if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { status: 401, data: { state: false } };
+            return { finalUrl: "https://passport.115.com/?goto=https%3A%2F%2F115.com", data: "<html>login</html>" };
+        }),
+    });
+    await expect(allAuthFailed.getAccountIdentity()).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+
+    for (const transient of [
+        new JhsError("NETWORK_ERROR", "offline", { source: "one115" }),
+        new JhsError("TIMEOUT", "timed out", { source: "one115" }),
+        new JhsError("ABORTED", "aborted", { source: "one115" }),
+        new JhsError("RATE_LIMITED", "http 429", { source: "one115", details: { status: 429 } }),
+        new JhsError("CIRCUIT_OPEN", "open", { source: "one115" }),
+        new JhsError("NETWORK_ERROR", "HTTP 502", { source: "one115", details: { status: 502 } }),
+    ]) {
+        const transientRequest = vi.fn().mockRejectedValueOnce(transient);
+        const adapter = createOne115Adapter({ request: transientRequest });
+        await expect(adapter.getAccountIdentity()).rejects.toBe(transient);
+        expect(transientRequest).toHaveBeenCalledTimes(1);
+    }
+
+    const searchAuthAdapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ data: { state: false, errNo: 990001 } })
+            .mockResolvedValueOnce({ data: { state: false, errno: 99 } })
+            .mockResolvedValueOnce({ finalUrl: "https://passport.115.com/", data: "<html>login</html>" }),
+    });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
 });

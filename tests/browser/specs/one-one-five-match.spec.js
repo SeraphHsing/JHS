@@ -473,3 +473,132 @@ test("115 list slot renders soft offline badge for active jhs_extension_offline_
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
 });
+
+test("115 concurrent AUTH_REQUIRED deduplicates toast, keeps card slots blank, and recheck lifts auth circuit", async ({ page, context }, info) => {
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        document.querySelector(".video-title strong").textContent = "AUTH-100";
+        const listRoot = document.querySelector(".movie-list");
+        for (const code of ["AUTH-101", "AUTH-102", "AUTH-103", "AUTH-104"]) {
+            const card = document.createElement("div");
+            card.className = "item";
+            card.innerHTML = `<a href="/v/${code.toLowerCase()}"><div class="video-title"><strong>${code}</strong> Auth Fixture</div></a>`;
+            listRoot.append(card);
+        }
+    });
+    await injectUserscriptRuntime(page, {
+        realFeedback: true,
+        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        window.__jhsIdentityCalls = 0;
+        window.__jhsAuthOk = false;
+        offline.getAccountIdentity = async () => {
+            window.__jhsIdentityCalls += 1;
+            if (!window.__jhsAuthOk) {
+                throw Object.assign(new Error("请先登录 115"), { code: "AUTH_REQUIRED" });
+            }
+            return { accountId: "fixture-account" };
+        };
+        offline.searchFilePage = async (_p, kw) => ({
+            items: [{ name: `${kw}-C.mp4`, fileId: `fid-${kw}`, videoId: `pc-${kw}`, folderId: "10" }],
+            hasMore: false,
+            nextOffset: 1,
+        });
+        offline.getPlayUrl = (_p, match) => `https://115.com/?fixture=${match.fileId}`;
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+
+    await expect(page.locator('.item[data-jhs115-state="auth-paused"]')).toHaveCount(5);
+    expect(await page.evaluate(() => window.__jhsIdentityCalls)).toBe(1);
+    const toast = page.locator(".toastify.jhs-toast--error");
+    await expect(toast).toHaveCount(1);
+    await expect(toast.getByRole("link", { name: "前往登录 115" })).toHaveAttribute("href", "https://115.com/");
+    await expect(toast.getByRole("button", { name: "重新检测" })).toBeVisible();
+    await expect(page.locator(".jhs-card-match-slot .jhs-115-badge--error")).toHaveCount(0);
+
+    if (info.project.name === "mobile") {
+        await page.locator("#jhs-fab").click();
+        await page.locator('.jhs-fab-menu [data-action="quickFilter"]').click();
+        await expect(page.locator(".jhs-mobile-filter-menu")).toBeVisible();
+    } else {
+        await page.locator(".jhs-quick-filter__toggle").click();
+        await expect(page.locator(".jhs-quick-filter__menu")).toBeVisible();
+    }
+
+    const filterStatus = page.locator(".jhs-115-filter__status");
+    await expect(filterStatus).toContainText("115 未登录已暂停");
+    const filterRecheck = filterStatus.getByRole("button", { name: "重新检测" });
+    await expect(filterRecheck).toBeVisible();
+
+    await page.evaluate(() => { window.__jhsAuthOk = true; });
+    await filterRecheck.click();
+
+    await expect(page.locator('.item[data-jhs115-state="matched"]')).toHaveCount(5);
+    await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveCount(5);
+    await expect(filterStatus).toHaveText("");
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});
+
+test("115 single card ordinary NETWORK_ERROR still renders error retry badge", async ({ page, context }) => {
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        document.querySelector(".video-title strong").textContent = "NET-500";
+    });
+    await injectUserscriptRuntime(page, {
+        settingOverrides: { enable115Match: false, autoPage: "no" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        window.__netFailOnce = true;
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async (_p, kw) => {
+            if (window.__netFailOnce) {
+                window.__netFailOnce = false;
+                throw Object.assign(new Error("network timeout"), { code: "NETWORK_ERROR" });
+            }
+            return {
+                items: [{ name: `${kw}.mp4`, fileId: "net-1", videoId: "pc-net-1", folderId: "10" }],
+                hasMore: false,
+                nextOffset: 1,
+            };
+        };
+        offline.getPlayUrl = (_p, match) => `https://115.com/?fixture=${match.fileId}`;
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+
+    const retryBtn = page.locator(".jhs-card-match-slot .jhs-115-badge--error");
+    await expect(retryBtn).toBeVisible();
+    await expect(retryBtn).toHaveText("失败·重试");
+    await retryBtn.click();
+    await expect(page.locator('.item[data-jhs115-state="matched"]')).toHaveCount(1);
+    await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveText(/115/);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});

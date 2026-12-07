@@ -49,6 +49,8 @@
 // @connect      webapi.115.com
 // @connect      proapi.115.com
 // @connect      uplb.115.com
+// @connect      my.115.com
+// @connect      lixian.115.com
 // @connect      u3c3.com
 // @connect      u9a9.com
 // @connect      sukebei.nyaa.si

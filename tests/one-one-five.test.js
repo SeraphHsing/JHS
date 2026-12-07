@@ -862,25 +862,125 @@ describe("115 C1.3 list slot, right-click chooser, state reuse, and 4-state filt
             await vi.waitFor(() => expect(cards.every(c => c.getAttribute("data-jhs115-state") === "matched")).toBe(true));
             expect(queried.length).toBeGreaterThanOrEqual(26);
 
-            // Trip auth circuit breaker, verify auto-query pauses, then lift via manual retry
+            // Trip auth circuit breaker, verify cards stay blank with auth_paused + filter status recheck, then lift via recheck button
+            const toastClose = vi.fn();
+            const toastContent = document.createElement("span");
+            toastContent.className = "jhs-toast__content";
+            const toastElement = document.createElement("div");
+            toastElement.append(toastContent);
+            h.notifications.error.mockImplementation(() => ({ toastElement, closeShow: toastClose }));
             h.offline.getAccountIdentity
                 .mockRejectedValueOnce(Object.assign(new Error("expired"), { code: "AUTH_REQUIRED" }))
                 .mockResolvedValue({ accountId: "1" });
             const errCard = document.createElement("div");
             errCard.className = "item";
             errCard.innerHTML = '<div class="video-title"><strong>FAIL-99</strong></div>';
-            h.root.append(errCard);
-            await h.controller.matchCard(errCard, h.controller.lifecycleScope, true);
-            expect(h.controller.match.isAuthPaused()).toBe(true);
+            const skippedCard = document.createElement("div");
+            skippedCard.className = "item";
+            skippedCard.innerHTML = '<div class="video-title"><strong>SKIP-100</strong></div>';
+            h.root.append(errCard, skippedCard);
+            h.controller.registerCards([errCard, skippedCard]);
 
-            const retryBtn = errCard.querySelector(".jhs-115-badge--error");
+            await h.controller.matchCard(errCard, h.controller.lifecycleScope, true);
+            await h.controller.matchCard(skippedCard, h.controller.lifecycleScope);
+            expect(h.controller.match.isAuthPaused()).toBe(true);
+            expect(errCard.getAttribute("data-jhs115-state")).toBe("auth-paused");
+            expect(skippedCard.getAttribute("data-jhs115-state")).toBe("auth-paused");
+            expect(errCard.querySelector(".jhs-115-badge--error")).toBeNull();
+            expect(skippedCard.querySelector(".jhs-115-badge--error")).toBeNull();
+            expect(h.notifications.error).toHaveBeenCalledTimes(1);
+
+            const loginLink = toastContent.querySelector("a");
+            expect(loginLink?.getAttribute("href")).toBe("https://115.com/");
+            expect(toastContent.querySelector("button")?.textContent).toBe("重新检测");
+
+            const filterStatus = quickMenu.querySelector(".jhs-115-filter__status");
+            expect(filterStatus?.textContent).toContain("115 未登录已暂停");
+            const recheckBtn = filterStatus?.querySelector("button");
+            expect(recheckBtn?.textContent).toBe("重新检测");
+            recheckBtn.click();
+            await vi.waitFor(() => expect(errCard.getAttribute("data-jhs115-state")).toBe("matched"));
+            await vi.waitFor(() => expect(skippedCard.getAttribute("data-jhs115-state")).toBe("matched"));
+            expect(h.controller.match.isAuthPaused()).toBe(false);
+            expect(filterStatus?.textContent).toBe("");
+
+            // Single-card ordinary NETWORK_ERROR keeps rendering .jhs-115-badge--error ("失败·重试")
+            h.offline.searchFilePage.mockRejectedValueOnce(Object.assign(new Error("timeout"), { code: "NETWORK_ERROR" }));
+            const netCard = document.createElement("div");
+            netCard.className = "item";
+            netCard.innerHTML = '<div class="video-title"><strong>NET-101</strong></div>';
+            h.root.append(netCard);
+            await h.controller.matchCard(netCard, h.controller.lifecycleScope, true);
+            expect(h.controller.match.isAuthPaused()).toBe(false);
+            expect(netCard.getAttribute("data-jhs115-state")).toBe("failed");
+            const retryBtn = netCard.querySelector(".jhs-115-badge--error");
             expect(retryBtn?.textContent).toBe("失败·重试");
             retryBtn.click();
-            await vi.waitFor(() => expect(errCard.getAttribute("data-jhs115-state")).toBe("matched"));
-            expect(h.controller.match.isAuthPaused()).toBe(false);
+            await vi.waitFor(() => expect(netCard.getAttribute("data-jhs115-state")).toBe("matched"));
         } finally {
             h.scope.dispose();
             quickMenu.remove();
+        }
+    });
+
+    it("deduplicates concurrent list flush AUTH_REQUIRED across 4 cards and lifts circuit via toast recheck button", async () => {
+        const observers = [];
+        const prevObserver = window.IntersectionObserver;
+        window.IntersectionObserver = class {
+            constructor(callback) {
+                this.callback = callback;
+                observers.push(this);
+            }
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+        const h = createController({ route: "list", enabled: true });
+        const toastClose = vi.fn();
+        const toastContent = document.createElement("span");
+        toastContent.className = "jhs-toast__content";
+        const toastElement = document.createElement("div");
+        toastElement.append(toastContent);
+        h.notifications.error.mockImplementation(() => ({ toastElement, closeShow: toastClose }));
+
+        let authOk = false;
+        h.offline.getAccountIdentity = vi.fn(async () => {
+            if (!authOk) throw Object.assign(new Error("expired"), { code: "AUTH_REQUIRED" });
+            return { accountId: "1" };
+        });
+        h.offline.searchFilePage = vi.fn(async (_p, kw) => ({
+            items: [{ name: `${kw}.mp4`, fileId: `fid-${kw}`, videoId: `pc-${kw}`, folderId: "10" }],
+            hasMore: false,
+            nextOffset: 1,
+        }));
+        h.root.innerHTML = ["CONC-101", "CONC-102", "CONC-103", "CONC-104"]
+            .map(code => `<div class="item"><div class="video-title"><strong>${code}</strong></div></div>`)
+            .join("");
+        const cards = [...h.root.children];
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(observers.length).toBeGreaterThan(0));
+            const observer = observers[observers.length - 1];
+            observer.callback(cards.map(target => ({ isIntersecting: true, target })));
+
+            await vi.waitFor(() => expect(cards.every(c => c.getAttribute("data-jhs115-state") === "auth-paused")).toBe(true));
+            expect(h.offline.getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(h.notifications.error).toHaveBeenCalledTimes(1);
+            expect(h.root.querySelectorAll(".jhs-115-badge--error")).toHaveLength(0);
+
+            authOk = true;
+            const toastRecheckBtn = toastContent.querySelector("button");
+            expect(toastRecheckBtn?.textContent).toBe("重新检测");
+            toastRecheckBtn.click();
+
+            await vi.waitFor(() => expect(cards.every(c => c.getAttribute("data-jhs115-state") === "matched")).toBe(true));
+            expect(toastClose).toHaveBeenCalledTimes(1);
+            expect(h.controller.match.isAuthPaused()).toBe(false);
+            expect(h.root.querySelectorAll(".jhs-card-match-slot .jhs-115-badge")).toHaveLength(4);
+        } finally {
+            h.scope.dispose();
+            window.IntersectionObserver = prevObserver;
         }
     });
 });

@@ -9,6 +9,11 @@ import { list115Directory, upload115Asset, upload115Subtitle } from "./file-tran
 
 const HOME_URL = "https://115.com";
 const URL_POLICY = Object.freeze({ trustClass: "builtin-public", hosts: ["115.com"] });
+const ONE115_REQUEST_HEADERS = Object.freeze({
+    Accept: "application/json, text/plain, */*",
+    Referer: "https://115.com/",
+});
+const AUTH_ERROR_NUMBERS = new Set([99, 990001, 990002]);
 const VIDEO_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_VIDEO_EXTENSIONS.join("|")})$`, "i");
 const DELETE_BATCH_SIZE = 60;
 const INVALID_SEGMENT_CHARS = /[\\/:*?"<>|\x00-\x1f]/;
@@ -27,12 +32,56 @@ function parsePayload(value) {
     catch (cause) { throw new JhsError("PARSE_ERROR", "115 返回异常响应", { source: "one115", cause }); }
 }
 
-/** @param {string} message */
-export function classify115OfflineError(message) {
-    const text = String(message).toLowerCase();
-    if (/未登录|请登录|登录|login|sign|授权|过期|token|cookie|uid|身份|auth|expire|needlogin|need login/i.test(text)) return "AUTH_REQUIRED";
+/** @param {string} message @param {any} [payload] */
+export function classify115OfflineError(message, payload = null) {
+    const errNo = Number(payload?.errNo ?? payload?.errno);
+    if (AUTH_ERROR_NUMBERS.has(errNo)) return "AUTH_REQUIRED";
+    const text = String(message ?? "").toLowerCase();
+    if (/未登录|请登录|登录|login|sign|授权|过期|token|cookie|uid|身份|auth|expire|needlogin|need login|\b99000[12]\b/i.test(text)) return "AUTH_REQUIRED";
     if (/已存在|重复|exists|duplicate|already|same|conflict|exist/i.test(text)) return "TASK_EXISTS";
     return "OPERATION_FAILED";
+}
+
+/** @param {any} response */
+function isAuthRedirectOrHtml(response) {
+    const status = Number(response?.status);
+    if (status === 401 || status === 403) return true;
+    const finalUrl = typeof response?.finalUrl === "string" ? response.finalUrl : "";
+    if (finalUrl) {
+        try {
+            const parsed = new URL(finalUrl);
+            if (parsed.hostname === "passport.115.com" || parsed.searchParams.has("goto")) return true;
+        } catch { /* ignore invalid finalUrl */ }
+    }
+    const raw = typeof response?.responseText === "string" ? response.responseText
+        : typeof response?.data === "string" ? response.data : "";
+    return Boolean(raw && /(?:<!doctype\s+html|<html\b|<title[^>]*>[^<]*登录|passport\.115\.com)/i.test(raw));
+}
+
+/** @param {any} payload @param {readonly [string, string][]} paths */
+function extractNumericAccountId(payload, paths) {
+    for (const [containerKey, fieldKey] of paths) {
+        const container = containerKey ? payload?.[containerKey] : payload;
+        const raw = container?.[fieldKey];
+        const id = String(raw ?? "").trim();
+        if (/^\d+$/.test(id) && id !== "0") return id;
+    }
+    return "";
+}
+
+/** @param {any} response */
+function parse115ResponseOrThrow(response) {
+    const status = Number(response?.status);
+    if (status >= 500) {
+        throw new JhsError("NETWORK_ERROR", `HTTP ${status}`, { source: "one115", retryable: true, details: { status } });
+    }
+    if (status === 429) {
+        throw new JhsError("RATE_LIMITED", "HTTP 429", { source: "one115", retryable: true, details: { status } });
+    }
+    if (isAuthRedirectOrHtml(response)) {
+        throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
+    }
+    return /** @type {any} */ (parsePayload(response?.data));
 }
 
 /** @param {unknown} payload */
@@ -71,7 +120,7 @@ function normalizePositiveIds(fileIds, errorMessage) {
 function assertConfirmedMutation(payload, fallbackMessage) {
     if (!payload || payload.state === false || payload.state === 0) {
         const message = String(payload?.error_msg || payload?.error || payload?.msg || fallbackMessage);
-        throw new JhsError(classify115OfflineError(message), message, { source: "one115" });
+        throw new JhsError(classify115OfflineError(message, payload), message, { source: "one115" });
     }
     if (payload.state !== true && payload.state !== 1 && payload.errno !== 0) {
         throw new JhsError("INVALID_RESPONSE", fallbackMessage, { source: "one115" });
@@ -100,8 +149,9 @@ export function createOne115Adapter(http) {
         method: options.method || "GET",
         url,
         body: options.body,
-        headers: options.headers,
+        headers: { ...ONE115_REQUEST_HEADERS, ...options.headers },
         responseType: options.responseType || "json",
+        requestOptions: { anonymous: false, ...options.requestOptions },
         urlPolicy: URL_POLICY,
         ...(options.method === "POST" ? { retryCount: 0 } : {}),
         onDispatch: options.onDispatch,
@@ -124,7 +174,7 @@ export function createOne115Adapter(http) {
         const payload = /** @type {any} */ (parsePayload(response?.data));
         if (payload?.state === false || payload?.state === 0) {
             const message = String(payload?.error_msg || payload?.error || payload?.msg || "");
-            if (classify115OfflineError(message) === "AUTH_REQUIRED") {
+            if (classify115OfflineError(message, payload) === "AUTH_REQUIRED") {
                 throw new JhsError("AUTH_REQUIRED", message || "请先登录 115", { source: "one115" });
             }
         }
@@ -175,11 +225,45 @@ export function createOne115Adapter(http) {
         },
         /** @param {{scope?: any}} [options] */
         async getAccountIdentity(options = {}) {
-            const response = await request(`https://115.com/?ct=offline&ac=space&_=${Date.now()}`, { capability: "account.status", scope: options.scope });
-            const payload = /** @type {any} */ (parsePayload(response.data));
-            const accountId = String(payload?.uid || "");
-            if (!payload?.sign || !/^\d+$/.test(accountId)) throw new JhsError("AUTH_REQUIRED", "115 账号身份尚未确认，请登录后重试", { source: "one115" });
-            return Object.freeze({ accountId });
+            const steps = [
+                {
+                    url: () => `https://115.com/?ct=offline&ac=space&_=${Date.now()}`,
+                    extract: (/** @type {any} */ data) => (data?.sign
+                        ? extractNumericAccountId(data, [["", "uid"], ["data", "uid"], ["", "user_id"], ["data", "user_id"]])
+                        : ""),
+                },
+                {
+                    url: () => "https://my.115.com/?ct=ajax&ac=nav",
+                    extract: (/** @type {any} */ data) => (data?.state
+                        ? extractNumericAccountId(data, [["data", "user_id"], ["data", "uid"], ["", "user_id"], ["", "uid"]])
+                        : ""),
+                },
+                {
+                    url: () => "https://webapi.115.com/files/index_info",
+                    extract: (/** @type {any} */ data) => (data?.state
+                        ? extractNumericAccountId(data, [["data", "user_id"], ["data", "uid"], ["", "user_id"], ["", "uid"]])
+                        : ""),
+                },
+            ];
+            for (const step of steps) {
+                let response;
+                try {
+                    response = await request(step.url(), { capability: "account.status", scope: options.scope });
+                    const payload = parse115ResponseOrThrow(response);
+                    if (payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(Number(payload?.errNo ?? payload?.errno))) {
+                        continue;
+                    }
+                    const accountId = step.extract(payload);
+                    if (accountId) return Object.freeze({ accountId });
+                } catch (error) {
+                    const code = /** @type {any} */ (error)?.code;
+                    if (code === "AUTH_REQUIRED" || code === "PARSE_ERROR" || code === "INVALID_RESPONSE" || code === "NOT_FOUND") {
+                        continue;
+                    }
+                    throw error;
+                }
+            }
+            throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
         },
         /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
         async searchFilePage(keyword, options = {}) {
@@ -191,8 +275,10 @@ export function createOne115Adapter(http) {
             url.searchParams.set("limit", String(limit));
             url.searchParams.set("type", "4");
             const response = await request(url.href, { capability: "file.search", scope: options.scope });
-            const payload = /** @type {any} */ (parsePayload(response.data));
-            if (payload?.state === false || payload?.state === 0) throw new JhsError(classify115OfflineError(payload.error || payload.error_msg || ""), "115 文件查询失败", { source: "one115" });
+            const payload = parse115ResponseOrThrow(response);
+            if (payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(Number(payload?.errNo ?? payload?.errno))) {
+                throw new JhsError(classify115OfflineError(payload?.error || payload?.error_msg || payload?.msg || "", payload), "115 文件查询失败", { source: "one115" });
+            }
             const items = normalize115SearchResults(payload);
             if (payload.data.length > limit) throw new JhsError("INVALID_RESPONSE", "115 返回条目超过请求分页上限", { source: "one115" });
             const count = payload.count == null ? null : Number(payload.count);
@@ -242,12 +328,16 @@ export function createOne115Adapter(http) {
         async submit(resource, options = {}) {
             if (!/^magnet:/i.test(resource) && !/^ed2k:/i.test(resource)) throw new JhsError("UNSUPPORTED", "Unsupported offline URL", { source: "one115" });
             const infoResponse = await request(`https://115.com/?ct=offline&ac=space&_=${Date.now()}`, { capability: "offline.submit", scope: options.scope });
-            const info = /** @type {any} */ (infoResponse.data);
+            const info = parse115ResponseOrThrow(infoResponse);
             if (!info?.sign) throw new JhsError("AUTH_REQUIRED", "115 未登录或离线空间信息获取失败", { source: "one115" });
-            if (options.expectedAccountId && String(info.uid) !== options.expectedAccountId) {
+            let uid = extractNumericAccountId(info, [["", "uid"], ["data", "uid"], ["", "user_id"], ["data", "user_id"]]);
+            if (!uid) {
+                uid = (await adapter.getAccountIdentity(options)).accountId;
+            }
+            if (options.expectedAccountId && uid !== String(options.expectedAccountId)) {
                 throw Object.assign(new Error("115 账号已切换，请重新核对任务"), { code: "SUBMISSION_ACCOUNT_CHANGED" });
             }
-            const body = new URLSearchParams({ url: resource, wp_path_id: options.folderId || "", uid: String(info.uid || ""), sign: info.sign, time: String(info.time || "") }).toString();
+            const body = new URLSearchParams({ url: resource, wp_path_id: options.folderId || "", uid, sign: info.sign, time: String(info.time || "") }).toString();
             const response = await request("https://115.com/web/lixian/?ct=lixian&ac=add_task_url", { capability: "offline.submit", scope: options.scope, method: "POST", body, responseType: "text", headers: { "Content-Type": "application/x-www-form-urlencoded" }, onDispatch: options.onMutationDispatch });
             const payload = /** @type {any} */ (parsePayload(response.data));
             if (!payload || payload.state === false || payload.state === 0) {

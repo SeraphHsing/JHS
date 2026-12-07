@@ -1,4 +1,6 @@
 // @ts-check
+import { consumeUntilAbort, waitForSettlement } from "../core/async-settlement.js";
+import { JhsError } from "../core/jhs-error.js";
 import { normalizeCarNum, assertMovieStateEligible } from "../core/movie-identity.js";
 import { mapLimit } from "../core/feature-helpers.js";
 import {
@@ -61,6 +63,10 @@ export class OneOneFiveMatchService {
         this.accountId = "";
         this.accountTtlMs = DEFAULT_ACCOUNT_TTL_MS;
         this.accountVerifiedAt = 0;
+        /** @type {{controller: AbortController, consumers: number, settled: boolean, promise: Promise<any>} | null} */
+        this.accountPending = null;
+        /** @type {{controller: AbortController, consumers: number, settled: boolean, promise: Promise<any>} | null} */
+        this.accountVerifyPending = null;
         this.authPausedUntil = 0;
         this.authNoticeDismissed = false;
         this.generation = 0;
@@ -88,9 +94,13 @@ export class OneOneFiveMatchService {
         this.authNoticeDismissed = true;
     }
 
-    tripAuthCircuit() {
-        this.authPausedUntil = this.clock() + AUTH_CIRCUIT_BREAKER_MS;
-        this.authNoticeDismissed = false;
+    /** @param {{force?: boolean}} [options] */
+    tripAuthCircuit(options = {}) {
+        const force = options?.force === true;
+        if (!this.isAuthPaused() || force) {
+            this.authPausedUntil = this.clock() + AUTH_CIRCUIT_BREAKER_MS;
+            this.authNoticeDismissed = false;
+        }
     }
 
     resetAuthCircuit() {
@@ -121,14 +131,84 @@ export class OneOneFiveMatchService {
         return removed;
     }
 
-    /** @param {{scope?: any, force?: boolean}} [options] */
-    async resolveReadOnlyAccount(options = {}) {
-        const now = this.clock();
-        if (!options.force && this.accountId && this.accountVerifiedAt > 0 && now - this.accountVerifiedAt < this.accountTtlMs) {
-            return { accountId: this.accountId, refreshed: false };
+    /** @param {{controller: AbortController, consumers: number, settled: boolean, promise: Promise<any>}} entry @param {any} [scope] */
+    consumeAccountSingleflight(entry, scope) {
+        entry.consumers += 1;
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
+            entry.consumers -= 1;
+            if (entry.consumers === 0 && !entry.settled) entry.controller.abort();
+        };
+        /** @type {(() => void) | undefined} */
+        let removeFromScope;
+        try {
+            if (typeof scope?.ownRequestConsumer === "function") {
+                removeFromScope = scope.ownRequestConsumer({ release });
+            } else if (scope?.signal) {
+                scope.signal.addEventListener("abort", release, { once: true });
+                removeFromScope = () => scope.signal.removeEventListener("abort", release);
+            }
+        } catch (error) {
+            void waitForSettlement(entry.promise);
+            release();
+            throw error;
         }
-        const identity = await this.offline.getAccountIdentity("one115", { scope: options.scope });
-        options.scope?.assertActive();
+        const result = scope?.signal
+            ? consumeUntilAbort(
+                entry.promise,
+                scope.signal,
+                () => new JhsError("ABORTED", "请求已取消", { source: scope.id || "OneOneFiveMatchService" }),
+            )
+            : entry.promise;
+        return result.finally(() => {
+            removeFromScope?.();
+            release();
+        });
+    }
+
+    /** @param {(innerScope: {signal: AbortSignal, disposed: boolean, assertActive: () => void}) => Promise<any>} task */
+    createAccountEntry(task) {
+        const controller = new AbortController();
+        const innerScope = {
+            signal: controller.signal,
+            get disposed() { return controller.signal.aborted; },
+            assertActive() {
+                if (controller.signal.aborted) throw new JhsError("ABORTED", "请求已取消", { source: "OneOneFiveMatchService" });
+            },
+        };
+        const entry = { controller, consumers: 0, settled: false, promise: Promise.resolve() };
+        entry.promise = (async () => {
+            try {
+                return await task(innerScope);
+            } finally {
+                entry.settled = true;
+            }
+        })();
+        return entry;
+    }
+
+    /** @param {"accountPending" | "accountVerifyPending"} slot @param {(innerScope: {signal: AbortSignal, disposed: boolean, assertActive: () => void}) => Promise<any>} task @param {any} [scope] */
+    runAccountSingleflight(slot, task, scope) {
+        scope?.assertActive?.();
+        let entry = this[slot];
+        if (!entry || entry.controller.signal.aborted) {
+            const nextEntry = this.createAccountEntry(async (innerScope) => {
+                try {
+                    return await task(innerScope);
+                } finally {
+                    if (this[slot] === nextEntry) this[slot] = null;
+                }
+            });
+            entry = nextEntry;
+            this[slot] = entry;
+        }
+        return this.consumeAccountSingleflight(entry, scope);
+    }
+
+    /** @param {any} identity */
+    commitResolvedAccount(identity) {
         const accountId = String(identity?.accountId || "");
         if (!accountId) throw Object.assign(new Error("115 账号身份尚未确认"), { code: "AUTH_REQUIRED" });
         if (this.accountId !== accountId) {
@@ -136,6 +216,52 @@ export class OneOneFiveMatchService {
             this.accountId = accountId;
         }
         return { accountId, refreshed: true };
+    }
+
+    /** @param {{scope?: any, force?: boolean}} [options] */
+    async resolveReadOnlyAccount(options = {}) {
+        const now = this.clock();
+        if (!options.force && this.accountId && this.accountVerifiedAt > 0 && now - this.accountVerifiedAt < this.accountTtlMs) {
+            return { accountId: this.accountId, refreshed: false };
+        }
+        const runLookup = async (/** @type {any} */ lookupScope, /** @type {boolean} */ recheckCache) => {
+            if (recheckCache && this.accountId && this.accountVerifiedAt > 0 && this.clock() - this.accountVerifiedAt < this.accountTtlMs) {
+                return { accountId: this.accountId, refreshed: false };
+            }
+            const identity = await this.offline.getAccountIdentity("one115", { scope: lookupScope });
+            lookupScope?.assertActive?.();
+            return this.commitResolvedAccount(identity);
+        };
+        if (options.force) {
+            options.scope?.assertActive?.();
+            return this.consumeAccountSingleflight(this.createAccountEntry((innerScope) => runLookup(innerScope, false)), options.scope);
+        }
+        return this.runAccountSingleflight("accountPending", (innerScope) => runLookup(innerScope, true), options.scope);
+    }
+
+    /** @param {string} accountId @param {{scope?: any, force?: boolean}} [options] */
+    async verifyRefreshedAccount(accountId, options = {}) {
+        if (!options.force && this.accountId === accountId && this.accountVerifiedAt > 0 && this.clock() - this.accountVerifiedAt < this.accountTtlMs) {
+            return;
+        }
+        const runCheck = async (/** @type {any} */ checkScope) => {
+            if (!options.force && this.accountId === accountId && this.accountVerifiedAt > 0 && this.clock() - this.accountVerifiedAt < this.accountTtlMs) {
+                return;
+            }
+            const current = await this.offline.getAccountIdentity("one115", { scope: checkScope });
+            checkScope?.assertActive?.();
+            if (String(current?.accountId || "") !== accountId) {
+                this.clear();
+                throw new Error("115 账号已切换，请重新匹配");
+            }
+            this.accountVerifiedAt = this.clock();
+        };
+        if (options.force) {
+            options.scope?.assertActive?.();
+            await this.consumeAccountSingleflight(this.createAccountEntry(runCheck), options.scope);
+            return;
+        }
+        await this.runAccountSingleflight("accountVerifyPending", runCheck, options.scope);
     }
 
     /** Live verification for write mutations; never trusts the 15s read-only cache.
@@ -225,13 +351,7 @@ export class OneOneFiveMatchService {
                 }
             }
             if (refreshed) {
-                const current = await this.offline.getAccountIdentity("one115", { scope: options.scope });
-                options.scope?.assertActive();
-                if (String(current?.accountId || "") !== accountId) {
-                    this.clear();
-                    throw new Error("115 账号已切换，请重新匹配");
-                }
-                this.accountVerifiedAt = this.clock();
+                await this.verifyRefreshedAccount(accountId, { scope: options.scope, force: Boolean(options.force) });
             }
             this.resetAuthCircuit();
             const ranked = rank115Candidates([...matches.values()]);
@@ -247,7 +367,7 @@ export class OneOneFiveMatchService {
             }
             return result;
         } catch (error) {
-            if (isAuthCircuitError(error)) this.tripAuthCircuit();
+            if (isAuthCircuitError(error)) this.tripAuthCircuit({ force: Boolean(options.force) });
             throw error;
         }
     }

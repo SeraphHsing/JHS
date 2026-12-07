@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
 import {
     ONE115_MGSTAGE_PREFIX_MAP,
@@ -519,5 +520,104 @@ describe("115 shared matching", () => {
         expect(service.invalidateMovies(["aaa-111"])).toBe(1);
         expect(service.cache.has("1:AAA-111")).toBe(false);
         expect(service.cache.has("1:BBB-222")).toBe(true);
+    });
+
+    it("deduplicates concurrent matchMovie identity lookups, isolates consumer abort, and keeps tripAuthCircuit idempotent", async () => {
+        // 1. 4 concurrent matchMovie calls hitting AUTH_REQUIRED call getAccountIdentity once and keep noticePending off once dismissed
+        let rejectAuth;
+        const authOffline = {
+            getAccountIdentity: vi.fn(() => new Promise((_resolve, reject) => { rejectAuth = reject; })),
+            searchFilePage: vi.fn(),
+        };
+        const authService = new OneOneFiveMatchService(authOffline);
+        const authCalls = ["AAA-101", "BBB-102", "CCC-103", "DDD-104"].map(carNum => authService.matchMovie({ carNum }));
+        await vi.waitFor(() => expect(authOffline.getAccountIdentity).toHaveBeenCalledTimes(1));
+        rejectAuth(Object.assign(new Error("need login"), { code: "AUTH_REQUIRED" }));
+        const authResults = await Promise.allSettled(authCalls);
+        expect(authResults.every(item => item.status === "rejected" && item.reason?.code === "AUTH_REQUIRED")).toBe(true);
+        expect(authOffline.getAccountIdentity).toHaveBeenCalledTimes(1);
+        expect(authService.getAuthCircuitState()).toMatchObject({ paused: true, noticePending: true });
+        authService.dismissAuthNotice();
+        expect(authService.getAuthCircuitState().noticePending).toBe(false);
+
+        // Trailing non-forced tripAuthCircuit never re-arms noticePending; forced retry does re-arm noticePending
+        authService.tripAuthCircuit();
+        expect(authService.getAuthCircuitState().noticePending).toBe(false);
+        authService.tripAuthCircuit({ force: true });
+        expect(authService.getAuthCircuitState().noticePending).toBe(true);
+
+        // 2. 4 concurrent matchMovie calls succeeding share 1 pre-check + 1 post-check (total 2), then 0 within 15s TTL
+        let resolveIdentity;
+        const okOffline = {
+            getAccountIdentity: vi.fn(() => new Promise((resolve) => { resolveIdentity = resolve; })),
+            searchFilePage: vi.fn(async (_id, kw) => page([file(`${kw}.mp4`, `id-${kw}`, { size: 1024 ** 3 })])),
+        };
+        const okService = new OneOneFiveMatchService(okOffline);
+        const concurrentOk = Promise.all(["AAA-101", "BBB-102", "CCC-103", "DDD-104"].map(carNum => okService.matchMovie({ carNum })));
+        await vi.waitFor(() => expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(1));
+        resolveIdentity({ accountId: "1" });
+        await vi.waitFor(() => expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(2));
+        resolveIdentity({ accountId: "1" });
+        const okResults = await concurrentOk;
+        expect(okResults).toHaveLength(4);
+        expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(2);
+        await okService.matchMovie({ carNum: "EEE-105" });
+        expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(2);
+
+        // 3. Disposing the first consumer scope aborts only that consumer, not shared peers; disposing all aborts underlying request
+        const capturedSignals = [];
+        let releaseShared;
+        const abortOffline = {
+            getAccountIdentity: vi.fn((_id, opts) => {
+                capturedSignals.push(opts?.scope?.signal);
+                return new Promise((resolve) => { releaseShared = resolve; });
+            }),
+            searchFilePage: vi.fn(async (_id, kw) => page([file(`${kw}.mp4`, `id-${kw}`, { size: 1024 ** 3 })])),
+        };
+        const abortService = new OneOneFiveMatchService(abortOffline);
+        const s1 = new LifecycleScope("card-1");
+        const s2 = new LifecycleScope("card-2");
+        const p1 = abortService.matchMovie({ carNum: "FFF-101" }, { scope: s1 });
+        const p2 = abortService.matchMovie({ carNum: "FFF-102" }, { scope: s2 });
+        await vi.waitFor(() => expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(1));
+        s1.dispose();
+        await expect(p1).rejects.toMatchObject({ code: "ABORTED" });
+        expect(capturedSignals[0]?.aborted).toBe(false);
+        releaseShared({ accountId: "1" });
+        await vi.waitFor(() => expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(2));
+        releaseShared({ accountId: "1" });
+        await expect(p2).resolves.toMatchObject({ complete: true });
+
+        const s3 = new LifecycleScope("card-3");
+        const p3 = abortService.matchMovie({ carNum: "FFF-103" }, { scope: s3, force: true });
+        await vi.waitFor(() => expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(3));
+        s3.dispose();
+        await expect(p3).rejects.toBeInstanceOf(Error);
+        expect(capturedSignals[2]?.aborted).toBe(true);
+    });
+
+    it("propagates transient identity and search errors through matchMovie without tripping the 10-minute auth circuit", async () => {
+        for (const err of [
+            Object.assign(new Error("offline"), { code: "NETWORK_ERROR" }),
+            Object.assign(new Error("timed out"), { code: "TIMEOUT" }),
+            Object.assign(new Error("http 429"), { code: "RATE_LIMITED" }),
+            Object.assign(new Error("HTTP 502"), { code: "NETWORK_ERROR", details: { status: 502 } }),
+        ]) {
+            const idFailService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn().mockRejectedValueOnce(err),
+                searchFilePage: vi.fn(),
+            });
+            await expect(idFailService.matchMovie({ carNum: "TRN-101" })).rejects.toBe(err);
+            expect(idFailService.isAuthPaused()).toBe(false);
+            expect(idFailService.getAuthCircuitState()).toMatchObject({ paused: false, noticePending: false });
+
+            const searchFailService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn().mockRejectedValueOnce(err),
+            });
+            await expect(searchFailService.matchMovie({ carNum: "TRN-102" })).rejects.toBe(err);
+            expect(searchFailService.isAuthPaused()).toBe(false);
+            expect(searchFailService.getAuthCircuitState()).toMatchObject({ paused: false, noticePending: false });
+        }
     });
 });

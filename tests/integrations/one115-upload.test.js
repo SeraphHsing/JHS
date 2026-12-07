@@ -10,10 +10,21 @@ it("uses 115 initialization then the exact returned OSS target with one-use sign
     const identity = vi.fn(async () => ({ accountId: "1" })), dispatch = vi.fn();
     expect(await upload115Subtitle({ request }, identity, file, { onMutationDispatch: dispatch })).toEqual({ success: true, fileId: "55" });
     expect(identity).toHaveBeenCalledTimes(2);
-    expect(request.mock.calls[0][0]).toMatchObject({ method: "POST", retryCount: 0, url: "https://uplb.115.com/3.0/sampleinitupload.php" });
+    expect(request.mock.calls[0][0]).toMatchObject({
+        method: "POST",
+        retryCount: 0,
+        url: "https://uplb.115.com/3.0/sampleinitupload.php",
+        headers: {
+            Accept: "application/json, text/plain, */*",
+            Referer: "https://115.com/",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        requestOptions: { anonymous: false },
+    });
     expect(new URLSearchParams(request.mock.calls[0][0].body).get("target")).toBe("U_1_10");
     const upload = request.mock.calls[1][0];
     expect(upload).toMatchObject({ url: target, retryCount: 0, onDispatch: dispatch, requestOptions: { anonymous: true, redirect: "error" }, urlPolicy: { expectedUrl: target } });
+    expect(upload.headers).toBeUndefined();
     expect(upload.body.get("key")).toBe(init.object);
     expect(upload.body.get("file").name).toBe(file.filename);
 });
@@ -47,6 +58,10 @@ it("reads unfiltered directory files including subtitles, folder entries, hashes
             { fileId: "55", sha1: "abcd", pickCode: "pick-55", isFolder: false },
             { folderId: "99", pickCode: "", isFolder: true },
         ],
+    });
+    expect(request.mock.calls[0][0]).toMatchObject({
+        headers: { Accept: "application/json, text/plain, */*", Referer: "https://115.com/" },
+        requestOptions: { anonymous: false },
     });
     expect(new URL(request.mock.calls[0][0].url).searchParams.has("type")).toBe(false);
 

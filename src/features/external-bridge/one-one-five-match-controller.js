@@ -107,6 +107,7 @@ export class OneOneFiveMatchController {
         /** @type {LifecycleScope | null} */ this.renameScope = null;
         /** @type {LifecycleScope | null} */ this.chooserScope = null;
         /** @type {Set<string>} */ this.activeFileRenames = new Set();
+        this.recheckingAuth = false;
         this.disposed = false;
         this.managedByFeature = true;
         this.runtimeStatus = "managed-feature";
@@ -250,7 +251,118 @@ export class OneOneFiveMatchController {
         const circuit = this.match.getAuthCircuitState?.();
         if (!circuit?.noticePending) return;
         this.match.dismissAuthNotice?.();
-        this.notifications.error("115 未登录或授权已失效，已暂停自动匹配 10 分钟（可在详情页或徽章手动重试解除）", { duration: 10_000, close: true });
+        const toast = this.notifications.error("115 未登录或授权已失效，已暂停自动匹配 10 分钟", { duration: 10_000, close: true });
+        this.syncFilterAuthStatus();
+        const container = toast?.toastElement?.querySelector?.(".jhs-toast__content") ?? toast?.toastElement;
+        if (!container) return;
+        const homeUrl = this.safeIntegrationHomeUrl();
+        if (homeUrl) {
+            const loginLink = this.document.createElement("a");
+            loginLink.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+            loginLink.href = homeUrl;
+            loginLink.target = "_blank";
+            loginLink.rel = "noopener noreferrer";
+            loginLink.textContent = "前往登录 115";
+            container.append(loginLink);
+        }
+        const recheckBtn = this.document.createElement("button");
+        recheckBtn.type = "button";
+        recheckBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+        recheckBtn.textContent = "重新检测";
+        recheckBtn.addEventListener("click", () => {
+            toast?.closeShow?.();
+            void this.recheckAfterAuthPause(recheckBtn).catch((error) => this.report("115 登录态重检失败", error));
+        });
+        container.append(recheckBtn);
+    }
+
+    syncFilterAuthStatus() {
+        const statusEl = this.filterStatus;
+        if (!statusEl) return;
+        if (!this.match.isAuthPaused?.()) {
+            delete statusEl.dataset.jhsAuthPaused;
+            if (!this.queryingFilter) statusEl.replaceChildren();
+            return;
+        }
+        if (statusEl.dataset.jhsAuthPaused === "true") return;
+        statusEl.dataset.jhsAuthPaused = "true";
+        const scope = this.lifecycleScope;
+        const text = this.document.createTextNode("115 未登录已暂停 ");
+        const recheckBtn = this.document.createElement("button");
+        recheckBtn.type = "button";
+        recheckBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+        recheckBtn.textContent = "重新检测";
+        recheckBtn.addEventListener("click", () => {
+            if (scope && this.isCurrent(scope)) {
+                void this.recheckAfterAuthPause(recheckBtn).catch((error) => this.report("115 登录态重检失败", error));
+            }
+        });
+        statusEl.replaceChildren(text, recheckBtn);
+    }
+
+    /** @param {HTMLElement} [trigger] */
+    async recheckAfterAuthPause(trigger) {
+        const scope = this.lifecycleScope;
+        if (!scope || !this.isCurrent(scope) || this.recheckingAuth) return;
+        const release = trigger?.isConnected ? acquireButtonBusy(trigger) : null;
+        if (trigger?.isConnected && !release) return;
+        const restoreFilterFocus = Boolean(trigger && this.filterStatus?.contains(trigger) && this.document.activeElement === trigger);
+        this.recheckingAuth = true;
+        try {
+            if (this.route === "detail") {
+                await this.mountDetailMatching(scope, null, undefined, true);
+                for (const ctx of [...this.detailSurfaces.values()]) {
+                    if (ctx.surface && ctx.owner && !ctx.owner.disposed && this.isCurrent(scope)) {
+                        await this.mountDetailMatching(scope, null, ctx.surface, true);
+                    }
+                }
+                if (!this.match.isAuthPaused?.()) this.syncFilterAuthStatus();
+                return;
+            }
+            const pausedCards = [...this.listCards.entries()]
+                .filter(([element, entry]) => element.isConnected && entry.status === "auth_paused")
+                .map(([element]) => element);
+            if (pausedCards.length > 0) {
+                const [firstCard, ...restCards] = pausedCards;
+                await this.matchCard(firstCard, scope, true);
+                if (!this.isCurrent(scope) || this.match.isAuthPaused?.()) return;
+                this.syncFilterAuthStatus();
+                if (restCards.length > 0) {
+                    const prioritized = this.match.prioritizeDownloadedCards?.(restCards, {
+                        getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
+                        downloadedCarNums: this.downloadedCarNums,
+                        isDomDownloaded: isCardDomDownloaded,
+                    }) ?? restCards;
+                    await mapLimit(prioritized, this.concurrency, (card) => {
+                        if (!this.isCurrent(scope) || this.match.isAuthPaused?.()) return undefined;
+                        return this.matchCard(card, scope);
+                    });
+                }
+            } else {
+                try {
+                    await this.match.resolveReadOnlyAccount?.({ scope, force: true });
+                    this.match.resetAuthCircuit?.();
+                    this.syncFilterAuthStatus();
+                } catch (error) {
+                    if (isAuthCircuitError(error)) {
+                        this.match.tripAuthCircuit?.({ force: true });
+                        this.notifyAuthPausedIfNeeded();
+                    }
+                    this.report("115 登录态重检失败", error);
+                    return;
+                }
+            }
+            if (this.isCurrent(scope) && !this.match.isAuthPaused?.()) {
+                this.syncFilterAuthStatus();
+                void this.runFilterQueries(scope);
+                if (restoreFilterFocus && this.document.activeElement === this.document.body) {
+                    /** @type {HTMLElement | null} */ (this.document.querySelector('.jhs-115-filter__buttons .jhs-btn[aria-pressed="true"]') || null)?.focus({ preventScroll: true });
+                }
+            }
+        } finally {
+            this.recheckingAuth = false;
+            release?.();
+        }
     }
 
     async configureMatching() {
@@ -282,6 +394,7 @@ export class OneOneFiveMatchController {
         this.filter = "all";
         this.filterStatus = null;
         this.queryingFilter = false;
+        this.recheckingAuth = false;
         this.observer?.disconnect();
         this.observer = null;
         for (const node of this.document.querySelectorAll(".jhs-115-match,.jhs-115-list-match,.jhs-115-filter,[data-jhs-115-slot-item],[data-jhs-115-sub-badge]")) node.remove();
@@ -948,7 +1061,9 @@ export class OneOneFiveMatchController {
                 await this.localStateReady;
                 if (!this.isCurrent(scope)) return;
                 if (this.match.isAuthPaused?.()) {
+                    for (const card of pending) this.markCardAuthPaused(card, scope);
                     this.notifyAuthPausedIfNeeded();
+                    this.syncFilterAuthStatus();
                     return;
                 }
                 const prioritized = this.match.prioritizeDownloadedCards?.(pending, {
@@ -959,7 +1074,9 @@ export class OneOneFiveMatchController {
                 await mapLimit(prioritized, this.concurrency, (card) => {
                     if (!this.isCurrent(scope)) return undefined;
                     if (this.match.isAuthPaused?.()) {
+                        this.markCardAuthPaused(card, scope);
                         this.notifyAuthPausedIfNeeded();
+                        this.syncFilterAuthStatus();
                         return undefined;
                     }
                     return this.matchCard(card, scope);
@@ -969,20 +1086,42 @@ export class OneOneFiveMatchController {
         this.flushTimerCleanup = scope.ownTimeout(this.flushTimer);
     }
 
+    /** @param {Element} element @param {LifecycleScope} scope @param {{carNum: string, status: string, result: any, started: boolean}} [existingEntry] */
+    markCardAuthPaused(element, scope, existingEntry) {
+        this.ensureCardSlot(element);
+        let entry = existingEntry ?? this.listCards.get(element);
+        if (!entry) {
+            let carNum = "";
+            try { carNum = String(readListItem(element, this.ui.jquery)?.carNum || ""); } catch { return; }
+            if (!carNum) return;
+            entry = { carNum, status: "auth_paused", result: null, started: true };
+            this.listCards.set(element, entry);
+        } else {
+            entry.started = true;
+            entry.status = "auth_paused";
+            entry.result = null;
+        }
+        element.setAttribute("data-jhs115-state", "auth-paused");
+        this.renderCardSlot(element, scope, entry);
+        this.applyFilter(element);
+    }
+
     /** @param {Element} element @param {LifecycleScope} scope @param {boolean} [force] @param {any} [continuation] @param {HTMLElement} [trigger] */
     async matchCard(element, scope, force = false, continuation = null, trigger) {
         if (!this.isCurrent(scope)) return;
         const { carNum } = readListItem(element, this.ui.jquery);
         if (!carNum || element.getAttribute("data-jhs115-state") === "pending") return;
-        if (!force && this.match.isAuthPaused?.()) {
-            this.notifyAuthPausedIfNeeded();
-            return;
-        }
         this.ensureCardSlot(element);
         let entry = this.listCards.get(element);
         if (!entry) {
             entry = { carNum, status: "unknown", result: null, started: false };
             this.listCards.set(element, entry);
+        }
+        if (!force && this.match.isAuthPaused?.()) {
+            this.markCardAuthPaused(element, scope, entry);
+            this.notifyAuthPausedIfNeeded();
+            this.syncFilterAuthStatus();
+            return;
         }
         entry.started = true;
         const restoreFocus = trigger === this.document.activeElement;
@@ -1002,12 +1141,17 @@ export class OneOneFiveMatchController {
             this.applyFilter(element);
         } catch (error) {
             if (!this.isCurrent(scope) || !element.isConnected) return;
-            if (isAuthCircuitError(error)) this.notifyAuthPausedIfNeeded();
-            entry.status = "failed";
-            entry.result = null;
-            element.setAttribute("data-jhs115-state", "failed");
-            this.renderCardSlot(element, scope, entry);
-            this.applyFilter(element);
+            if (isAuthCircuitError(error)) {
+                this.markCardAuthPaused(element, scope, entry);
+                this.notifyAuthPausedIfNeeded();
+                this.syncFilterAuthStatus();
+            } else {
+                entry.status = "failed";
+                entry.result = null;
+                element.setAttribute("data-jhs115-state", "failed");
+                this.renderCardSlot(element, scope, entry);
+                this.applyFilter(element);
+            }
             this.report("115 单卡匹配失败", error);
         } finally {
             release?.();
@@ -1027,6 +1171,9 @@ export class OneOneFiveMatchController {
         element.querySelector(".jhs-115-list-match")?.remove();
 
         const { carNum, status, result } = entry;
+        if (status === "auth_paused") {
+            return;
+        }
         if (status === "failed") {
             const retry = this.document.createElement("button");
             retry.type = "button";
@@ -1175,6 +1322,7 @@ export class OneOneFiveMatchController {
             : this.document.querySelector(".jhs-quick-filter__menu");
         if (existing) {
             if (menu && existing.parentElement !== menu) menu.append(existing);
+            this.syncFilterAuthStatus();
             return;
         }
         const list = this.host.locateListRoot?.();
@@ -1208,6 +1356,7 @@ export class OneOneFiveMatchController {
         hint.setAttribute("role", "status");
         this.filterStatus = hint;
         root.append(label, buttons, hint);
+        this.syncFilterAuthStatus();
         (menu || this.document.querySelector("#jhs-quick-filter") || list.parentElement).append(root);
         scope.addCleanup(() => {
             root.remove();
@@ -1231,7 +1380,10 @@ export class OneOneFiveMatchController {
                     .filter(([, entry]) => !entry.started && entry.status === "unknown")
                     .map(([element]) => element);
                 if (!pending.length) break;
-                if (this.filterStatus) this.filterStatus.textContent = `筛选 115: ${cards.length - pending.length}/${cards.length}`;
+                if (this.filterStatus) {
+                    delete this.filterStatus.dataset.jhsAuthPaused;
+                    this.filterStatus.textContent = `筛选 115: ${cards.length - pending.length}/${cards.length}`;
+                }
                 const prioritized = this.match.prioritizeDownloadedCards?.(pending, {
                     getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
                     downloadedCarNums: this.downloadedCarNums,
@@ -1241,7 +1393,7 @@ export class OneOneFiveMatchController {
             }
         } finally {
             this.queryingFilter = false;
-            if (this.filterStatus) this.filterStatus.textContent = "";
+            this.syncFilterAuthStatus();
             if (this.lifecycleScope && scope !== this.lifecycleScope && this.isCurrent(this.lifecycleScope)) {
                 void this.runFilterQueries(this.lifecycleScope);
             }
@@ -1420,6 +1572,16 @@ export class OneOneFiveMatchController {
             const url = new URL(this.offline.getFolderUrl("one115", cid));
             return ["http:", "https:"].includes(url.protocol) ? url.href : null;
         } catch { return null; }
+    }
+
+    safeIntegrationHomeUrl() {
+        if (typeof this.offline?.getIntegrationHomeUrl !== "function") return null;
+        try {
+            const url = new URL(this.offline.getIntegrationHomeUrl("one115"));
+            return ["http:", "https:"].includes(url.protocol) ? url.href : null;
+        } catch {
+            return null;
+        }
     }
 
     readPlayerMode() {

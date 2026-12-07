@@ -39,7 +39,12 @@ it("normalizes 115 file search contracts and play/folder URLs", async () => {
     }]);
     const request = vi.fn(async options => ({ data: fixture, finalUrl: options.url })), adapter = createOne115Adapter({ request });
     await expect(adapter.searchFiles("123", { scope: "scope", ttlMs: 60000 })).resolves.toHaveLength(1);
-    expect(request.mock.calls[0][0]).toMatchObject({ providerId: "one115", urlPolicy: { trustClass: "builtin-public", hosts: ["115.com"] } });
+    expect(request.mock.calls[0][0]).toMatchObject({
+        providerId: "one115",
+        urlPolicy: { trustClass: "builtin-public", hosts: ["115.com"] },
+        headers: { Accept: "application/json, text/plain, */*", Referer: "https://115.com/" },
+        requestOptions: { anonymous: false },
+    });
     expect(request.mock.calls[0][0].url).toContain("search_value=123");
     expect(adapter.getPlayUrl({ videoId: "pick-1" })).toBe("https://115vod.com/?pickcode=pick-1&share_id=0");
     expect(adapter.getPlayUrl({ videoId: "pick-1" }, "official")).toBe("https://115vod.com/?pickcode=pick-1&share_id=0");
@@ -305,4 +310,62 @@ it("handles delete/move/createFolder/ensureFolderPath edge cases and forwards al
     expect(() => offline.uploadAsset("pan123", {})).toThrow(/does not support asset upload/);
     expect(() => offline.searchFolders("pan123", "a")).toThrow(/does not support folder search/);
     expect(() => offline.getDirectUrl("pan123", "x")).toThrow(/does not support direct URL resolution/);
+});
+
+it("falls back through my.115.com nav and webapi index_info for account identity and submit uid resolution", async () => {
+    const navRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: "<!doctype html><html><title>登录 115</title></html>", finalUrl: "https://115.com/?goto=https%3A%2F%2F115.com" };
+        if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: true, data: { user_id: 42001 } } };
+        throw new Error(`Unexpected url: ${options.url}`);
+    });
+    const navAdapter = createOne115Adapter({ request: navRequest });
+    await expect(navAdapter.getAccountIdentity()).resolves.toEqual({ accountId: "42001" });
+    expect(navRequest.mock.calls.map(([opt]) => new URL(opt.url).hostname)).toEqual(["115.com", "my.115.com"]);
+
+    const indexRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "only-sign" } };
+        if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: false } };
+        if (options.url === "https://webapi.115.com/files/index_info") return { data: { state: true, data: { user_id: "88002" } } };
+        if (options.url.includes("ac=add_task_url")) return { data: { state: true, task_id: "t-88" } };
+        throw new Error(`Unexpected url: ${options.url}`);
+    });
+    const indexAdapter = createOne115Adapter({ request: indexRequest });
+    await expect(indexAdapter.submit("magnet:?xt=urn:btih:abc", { expectedAccountId: "88002" })).resolves.toEqual({ success: true, taskId: "t-88" });
+    const submitCall = indexRequest.mock.calls.find(([opt]) => opt.url.includes("ac=add_task_url"));
+    expect(new URLSearchParams(submitCall[0].body).get("uid")).toBe("88002");
+
+    const mismatchAdapter = createOne115Adapter({
+        request: vi.fn(async (options) => {
+            if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "only-sign" } };
+            if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: true, data: { user_id: "999" } } };
+            throw new Error(`Unexpected url: ${options.url}`);
+        }),
+    });
+    await expect(mismatchAdapter.submit("magnet:?xt=urn:btih:abc", { expectedAccountId: "88002" })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+
+    // passport.115.com without ?goto= still falls back through nav, and listTasks carries default 115 web headers + non-anonymous credentials
+    const passportRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { finalUrl: "https://passport.115.com/", data: { sign: "s" } };
+        if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: true, data: { uid: "55001" } } };
+        if (options.url.includes("ac=task_lists")) return { data: { state: true, total: 0, tasks: [] } };
+        throw new Error(`Unexpected url: ${options.url}`);
+    });
+    const passportAdapter = createOne115Adapter({ request: passportRequest });
+    await expect(passportAdapter.getAccountIdentity()).resolves.toEqual({ accountId: "55001" });
+    await expect(passportAdapter.listTasks()).resolves.toEqual({ page: 1, total: 0, items: [] });
+    expect(passportRequest.mock.calls[2][0]).toMatchObject({
+        headers: { Accept: "application/json, text/plain, */*", Referer: "https://115.com/" },
+        requestOptions: { anonymous: false },
+    });
+
+    // submit() never sends uid="undefined" when space has sign but all identity steps lack numeric uid
+    const noUidRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "only-sign" } };
+        if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: true, data: { user_id: "0" } } };
+        if (options.url === "https://webapi.115.com/files/index_info") return { data: { state: true, data: {} } };
+        throw new Error(`Unexpected url: ${options.url}`);
+    });
+    const noUidAdapter = createOne115Adapter({ request: noUidRequest });
+    await expect(noUidAdapter.submit("magnet:?xt=urn:btih:abc")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    expect(noUidRequest.mock.calls.some(([opt]) => opt.url.includes("ac=add_task_url"))).toBe(false);
 });

@@ -2,6 +2,10 @@
 import { SUBTITLE_EXTENSIONS, SUBTITLE_MAX_BYTES, subtitleFilename } from "../../core/subtitle-asset.js";
 
 const policy115 = { trustClass: "builtin-public", hosts: ["115.com"] };
+const ONE115_WEB_HEADERS = Object.freeze({
+    Accept: "application/json, text/plain, */*",
+    Referer: "https://115.com/",
+});
 
 /** Whitelisted 115 upload asset extensions (subtitles, NFO, and artwork up to 5 MiB). @type {readonly string[]} */
 export const ONE115_ASSET_EXTENSIONS = Object.freeze([
@@ -49,7 +53,7 @@ export async function list115Directory(http, folderId, options = {}) {
     const offset = Math.max(0, Math.trunc(options.offset || 0)), limit = Math.max(1, Math.min(100, Math.trunc(options.limit || 100)));
     const url = new URL("https://webapi.115.com/files");
     for (const [key, value] of Object.entries({ cid: folderId, offset, limit, show_dir: 1, format: "json" })) url.searchParams.set(key, String(value));
-    const response = await http.request({ providerId: "one115", capability: "file.list", url: url.href, responseType: "json", urlPolicy: policy115 }, options.scope);
+    const response = await http.request({ providerId: "one115", capability: "file.list", url: url.href, headers: { ...ONE115_WEB_HEADERS }, responseType: "json", requestOptions: { anonymous: false }, urlPolicy: policy115 }, options.scope);
     const data = payload(response.data);
     if (!data || data.state === false || data.state === 0 || !Array.isArray(data.data) || data.data.length > limit) throw new TypeError("115 目录读取失败");
     const items = data.data.map((/** @type {any} */ item) => {
@@ -96,9 +100,10 @@ export async function upload115Asset(http, identity, file, options = {}) {
         method: "POST",
         url: "https://uplb.115.com/3.0/sampleinitupload.php",
         body: new URLSearchParams({ filename: file.filename, filesize: String(file.bytes.byteLength), target: `U_1_${file.folderId}` }).toString(),
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: { ...ONE115_WEB_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
         responseType: "json",
         retryCount: 0,
+        requestOptions: { anonymous: false },
         urlPolicy: policy115,
     }, options.scope);
     const data = payload(init.data);
