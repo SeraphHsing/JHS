@@ -1,5 +1,4 @@
 // @ts-check
-
 /** 设计令牌层 (Design tokens): 全部 --jhs-* 变量, 亮色(:root) + 暗色(:root[data-jhs-theme="dark"])。
  * 在 css-injection.js 最先注入, 供所有后续插件 CSS 通过 var(--jhs-*) 消费。 */
 
@@ -94,6 +93,10 @@ export function buildThemeCss() {
         --jhs-icon-md: 18px;
         --jhs-icon-lg: 24px;
         --jhs-icon-hero: var(--jhs-icon-lg);
+        --jhs-card-match-slot-height: 22px;
+        --jhs-card-match-slot-gap-top: 6px;
+        --jhs-card-match-slot-gap-bottom: var(--jhs-space-1);
+        --jhs-card-match-slot-reserve: 32px;
         --jhs-tooltip-max-width: 320px;
         --jhs-motion-fast: 120ms;
         --jhs-motion-base: 180ms;

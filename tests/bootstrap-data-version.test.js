@@ -17,7 +17,7 @@ vi.mock("../src/app/create-app-context.js", () => ({ createAppContext: runtime =
 vi.mock("../src/core/constants.js", async (original) => ({ ...await original(), r: false, l: false, initializeRuntimeConstants: () => ({ site: "other" }) }));
 vi.mock("../src/platform/userscript/vendor-runtime.js", () => ({ getVendorRuntime: () => ({ layer: { open() {}, close() {} } }) }));
 vi.mock("../src/core/event-bus.js", () => ({ initializeEventBus: () => ({ on() {}, emit: seam.emit }) }));
-vi.mock("../src/core/css-injection.js", () => ({ injectCoreCss() {} }));
+vi.mock("../src/core/css-injection.js", async (original) => ({ ...await original(), injectCoreCss() {} }));
 vi.mock("../src/core/logger.js", () => ({ initializeLoggerRuntime: () => ({ clog: {}, show: { info() {} }, loading() {} }) }));
 vi.mock("../src/core/theme.js", async original => ({ ...await original(), initializeThemeRuntime() {}, applyThemeMode: seam.applyThemeMode }));
 vi.mock("../src/core/ui-primitives.js", () => ({ initializeUiAccessibility() {} }));

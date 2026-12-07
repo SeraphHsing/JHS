@@ -1,11 +1,12 @@
 // @ts-check
 
 import { applyThemeMode } from "../../core/theme.js";
+import { syncCardMatchSlotReserve } from "../../core/css-injection.js";
 import { applyLayoutFromSettings } from "../../services/layout-settings-service.js";
 
 /** Keep global settings effects alive independently of the lazy Settings UI. */
 export class SettingsEffectsController {
-    /** @param {{settings: any, profile?: any, imageLayout: any, hostAdapter?: any, diagnostics: any, logger: any, scope: import("../../core/lifecycle-scope.js").LifecycleScope, applyLayout?: typeof applyLayoutFromSettings, applyTheme?: typeof applyThemeMode}} options */
+    /** @param {{settings: any, profile?: any, imageLayout: any, hostAdapter?: any, diagnostics: any, logger: any, scope: import("../../core/lifecycle-scope.js").LifecycleScope, applyLayout?: typeof applyLayoutFromSettings, applyTheme?: typeof applyThemeMode, syncSlotReserve?: typeof syncCardMatchSlotReserve}} options */
     constructor(options) {
         this.settings = options.settings;
         this.profile = options.profile ?? null;
@@ -16,11 +17,13 @@ export class SettingsEffectsController {
         this.scope = options.scope;
         this.applyLayout = options.applyLayout ?? applyLayoutFromSettings;
         this.applyTheme = options.applyTheme ?? applyThemeMode;
+        this.syncSlotReserve = options.syncSlotReserve ?? syncCardMatchSlotReserve;
     }
 
     start() {
         const snapshot = this.settings.snapshot();
         if ((snapshot.enableClog ?? "yes") === "yes") this.logger?.show?.();
+        this.syncSlotReserve(snapshot, this.hostAdapter?.document);
         this.applyLayoutSafely();
         this.scope.listen(this.settings, "settings.changed", (/** @type {any} */ event) => this.handleSettingsChanged(event));
         if (this.profile) this.scope.listen(this.profile, "profile.changed", () => this.applyLayoutSafely());
@@ -32,6 +35,7 @@ export class SettingsEffectsController {
         if (!names.length) return;
         const snapshot = this.settings.snapshot();
         if (names.includes("themeMode")) this.applyTheme(snapshot.themeMode);
+        if (names.includes("enable115Match")) this.syncSlotReserve(snapshot, this.hostAdapter?.document);
         if (names.includes("enableClog")) {
             if (snapshot.enableClog === "yes") this.logger?.show?.();
             else this.logger?.hide?.();

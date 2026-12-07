@@ -823,14 +823,25 @@ export function buildUiPrimitivesCss() {
         display: flex;
         align-items: center;
         flex-wrap: nowrap;
+        flex-shrink: 0;
         gap: var(--jhs-space-1);
         width: 100%;
-        height: 22px;
-        min-height: 22px;
-        max-height: 22px;
-        margin-bottom: var(--jhs-space-1);
+        height: var(--jhs-card-match-slot-height);
+        min-height: var(--jhs-card-match-slot-height);
+        max-height: var(--jhs-card-match-slot-height);
+        margin-top: var(--jhs-card-match-slot-gap-top);
+        margin-bottom: var(--jhs-card-match-slot-gap-bottom);
+        padding-inline: 0.4rem;
         overflow: hidden;
         box-sizing: border-box;
+    }
+    .masonry .jhs-card-match-slot { padding-inline: 0; }
+    html[data-jhs-card-match-slot="on"] :is([data-jhs-primary-list], .masonry) > .item .video-title {
+        padding-top: 0;
+        margin-top: var(--jhs-card-match-slot-reserve);
+    }
+    html[data-jhs-card-match-slot="on"] :is([data-jhs-primary-list], .masonry) > .item .jhs-card-match-slot + .video-title {
+        margin-top: 0;
     }
     [data-jhs-115-filtered] { display: none !important; }
     .jhs-115-badge {
@@ -840,8 +851,8 @@ export function buildUiPrimitivesCss() {
         flex-wrap: nowrap;
         gap: var(--jhs-space-1);
         max-width: 100%;
-        height: 22px;
-        min-height: 22px;
+        height: var(--jhs-card-match-slot-height);
+        min-height: var(--jhs-card-match-slot-height);
         padding: 0 var(--jhs-space-2);
         margin: 0;
         border: 1px solid var(--jhs-border);
@@ -872,7 +883,7 @@ export function buildUiPrimitivesCss() {
         color: var(--jhs-text-muted);
         font-size: var(--jhs-font-size-xs);
         font-weight: var(--jhs-font-weight-semibold);
-        line-height: var(--jhs-line-height-tight);
+        line-height: 1.2;
         white-space: nowrap;
     }
     .jhs-115-badge__sub {
@@ -886,7 +897,7 @@ export function buildUiPrimitivesCss() {
         color: var(--jhs-success-text);
         font-size: var(--jhs-font-size-xs);
         font-weight: var(--jhs-font-weight-semibold);
-        line-height: var(--jhs-line-height-tight);
+        line-height: 1.2;
         white-space: nowrap;
     }
     @container (max-width: 185px) {

@@ -4,7 +4,7 @@ import { initializeEnhancementControls } from "../core/enhancement-controls.js";
 import { getDialogArea } from "../core/dialog-shell.js";
 import { initializeRuntimeConstants, l, r } from "../core/constants.js";
 import { detectSite, resolveLegacyJavDbUrl } from "../core/site-context.js";
-import { injectCoreCss } from "../core/css-injection.js";
+import { injectCoreCss, syncCardMatchSlotReserve } from "../core/css-injection.js";
 import { JhsError } from "../core/jhs-error.js";
 import { assertSupportedDataVersion, runDataMigrations } from "../core/migration.js";
 import { DialogEscController } from "../core/dialog-esc-controller.js";
@@ -104,6 +104,7 @@ export async function bootstrapJhs(options = {}) {
             options.platform?.settings?.snapshot() ?? storage.get("setting").then(value => /** @type {Record<string, any>} */ (value ?? {})),
         ]);
         applyThemeMode(initialSettings.themeMode);
+        syncCardMatchSlotReserve(initialSettings);
         markPhase("storage");
         patchLayerRuntime(vendors.layer, dialogEsc, document);
         // 先退出整包 IIFE 调用栈，避免首个资源请求为整包同步生成调试源位置。
@@ -227,6 +228,7 @@ export async function bootstrapJhs(options = {}) {
         await context.registries.features.start(context.services.settings.snapshot());
         markPhase("feature-runtime");
         applyThemeMode(context.services.settings.snapshot().themeMode);
+        syncCardMatchSlotReserve(context.services.settings.snapshot());
         if (r && /(^|;)\s*locale\s*=\s*en\s*($|;)/i.test(document.cookie)) logger.show?.error?.("请切换到中文语言下才可正常使用本脚本", { duration: -1 });
         await jhsEventBus.emit("jhs-features-ready", {}, { broadcast: false });
         markPhase("feature-ready-signal");

@@ -77,4 +77,38 @@ describe("SettingsEffectsController", () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(diagnostics.recordError).toHaveBeenCalledWith({ source: "settings-effects", message: "layout unavailable" });
     });
+
+    it("syncs card match slot reservation on start and live enable115Match changes", () => {
+        const settings = new SettingsHarness();
+        settings.value.enable115Match = true;
+        const scope = new LifecycleScope("settings-slot-reserve-test");
+        const fakeDoc = { nodeType: 9 };
+        const syncSlotReserve = vi.fn();
+        const controller = new SettingsEffectsController({
+            settings,
+            imageLayout: null,
+            hostAdapter: { document: fakeDoc },
+            scope,
+            applyLayout: vi.fn(async () => {}),
+            applyTheme: vi.fn(),
+            syncSlotReserve,
+            logger: {},
+            diagnostics: { recordError: vi.fn() },
+        });
+
+        controller.start();
+        expect(syncSlotReserve).toHaveBeenCalledTimes(1);
+        expect(syncSlotReserve).toHaveBeenLastCalledWith(settings.snapshot(), fakeDoc);
+
+        settings.change(["themeMode"], { themeMode: "dark" });
+        expect(syncSlotReserve).toHaveBeenCalledTimes(1);
+
+        settings.change(["enable115Match"], { enable115Match: false });
+        expect(syncSlotReserve).toHaveBeenCalledTimes(2);
+        expect(syncSlotReserve).toHaveBeenLastCalledWith(settings.snapshot(), fakeDoc);
+
+        scope.dispose();
+        settings.change(["enable115Match"], { enable115Match: true });
+        expect(syncSlotReserve).toHaveBeenCalledTimes(2);
+    });
 });

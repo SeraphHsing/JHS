@@ -93,4 +93,92 @@ describe("bootstrap compatibility P0", () => {
             scope.dispose();
         }
     });
+
+    it("synchronizes data-jhs-card-match-slot on root before injectCoreCss runs", async () => {
+        for (const [enabled, expectedAttr] of [[true, "on"], [false, null]]) {
+            vi.resetModules();
+            const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+            const scope = new LifecycleScope("test-bootstrap-slot-reserve");
+            const previous = {
+                window: globalThis.window,
+                document: globalThis.document,
+                localStorage: globalThis.localStorage,
+                unsafeWindow: globalThis.unsafeWindow,
+            };
+            globalThis.window = dom.window;
+            globalThis.document = dom.window.document;
+            globalThis.localStorage = dom.window.localStorage;
+            globalThis.unsafeWindow = dom.window;
+            let attrAtInjectCoreCss = "unset";
+            const register = vi.fn((id) => {
+                if (id === "jhs-ui-primitives") {
+                    attrAtInjectCoreCss = dom.window.document.documentElement.getAttribute("data-jhs-card-match-slot");
+                }
+                return () => {};
+            });
+            vi.doMock("../src/platform/browser/resource-loader.js", () => ({ importVendorStyles() {} }));
+            vi.doMock("../src/platform/userscript/vendor-runtime.js", () => ({ getVendorRuntime: () => ({ layer: { open() {}, close() {} } }) }));
+            vi.doMock("../src/core/migration.js", async (original) => ({ ...await original(), assertSupportedDataVersion: async () => {}, runDataMigrations: async () => {} }));
+            vi.doMock("../src/core/theme.js", async (original) => ({ ...await original(), initializeThemeRuntime() {} }));
+            vi.doMock("../src/core/ui-primitives.js", async (original) => ({ ...await original(), initializeUiAccessibility() {} }));
+            vi.doMock("../src/features/catalog.js", () => ({ featureManifests: [] }));
+            vi.doMock("../src/app/integration-catalog.js", () => ({ integrationManifests: [] }));
+            vi.doMock("../src/app/create-app-context.js", () => ({
+                createAppContext: () => ({
+                    rootScope: scope,
+                    feedback: { clog: {}, show: { info() {}, error() {} }, loading() {} },
+                    services: {
+                        domUi: { isMobileMode: () => false },
+                        clipboard: { copyText: vi.fn() },
+                        dialog: {},
+                        backgroundWork: { markReady: vi.fn() },
+                        settings: { snapshot: () => ({ enable115Match: enabled, themeMode: "light" }), load: async () => {}, runExclusive: async (fn) => fn() },
+                        credential: { migrateLegacy: async () => ({ issues: [] }), validateLegacyCleanup: async () => ({}), cleanupLegacyPageStorage: async () => {} },
+                        storage: {},
+                        state: { recoverPendingTransactionWithoutLock: async () => {} },
+                        keywordRules: { getReviewKeywordsWithoutLock: async () => {} },
+                        profile: { start() {} },
+                        styles: { register },
+                        diagnostics: { setBrowserMetadata() {} },
+                    },
+                    registries: {
+                        integrations: { register() {} },
+                        features: { register() {}, runtimeLookup: { getBean: () => undefined }, start: async () => {}, scheduleIdle() {} },
+                    },
+                }),
+            }));
+            try {
+                const { bootstrapJhs } = await import("../src/app/bootstrap.js?slot-reserve=" + enabled);
+                await bootstrapJhs({
+                    headless: true,
+                    remote: true,
+                    bundledStyles: true,
+                    location: new URL("https://javdb.com/"),
+                    storage: { get: async () => ({}), set: async () => {} },
+                    platform: {
+                        settings: { snapshot: () => ({ enable115Match: enabled, themeMode: "light" }) },
+                        storage: { get: async () => ({}), set: async () => {} },
+                        javdbHost: { detectRoute: () => "list" },
+                    },
+                });
+                expect(attrAtInjectCoreCss).toBe(expectedAttr);
+                expect(dom.window.document.documentElement.getAttribute("data-jhs-card-match-slot")).toBe(expectedAttr);
+            } finally {
+                vi.doUnmock("../src/platform/browser/resource-loader.js");
+                vi.doUnmock("../src/platform/userscript/vendor-runtime.js");
+                vi.doUnmock("../src/core/migration.js");
+                vi.doUnmock("../src/core/theme.js");
+                vi.doUnmock("../src/core/ui-primitives.js");
+                vi.doUnmock("../src/features/catalog.js");
+                vi.doUnmock("../src/app/integration-catalog.js");
+                vi.doUnmock("../src/app/create-app-context.js");
+                vi.resetModules();
+                globalThis.window = previous.window;
+                globalThis.document = previous.document;
+                globalThis.localStorage = previous.localStorage;
+                globalThis.unsafeWindow = previous.unsafeWindow;
+                scope.dispose();
+            }
+        }
+    });
 });
