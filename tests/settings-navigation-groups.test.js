@@ -95,10 +95,10 @@ describe("settings business navigation", () => {
         expect(root.find("#more-tools-panel")).toHaveLength(0);
     });
 
-    it("groups the four card controls without changing their setting keys", async () => {
+    it("groups the six card controls without changing their setting keys", async () => {
         const { root } = await fixture();
         const keys = root.find('[data-jhs-setting-section="card-buttons"] [data-jhs-setting]').toArray().map((node) => node.dataset.jhsSetting);
-        expect(keys).toEqual(["enableVideoSvg", "enableHandleSvg", "enableSiteSvg", "enableCopySvg"]);
+        expect(keys).toEqual(["enableMagnetSvg", "enableSubtitleSvg", "enableVideoSvg", "enableHandleSvg", "enableSiteSvg", "enableCopySvg"]);
     });
 
     it("keeps a committed save successful when its completion toast throws", async () => {

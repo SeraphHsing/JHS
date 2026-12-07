@@ -21,4 +21,6 @@ export const FEATURE_ICONS = Object.freeze({
     videoSvg: getIcon("clapperboard"),
     screenSvg: getIcon("image"),
     recoveryVideoSvg: getIcon("image"),
+    magnetSvg: getIcon("magnet"),
+    subtitleSvg: getIcon("captions"),
 });

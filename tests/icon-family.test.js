@@ -5,10 +5,12 @@ import { ICON_LICENSE } from "../src/core/icon-license.js";
 
 describe("local semantic icon family", () => {
     it("preserves compatibility keys and the meaning of feature actions", () => {
-        expect(Object.keys(FEATURE_ICONS)).toHaveLength(17);
+        expect(Object.keys(FEATURE_ICONS)).toHaveLength(19);
         expect(FEATURE_ICONS.deleteSvg).toContain('data-jhs-icon="heart-off"');
         expect(FEATURE_ICONS.carNumSvg).toContain('data-jhs-icon="hash"');
         expect(FEATURE_ICONS.recoveryVideoSvg).toContain('data-jhs-icon="image"');
+        expect(FEATURE_ICONS.magnetSvg).toContain('data-jhs-icon="magnet"');
+        expect(FEATURE_ICONS.subtitleSvg).toContain('data-jhs-icon="captions"');
     });
     it("keeps every icon a themeable outline with no fixed colors", () => {
         for (const svg of Object.values(FEATURE_ICONS)) {

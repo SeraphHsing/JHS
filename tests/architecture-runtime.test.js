@@ -84,6 +84,7 @@ describe("architecture runtime contracts", () => {
         expect(featureManifests.find(item => item.id === "privacy").providesCommands).toContain("privacy.toggle");
         expect(featureManifests.find(item => item.id === "enhancement-settings").providesCommands).toContain("media.configure");
         expect(featureManifests.find(item => item.id === "subtitle-workspace")).toMatchObject({ startup: "on-command", providesCommands: ["subtitle.open"], contributes: [] });
+        expect(featureManifests.find(item => item.id === "magnet-dialog")).toMatchObject({ sites: ["javdb", "javbus"], routes: ["list", "detail", "owned-detail"], startup: "on-command", providesCommands: ["magnet.open"], contributes: [] });
         expect(featureManifests.find(item => item.id === "webdav-sync")).toMatchObject({ kind: "system", startup: "eager", disableable: false, requires: [SERVICE.settingsTools, PORT.host] });
         expect(featureManifests.find((item) => item.id === "fc2-workspace")).toMatchObject({ startup: "eager", providesCommands: ["detail.fc2.workspace"], contributes: ["detail.fc2-owned"] });
         expect(featureManifests.find((item) => item.id === "settings-effects")).toMatchObject({ kind: "system", startup: "eager", contributes: [], requires: expect.arrayContaining([SERVICE.clog, SERVICE.settings, SERVICE.busImageLayout]) });

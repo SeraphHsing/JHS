@@ -81,6 +81,10 @@ export default defineFeature({
                     clipboard: deps[SERVICE.clipboard], notifications: deps[SERVICE.notifications], diagnostics: runtime.diagnostics, logger: deps[SERVICE.clog],
                     navigation: deps[SERVICE.domUi].navigation, screenshotAvailable: runtime.isContributionEnabled("detail", "detail.screenshot", "ScreenShotPlugin"),
                     isJavBus: runtime.site === "javbus",
+                    canOpenMagnets: () => (runtime.isCommandAvailable?.("magnet.open") ?? false) && runtime.isContributionEnabled("external-bridge", "detail.external-magnets", "MagnetHubPlugin"),
+                    canOpenSubtitles: () => runtime.isCommandAvailable?.("subtitle.open") ?? false,
+                    openMagnets: (/** @type {any} */ input) => runtime.isCommandAvailable?.("magnet.open") ? runtime.executeCommand("magnet.open", input) : Promise.resolve(null),
+                    openSubtitles: (/** @type {any} */ input) => runtime.isCommandAvailable?.("subtitle.open") ? runtime.executeCommand("subtitle.open", input) : Promise.resolve(null),
                 });
                 coverButtonController = coverButtons;
                 releaseStyle = deps[PORT.style].register("jhs-cover-button-feature", coverButtons.getStyles().replace(/^\s*<style>|<\/style>\s*$/g, ""));

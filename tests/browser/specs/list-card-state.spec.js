@@ -58,6 +58,8 @@ test("narrow cards keep all enabled cover actions inside the tag area", async ({
   await page.addStyleTag({ content: ".movie-list .item { width: 154px; } .movie-list .item .tags { display: flex !important; width: 154px; flex-wrap: wrap; }" });
 
   const tools = page.locator(".movie-list .item .jhs-cover-tools").first();
+  await expect(tools.locator(".magnetSvg")).toBeVisible();
+  await expect(tools.locator(".subtitleSvg")).toBeVisible();
   await expect(tools.locator(".screenSvg")).toBeVisible();
   await expect(tools.locator(".videoSvg")).toBeVisible();
   await expect(tools.locator(".handleSvg .jhs-card-menu-trigger")).toBeVisible();
@@ -68,7 +70,7 @@ test("narrow cards keep all enabled cover actions inside the tag area", async ({
     return [...element.children].filter((child) => getComputedStyle(child).display !== "none")
       .map((child) => ({ right: child.getBoundingClientRect().right, tagRight }));
   });
-  expect(geometry).toHaveLength(5);
+  expect(geometry).toHaveLength(7);
   expect(geometry.every(({ right, tagRight }) => right <= tagRight + 1)).toBe(true);
 });
 

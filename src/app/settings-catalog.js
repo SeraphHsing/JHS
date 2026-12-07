@@ -33,6 +33,7 @@ export function registerDefaultSettings(registry) {
     const sections = {
         enableVerticalModel: "appearance", hoverBigImg: "appearance",
         enableScreenSvg: "media", enableLoadScreenShot: "media", enablePreviewVideo: "media", enableLoadPreviewVideo: "media",
+        enableMagnetSvg: "card-buttons", enableSubtitleSvg: "card-buttons",
         enableVideoSvg: "card-buttons", enableHandleSvg: "card-buttons", enableSiteSvg: "card-buttons", enableCopySvg: "card-buttons",
         autoPage: "list", translateTitle: "list", enableLoadReview: "detail", enableLoadActressInfo: "detail",
         enableLoadOtherSite: "resources", enableMagnetsFilter: "filter",
@@ -74,6 +75,8 @@ export function registerDefaultSettings(registry) {
     });
 
     // ---- 卡片按钮 ----
+    toggle("enableMagnetSvg", "CoverButtonFeature", "磁力聚合", { description: "", surfaces: ["full"] });
+    toggle("enableSubtitleSvg", "CoverButtonFeature", "字幕聚合", { description: "", surfaces: ["full"] });
     toggle("enableVideoSvg", "CoverButtonFeature", "播放", { description: "", surfaces: ["full"] });
     toggle("enableHandleSvg", "CoverButtonFeature", "鉴定", { description: "", surfaces: ["full"] });
     toggle("enableSiteSvg", "CoverButtonFeature", "第三方站点", { description: "", surfaces: ["full"] });

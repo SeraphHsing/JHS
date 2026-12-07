@@ -11,7 +11,8 @@ import { _, d, g, h, k, m, p, v, y, escapeHtml } from "../../core/constants.js";
 import { safePlay } from "../../core/feature-helpers.js";
 import { FEATURE_ICONS } from "../../core/feature-icons.js";
 import { legacyActionToFlag } from "../../core/state-model.js";
-import { assertMovieStateEligible, getMovieStateEligibility } from "../../core/movie-identity.js";
+import { createMovieContext } from "../../core/movie-context.js";
+import { assertMovieStateEligible, extractWesternReleaseCode, getMovieStateEligibility } from "../../core/movie-identity.js";
 import { Z, fetchDmmPreviewIfEnabled, isPreviewEnabled } from "../../services/preview-service.js";
 
 /** @typedef {any} JQueryHandle */
@@ -20,11 +21,11 @@ import { Z, fetchDmmPreviewIfEnabled, isPreviewEnabled } from "../../services/pr
 const COVER_BUTTON_STYLES = `
                 .box .tags { justify-content:space-between; }
                 .jhs-cover-tools { display:flex; flex-wrap:wrap; max-width:100%; align-items:center; justify-content:flex-end; gap:var(--jhs-space-1); margin-left:auto; }
-                .jhs-cover-tools .card-btn { width:var(--jhs-control-height-sm); min-width:var(--jhs-control-height-sm); min-height:var(--jhs-control-height-sm); height:var(--jhs-control-height-sm); }
-                .jhs-cover-tools .card-btn .jhs-icon,.jhs-cover-tools .card-btn .icon { width:var(--jhs-icon-md); height:var(--jhs-icon-md); }
+                .jhs-cover-tools :is(.card-btn, .jhs-icon-btn) { width:var(--jhs-control-height-sm); min-width:var(--jhs-control-height-sm); min-height:var(--jhs-control-height-sm); height:var(--jhs-control-height-sm); }
+                .jhs-cover-tools :is(.card-btn, .jhs-icon-btn) .jhs-icon,.jhs-cover-tools :is(.card-btn, .jhs-icon-btn) .icon { width:var(--jhs-icon-md); height:var(--jhs-icon-md); }
                 .jhs-card-preview { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:var(--jhs-media-bg); z-index:var(--jhs-z-content); }
                 @media (max-width:767px), (pointer:coarse) {
-                    .jhs-cover-tools .card-btn { width:var(--jhs-touch-target); height:var(--jhs-touch-target); min-width:var(--jhs-touch-target); min-height:var(--jhs-touch-target); }
+                    .jhs-cover-tools :is(.card-btn, .jhs-icon-btn) { width:var(--jhs-touch-target); height:var(--jhs-touch-target); min-width:var(--jhs-touch-target); min-height:var(--jhs-touch-target); }
                 }
                 .jhs-cover-tools .screenSvg, .jhs-cover-tools .videoSvg { opacity:.65; }
                 .jhs-cover-tools .screenSvg:hover, .jhs-cover-tools .videoSvg:hover { opacity:1; }
@@ -45,7 +46,7 @@ const COVER_MENU_STYLES = `
             `;
 
 export class CoverButtonController {
-    /** @param {{document: Document, window: Window & typeof globalThis, list: any, settings: any, state: any, http: any, screenshot: any, storage: any, movie: any, scope: import("../../core/lifecycle-scope.js").LifecycleScope, ui: any, clipboard: any, notifications: any, diagnostics: any, logger?: Pick<Console, "debug" | "warn" | "error">, navigation: any, screenshotAvailable: boolean, isJavBus: boolean}} options */
+    /** @param {{document: Document, window: Window & typeof globalThis, list: any, settings: any, state: any, http: any, screenshot: any, storage: any, movie: any, scope: import("../../core/lifecycle-scope.js").LifecycleScope, ui: any, clipboard: any, notifications: any, diagnostics: any, logger?: Pick<Console, "debug" | "warn" | "error">, navigation: any, screenshotAvailable: boolean, isJavBus: boolean, canOpenMagnets?: () => boolean, canOpenSubtitles?: () => boolean, openMagnets?: (input: any) => Promise<any>, openSubtitles?: (input: any) => Promise<any>}} options */
     constructor(options) {
         this.document = options.document;
         this.window = options.window;
@@ -65,6 +66,10 @@ export class CoverButtonController {
         this.navigation = options.navigation;
         this.screenshotAvailable = options.screenshotAvailable;
         this.isJavBus = options.isJavBus;
+        this.openMagnets = options.openMagnets;
+        this.openSubtitles = options.openSubtitles;
+        this.canOpenMagnets = options.canOpenMagnets ?? (() => typeof this.openMagnets === "function");
+        this.canOpenSubtitles = options.canOpenSubtitles ?? (() => typeof this.openSubtitles === "function");
         /** @type {typeof FEATURE_ICONS} */ this.icons = FEATURE_ICONS;
         /** @type {number} */ this.previewGeneration = 0;
         /** @type {any} */ this.activePreview = null;
@@ -92,13 +97,14 @@ export class CoverButtonController {
                 }
             }
             // 长缩略图与卡片按钮开关即时重建工具箱，不保留死按钮。
-            if (names.some((name) => [ "enableScreenSvg", "enableVideoSvg", "enableHandleSvg", "enableSiteSvg", "enableCopySvg" ].includes(name))) {
+            if (names.some((name) => [ "enableMagnetSvg", "enableSubtitleSvg", "enableScreenSvg", "enableVideoSvg", "enableHandleSvg", "enableSiteSvg", "enableCopySvg" ].includes(name))) {
                 if (names.includes("enableVideoSvg") && !isPreviewEnabled(settingsService.snapshot())) { this.previewGeneration++; this.stopAllPreviews(); }
                 void this.enableSvgBtn();
             }
         };
         // 6.5：listener 只注册一次，避免 ON→OFF→ON 循环累积；重新开启只重建按钮，不再递归 handle()。
         settingsService.addEventListener("settings.changed", onSettingsChanged);
+        scope.listen(this.document, "jhs-feature-availability-changed", () => { void this.enableSvgBtn(); });
         scope.addCleanup(() => {
             settingsService.removeEventListener("settings.changed", onSettingsChanged);
             this.started = false;
@@ -112,6 +118,8 @@ export class CoverButtonController {
     buildToolBox() {
         return `
             <div class="tool-box jhs-cover-tools">
+                <button type="button" class="jhs-btn jhs-icon-btn magnetSvg" title="磁力聚合" aria-label="磁力聚合">${this.icons.magnetSvg}</button>
+                <button type="button" class="jhs-btn jhs-icon-btn subtitleSvg" title="字幕聚合" aria-label="字幕聚合">${this.icons.subtitleSvg}</button>
                 <button type="button" class="jhs-btn jhs-icon-btn screenSvg" title="长缩略图" aria-label="长缩略图">${this.icons.screenSvg}</button>
                 <button type="button" class="jhs-btn jhs-icon-btn videoSvg" title="播放视频" aria-label="播放视频">${this.icons.videoSvg}</button>
                 <div class="more-tools-container handleSvg">
@@ -172,11 +180,19 @@ export class CoverButtonController {
     /** @param {JQueryHandle | Element | null} [items] */
     async enableSvgBtn(items = null) {
         const $ = this.ui.jquery;
-        const e = this.settings.snapshot(), {enableScreenSvg: t = _, enableVideoSvg: n = _, enablePreviewVideo: q = _, enableHandleSvg: a = _, enableSiteSvg: i = _, enableCopySvg: s = _} = e;
+        const e = this.settings.snapshot(), { enableMagnetSvg: mag = _, enableSubtitleSvg: sub = _, enableScreenSvg: t = _, enableVideoSvg: n = _, enablePreviewVideo: q = _, enableHandleSvg: a = _, enableSiteSvg: i = _, enableCopySvg: s = _ } = e;
         const scope = items ? $(items) : $(this.document);
         const screenshotAvailable = this.screenshotAvailable === true;
         // 卡片入口跟随预览总开关，DMM 关闭时转到详情原生预览。
-        [ { selector: ".screenSvg", enabled: t === _ && screenshotAvailable ? _ : "no" }, { selector: ".videoSvg", enabled: n === _ && isPreviewEnabled(e) ? _ : "no" }, { selector: ".handleSvg", enabled: a }, { selector: ".siteSvg", enabled: i }, { selector: ".copySvg", enabled: s } ].forEach((({selector: e, enabled: t}) => {
+        [
+            { selector: ".magnetSvg", enabled: mag === _ && this.canOpenMagnets() ? _ : "no" },
+            { selector: ".subtitleSvg", enabled: sub === _ && this.canOpenSubtitles() ? _ : "no" },
+            { selector: ".screenSvg", enabled: t === _ && screenshotAvailable ? _ : "no" },
+            { selector: ".videoSvg", enabled: n === _ && isPreviewEnabled(e) ? _ : "no" },
+            { selector: ".handleSvg", enabled: a },
+            { selector: ".siteSvg", enabled: i },
+            { selector: ".copySvg", enabled: s },
+        ].forEach((({selector: e, enabled: t}) => {
             scope.find(e).toggle(t === _);
         }));
         const cards = items ? $(items) : $(this.list.getSelector().itemSelector);
@@ -186,6 +202,23 @@ export class CoverButtonController {
             try { eligible = getMovieStateEligibility(this.list.findCarNumAndHref(card)).eligible; } catch { /* Resource and browsing actions remain available when identity is missing. */ }
             card.find(".jhs-card-status-item").prop("disabled", !eligible).attr("aria-disabled", String(!eligible));
         });
+    }
+    /** @param {JQueryHandle} card */
+    readCardToolContext(card) {
+        /** @type {any} */ let record = null;
+        try { record = this.list.findCarNumAndHref(card); } catch { record = null; }
+        if (!record?.carNum) return null;
+        const keyword = record.displayCarNum ? extractWesternReleaseCode(record.title ?? "") || record.title || record.displayCarNum : undefined;
+        const movieContext = createMovieContext({
+            carNum: record.carNum,
+            ...(record.displayCarNum && { displayCarNum: record.displayCarNum }),
+            ...(record.title && { title: record.title }),
+            ...(record.publishTime && { publishTime: record.publishTime }),
+            ...(record.url && { detailUrl: record.url }),
+            ...(record.fc2Source && { fc2Source: record.fc2Source }),
+            ...(record.stateEligibility && { stateEligibility: record.stateEligibility }),
+        }, "list-item");
+        return { record, keyword, movieContext };
     }
     /** @param {JQueryHandle} card @param {string} [expectedCarNum] */
     readEligibleCard(card, expectedCarNum) {
@@ -249,6 +282,33 @@ export class CoverButtonController {
             items.eq(next).trigger("focus");
         })).on("click.jhsCoverButton", ((/** @type {CardActionEvent} */ event) => {
             $(event.target).closest(".more-tools-container,.jhs-owned-popover").length || this.closeCardMenus();
+        }));
+        documentRoot.on("click.jhsCoverButton", ".magnetSvg", ((/** @type {CardActionEvent} */ event) => {
+            event.preventDefault(); event.stopPropagation();
+            this.closeCardMenus();
+            const trigger = /** @type {HTMLElement} */ (event.currentTarget), info = this.readCardToolContext($(trigger).closest(".item"));
+            if (!info || !this.openMagnets) return void this.notifications.info("无法确定影片身份，未加载磁力");
+            void Promise.resolve(this.openMagnets({
+                movieContext: info.movieContext,
+                ...(info.keyword && { keyword: info.keyword }),
+                excludeNative: true,
+                root: this.document,
+                trigger,
+                scope,
+            })).catch(error => this.recordError("磁力聚合打开失败", error));
+        }));
+        documentRoot.on("click.jhsCoverButton", ".subtitleSvg", ((/** @type {CardActionEvent} */ event) => {
+            event.preventDefault(); event.stopPropagation();
+            this.closeCardMenus();
+            const trigger = /** @type {HTMLElement} */ (event.currentTarget), card = $(trigger).closest(".item"), info = this.readCardToolContext(card);
+            if (!info || !this.openSubtitles) return void this.notifications.info("无法确定影片身份，未加载字幕");
+            void Promise.resolve(this.openSubtitles({
+                carNum: info.record.carNum,
+                ...(info.keyword && { keyword: info.keyword }),
+                scope,
+                trigger,
+                owner: card[0],
+            })).catch(error => this.recordError("字幕聚合打开失败", error));
         }));
         documentRoot.on("click.jhsCoverButton", ".videoSvg", ((/** @type {CardActionEvent} */ event) => {
             event.preventDefault();
