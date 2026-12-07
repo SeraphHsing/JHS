@@ -10,7 +10,7 @@ export class SubtitleWorkspaceController {
     /** @param {{document: Document, scope: LifecycleScope, subtitle: any, dialog: any, ui: any, upload?: any, uploadRecords?: any, uploadEnabled?:()=>boolean, download?: (bytes: ArrayBuffer, name: string) => Promise<void>}} options */
     constructor(options) { this.options = options; }
 
-    /** @param {{carNum: string, keyword?: string, scope?: LifecycleScope, trigger?: HTMLElement, owner?: Element}} movie */
+    /** @param {{carNum: string, keyword?: string, scope?: LifecycleScope, trigger?: HTMLElement, owner?: Element, lockedMatch?: Record<string, any> | null}} movie */
     open(movie) {
         if (this.current) return this.current;
         const { document, subtitle, dialog, ui, upload } = this.options;
@@ -50,7 +50,7 @@ export class SubtitleWorkspaceController {
                 else if (action === "upload") {
                     if (this.options.uploadEnabled?.() === false) throw new TypeError("115 字幕直传已关闭");
                     if (!upload) throw new TypeError("115 字幕上传尚不可用");
-                    await upload({ movie, record, asset, filename, scope, owner: view.root, trigger });
+                    await upload({ movie, ...(movie.lockedMatch ? { lockedMatch: movie.lockedMatch } : {}), record, asset, filename, scope, owner: view.root, trigger });
                 } else {
                     if (this.options.download) {
                         await this.options.download(asset.bytes, filename);

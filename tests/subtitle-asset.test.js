@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSubtitleAsset, subtitleFilename, SUBTITLE_MAX_BYTES } from "../src/core/subtitle-asset.js";
+import { formatSubtitleUploadName, normalizeSubtitleLangSuffix, parseSubtitleAsset, subtitleFilename, SUBTITLE_LANG_SUFFIXES, SUBTITLE_MAX_BYTES } from "../src/core/subtitle-asset.js";
 
 const srt = "1\n00:00:01,000 --> 00:00:02,000\n字幕 <i>文字</i>\n";
 const utf8 = text => new TextEncoder().encode(text).buffer;
@@ -46,5 +46,32 @@ describe("raw subtitle assets", () => {
     it("rejects HTML wrapping a timestamp even when the server labels it as plain text", () => {
         expect(() => parseSubtitleAsset(utf8(`<pre>${srt}</pre>`), { extension: "srt", headers: "Content-Type: text/plain" })).toThrow();
         expect(() => parseSubtitleAsset(utf8(`<!-- error -->\n${srt}`), { extension: "srt" })).toThrow();
+    });
+
+    it("formats subtitle upload names from video stem, language suffix, and fallback inputs safely", () => {
+        expect(SUBTITLE_LANG_SUFFIXES).toEqual(["", ".chs", ".cht", ".jpn", ".eng"]);
+        expect(formatSubtitleUploadName({ videoName: "SSIS-001-C.mp4", extension: "srt", langSuffix: ".chs" })).toBe("SSIS-001-C.chs.srt");
+        expect(formatSubtitleUploadName({ videoName: "ABC.123.4K.mkv", extension: ".ASS", langSuffix: ".CHT" })).toBe("ABC.123.4K.cht.ass");
+        expect(formatSubtitleUploadName({ videoName: "../SSIS:001.mp4", extension: "vtt", langSuffix: ".jpn" })).toBe(".._SSIS_001.jpn.vtt");
+        expect(formatSubtitleUploadName({ carNum: "ABC-123", fallbackName: "ABC-123.zh.srt", extension: "srt", langSuffix: "" })).toBe("ABC-123.zh.srt");
+        expect(formatSubtitleUploadName({ carNum: "ABC-123", fallbackName: "ABC-123.zh.srt", extension: "srt", langSuffix: ".eng" })).toBe("ABC-123.eng.srt");
+        expect(formatSubtitleUploadName({ fallbackName: "Custom.Name.srt", extension: "srt", langSuffix: ".chs" })).toBe("Custom.Name.chs.srt");
+        expect(formatSubtitleUploadName({ videoName: "ABC-123.mp4", extension: "srt", langSuffix: "../evil" })).toBe("ABC-123.srt");
+        expect(formatSubtitleUploadName({ extension: "srt", langSuffix: null })).toBe("字幕.srt");
+    });
+
+    it("normalizes language suffixes and handles overlong stems, invalid extensions, and empty stems", () => {
+        expect(normalizeSubtitleLangSuffix(" .CHS ")).toBe(".chs");
+        expect(normalizeSubtitleLangSuffix(".unknown")).toBe("");
+        expect(normalizeSubtitleLangSuffix(123)).toBe("");
+
+        const longStem = "A".repeat(200);
+        const formattedLong = formatSubtitleUploadName({ videoName: `${longStem}.mp4`, extension: "ass", langSuffix: ".eng" });
+        expect(formattedLong).toBe(`${"A".repeat(176)}.eng.ass`);
+
+        expect(formatSubtitleUploadName({ videoName: "SSIS-001.mp4", fallbackName: "SSIS-001.vtt", extension: "zip", langSuffix: ".cht" })).toBe("SSIS-001.cht.srt");
+        expect(formatSubtitleUploadName({ videoName: "SSIS-001.mp4", fallbackName: "SSIS-001.vtt", extension: "", langSuffix: ".chs" })).toBe("SSIS-001.chs.vtt");
+        expect(formatSubtitleUploadName({ videoName: ".mp4", carNum: "SSIS-001", extension: "srt", langSuffix: ".jpn" })).toBe("SSIS-001.jpn.srt");
+        expect(formatSubtitleUploadName({ videoName: "... ", fallbackName: "", carNum: "", extension: "srt", langSuffix: ".chs" })).toBe("字幕.chs.srt");
     });
 });

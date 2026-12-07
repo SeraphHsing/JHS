@@ -2,6 +2,7 @@
 
 export const SUBTITLE_MAX_BYTES = 5 * 1024 * 1024;
 export const SUBTITLE_EXTENSIONS = Object.freeze(["srt", "ass", "ssa", "vtt"]);
+export const SUBTITLE_LANG_SUFFIXES = Object.freeze(["", ".chs", ".cht", ".jpn", ".eng"]);
 
 /** Decode once while retaining the original upload/download bytes. @param {unknown} data @param {{extension?: unknown, headers?: string}} options */
 export function parseSubtitleAsset(data, options) {
@@ -38,4 +39,28 @@ export function parseSubtitleAsset(data, options) {
 export function subtitleFilename(name, extension) {
     const stem = String(name || "字幕").normalize("NFKC").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/\.(srt|ass|ssa|vtt)$/i, "").replace(/[. ]+$/, "").slice(0, 180);
     return `${stem || "字幕"}.${extension}`;
+}
+
+/** @param {unknown} suffix */
+export function normalizeSubtitleLangSuffix(suffix) {
+    const candidate = typeof suffix === "string" ? suffix.trim().toLowerCase() : "";
+    return SUBTITLE_LANG_SUFFIXES.includes(candidate) ? candidate : "";
+}
+
+/** Build a normalized subtitle upload filename aligned with video stem and language suffix.
+ * @param {{videoName?: unknown, carNum?: unknown, fallbackName?: unknown, extension?: unknown, langSuffix?: unknown}} [options]
+ */
+export function formatSubtitleUploadName({ videoName = "", carNum = "", fallbackName = "", extension = "", langSuffix = "" } = {}) {
+    const rawFallback = typeof fallbackName === "string" ? fallbackName.trim() : "";
+    const fallbackExt = rawFallback.match(/\.(srt|ass|ssa|vtt)$/i)?.[1] || "";
+    const normalizedExt = String(extension || fallbackExt || "srt").trim().toLowerCase().replace(/^\./, "") || "srt";
+    const safeExt = SUBTITLE_EXTENSIONS.includes(normalizedExt) ? normalizedExt : "srt";
+    const safeSuffix = normalizeSubtitleLangSuffix(langSuffix);
+    const rawVideo = typeof videoName === "string" ? videoName.trim() : "";
+    const videoStem = rawVideo ? rawVideo.replace(/\.[^.]+$/, "").trim() : "";
+    const rawCar = typeof carNum === "string" ? carNum.trim() : "";
+    const fallbackStem = rawFallback ? rawFallback.replace(/\.(srt|ass|ssa|vtt)$/i, "").trim() : "";
+    const baseSource = videoStem || (safeSuffix && rawCar ? rawCar : fallbackStem || rawCar || "字幕");
+    const safeStem = subtitleFilename(baseSource, safeExt).slice(0, -(safeExt.length + 1)).slice(0, 180 - safeSuffix.length).replace(/[. ]+$/, "") || "字幕";
+    return `${safeStem}${safeSuffix}.${safeExt}`;
 }
