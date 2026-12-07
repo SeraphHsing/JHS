@@ -18,3 +18,4 @@ ADR-001 至 ADR-012 记录从 6.5 沿用的架构决策。存储、依赖加载�
 12. [Browser 与发布门禁](012-browser-release-gate.md)
 13. [WebDAV 多端同步与恢复](013-webdav-sync-recovery.md)
 14. [原子状态保存与同步计算](014-atomic-state-and-sync-computation.md)
+15. [115 跨标签页离线整理、站内适配、媒体库多协议扩展与匿名磁力验车边界](015-one115-workspace-and-organize.md)

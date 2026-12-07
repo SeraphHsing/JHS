@@ -40,3 +40,176 @@ it("stops a bound offline submit if 115's final signing response belongs to anot
     expect(request.mock.calls[0][0].method).toBe("GET");
     expect(onMutationDispatch).not.toHaveBeenCalled();
 });
+
+it("rejects account switches with SUBMISSION_ACCOUNT_CHANGED on write and folder operations", async () => {
+    const request = vi.fn(async () => ({ data: { sign: "fixture", uid: 2 } }));
+    const adapter = createOne115Adapter({ request });
+    const onMutationDispatch = vi.fn();
+
+    await expect(adapter.deleteFiles(["10"], { expectedAccountId: "1", onMutationDispatch })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    await expect(adapter.moveItems(["10"], "20", { expectedAccountId: "1", onMutationDispatch })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    await expect(adapter.createFolder("新目录", "0", { expectedAccountId: "1", onMutationDispatch })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    await expect(adapter.ensureFolderPath("/云下载/新目录", { create: true, expectedAccountId: "1", onMutationDispatch })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    expect(onMutationDispatch).not.toHaveBeenCalled();
+    expect(request.mock.calls.every(([options]) => options.method === "GET")).toBe(true);
+});
+
+it("rejects mid-flight account switch before ensureFolderPath creates a folder or before a subsequent delete batch", async () => {
+    const folderDispatch = vi.fn();
+    let spaceCalls = 0;
+    const folderRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) {
+            spaceCalls += 1;
+            return { data: { sign: "s", uid: spaceCalls === 1 ? 1 : 2 } };
+        }
+        if (options.url.includes("/files/getid")) {
+            const path = new URL(options.url).searchParams.get("path");
+            if (path === "/云下载") return { data: { state: true, id: "10" } };
+            return { data: { state: false, id: 0 } };
+        }
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const folderAdapter = createOne115Adapter({ request: folderRequest });
+    await expect(folderAdapter.ensureFolderPath("/云下载/新目录", {
+        create: true,
+        expectedAccountId: "1",
+        onMutationDispatch: folderDispatch,
+    })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    expect(folderRequest.mock.calls.some(([options]) => options.url.includes("/files/add"))).toBe(false);
+    expect(folderDispatch).not.toHaveBeenCalled();
+
+    let multiSpaceCalls = 0;
+    const multiFolderRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) {
+            multiSpaceCalls += 1;
+            return { data: { sign: "s", uid: multiSpaceCalls <= 2 ? 1 : 2 } };
+        }
+        if (options.url.includes("/files/getid")) return { data: { state: false, id: 0 } };
+        if (options.url === "https://webapi.115.com/files/add") return { data: { state: true, cid: "101" } };
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const multiFolderAdapter = createOne115Adapter({ request: multiFolderRequest });
+    await expect(multiFolderAdapter.ensureFolderPath("/一级/二级", {
+        create: true,
+        expectedAccountId: "1",
+    })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    expect(multiFolderRequest.mock.calls.filter(([options]) => options.url === "https://webapi.115.com/files/add")).toHaveLength(1);
+
+    let deleteSpaceCalls = 0;
+    const deleteIds = Array.from({ length: 65 }, (_, index) => String(index + 1));
+    const deleteRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) {
+            deleteSpaceCalls += 1;
+            return { data: { sign: "s", uid: deleteSpaceCalls === 1 ? 1 : 2 } };
+        }
+        if (options.url === "https://webapi.115.com/rb/delete") return { data: { state: true } };
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const deleteAdapter = createOne115Adapter({ request: deleteRequest });
+    await expect(deleteAdapter.deleteFiles(deleteIds, { expectedAccountId: "1" })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+    expect(deleteRequest.mock.calls.filter(([options]) => options.url === "https://webapi.115.com/rb/delete")).toHaveLength(1);
+});
+
+it.each([
+    { state: 0, msg: "请先登录" },
+    { state: false, msg: "请先登录" },
+])("throws AUTH_REQUIRED instead of masking login failure as missing folder for %j", async (payload) => {
+    const request = vi.fn(async (options) => {
+        if (options.url.includes("/files/getid")) return { data: payload };
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    await expect(createOne115Adapter({ request }).ensureFolderPath("/云下载/演员A")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+});
+
+it("rejects malformed parameters and server payloads on new operations", async () => {
+    const request = vi.fn(async (options) => {
+        if (options.url === "https://webapi.115.com/files/add") return { data: { state: true } };
+        if (options.url.includes("/files/search")) return { data: { state: true } };
+        if (options.url.startsWith("https://proapi.115.com/app/chrome/downurl")) {
+            return { data: { state: true, data: "encrypted" } };
+        }
+        return { data: { state: false, error_msg: "操作失败" } };
+    });
+    const adapter = createOne115Adapter({ request });
+
+    await expect(adapter.deleteFiles(["abc"])).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.moveItems(["10"], "bad-pid")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.createFolder("bad/name", "0")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.ensureFolderPath("/云下载/../etc")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.searchFolders("   ")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.getDirectUrl({ videoId: "bad pick" })).rejects.toMatchObject({ code: "UNSUPPORTED" });
+
+    await expect(adapter.createFolder("合法目录", "0")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(adapter.searchFolders("测试")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(adapter.getDirectUrl({ videoId: "pick1" }, {
+        md5: () => "0123456789abcdef0123456789abcdef",
+        decodePayload: () => JSON.stringify({ "1": { url: { url: "javascript:alert(1)" } } }),
+    })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    await expect(adapter.deleteFiles(["0"])).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.moveItems(["0"], "20")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.createFolder("..", "0")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.createFolder("合法目录", "bad-pid")).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    await expect(adapter.deleteFiles(["10"])).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+    await expect(adapter.moveItems(["10"], "20")).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+});
+
+it("rejects account switch on uploadAsset without hitting uplb or OSS", async () => {
+    const request = vi.fn(async () => ({ data: { sign: "s", uid: 2 } }));
+    const adapter = createOne115Adapter({ request });
+    const onMutationDispatch = vi.fn();
+
+    await expect(adapter.uploadAsset({
+        accountId: "1",
+        folderId: "10",
+        filename: "poster.jpg",
+        bytes: new Uint8Array([1, 2, 3]).buffer,
+    }, { expectedAccountId: "2", onMutationDispatch })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+
+    await expect(adapter.uploadAsset({
+        accountId: "1",
+        folderId: "10",
+        filename: "poster.jpg",
+        bytes: new Uint8Array([1, 2, 3]).buffer,
+    }, { expectedAccountId: "1", onMutationDispatch })).rejects.toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+
+    expect(onMutationDispatch).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0].method).toBe("GET");
+});
+
+it("normalizes AUTH_REQUIRED mutation errors and validates searchFolders pagination boundaries", async () => {
+    const authFailAdapter = createOne115Adapter({
+        request: vi.fn(async () => ({ data: { state: false, error_msg: "请先登录 115" } })),
+    });
+    await expect(authFailAdapter.deleteFiles(["10"])).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authFailAdapter.moveItems(["10"], "20")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authFailAdapter.createFolder("新目录", "0")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+
+    const overflowAdapter = createOne115Adapter({
+        request: vi.fn(async () => ({ data: { count: 10, data: [{ n: "A", cid: "1" }, { n: "B", cid: "2" }] } })),
+    });
+    await expect(overflowAdapter.searchFolders("目录", { limit: 1 })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    const stalledAdapter = createOne115Adapter({
+        request: vi.fn(async () => ({ data: { count: 5, data: [] } })),
+    });
+    await expect(stalledAdapter.searchFolders("目录", { offset: 0, limit: 10 })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    const filteredAdapter = createOne115Adapter({
+        request: vi.fn(async () => ({
+            data: {
+                count: 3,
+                data: [
+                    { n: "有效目录", cid: "30", pid: "0" },
+                    { n: "普通文件.mp4", cid: "31", fid: "99" },
+                    { n: "无效ID目录", cid: "bad-id" },
+                ],
+            },
+        })),
+    });
+    await expect(filteredAdapter.searchFolders("目录")).resolves.toMatchObject({
+        items: [{ folderId: "30", parentFolderId: "0", name: "有效目录" }],
+        hasMore: false,
+    });
+});

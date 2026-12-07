@@ -47,6 +47,8 @@
 // @connect      123av.com
 // @connect      115.com
 // @connect      webapi.115.com
+// @connect      proapi.115.com
+// @connect      uplb.115.com
 // @connect      u3c3.com
 // @connect      u9a9.com
 // @connect      sukebei.nyaa.si
@@ -70,6 +72,7 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
 // @grant        GM_openInTab
+// @grant        GM_setClipboard
 // @grant        unsafeWindow
 // @run-at       document-idle
 // @downloadURL https://github.com/Teamper/JHS/releases/latest/download/JHS.user.js

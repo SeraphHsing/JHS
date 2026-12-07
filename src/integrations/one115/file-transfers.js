@@ -1,13 +1,40 @@
 // @ts-check
-import { SUBTITLE_MAX_BYTES, subtitleFilename } from "../../core/subtitle-asset.js";
+import { SUBTITLE_EXTENSIONS, SUBTITLE_MAX_BYTES, subtitleFilename } from "../../core/subtitle-asset.js";
 
 const policy115 = { trustClass: "builtin-public", hosts: ["115.com"] };
+
+/** Whitelisted 115 upload asset extensions (subtitles, NFO, and artwork up to 5 MiB). @type {readonly string[]} */
+export const ONE115_ASSET_EXTENSIONS = Object.freeze([
+    "srt", "ass", "ssa", "vtt", "sub", "nfo", "jpg", "jpeg", "png", "webp",
+]);
 
 /** @param {unknown} value */
 function payload(value) { return typeof value === "string" ? JSON.parse(value) : value; }
 
 /** @param {string} folderId */
 function assertFolder(folderId) { if (!/^\d+$/.test(folderId)) throw new TypeError("115 目标目录无效"); }
+
+/** @param {unknown} name @param {string} ext */
+function isSafeAssetFilename(name, ext) {
+    if (typeof name !== "string" || !ext) return false;
+    if (SUBTITLE_EXTENSIONS.includes(ext)) return subtitleFilename(name, ext) === name;
+    const raw = name.normalize("NFKC");
+    if (!raw.toLowerCase().endsWith(`.${ext}`) || raw.slice(-ext.length) !== ext) return false;
+    const stem = raw.slice(0, raw.length - ext.length - 1);
+    if (!stem || stem.length > 180) return false;
+    const sanitized = stem.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/[. ]+$/, "");
+    return sanitized === stem;
+}
+
+/** @param {unknown} rawPath @param {string} folderId */
+function parseBreadcrumbs(rawPath, folderId) {
+    if (!Array.isArray(rawPath)) return { path: folderId === "0" ? "/" : "", breadcrumbs: [] };
+    const breadcrumbs = rawPath
+        .filter((entry) => entry && typeof entry.name === "string" && entry.name.trim() && String(entry.cid ?? "") !== "0")
+        .map((entry) => ({ folderId: String(entry.cid ?? ""), name: String(entry.name) }));
+    const path = folderId === "0" ? "/" : breadcrumbs.length ? `/${breadcrumbs.map((entry) => entry.name).join("/")}` : "";
+    return { path, breadcrumbs };
+}
 
 /** @param {unknown} input */
 export function assert115UploadTarget(input) {
@@ -25,35 +52,99 @@ export async function list115Directory(http, folderId, options = {}) {
     const response = await http.request({ providerId: "one115", capability: "file.list", url: url.href, responseType: "json", urlPolicy: policy115 }, options.scope);
     const data = payload(response.data);
     if (!data || data.state === false || data.state === 0 || !Array.isArray(data.data) || data.data.length > limit) throw new TypeError("115 目录读取失败");
-    const items = data.data.map((/** @type {any} */ item) => ({ fileId: String(item.fid || ""), folderId: String(item.pid || folderId), name: String(item.n || item.file_name || ""), size: Number(item.s || item.size || 0), sha1: String(item.sha || item.sha1 || "").toLowerCase(), isFolder: !item.fid }));
+    const items = data.data.map((/** @type {any} */ item) => {
+        const isFolder = !item.fid;
+        return {
+            fileId: String(item.fid || ""),
+            folderId: String(isFolder ? (item.cid || item.pid || folderId) : (item.pid || item.cid || folderId)),
+            pickCode: String(item.pc || item.pick_code || ""),
+            name: String(item.n || item.file_name || ""),
+            size: Number(item.s || item.size || 0),
+            sha1: String(item.sha || item.sha1 || "").toLowerCase(),
+            isFolder,
+        };
+    });
     const nextOffset = offset + items.length, total = Number(data.count);
     if (!Number.isSafeInteger(total) || total < 0 || nextOffset < total && !items.length) throw new TypeError("115 目录分页信息无效");
-    return { items, nextOffset, hasMore: nextOffset < total, total };
+    const { path, breadcrumbs } = parseBreadcrumbs(data.path, folderId);
+    return { items, nextOffset, hasMore: nextOffset < total, total, path, breadcrumbs };
 }
 
-/** @param {any} http @param {(options: any) => Promise<{accountId: string}>} identity @param {{folderId: string, filename: string, bytes: ArrayBuffer, accountId: string}} file @param {{scope?: any, onMutationDispatch?: () => void}} [options] */
-export async function upload115Subtitle(http, identity, file, options = {}) {
+/** Upload a whitelisted subtitle, NFO, or artwork asset to 115 via rapid-upload or OSS.
+ * @param {any} http
+ * @param {(options: any) => Promise<{accountId: string}>} identity
+ * @param {{folderId: string, filename: string, bytes: ArrayBuffer, accountId: string}} file
+ * @param {{scope?: any, onMutationDispatch?: () => void, allowedExtensions?: readonly string[], errorLabel?: string}} [options]
+ */
+export async function upload115Asset(http, identity, file, options = {}) {
     assertFolder(file.folderId);
-    const ext = file.filename.split(".").pop()?.toLowerCase() || "";
-    if (!["srt", "ass", "ssa", "vtt"].includes(ext) || subtitleFilename(file.filename, ext) !== file.filename || !(file.bytes instanceof ArrayBuffer) || !file.bytes.byteLength || file.bytes.byteLength > SUBTITLE_MAX_BYTES) throw new TypeError("115 字幕上传文件无效");
-    const checkAccount = async () => { if (!file.accountId || (await identity(options)).accountId !== file.accountId) throw new TypeError("115 账号已切换，请重新确认目录"); };
+    const allowedExtensions = options.allowedExtensions ?? ONE115_ASSET_EXTENSIONS;
+    const errorLabel = options.errorLabel ?? "115 上传文件无效";
+    const ext = String(file.filename || "").split(".").pop()?.toLowerCase() || "";
+    if (!allowedExtensions.includes(ext) || !isSafeAssetFilename(file.filename, ext) || !(file.bytes instanceof ArrayBuffer) || !file.bytes.byteLength || file.bytes.byteLength > SUBTITLE_MAX_BYTES) {
+        throw new TypeError(errorLabel);
+    }
+    const checkAccount = async () => {
+        if (!file.accountId || (await identity(options)).accountId !== file.accountId) {
+            throw Object.assign(new TypeError("115 账号已切换，请重新确认目录"), { code: "SUBMISSION_ACCOUNT_CHANGED" });
+        }
+    };
     await checkAccount();
-    const init = await http.request({ providerId: "one115", capability: "file.upload", method: "POST", url: "https://uplb.115.com/3.0/sampleinitupload.php", body: new URLSearchParams({ filename: file.filename, filesize: String(file.bytes.byteLength), target: `U_1_${file.folderId}` }).toString(), headers: { "Content-Type": "application/x-www-form-urlencoded" }, responseType: "json", retryCount: 0, urlPolicy: policy115 }, options.scope);
+    const init = await http.request({
+        providerId: "one115",
+        capability: "file.upload",
+        method: "POST",
+        url: "https://uplb.115.com/3.0/sampleinitupload.php",
+        body: new URLSearchParams({ filename: file.filename, filesize: String(file.bytes.byteLength), target: `U_1_${file.folderId}` }).toString(),
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        responseType: "json",
+        retryCount: 0,
+        urlPolicy: policy115,
+    }, options.scope);
     const data = payload(init.data);
     if (!data || data.state === false || data.state === 0) throw new TypeError("115 上传初始化失败");
+    if (!data.host) {
+        const rapidFileId = String(data.file_id || data.fid || data.data?.file_id || data.data?.fid || "").trim();
+        const rapidConfirmed = (data.state === true || data.state === 1) && Number(data.status) === 2 && Boolean(rapidFileId);
+        if (!rapidConfirmed) throw new TypeError("115 返回的上传目标未获授权");
+        options.onMutationDispatch?.();
+        return { success: true, fileId: rapidFileId, rapid: true, needsVerify: true };
+    }
     const target = assert115UploadTarget(data.host);
-    for (const key of ["object", "policy", "accessid", "callback", "signature"]) if (typeof data[key] !== "string" || !data[key].trim()) throw new TypeError("115 上传凭据不完整");
+    for (const key of ["object", "policy", "accessid", "callback", "signature"]) {
+        if (typeof data[key] !== "string" || !data[key].trim()) throw new TypeError("115 上传凭据不完整");
+    }
     if (data.object.includes("${") || /[\r\n]/.test(data.object)) throw new TypeError("115 上传对象无效");
     await checkAccount();
     options.scope?.assertActive();
     const body = new FormData();
-    for (const [key, value] of Object.entries({ name: file.filename, key: data.object, policy: data.policy, OSSAccessKeyId: data.accessid, callback: data.callback, signature: data.signature, success_action_status: "200" })) body.append(key, value);
+    for (const [key, value] of Object.entries({ name: file.filename, key: data.object, policy: data.policy, OSSAccessKeyId: data.accessid, callback: data.callback, signature: data.signature, success_action_status: "200" })) {
+        body.append(key, value);
+    }
     body.append("file", new Blob([file.bytes], { type: "application/octet-stream" }), file.filename);
-    const response = await http.request({ providerId: "one115", capability: "file.upload", method: "POST", url: target, body, responseType: "json", retryCount: 0, onDispatch: options.onMutationDispatch,
-        requestOptions: { anonymous: true, fetch: true, redirect: "error" }, urlPolicy: { trustClass: "builtin-public", hosts: ["aliyuncs.com"], expectedOrigin: new URL(target).origin, expectedUrl: target },
+    const response = await http.request({
+        providerId: "one115",
+        capability: "file.upload",
+        method: "POST",
+        url: target,
+        body,
+        responseType: "json",
+        retryCount: 0,
+        onDispatch: options.onMutationDispatch,
+        requestOptions: { anonymous: true, fetch: true, redirect: "error" },
+        urlPolicy: { trustClass: "builtin-public", hosts: ["aliyuncs.com"], expectedOrigin: new URL(target).origin, expectedUrl: target },
     }, options.scope);
     if (response.finalUrl && new URL(response.finalUrl).href !== target) throw new TypeError("115 上传响应离开已确认目标");
     const result = payload(response.data);
     if (result?.state !== true && result?.state !== 1) throw new TypeError("115 上传结果尚未确认");
     return { success: true, fileId: String(result.file_id || result.fid || result.data?.file_id || result.data?.fid || "") };
+}
+
+/** @param {any} http @param {(options: any) => Promise<{accountId: string}>} identity @param {{folderId: string, filename: string, bytes: ArrayBuffer, accountId: string}} file @param {{scope?: any, onMutationDispatch?: () => void}} [options] */
+export async function upload115Subtitle(http, identity, file, options = {}) {
+    return upload115Asset(http, identity, file, {
+        ...options,
+        allowedExtensions: SUBTITLE_EXTENSIONS,
+        errorLabel: "115 字幕上传文件无效",
+    });
 }

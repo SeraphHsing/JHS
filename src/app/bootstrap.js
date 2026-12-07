@@ -31,7 +31,7 @@ import { integrationManifests } from "./integration-catalog.js";
 /** @typedef {import("../services/settings-service.js").SettingsService} SettingsService */
 /** @typedef {import("../services/storage-service.js").StorageService} Storage */
 /** @typedef {{location?: URL | Location, platform?: Record<string, any>, eventBus?: import("../core/event-bus.js").JhsEventBus, storage?: Storage, storageMutationCoordinator?: StorageMutationCoordinator, bundledStyles?: boolean, headless?: boolean, remote?: boolean}} BootstrapOptions */
-/** @typedef {{unsafeWindow: Window & Record<string, any>, GM_xmlhttpRequest: (options: Record<string, any>) => any, __jhsBrowserDiagnostics?: Record<string, any>, __jhsBrowserTestMetadata?: Record<string, unknown>, show?: ReturnType<typeof initializeLoggerRuntime>["show"]}} BootstrapGlobals */
+/** @typedef {{unsafeWindow: Window & Record<string, any>, GM_xmlhttpRequest: (options: Record<string, any>) => any, GM_setClipboard?: (data: string) => void, __jhsBrowserDiagnostics?: Record<string, any>, __jhsBrowserTestMetadata?: Record<string, unknown>, show?: ReturnType<typeof initializeLoggerRuntime>["show"]}} BootstrapGlobals */
 
 /** @param {Record<string, any>} draft */
 export function normalizeScreenshotSetting(draft) {
@@ -131,7 +131,7 @@ export async function bootstrapJhs(options = {}) {
                 markPhase("logger");
                 return feedback;
             },
-            gmRequest: globals.GM_xmlhttpRequest, storage, dialogEsc, eventBus: jhsEventBus,
+            gmRequest: globals.GM_xmlhttpRequest, gmSetClipboard: globals.GM_setClipboard, storage, dialogEsc, eventBus: jhsEventBus,
             storageMutationCoordinator, localStorage: globalThis.localStorage, layer: vendors.layer, hostAdapter, hostAdapters: { javdb: javdbHostAdapter, javbus: javbusHostAdapter }, site: siteContext.site, route, disabled, localOrigins: localOriginSettings.origins,
             platform: options.platform,
         });

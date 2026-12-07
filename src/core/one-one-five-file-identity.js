@@ -2,6 +2,11 @@
 
 import { normalizeCarNum } from "./constants.js";
 
+/** Supported 115 video file extensions shared across matching, organization, and web integration. @type {readonly string[]} */
+export const ONE115_VIDEO_EXTENSIONS = Object.freeze([
+    "mp4", "mkv", "avi", "mov", "flv", "wmv", "ts", "m2ts", "m4v", "rmvb", "webm", "mpg", "mpeg",
+]);
+
 /** @param {string} value */
 function fc2Number(value) { return value.match(/^FC2-?(?:PPV-?)?(\d+)$/)?.[1] || null; }
 

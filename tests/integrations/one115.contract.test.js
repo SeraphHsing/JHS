@@ -1,15 +1,39 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { classify115OfflineError, createOne115Adapter, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
+import { ONE115_VIDEO_EXTENSIONS } from "../../src/core/one-one-five-file-identity.js";
+import { createPan123Adapter } from "../../src/integrations/pan123/manifest.js";
+import { OfflineService } from "../../src/services/offline-service.js";
+import one115Manifest, { classify115OfflineError, createOne115Adapter, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
 
 const fixture = JSON.parse(readFileSync(join(import.meta.dirname, "../fixtures/integrations/one115/search.json"), "utf8"));
+
 it("preserves numeric root directory identities for subtitle destinations", () => {
     expect(normalize115SearchResults({ data: [{ fid: "1", pid: 0, n: "ABC-123.mp4" }] })[0].folderId).toBe("0");
     expect(normalize115SearchResults({ data: [{ fid: "1", cid: 0, n: "ABC-123.mp4" }] })[0].folderId).toBe("0");
 });
 
-it("normalizes 115 file search contracts", async () => {
+it("recognizes all 13 ONE115_VIDEO_EXTENSIONS and excludes non-video entries", () => {
+    const extensions = ["mp4", "mkv", "avi", "mov", "flv", "wmv", "ts", "m2ts", "m4v", "rmvb", "webm", "mpg", "mpeg"];
+    expect(ONE115_VIDEO_EXTENSIONS).toEqual(extensions);
+    expect(one115Manifest.capabilities).toEqual(expect.arrayContaining([
+        "file.delete", "file.move", "file.directUrl", "folder.create", "folder.resolve", "folder.search", "offline.list",
+    ]));
+    expect(one115Manifest.cachePolicy["file.directUrl"]).toBe("none");
+    const payload = {
+        data: [
+            ...extensions.map((ext, index) => ({ fid: String(index + 1), pid: "10", pc: `pc-${index + 1}`, n: `ABC-123.${ext}` })),
+            { fid: "99", pid: "10", pc: "pc-99", n: "ABC-123.srt" },
+            { fid: "100", pid: "10", pc: "pc-100", n: "ABC-123.jpg" },
+        ],
+    };
+    const results = normalize115SearchResults(payload);
+    expect(results).toHaveLength(13);
+    expect(results.map(item => item.name)).toEqual(extensions.map(ext => `ABC-123.${ext}`));
+});
+
+it("normalizes 115 file search contracts and play/folder URLs", async () => {
     expect(normalize115SearchResults(fixture)).toEqual([{
         folderId: "", fileId: "1", videoId: "pick-1", name: "FC2-123.mp4", size: 1073741824, createTime: "2026-08-24", isVideo: true,
     }]);
@@ -17,7 +41,13 @@ it("normalizes 115 file search contracts", async () => {
     await expect(adapter.searchFiles("123", { scope: "scope", ttlMs: 60000 })).resolves.toHaveLength(1);
     expect(request.mock.calls[0][0]).toMatchObject({ providerId: "one115", urlPolicy: { trustClass: "builtin-public", hosts: ["115.com"] } });
     expect(request.mock.calls[0][0].url).toContain("search_value=123");
-    expect(adapter.getPlayUrl({ videoId: "pick-1" })).toBe("https://115.com/?ct=play&pickcode=pick-1");
+    expect(adapter.getPlayUrl({ videoId: "pick-1" })).toBe("https://115vod.com/?pickcode=pick-1&share_id=0");
+    expect(adapter.getPlayUrl({ videoId: "pick-1" }, "official")).toBe("https://115vod.com/?pickcode=pick-1&share_id=0");
+    expect(adapter.getPlayUrl({ videoId: "pick-1", folderId: "20" }, "115master")).toBe("https://115.com/web/lixian/master/video/?cid=20&pick_code=pick-1");
+    expect(adapter.getPlayUrl({ videoId: "pick-1" }, "115master")).toBe("https://115.com/web/lixian/master/video/?pick_code=pick-1");
+    expect(adapter.getFolderUrl("0")).toBe("https://115.com/?cid=0&offset=0&mode=wangpan");
+    expect(adapter.getFolderUrl("20")).toBe("https://115.com/?cid=20&offset=0&mode=wangpan");
+    expect(adapter.getFolderUrl("")).toBeNull();
 });
 
 it("normalizes 115 account, offline and rename operations", async () => {
@@ -47,4 +77,232 @@ it("exposes pagination metadata using all raw entries and confirms the account i
     await expect(adapter.getAccountIdentity()).resolves.toEqual({ accountId: "12" });
     await expect(adapter.searchFilePage("ABC-123", { limit: 2 })).resolves.toMatchObject({ nextOffset: 2, hasMore: true, total: 3, scanned: 2, items: [{ name: "ABC-123.mp4" }] });
     expect(new URL(request.mock.calls[1][0].url).searchParams.get("type")).toBe("4");
+});
+
+it("soft-deletes files in batches of 60 and moves items with conflict policies", async () => {
+    const ids = Array.from({ length: 65 }, (_, index) => String(index + 1));
+    const request = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+        return { data: { state: true } };
+    });
+    const adapter = createOne115Adapter({ request });
+
+    await expect(adapter.deleteFiles(ids, { expectedAccountId: "1" })).resolves.toEqual({ success: true, deleted: 65, batches: 2 });
+    const deleteCalls = request.mock.calls.filter(([options]) => options.url === "https://webapi.115.com/rb/delete");
+    expect(deleteCalls).toHaveLength(2);
+    expect(deleteCalls[0][0]).toMatchObject({ method: "POST", retryCount: 0, capability: "file.delete" });
+    const batch1 = new URLSearchParams(deleteCalls[0][0].body);
+    const batch2 = new URLSearchParams(deleteCalls[1][0].body);
+    expect(batch1.get("fid[0]")).toBe("1");
+    expect(batch1.get("fid[59]")).toBe("60");
+    expect(batch1.has("fid[60]")).toBe(false);
+    expect(batch1.get("ignore_warn")).toBe("1");
+    expect(batch2.get("fid[0]")).toBe("61");
+    expect(batch2.get("fid[4]")).toBe("65");
+
+    await expect(adapter.moveItems(["101", "102"], "20", {
+        expectedAccountId: "1",
+        conflictPolicy: { "101": "merge", "102": "keep_both" },
+    })).resolves.toEqual({ success: true, moved: 2 });
+    const moveCall = request.mock.calls.find(([options]) => options.url === "https://webapi.115.com/files/move");
+    expect(moveCall[0]).toMatchObject({ method: "POST", retryCount: 0, capability: "file.move" });
+    const moveBody = new URLSearchParams(moveCall[0].body);
+    expect(moveBody.get("pid")).toBe("20");
+    expect(moveBody.get("fid[0]")).toBe("101");
+    expect(moveBody.get("fid[1]")).toBe("102");
+    expect(JSON.parse(moveBody.get("conflict_policy"))).toEqual({ "101": { action: "merge" }, "102": { action: "keep_both" } });
+});
+
+it("keeps ensureFolderPath read-only by default and creates missing segments only when create is true", async () => {
+    const readOnlyRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+        if (options.url.includes("/files/getid")) return { data: { state: false, id: 0 } };
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const readOnlyAdapter = createOne115Adapter({ request: readOnlyRequest });
+    await expect(readOnlyAdapter.ensureFolderPath("/云下载/演员A", { expectedAccountId: "1" })).resolves.toEqual({
+        folderId: null,
+        path: "/云下载/演员A",
+        created: false,
+        exists: false,
+    });
+    expect(readOnlyRequest.mock.calls.some(([options]) => options.url.includes("/files/add"))).toBe(false);
+
+    const createRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+        if (options.url.includes("/files/getid")) {
+            const path = new URL(options.url).searchParams.get("path");
+            if (path === "/云下载") return { data: { state: true, id: "10" } };
+            return { data: { state: false, id: 0 } };
+        }
+        if (options.url === "https://webapi.115.com/files/add") {
+            return { data: { state: true, cid: "20" } };
+        }
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const createAdapter = createOne115Adapter({ request: createRequest });
+    await expect(createAdapter.ensureFolderPath("云下载/演员A", { create: true, expectedAccountId: "1" })).resolves.toEqual({
+        folderId: "20",
+        path: "/云下载/演员A",
+        created: true,
+        exists: true,
+    });
+    const addCall = createRequest.mock.calls.find(([options]) => options.url === "https://webapi.115.com/files/add");
+    expect(addCall[0]).toMatchObject({ method: "POST", retryCount: 0, capability: "folder.create" });
+    expect(new URLSearchParams(addCall[0].body).get("cname")).toBe("演员A");
+    expect(new URLSearchParams(addCall[0].body).get("pid")).toBe("10");
+    const getIdPaths = createRequest.mock.calls
+        .filter(([options]) => options.url.includes("/files/getid"))
+        .map(([options]) => new URL(options.url).searchParams.get("path"));
+    expect(getIdPaths).toEqual(["/云下载/演员A", "/云下载"]);
+
+    const singleLevelCalls = [];
+    const singleLevelAdapter = createOne115Adapter({
+        request: vi.fn(async (options) => {
+            singleLevelCalls.push(options);
+            if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+            if (options.url.includes("/files/getid")) return { data: { state: false, id: 0 } };
+            if (options.url === "https://webapi.115.com/files/add") return { data: { state: true, cid: "31" } };
+            throw new Error(`Unexpected request: ${options.url}`);
+        }),
+    });
+    await expect(singleLevelAdapter.ensureFolderPath("/单层目录", { create: true, expectedAccountId: "1" })).resolves.toEqual({
+        folderId: "31", path: "/单层目录", created: true, exists: true,
+    });
+    expect(singleLevelCalls.filter((opt) => opt.url.includes("/files/getid")).map((opt) => new URL(opt.url).searchParams.get("path"))).toEqual(["/单层目录"]);
+    expect(singleLevelCalls.filter((opt) => opt.url === "https://webapi.115.com/files/add")).toHaveLength(1);
+
+    const existingCalls = [];
+    const existingAdapter = createOne115Adapter({
+        request: vi.fn(async (options) => {
+            existingCalls.push(options);
+            if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+            if (options.url.includes("/files/getid")) return { data: { state: true, id: "42" } };
+            throw new Error(`Unexpected request: ${options.url}`);
+        }),
+    });
+    await expect(existingAdapter.ensureFolderPath("/已存在/目录", { create: true, expectedAccountId: "1" })).resolves.toEqual({
+        folderId: "42", path: "/已存在/目录", created: false, exists: true,
+    });
+    expect(existingCalls.filter((opt) => opt.url.includes("/files/getid")).map((opt) => new URL(opt.url).searchParams.get("path"))).toEqual(["/已存在/目录"]);
+    expect(existingCalls.some((opt) => opt.url === "https://webapi.115.com/files/add")).toBe(false);
+});
+
+it("searches folders with type=0, fetches direct urls, and forwards new methods through OfflineService", async () => {
+    const request = vi.fn(async (options) => {
+        if (options.url.includes("/files/search")) {
+            return {
+                data: {
+                    count: 2,
+                    data: [
+                        { n: "三上悠亚", cid: "30", pid: "10", t: "2026-01-01" },
+                        { n: "ABC-123.mp4", fid: "99", pid: "30", pc: "pick-99" },
+                    ],
+                },
+            };
+        }
+        if (options.url.startsWith("https://proapi.115.com/app/chrome/downurl")) {
+            return { data: { state: true, data: "encrypted" } };
+        }
+        return { data: { state: true } };
+    });
+    const adapter = createOne115Adapter({ request });
+    const integrations = { getAdapter: (id) => (id === "one115" ? adapter : {}) };
+    const offline = new OfflineService(integrations);
+
+    const folders = await offline.searchFolders("one115", "三上", { limit: 20 });
+    expect(new URL(request.mock.calls[0][0].url).searchParams.get("type")).toBe("0");
+    expect(folders.items).toEqual([
+        { folderId: "30", parentFolderId: "10", name: "三上悠亚", createTime: "2026-01-01" },
+    ]);
+
+    const md5 = (input) => createHash("md5").update(String(input)).digest("hex");
+    const direct = await offline.getDirectUrl("one115", { videoId: "pick99" }, {
+        md5,
+        timestampSec: 1733539200,
+        decodePayload: () => JSON.stringify({ "99": { url: { url: "https://cdn.115.com/direct.mp4" } } }),
+    });
+    expect(direct).toBe("https://cdn.115.com/direct.mp4");
+    expect(offline.getPlayUrl("one115", { videoId: "pick99" }, "115master")).toBe("https://115.com/web/lixian/master/video/?pick_code=pick99");
+    expect(offline.getPlayUrl("one115", {})).toBeNull();
+    expect(offline.getFolderUrl("one115", "30")).toBe("https://115.com/?cid=30&offset=0&mode=wangpan");
+    expect(offline.getFolderUrl("one115", "bad-cid")).toBeNull();
+});
+
+it("handles delete/move/createFolder/ensureFolderPath edge cases and forwards all new methods via OfflineService while keeping pan123 compatible", async () => {
+    const calls = [];
+    let createdSeq = 100;
+    const request = vi.fn(async (options) => {
+        calls.push(options);
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+        if (options.url.includes("ct=lixian&ac=task_lists")) return { data: { state: true, total: 1, tasks: [{ info_hash: "h1", name: "t1", status: 2, percentDone: 100 }] } };
+        if (options.url.includes("/files/getid")) return { data: { state: false, id: 0 } };
+        if (options.url === "https://webapi.115.com/files/add") {
+            createdSeq += 1;
+            return { data: { state: true, cid: String(createdSeq) } };
+        }
+        if (options.url.startsWith("https://webapi.115.com/files?")) {
+            return { data: { state: true, count: 0, path: [{ cid: 0, name: "根目录" }], data: [] } };
+        }
+        if (options.url === "https://uplb.115.com/3.0/sampleinitupload.php") {
+            return { data: { state: 1, status: 2, file_id: "rapid-1" } };
+        }
+        return { data: { state: true } };
+    });
+
+    const one115Adapter = createOne115Adapter({ request });
+    const pan123Adapter = createPan123Adapter({
+        request: async () => ({
+            status: 200,
+            data: { code: 0, data: { total: 1, list: [{ task_id: 7, name: "demo", status: 2, progress: 100 }] } },
+        }),
+    });
+    const offline = new OfflineService({
+        getAdapter: (id) => (id === "one115" ? one115Adapter : pan123Adapter),
+    });
+
+    await expect(offline.deleteFiles("one115", [], { expectedAccountId: "1" })).resolves.toEqual({ success: true, deleted: 0, batches: 0 });
+    expect(calls.some((opt) => opt.url === "https://webapi.115.com/rb/delete")).toBe(false);
+
+    const exact60 = Array.from({ length: 60 }, (_, idx) => String(idx + 1));
+    await expect(offline.deleteFiles("one115", exact60, { expectedAccountId: "1" })).resolves.toEqual({ success: true, deleted: 60, batches: 1 });
+    await expect(offline.deleteFiles("one115", Array.from({ length: 121 }, (_, idx) => String(idx + 1)))).resolves.toEqual({ success: true, deleted: 121, batches: 3 });
+
+    await expect(offline.moveItems("one115", [], "20")).resolves.toEqual({ success: true, moved: 0 });
+    await expect(offline.moveItems("one115", ["11"], "20", { conflictPolicy: "keep_both" })).resolves.toEqual({ success: true, moved: 1 });
+    const moveCall = calls.find((opt) => opt.url === "https://webapi.115.com/files/move");
+    expect(JSON.parse(new URLSearchParams(moveCall.body).get("conflict_policy"))).toEqual({ "11": { action: "keep_both" } });
+
+    await expect(offline.createFolder("one115", "一级目录", undefined, { expectedAccountId: "1" })).resolves.toMatchObject({
+        success: true, folderId: "101", name: "一级目录", parentFolderId: "0",
+    });
+    await expect(offline.ensureFolderPath("one115", "/")).resolves.toEqual({ folderId: "0", path: "/", created: false, exists: true });
+    await expect(offline.ensureFolderPath("one115", "/A/B/C", { create: true, expectedAccountId: "1" })).resolves.toEqual({
+        folderId: "104", path: "/A/B/C", created: true, exists: true,
+    });
+    const createCalls = calls.filter((opt) => opt.url === "https://webapi.115.com/files/add").slice(-3);
+    expect(createCalls.map((opt) => [new URLSearchParams(opt.body).get("pid"), new URLSearchParams(opt.body).get("cname")])).toEqual([
+        ["0", "A"], ["102", "B"], ["103", "C"],
+    ]);
+    const multiCreateGetIdPaths = calls
+        .slice(calls.findIndex((opt) => opt.url.includes("/files/getid") && opt.url.includes("%2FA%2FB%2FC")))
+        .filter((opt) => opt.url.includes("/files/getid"))
+        .map((opt) => new URL(opt.url).searchParams.get("path"));
+    expect(multiCreateGetIdPaths).toEqual(["/A/B/C", "/A", "/A/B", "/A/B/C"]);
+
+    await expect(offline.uploadAsset("one115", {
+        folderId: "10", filename: "cover.jpg", bytes: new Uint8Array([1, 2]).buffer,
+    }, { expectedAccountId: "1" })).resolves.toEqual({ success: true, fileId: "rapid-1", rapid: true, needsVerify: true });
+    await expect(offline.listDirectory("one115", "0")).resolves.toMatchObject({ path: "/", items: [] });
+    await expect(offline.listTasks("one115")).resolves.toMatchObject({ total: 1, items: [{ id: "h1" }] });
+    await expect(offline.listTasks("pan123", { token: "secret" })).resolves.toMatchObject({ total: 1, items: [{ id: "7", name: "demo" }] });
+    expect(offline.getPlayUrl("pan123", { videoId: "x" })).toBeNull();
+    expect(offline.getFolderUrl("pan123", "1")).toBeNull();
+    expect(() => offline.deleteFiles("pan123", ["1"])).toThrow(/does not support file deletion/);
+    expect(() => offline.moveItems("pan123", ["1"], "2")).toThrow(/does not support moving items/);
+    expect(() => offline.ensureFolderPath("pan123", "/a")).toThrow(/does not support folder resolution/);
+    expect(() => offline.createFolder("pan123", "a")).toThrow(/does not support folder creation/);
+    expect(() => offline.uploadAsset("pan123", {})).toThrow(/does not support asset upload/);
+    expect(() => offline.searchFolders("pan123", "a")).toThrow(/does not support folder search/);
+    expect(() => offline.getDirectUrl("pan123", "x")).toThrow(/does not support direct URL resolution/);
 });

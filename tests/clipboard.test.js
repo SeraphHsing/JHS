@@ -29,4 +29,26 @@ describe("clipboard fallback", () => {
         await expect(utils.copyToClipboard("番号", "ABF-142")).resolves.toBe(false);
         expect(error).toHaveBeenCalledWith("复制失败，请手动复制"); expect(logError).toHaveBeenCalledOnce();
     });
+    it("supports writeRaw without gmSetClipboard and stays toast-free across fallback and failure", async () => {
+        const writeText = vi.fn().mockResolvedValue();
+        const first = loadClipboard({ writeText });
+        await expect(first.utils.copyToClipboard.writeRaw("potplayer://a")).resolves.toBe(true);
+        expect(writeText).toHaveBeenCalledWith("potplayer://a");
+        expect(first.info).not.toHaveBeenCalled();
+        expect(first.error).not.toHaveBeenCalled();
+
+        const denied = vi.fn().mockRejectedValue(new Error("denied"));
+        const second = loadClipboard({ writeText: denied, execResult: true });
+        await expect(second.utils.copyToClipboard.writeRaw("potplayer://b")).resolves.toBe(true);
+        expect(second.document.execCommand).toHaveBeenCalledWith("copy");
+        expect(second.focus).toHaveBeenCalled();
+        expect(second.info).not.toHaveBeenCalled();
+        expect(second.error).not.toHaveBeenCalled();
+
+        const third = loadClipboard({ execResult: false });
+        await expect(third.utils.copyToClipboard.writeRaw("potplayer://c")).resolves.toBe(false);
+        expect(third.info).not.toHaveBeenCalled();
+        expect(third.error).not.toHaveBeenCalled();
+        expect(third.logError).toHaveBeenCalledOnce();
+    });
 });

@@ -26,34 +26,64 @@ export function downloadFile(data, filename) {
     setTimeout(() => { link.remove(); URL.revokeObjectURL(url); }, 100);
 }
 
-/** @param {{info: (message: string) => unknown, error: (message: string) => unknown}} notifications @param {{error?: (...parts: unknown[]) => void}} logger */
-export function createClipboardWriter(notifications, logger) {
-    /** @param {string} label @param {unknown} value */
-    return async (label, value) => {
-        const text = String(value ?? "");
+/** @param {string} text @param {{error?: (...parts: unknown[]) => void}} logger */
+async function writePlainText(text, logger) {
+    try {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+        await navigator.clipboard.writeText(text);
+        return true;
+    } catch (error) {
+        if (typeof document === "undefined") {
+            logger.error?.("复制失败:", error);
+            return false;
+        }
+        const textarea = document.createElement("textarea");
+        const previous = /** @type {HTMLElement | null} */ (document.activeElement);
+        textarea.value = text;
+        textarea.readOnly = true;
+        Object.assign(textarea.style, { position: "fixed", opacity: "0" });
+        document.body.append(textarea);
+        textarea.select();
         try {
-            if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
-            await navigator.clipboard.writeText(text);
-        } catch (error) {
-            const textarea = document.createElement("textarea");
-            const previous = /** @type {HTMLElement | null} */ (document.activeElement);
-            textarea.value = text;
-            textarea.readOnly = true;
-            Object.assign(textarea.style, { position: "fixed", opacity: "0" });
-            document.body.append(textarea);
-            textarea.select();
-            try {
-                if (!document.execCommand("copy")) throw error;
-            } catch (fallbackError) {
-                logger.error?.("复制失败:", fallbackError);
-                notifications.error("复制失败，请手动复制");
-                return false;
-            } finally {
-                textarea.remove();
-                previous?.focus?.();
-            }
+            if (!document.execCommand("copy")) throw error;
+            return true;
+        } catch (fallbackError) {
+            logger.error?.("复制失败:", fallbackError);
+            return false;
+        } finally {
+            textarea.remove();
+            previous?.focus?.();
+        }
+    }
+}
+
+/** @param {{info: (message: string) => unknown, error: (message: string) => unknown}} notifications @param {{error?: (...parts: unknown[]) => void}} logger @param {{gmSetClipboard?: (data: string) => unknown}} [options] */
+export function createClipboardWriter(notifications, logger, options = {}) {
+    /** @param {string} label @param {unknown} value */
+    const copyText = async (label, value) => {
+        const text = String(value ?? "");
+        const copied = await writePlainText(text, logger);
+        if (!copied) {
+            notifications.error("复制失败，请手动复制");
+            return false;
         }
         notifications.info(label ? `${label}已复制` : "已复制");
         return true;
     };
+
+    /** Silently write raw text without toast notifications. @param {unknown} value */
+    copyText.writeRaw = async (value) => {
+        const text = String(value ?? "");
+        if (typeof options.gmSetClipboard === "function") {
+            try {
+                await options.gmSetClipboard(text);
+                return true;
+            } catch (error) {
+                logger.error?.("原生剪贴板写入失败:", error);
+            }
+        }
+        return writePlainText(text, logger);
+    };
+
+    return copyText;
 }

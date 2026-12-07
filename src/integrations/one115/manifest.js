@@ -2,11 +2,23 @@
 
 import { defineIntegration } from "../../contracts/manifests.js";
 import { SERVICE } from "../../contracts/tokens.js";
-import { list115Directory, upload115Subtitle } from "./file-transfers.js";
+import { ONE115_VIDEO_EXTENSIONS } from "../../core/one-one-five-file-identity.js";
 import { JhsError } from "../../core/jhs-error.js";
+import { request115DirectUrl } from "./direct-url.js";
+import { list115Directory, upload115Asset, upload115Subtitle } from "./file-transfers.js";
 
 const HOME_URL = "https://115.com";
 const URL_POLICY = Object.freeze({ trustClass: "builtin-public", hosts: ["115.com"] });
+const VIDEO_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_VIDEO_EXTENSIONS.join("|")})$`, "i");
+const DELETE_BATCH_SIZE = 60;
+const INVALID_SEGMENT_CHARS = /[\\/:*?"<>|\x00-\x1f]/;
+
+const CAPABILITIES = Object.freeze([
+    "account.status", "file.search", "file.rename", "file.list", "file.upload",
+    "file.delete", "file.move", "file.directUrl",
+    "folder.create", "folder.resolve", "folder.search",
+    "offline.submit", "offline.list",
+]);
 
 /** @param {unknown} value */
 function parsePayload(value) {
@@ -29,18 +41,98 @@ export function normalize115SearchResults(payload) {
     if (!value || !Array.isArray(value.data)) throw new JhsError("INVALID_RESPONSE", "115 文件搜索响应无效", { source: "one115" });
     return Object.freeze(value.data.map((/** @type {any} */ item) => {
         const name = String(item.n || item.file_name || "");
-        return Object.freeze({ folderId: String(item.pid ?? item.cid ?? ""), fileId: item.fid ? String(item.fid) : null, videoId: String(item.pc || item.pick_code || ""), name, size: Number(item.s || item.size) || 0, createTime: String(item.t || item.create_time || ""), isVideo: /\.(mp4|mkv|avi|mov|flv|wmv|ts|m2ts)$/i.test(name) });
+        return Object.freeze({
+            folderId: String(item.pid ?? item.cid ?? ""),
+            fileId: item.fid ? String(item.fid) : null,
+            videoId: String(item.pc || item.pick_code || ""),
+            name,
+            size: Number(item.s || item.size) || 0,
+            createTime: String(item.t || item.create_time || ""),
+            isVideo: VIDEO_EXTENSION_PATTERN.test(name),
+        });
     }).filter((/** @type {{isVideo: boolean}} */ item) => item.isVideo));
+}
+
+/** @param {unknown} fileIds @param {string} errorMessage */
+function normalizePositiveIds(fileIds, errorMessage) {
+    if (!Array.isArray(fileIds)) throw new JhsError("UNSUPPORTED", errorMessage, { source: "one115" });
+    if (!fileIds.length) return [];
+    /** @type {string[]} */
+    const normalized = [];
+    for (const raw of fileIds) {
+        const id = String(raw ?? "").trim();
+        if (!/^\d+$/.test(id) || id === "0") throw new JhsError("UNSUPPORTED", errorMessage, { source: "one115" });
+        if (!normalized.includes(id)) normalized.push(id);
+    }
+    return normalized;
+}
+
+/** @param {any} payload @param {string} fallbackMessage */
+function assertConfirmedMutation(payload, fallbackMessage) {
+    if (!payload || payload.state === false || payload.state === 0) {
+        const message = String(payload?.error_msg || payload?.error || payload?.msg || fallbackMessage);
+        throw new JhsError(classify115OfflineError(message), message, { source: "one115" });
+    }
+    if (payload.state !== true && payload.state !== 1 && payload.errno !== 0) {
+        throw new JhsError("INVALID_RESPONSE", fallbackMessage, { source: "one115" });
+    }
+}
+
+/** @param {unknown} path */
+function parseFolderSegments(path) {
+    const raw = typeof path === "string" ? path.trim() : "";
+    if (!raw || /[\\:*?"<>|\x00-\x1f]/.test(raw)) {
+        throw new JhsError("UNSUPPORTED", "115 目录路径无效", { source: "one115" });
+    }
+    const segments = raw.split("/").map((segment) => segment.trim()).filter(Boolean);
+    if (segments.some((segment) => segment === "." || segment === ".." || INVALID_SEGMENT_CHARS.test(segment))) {
+        throw new JhsError("UNSUPPORTED", "115 目录路径包含非法段", { source: "one115" });
+    }
+    return segments;
 }
 
 /** @param {{request: (options: Record<string, any>, scope?: any) => Promise<any>}} http */
 export function createOne115Adapter(http) {
-    /** @param {string} url @param {Record<string, any>} options */
+    /** @param {string} url @param {Record<string, any>} [options] */
     const request = (url, options = {}) => http.request({
-        providerId: "one115", capability: options.capability || "account.status", method: options.method || "GET", url, body: options.body, headers: options.headers,
-        responseType: options.responseType || "json", urlPolicy: URL_POLICY, ...(options.method === "POST" ? { retryCount: 0 } : {}), onDispatch: options.onDispatch,
+        providerId: "one115",
+        capability: options.capability || "account.status",
+        method: options.method || "GET",
+        url,
+        body: options.body,
+        headers: options.headers,
+        responseType: options.responseType || "json",
+        urlPolicy: URL_POLICY,
+        ...(options.method === "POST" ? { retryCount: 0 } : {}),
+        onDispatch: options.onDispatch,
     }, options.scope);
-    return Object.freeze({
+
+    /** @param {string | undefined} expectedAccountId @param {{scope?: any}} [options] */
+    const assertExpectedAccount = async (expectedAccountId, options = {}) => {
+        if (!expectedAccountId) return;
+        const { accountId } = await adapter.getAccountIdentity(options);
+        if (accountId !== String(expectedAccountId)) {
+            throw Object.assign(new Error("115 账号已切换，请重新核对后操作"), { code: "SUBMISSION_ACCOUNT_CHANGED" });
+        }
+    };
+
+    /** @param {string} path @param {{scope?: any}} [options] */
+    const lookupFolderIdByPath = async (path, options = {}) => {
+        const url = new URL("https://webapi.115.com/files/getid");
+        url.searchParams.set("path", path);
+        const response = await request(url.href, { capability: "folder.resolve", scope: options.scope });
+        const payload = /** @type {any} */ (parsePayload(response?.data));
+        if (payload?.state === false || payload?.state === 0) {
+            const message = String(payload?.error_msg || payload?.error || payload?.msg || "");
+            if (classify115OfflineError(message) === "AUTH_REQUIRED") {
+                throw new JhsError("AUTH_REQUIRED", message || "请先登录 115", { source: "one115" });
+            }
+        }
+        const id = String(payload?.id ?? payload?.cid ?? payload?.file_id ?? payload?.data?.id ?? "").trim();
+        return /^\d+$/.test(id) && id !== "0" ? id : null;
+    };
+
+    const adapter = Object.freeze({
         contracts: ["AccountStatus", "CloudFile", "OfflineSubmission"],
         homeUrl: HOME_URL,
         /** @param {{page?: number, scope?: any, includeEvidence?: boolean}} [options] */
@@ -51,15 +143,30 @@ export function createOne115Adapter(http) {
             if (!payload?.state) throw new JhsError("AUTH_REQUIRED", String(payload?.error_msg || "请先登录 115"), { source: "one115" });
             if (!Array.isArray(payload.tasks)) throw new JhsError("INVALID_RESPONSE", "115 任务列表无效", { source: "one115" });
             const labels = new Map([[0, "等待"], [1, "下载中"], [2, "完成"], [-1, "失败"]]);
-            return { page, total: Number(payload.total || 0), items: payload.tasks.map((/** @type {any} */ task) => ({
-                id: String(task.info_hash), name: String(task.name || ""), status: labels.get(task.status) || String(task.status), progress: Number(task.percentDone || 0),
-                ...(options.includeEvidence && typeof task.url === "string" && { resourceUrl: task.url }),
-            })) };
+            return {
+                page,
+                total: Number(payload.total || 0),
+                items: payload.tasks.map((/** @type {any} */ task) => ({
+                    id: String(task.info_hash),
+                    name: String(task.name || ""),
+                    status: labels.get(task.status) || String(task.status),
+                    progress: Number(task.percentDone || 0),
+                    ...(options.includeEvidence && typeof task.url === "string" && { resourceUrl: task.url }),
+                })),
+            };
         },
         /** @param {string} folderId @param {any} [options] */
         listDirectory(folderId, options) { return list115Directory(http, folderId, options); },
         /** @param {any} file @param {any} [options] */
-        uploadSubtitle(file, options) { return upload115Subtitle(http, context => this.getAccountIdentity(context), file, options); },
+        uploadSubtitle(file, options) { return upload115Subtitle(http, context => adapter.getAccountIdentity(context), file, options); },
+        /** @param {any} file @param {any} [options] */
+        async uploadAsset(file, options = {}) {
+            if (options.expectedAccountId && file?.accountId && String(file.accountId) !== String(options.expectedAccountId)) {
+                throw Object.assign(new Error("115 账号已切换，请重新确认目录"), { code: "SUBMISSION_ACCOUNT_CHANGED" });
+            }
+            const targetFile = file?.accountId || !options.expectedAccountId ? file : { ...file, accountId: String(options.expectedAccountId) };
+            return upload115Asset(http, context => adapter.getAccountIdentity(context), targetFile, options);
+        },
         /** @param {{scope?: any}} [options] */
         async checkAccount(options = {}) {
             const response = await request("https://webapi.115.com/offine/downpath", { capability: "account.status", scope: options.scope });
@@ -96,7 +203,41 @@ export function createOne115Adapter(http) {
             return Object.freeze({ items, total, nextOffset, hasMore, scanned: payload.data.length });
         },
         /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
-        async searchFiles(keyword, options = {}) { return (await this.searchFilePage(keyword, options)).items; },
+        async searchFiles(keyword, options = {}) { return (await adapter.searchFilePage(keyword, options)).items; },
+        /** Search 115 folders using type=0 and retain only folder entries.
+         * @param {string} keyword @param {{scope?: any, offset?: number, limit?: number}} [options]
+         */
+        async searchFolders(keyword, options = {}) {
+            const query = typeof keyword === "string" ? keyword.trim() : "";
+            if (!query) throw new JhsError("UNSUPPORTED", "115 目录搜索关键词无效", { source: "one115" });
+            const offset = Math.max(0, Math.trunc(Number(options.offset) || 0));
+            const limit = Math.max(1, Math.min(100, Math.trunc(Number(options.limit) || 50)));
+            const url = new URL("https://webapi.115.com/files/search");
+            url.searchParams.set("search_value", query);
+            url.searchParams.set("offset", String(offset));
+            url.searchParams.set("limit", String(limit));
+            url.searchParams.set("type", "0");
+            const response = await request(url.href, { capability: "folder.search", scope: options.scope });
+            const payload = /** @type {any} */ (parsePayload(response.data));
+            if (payload?.state === false || payload?.state === 0) throw new JhsError(classify115OfflineError(payload.error || payload.error_msg || ""), "115 目录搜索失败", { source: "one115" });
+            if (!payload || !Array.isArray(payload.data)) throw new JhsError("INVALID_RESPONSE", "115 目录搜索响应无效", { source: "one115" });
+            if (payload.data.length > limit) throw new JhsError("INVALID_RESPONSE", "115 返回条目超过请求分页上限", { source: "one115" });
+            const items = Object.freeze(payload.data
+                .filter((/** @type {any} */ item) => !item?.fid || String(item.fid) === "0")
+                .map((/** @type {any} */ item) => Object.freeze({
+                    folderId: String(item.cid ?? item.category_id ?? ""),
+                    parentFolderId: String(item.pid ?? ""),
+                    name: String(item.n || item.file_name || ""),
+                    createTime: String(item.t || item.create_time || ""),
+                }))
+                .filter((/** @type {{folderId: string, name: string}} */ item) => /^\d+$/.test(item.folderId) && Boolean(item.name)));
+            const count = payload.count == null ? null : Number(payload.count);
+            const total = count !== null && Number.isSafeInteger(count) && count >= 0 ? count : null;
+            const nextOffset = offset + payload.data.length;
+            const hasMore = total === null ? payload.data.length === limit : nextOffset < total;
+            if (hasMore && !payload.data.length) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
+            return Object.freeze({ items, total, nextOffset, hasMore, scanned: payload.data.length });
+        },
         /** @param {string} resource @param {{scope?: any, folderId?: string, expectedAccountId?: string, onMutationDispatch?: () => void}} [options] */
         async submit(resource, options = {}) {
             if (!/^magnet:/i.test(resource) && !/^ed2k:/i.test(resource)) throw new JhsError("UNSUPPORTED", "Unsupported offline URL", { source: "one115" });
@@ -118,7 +259,7 @@ export function createOne115Adapter(http) {
         },
         /** @param {string} fileId @param {string} newName @param {{scope?: any, expectedAccountId?: string}} [options] */
         async renameFile(fileId, newName, options = {}) {
-            if (options.expectedAccountId && (await this.getAccountIdentity(options)).accountId !== options.expectedAccountId) {
+            if (options.expectedAccountId && (await adapter.getAccountIdentity(options)).accountId !== options.expectedAccountId) {
                 throw new JhsError("AUTH_REQUIRED", "115 账号已切换，请重新匹配后操作", { source: "one115" });
             }
             const body = new URLSearchParams({ fid: fileId, file_name: newName }).toString();
@@ -128,15 +269,167 @@ export function createOne115Adapter(http) {
             if (payload.state !== true && payload.state !== 1) throw new JhsError("INVALID_RESPONSE", "115 重命名结果待确认，请刷新匹配", { source: "one115" });
             return Object.freeze({ success: true });
         },
-        /** @param {Record<string, any>} match */
-        getPlayUrl(match) { return match?.videoId ? `https://115.com/?ct=play&pickcode=${encodeURIComponent(match.videoId)}` : null; },
+        /** Soft-delete 115 files/folders into the recycle bin in batches of 60.
+         * @param {string[]} fileIds @param {{scope?: any, expectedAccountId?: string, onMutationDispatch?: () => void}} [options]
+         */
+        async deleteFiles(fileIds, options = {}) {
+            const ids = normalizePositiveIds(fileIds, "115 删除文件 ID 无效");
+            await assertExpectedAccount(options.expectedAccountId, options);
+            if (!ids.length) return Object.freeze({ success: true, deleted: 0, batches: 0 });
+            let batches = 0;
+            for (let offset = 0; offset < ids.length; offset += DELETE_BATCH_SIZE) {
+                if (offset > 0) await assertExpectedAccount(options.expectedAccountId, options);
+                const chunk = ids.slice(offset, offset + DELETE_BATCH_SIZE);
+                const params = new URLSearchParams();
+                chunk.forEach((id, index) => params.set(`fid[${index}]`, id));
+                params.set("ignore_warn", "1");
+                const response = await request("https://webapi.115.com/rb/delete", {
+                    capability: "file.delete",
+                    scope: options.scope,
+                    method: "POST",
+                    body: params.toString(),
+                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    onDispatch: options.onMutationDispatch,
+                });
+                assertConfirmedMutation(parsePayload(response?.data), "115 删除操作未确认");
+                batches += 1;
+            }
+            return Object.freeze({ success: true, deleted: ids.length, batches });
+        },
+        /** Move 115 files/folders to a target folder with optional conflict policies.
+         * @param {string[]} fileIds @param {string} targetFolderId @param {{scope?: any, expectedAccountId?: string, conflictPolicy?: Record<string, string> | string, onMutationDispatch?: () => void}} [options]
+         */
+        async moveItems(fileIds, targetFolderId, options = {}) {
+            const ids = normalizePositiveIds(fileIds, "115 移动条目 ID 无效");
+            const pid = String(targetFolderId ?? "").trim();
+            if (!/^\d+$/.test(pid)) throw new JhsError("UNSUPPORTED", "115 目标目录 ID 无效", { source: "one115" });
+            await assertExpectedAccount(options.expectedAccountId, options);
+            if (!ids.length) return Object.freeze({ success: true, moved: 0 });
+            const params = new URLSearchParams();
+            ids.forEach((id, index) => params.set(`fid[${index}]`, id));
+            params.set("pid", pid);
+            params.set("move_proid", "");
+            if (options.conflictPolicy) {
+                /** @type {Record<string, {action: string}>} */
+                const policyMap = {};
+                if (typeof options.conflictPolicy === "string") {
+                    for (const id of ids) policyMap[id] = { action: options.conflictPolicy };
+                } else {
+                    for (const id of ids) {
+                        const action = options.conflictPolicy[id];
+                        if (action) policyMap[id] = { action };
+                    }
+                }
+                if (Object.keys(policyMap).length) params.set("conflict_policy", JSON.stringify(policyMap));
+            }
+            const response = await request("https://webapi.115.com/files/move", {
+                capability: "file.move",
+                scope: options.scope,
+                method: "POST",
+                body: params.toString(),
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                onDispatch: options.onMutationDispatch,
+            });
+            assertConfirmedMutation(parsePayload(response?.data), "115 移动操作未确认");
+            return Object.freeze({ success: true, moved: ids.length });
+        },
+        /** Create a single folder under parentFolderId.
+         * @param {string} name @param {string} [parentFolderId] @param {{scope?: any, expectedAccountId?: string, onMutationDispatch?: () => void}} [options]
+         */
+        async createFolder(name, parentFolderId = "0", options = {}) {
+            const folderName = typeof name === "string" ? name.trim() : "";
+            if (!folderName || folderName === "." || folderName === ".." || folderName.length > 180 || INVALID_SEGMENT_CHARS.test(folderName)) {
+                throw new JhsError("UNSUPPORTED", "115 目录名称无效", { source: "one115" });
+            }
+            const pid = String(parentFolderId ?? "0").trim() || "0";
+            if (!/^\d+$/.test(pid)) throw new JhsError("UNSUPPORTED", "115 父目录 ID 无效", { source: "one115" });
+            await assertExpectedAccount(options.expectedAccountId, options);
+            const body = new URLSearchParams({ cname: folderName, pid }).toString();
+            const response = await request("https://webapi.115.com/files/add", {
+                capability: "folder.create",
+                scope: options.scope,
+                method: "POST",
+                body,
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                onDispatch: options.onMutationDispatch,
+            });
+            const payload = /** @type {any} */ (parsePayload(response?.data));
+            assertConfirmedMutation(payload, "115 新建目录未确认");
+            const folderId = String(payload?.cid ?? payload?.cate_id ?? payload?.id ?? payload?.file_id ?? "").trim();
+            if (!/^\d+$/.test(folderId) || folderId === "0") {
+                throw new JhsError("INVALID_RESPONSE", "115 未返回有效的目录 ID", { source: "one115" });
+            }
+            return Object.freeze({ success: true, folderId, name: folderName, parentFolderId: pid });
+        },
+        /** Resolve a folder path read-only by default; create missing segments only when create is explicitly true.
+         * @param {string} path @param {{create?: boolean, expectedAccountId?: string, scope?: any, onMutationDispatch?: () => void}} [options]
+         */
+        async ensureFolderPath(path, options = {}) {
+            const segments = parseFolderSegments(path);
+            await assertExpectedAccount(options.expectedAccountId, options);
+            if (!segments.length) return Object.freeze({ folderId: "0", path: "/", created: false, exists: true });
+            const normalizedPath = `/${segments.join("/")}`;
+            const existing = await lookupFolderIdByPath(normalizedPath, options);
+            if (existing) return Object.freeze({ folderId: existing, path: normalizedPath, created: false, exists: true });
+            if (options.create !== true) {
+                return Object.freeze({ folderId: null, path: normalizedPath, created: false, exists: false });
+            }
+            let currentId = "0";
+            let prefix = "";
+            let created = false;
+            for (const segment of segments) {
+                prefix = prefix ? `${prefix}/${segment}` : segment;
+                const found = !created && `/${prefix}` === normalizedPath ? null : await lookupFolderIdByPath(`/${prefix}`, options);
+                if (found) {
+                    currentId = found;
+                    continue;
+                }
+                const made = await adapter.createFolder(segment, currentId, {
+                    scope: options.scope,
+                    expectedAccountId: options.expectedAccountId,
+                    onMutationDispatch: options.onMutationDispatch,
+                });
+                currentId = made.folderId;
+                created = true;
+            }
+            return Object.freeze({ folderId: currentId, path: normalizedPath, created, exists: true });
+        },
+        /** Request a temporary direct stream URL via proapi downurl.
+         * @param {Record<string, any> | string} match @param {Record<string, any>} [options]
+         */
+        getDirectUrl(match, options = {}) {
+            const pickCode = typeof match === "string" ? match : (match?.videoId ?? match?.pickCode ?? match?.pickcode ?? "");
+            return request115DirectUrl(http, pickCode, options);
+        },
+        /** @param {Record<string, any>} match @param {"official" | "115master" | string} [mode] */
+        getPlayUrl(match, mode = "official") {
+            const pickCode = String(match?.videoId ?? match?.pickCode ?? match?.pickcode ?? "").trim();
+            if (!pickCode) return null;
+            const pc = encodeURIComponent(pickCode);
+            if (mode === "115master") {
+                const cid = String(match?.folderId ?? match?.cid ?? "").trim();
+                return `https://115.com/web/lixian/master/video/?${cid ? `cid=${encodeURIComponent(cid)}&` : ""}pick_code=${pc}`;
+            }
+            return `https://115vod.com/?pickcode=${pc}&share_id=0`;
+        },
+        /** @param {string} folderId */
+        getFolderUrl(folderId) {
+            const cid = String(folderId ?? "").trim();
+            return /^\d+$/.test(cid) ? `https://115.com/?cid=${encodeURIComponent(cid)}&offset=0&mode=wangpan` : null;
+        },
     });
+    return adapter;
 }
 
 export default defineIntegration({
-    id: "one115", trustClass: "builtin-public", hosts: ["115.com", "aliyuncs.com"],
-    capabilities: ["account.status", "file.search", "file.rename", "file.list", "file.upload", "offline.submit", "offline.list"], requires: [SERVICE.http],
+    id: "one115",
+    trustClass: "builtin-public",
+    hosts: ["115.com", "aliyuncs.com"],
+    capabilities: [...CAPABILITIES],
+    requires: [SERVICE.http],
     createClient: (/** @type {any} */ dependencies) => Object.freeze({ http: dependencies[SERVICE.http] }),
-    createAdapter: (/** @type {any} */ client) => createOne115Adapter(client.http), createHostAdapter: null,
-    cachePolicy: { "account.status": "none", "file.search": "none", "file.rename": "none", "file.list": "none", "file.upload": "none", "offline.submit": "none", "offline.list": "none" }, quality: "silver",
+    createAdapter: (/** @type {any} */ client) => createOne115Adapter(client.http),
+    createHostAdapter: null,
+    cachePolicy: Object.fromEntries(CAPABILITIES.map((capability) => [capability, "none"])),
+    quality: "silver",
 });
