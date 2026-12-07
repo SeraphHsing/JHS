@@ -1,22 +1,31 @@
 // @ts-check
 import { acquireButtonBusy } from "../../core/button-busy.js";
 import { openOwnedDialog } from "../../core/dialog-shell.js";
+import { isMobileMode } from "../../core/dom-actions.js";
 import { observeDocumentElements } from "../../core/document-element-observer.js";
 
 import { OneOneFiveMatchService } from "../../services/one-one-five-match-service.js";
 import { create115RenamePreview } from "../../ui/detail/one115-rename-preview.js";
+import {
+    create115Chooser,
+    create115DeleteConfirmView,
+    create115PlaySplitButton,
+    create115SingleRenameView,
+} from "../../ui/detail/one115-chooser.js";
 
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 
-import { escapeHtml, normalizeCarNum } from "../../core/constants.js";
+import { escapeHtml } from "../../core/constants.js";
 import { readListItem } from "../../core/list-item-reader.js";
 import { mapLimit, parseBooleanSetting } from "../../core/feature-helpers.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { format115Size, normalize115Keyword, preview115Rename } from "./one-one-five-utils.js";
 
+const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
+
 /** Own optional 115 file matching on supported list and detail surfaces. */
 export class OneOneFiveMatchController {
-    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, scope: LifecycleScope, diagnostics: any}} options */
+    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
     constructor(options) {
         this.document = options.document;
         this.window = options.window;
@@ -29,6 +38,8 @@ export class OneOneFiveMatchController {
         this.dialog = options.dialog;
         this.ui = options.ui;
         this.notifications = options.notifications;
+        this.clipboard = options.clipboard;
+        this.openSubtitle = options.openSubtitle;
         this.scope = options.scope;
         this.diagnostics = options.diagnostics;
         this.matchGeneration = 0;
@@ -42,6 +53,7 @@ export class OneOneFiveMatchController {
         this.flushTimerCleanup = null;
         this.pendingCards = new Set();
         /** @type {LifecycleScope | null} */ this.renameScope = null;
+        /** @type {LifecycleScope | null} */ this.chooserScope = null;
         /** @type {Set<string>} */ this.activeFileRenames = new Set();
         this.disposed = false;
         this.managedByFeature = true;
@@ -139,8 +151,8 @@ export class OneOneFiveMatchController {
         observeDocumentElements(scope, this.document.body, refresh);
     }
 
-    /** @param {LifecycleScope} scope @param {any} [continuation] @param {{movie: any, summary: Element, owned: LifecycleScope}} [surface] */
-    async mountDetailMatching(scope, continuation = null, surface) {
+    /** @param {LifecycleScope} scope @param {any} [continuation] @param {{movie: any, summary: Element, owned: LifecycleScope}} [surface] @param {boolean} [force] */
+    async mountDetailMatching(scope, continuation = null, surface, force = false) {
         const movie = surface?.movie ?? this.host.readMovieRef(), carNum = movie?.carNum, keyword = normalize115Keyword(carNum);
         if (!keyword) return;
         const summary = surface?.summary ?? this.host.locateDetailSlots()?.summary;
@@ -158,9 +170,34 @@ export class OneOneFiveMatchController {
         summary.append(block);
         try {
             const cacheMinutes = this.readCacheMinutes();
-            const result = await this.match.matchMovie(movie, { scope: owner, ttlMs: cacheMinutes * 60_000, continuation });
+            const result = await this.match.matchMovie(movie, { scope: owner, ttlMs: cacheMinutes * 60_000, continuation, force });
             if (!current()) return;
-            const matches = result.matches;
+            this.renderDetailBlock({ block, label, result, carNum, scope, owner, surface });
+        } catch (error) {
+            if (!current()) return;
+            block.replaceChildren(label, this.document.createTextNode("匹配失败，请登录后重试 "));
+            const login = this.document.createElement("a");
+            login.className = "jhs-btn jhs-btn--ghost";
+            login.href = this.offline.getIntegrationHomeUrl("one115");
+            login.target = "_blank";
+            login.rel = "noopener noreferrer";
+            login.textContent = "去登录";
+            block.append(login, this.createRetryButton(() => this.mountDetailMatching(scope, null, surface, true)));
+            this.report("115 匹配失败", error);
+        } finally {
+            if (restoreFocus && current() && this.document.activeElement === this.document.body) {
+                /** @type {HTMLElement | null} */ (block.querySelector("button,a[href]") || null)?.focus({ preventScroll: true });
+            }
+        }
+    }
+
+    /** Render Q20 A single-line compact detail bar (or legacy empty-match retry text).
+     * @param {{block: HTMLElement, label: HTMLElement, result: {matches: any[], complete: boolean, continuation: any}, carNum: string, scope: LifecycleScope, owner: LifecycleScope, surface?: any}} options
+     */
+    renderDetailBlock({ block, label, result, carNum, scope, owner, surface }) {
+        const matches = result.matches;
+        const current = () => this.isCurrent(scope) && !owner.disposed && block.isConnected;
+        if (!matches.length) {
             block.replaceChildren(label);
             if (!result.complete) {
                 const more = this.document.createElement("button");
@@ -172,54 +209,433 @@ export class OneOneFiveMatchController {
                 });
                 block.append(more);
             }
-            if (!matches.length) {
-                block.append(this.document.createTextNode(result.complete ? "未匹配 " : "尚未匹配 "), this.createRetryButton(() => this.mountDetailMatching(scope, null, surface)));
-                return;
-            }
-            const renameSelected = this.document.createElement("button");
-            renameSelected.type = "button";
-            renameSelected.className = "jhs-btn jhs-btn--secondary";
-            renameSelected.textContent = "预览与批量重命名";
-            renameSelected.addEventListener("click", () => this.openRenamePreview(matches, carNum, renameSelected, owner));
-            block.append(renameSelected);
-            for (const match of matches) {
-                const row = this.document.createElement("span");
-                row.className = "jhs-115-match-row";
-                row.dataset.jhs115FileId = match.fileId || "";
-                const url = this.safePlayUrl(match);
-                if (url) {
-                    const link = this.document.createElement("a");
-                    link.className = "jhs-btn jhs-btn--secondary jhs-115-match-filename";
-                    link.href = url;
-                    link.target = "_blank";
-                    link.rel = "noopener noreferrer";
-                    link.textContent = `${match.name}（${format115Size(match.size)}）`;
-                    row.append(link);
-                } else {
-                    const unavailable = this.document.createElement("span");
-                    unavailable.className = "jhs-115-match-filename";
-                    unavailable.textContent = `${match.name}（${format115Size(match.size)}） · 不可播放`;
-                    row.append(unavailable);
-                }
-                if (match.fileId) row.append(this.createRenameButton(match, carNum, owner));
-                block.append(row);
-            }
-        } catch (error) {
-            if (!current()) return;
-            block.replaceChildren(label, this.document.createTextNode("匹配失败，请登录后重试 "));
-            const login = this.document.createElement("a");
-            login.className = "jhs-btn jhs-btn--ghost";
-            login.href = this.offline.getIntegrationHomeUrl("one115");
-            login.target = "_blank";
-            login.rel = "noopener noreferrer";
-            login.textContent = "去登录";
-            block.append(login, this.createRetryButton(() => this.mountDetailMatching(scope, null, surface)));
-            this.report("115 匹配失败", error);
-        } finally {
-            if (restoreFocus && current() && this.document.activeElement === this.document.body) {
-                /** @type {HTMLElement | null} */ (block.querySelector("button,a[href]") || null)?.focus({ preventScroll: true });
-            }
+            block.append(
+                this.document.createTextNode(result.complete ? "未匹配 " : "尚未匹配 "),
+                this.createRetryButton(() => this.mountDetailMatching(scope, null, surface, true)),
+            );
+            return;
         }
+
+        const bar = this.document.createElement("div");
+        bar.className = "jhs-115-detail-bar";
+        const left = this.document.createElement("div");
+        left.className = "jhs-115-detail-bar__left";
+        const badge = this.document.createElement("span");
+        badge.className = "jhs-115-detail-badge";
+        badge.textContent = matches.length > 1 ? `${PRODUCT_NAMES.one115} ×${matches.length}` : PRODUCT_NAMES.one115;
+        badge.title = matches[0]?.name || "";
+        left.append(badge);
+        if (matches[0]?.lowPriorityReason) {
+            const pill = this.document.createElement("span");
+            pill.className = "jhs-badge jhs-badge--neutral";
+            pill.textContent = matches[0].lowPriorityReason;
+            left.append(pill);
+        }
+        if (!result.complete) {
+            const more = this.document.createElement("button");
+            more.type = "button";
+            more.className = "jhs-btn jhs-btn--ghost jhs-btn--sm";
+            more.textContent = "结果未完整 · 继续加载";
+            more.addEventListener("click", () => {
+                if (current()) void this.mountDetailMatching(scope, result.continuation, surface);
+            });
+            left.append(more);
+        }
+
+        const actions = this.document.createElement("div");
+        actions.className = "jhs-115-detail-bar__actions";
+        const split = create115PlaySplitButton({
+            document: this.document,
+            scope: owner,
+            match: matches[0],
+            getDefaultMode: () => this.readPlayerMode(),
+            isMobile: () => this.isMobile(),
+            mainClass: "jhs-115-detail-play",
+            onPlay: (targetMatch, mode, trigger) => { void this.openPlayback(targetMatch, { mode, trigger }); },
+        });
+        const manageBtn = this.document.createElement("button");
+        manageBtn.type = "button";
+        manageBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm jhs-115-manage-all";
+        manageBtn.textContent = `管理全部 (${matches.length})`;
+        const openChooser = () => {
+            if (!current()) return;
+            this.openChooserDialog({
+                carNum,
+                matches,
+                trigger: manageBtn,
+                parent: owner,
+                onSyncMatches: (nextMatches) => {
+                    if (!current()) return;
+                    this.renderDetailBlock({ block, label, result: { ...result, matches: nextMatches }, carNum, scope, owner, surface });
+                },
+            });
+        };
+        manageBtn.addEventListener("click", openChooser);
+        bar.addEventListener("contextmenu", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            openChooser();
+        });
+        actions.append(split.group, manageBtn);
+        bar.append(left, actions);
+        block.replaceChildren(bar);
+    }
+
+    /** Open UI-03 "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete.
+     * @param {{carNum: string, matches: any[], trigger: HTMLElement, parent: LifecycleScope, onSyncMatches?: (nextMatches: any[]) => void}} options
+     */
+    openChooserDialog({ carNum, matches, trigger, parent, onSyncMatches }) {
+        if (this.chooserScope || parent.disposed || !this.isCurrent(this.lifecycleScope)) return;
+        const chooserScope = this.chooserScope = new LifecycleScope("115-chooser");
+        chooserScope.addCleanup(() => { this.chooserScope = null; });
+        const release = parent.addCleanup(() => chooserScope.dispose());
+        chooserScope.addCleanup(release);
+        chooserScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
+
+        let currentMatches = [...matches];
+        let dialogId = /** @type {number | null} */ (null);
+        const closeChooser = () => {
+            if (dialogId !== null) {
+                const id = dialogId;
+                dialogId = null;
+                this.dialog.close(id);
+            }
+            chooserScope.dispose();
+        };
+
+        const view = create115Chooser({
+            document: this.document,
+            scope: chooserScope,
+            carNum,
+            matches: currentMatches,
+            getDefaultMode: () => this.readPlayerMode(),
+            isMobile: () => this.isMobile(),
+            onPlay: (targetMatch, mode, btn) => { void this.openPlayback(targetMatch, { mode, trigger: btn }); },
+            onOpenFolder: (targetMatch) => {
+                const url = this.safeFolderUrl(targetMatch.folderId);
+                if (!url) {
+                    this.notifications.error("该匹配项缺少有效目录标识");
+                    return;
+                }
+                this.window.open(url, "_blank", "noopener,noreferrer");
+            },
+            onOpenSubtitle: (targetMatch, btn) => {
+                if (typeof this.openSubtitle !== "function") {
+                    this.notifications.info("请先启用字幕工作区插件");
+                    return;
+                }
+                void this.openSubtitle({ carNum, scope: chooserScope, trigger: btn, owner: view.root, lockedMatch: targetMatch });
+            },
+            onLoadPaths: (folderIds) => this.match.resolveFolderPaths(folderIds, { scope: chooserScope }),
+            onBatchRename: (listMatches, btn) => {
+                this.openRenamePreview(listMatches, carNum, btn, chooserScope, () => {
+                    currentMatches = [...listMatches];
+                    view.updateMatches(currentMatches);
+                    onSyncMatches?.(currentMatches);
+                });
+            },
+            onRematch: async (btn) => {
+                const busy = acquireButtonBusy(btn);
+                if (!busy) return;
+                view.setStatus("正在强制重新匹配 115 文件…");
+                try {
+                    const next = await this.match.matchMovie({ carNum }, { scope: chooserScope, ttlMs: this.readCacheMinutes() * 60_000, force: true });
+                    if (chooserScope.disposed) return;
+                    currentMatches = [...next.matches];
+                    onSyncMatches?.(currentMatches);
+                    if (!currentMatches.length) {
+                        this.notifications.info("重新匹配完成，当前未找到 115 文件");
+                        closeChooser();
+                        return;
+                    }
+                    view.setStatus(`重新匹配完成，共 ${currentMatches.length} 项`);
+                    view.updateMatches(currentMatches);
+                } catch (error) {
+                    if (!chooserScope.disposed) {
+                        view.setStatus("重新匹配失败，请检查 115 登录状态后重试");
+                        this.report("115 选择器重新匹配失败", error);
+                    }
+                } finally {
+                    busy();
+                }
+            },
+            onRename: async (targetMatch, row, btn) => {
+                await this.runChooserSingleRename({
+                    carNum,
+                    match: targetMatch,
+                    row,
+                    trigger: btn,
+                    chooserScope,
+                    onRenamed: (nextName, siblingCount) => {
+                        targetMatch.name = nextName;
+                        view.updateMatches(currentMatches);
+                        onSyncMatches?.(currentMatches);
+                        this.updateMatchedName(targetMatch, nextName);
+                        this.notifications.ok(siblingCount ? `已重命名，并同步改名 ${siblingCount} 个同名字幕/封面` : "已重命名");
+                    },
+                });
+            },
+            onDelete: async (targetMatch, row, btn) => {
+                await this.runChooserSingleDelete({
+                    match: targetMatch,
+                    row,
+                    trigger: btn,
+                    chooserScope,
+                    onDeleted: (deletedSiblingsCount) => {
+                        currentMatches = currentMatches.filter(item => item.fileId !== targetMatch.fileId);
+                        onSyncMatches?.(currentMatches);
+                        this.notifications.ok(deletedSiblingsCount ? `已移入回收站（含 ${deletedSiblingsCount} 个同名字幕/封面）` : "已移入回收站");
+                        if (!currentMatches.length) {
+                            closeChooser();
+                            return;
+                        }
+                        view.updateMatches(currentMatches);
+                    },
+                });
+            },
+        });
+
+        view.root.style.display = "none";
+        this.document.body.append(view.root);
+        try {
+            dialogId = openOwnedDialog(this.dialog, chooserScope, {
+                root: view.root,
+                type: 1,
+                title: `${carNum} 的 115 匹配 (${matches.length})`,
+                content: this.ui.jquery(view.root),
+                area: this.ui.getResponsiveArea(["720px", "700px"]),
+                scrollbar: false,
+                ui: { size: "md", body: "table" },
+                success: (/** @type {any} */ layer) => {
+                    const rootEl = layer?.nodeType === 1 ? layer : layer?.[0];
+                    rootEl?.classList?.add?.("jhs-115-chooser-dialog");
+                },
+            });
+        } catch (error) {
+            chooserScope.dispose();
+            this.report("115 匹配选择器打开失败", error);
+        }
+    }
+
+    /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, onRenamed: (nextName: string, siblingCount: number) => void}} options */
+    async runChooserSingleRename({ carNum, match, row, trigger, chooserScope, onRenamed }) {
+        if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+        const releaseBusy = acquireButtonBusy(trigger);
+        if (!releaseBusy) return;
+        /** @type {{all: any[]}} */
+        let siblings = { all: [] };
+        try {
+            siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+        } catch (error) {
+            if (chooserScope.disposed) { releaseBusy(); return; }
+            this.report("读取同目录关联文件失败", error);
+        } finally {
+            releaseBusy();
+        }
+        if (chooserScope.disposed) return;
+
+        const suggestedName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger));
+        const subScope = new LifecycleScope("115-chooser-rename");
+        const releaseParent = chooserScope.addCleanup(() => subScope.dispose());
+        subScope.addCleanup(releaseParent);
+        subScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
+        let subId = /** @type {number | null} */ (null);
+        const closeSub = () => {
+            if (subId !== null) { const id = subId; subId = null; this.dialog.close(id); }
+            subScope.dispose();
+        };
+
+        const view = create115SingleRenameView({
+            document: this.document,
+            match,
+            suggestedName,
+            siblings,
+            onCancel: closeSub,
+            onConfirm: async (nextName) => {
+                if (!nextName || nextName === match.name) {
+                    closeSub();
+                    if (nextName === match.name) this.notifications.info("名称未变化");
+                    return;
+                }
+                closeSub();
+                if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+                this.activeFileRenames.add(match.fileId);
+                this.setChooserRowBusy(row, true);
+                try {
+                    const result = await this.match.renameMatchWithSiblings(match, nextName, { scope: chooserScope });
+                    if (!chooserScope.disposed) onRenamed(result.nextName, result.renamedSiblings.length);
+                } catch (error) {
+                    if (!chooserScope.disposed) {
+                        this.report("115 重命名失败", error);
+                        const authRequired = ["AUTH_REQUIRED", "LOGIN_REQUIRED", "SUBMISSION_ACCOUNT_CHANGED"].includes(/** @type {any} */ (error)?.code);
+                        this.notifications.error(authRequired ? "115 登录状态已变化，请重新匹配" : "重命名失败，请重试");
+                    }
+                } finally {
+                    this.activeFileRenames.delete(match.fileId);
+                    this.setChooserRowBusy(row, false);
+                }
+            },
+        });
+        view.root.style.display = "none";
+        this.document.body.append(view.root);
+        try {
+            subId = openOwnedDialog(this.dialog, subScope, {
+                root: view.root,
+                type: 1,
+                title: "重命名 115 文件",
+                content: this.ui.jquery(view.root),
+                scrollbar: false,
+                ui: { size: "sm", body: "scroll", initialFocus: view.input },
+            });
+        } catch (error) {
+            subScope.dispose();
+            this.report("打开重命名弹窗失败", error);
+        }
+    }
+
+    /** @param {{match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, onDeleted: (deletedSiblingsCount: number) => void}} options */
+    async runChooserSingleDelete({ match, row, trigger, chooserScope, onDeleted }) {
+        if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+        const releaseBusy = acquireButtonBusy(trigger);
+        if (!releaseBusy) return;
+        /** @type {{all: any[]}} */
+        let siblings = { all: [] };
+        try {
+            siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+        } catch (error) {
+            if (chooserScope.disposed) { releaseBusy(); return; }
+            this.report("检查同目录关联文件失败", error);
+        } finally {
+            releaseBusy();
+        }
+        if (chooserScope.disposed) return;
+
+        const subScope = new LifecycleScope("115-chooser-delete");
+        const releaseParent = chooserScope.addCleanup(() => subScope.dispose());
+        subScope.addCleanup(releaseParent);
+        subScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
+        let subId = /** @type {number | null} */ (null);
+        const closeSub = () => {
+            if (subId !== null) { const id = subId; subId = null; this.dialog.close(id); }
+            subScope.dispose();
+        };
+
+        const view = create115DeleteConfirmView({
+            document: this.document,
+            match,
+            siblings,
+            onCancel: closeSub,
+            onConfirm: async (deleteSiblings) => {
+                closeSub();
+                if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+                this.activeFileRenames.add(match.fileId);
+                this.setChooserRowBusy(row, true);
+                try {
+                    const result = await this.match.deleteMatchWithSiblings(match, {
+                        deleteSiblings,
+                        siblingIds: siblings.all.map(item => String(item.fileId)),
+                        scope: chooserScope,
+                    });
+                    if (!chooserScope.disposed) onDeleted(result.deletedSiblingsCount);
+                } catch (error) {
+                    if (!chooserScope.disposed) {
+                        this.report("115 删除失败", error);
+                        const authRequired = ["AUTH_REQUIRED", "LOGIN_REQUIRED", "SUBMISSION_ACCOUNT_CHANGED"].includes(/** @type {any} */ (error)?.code);
+                        this.notifications.error(authRequired ? "115 登录状态已变化，请重新匹配" : "移入回收站失败，请重试");
+                    }
+                } finally {
+                    this.activeFileRenames.delete(match.fileId);
+                    this.setChooserRowBusy(row, false);
+                }
+            },
+        });
+        view.root.style.display = "none";
+        this.document.body.append(view.root);
+        try {
+            subId = openOwnedDialog(this.dialog, subScope, {
+                root: view.root,
+                type: 1,
+                title: "移入回收站",
+                content: this.ui.jquery(view.root),
+                scrollbar: false,
+                ui: { size: "sm", body: "scroll", initialFocus: view.cancelBtn },
+            });
+        } catch (error) {
+            subScope.dispose();
+            this.report("打开删除确认窗失败", error);
+        }
+    }
+
+    /** @param {HTMLElement} row @param {boolean} busy */
+    setChooserRowBusy(row, busy) {
+        if (busy) row.setAttribute("aria-busy", "true");
+        else row.removeAttribute("aria-busy");
+        for (const button of row.querySelectorAll("button")) {
+            /** @type {HTMLButtonElement} */ (button).disabled = busy;
+        }
+    }
+
+    /** Execute playback across official / 115master / potplayer with mobile downgrade & PotPlayer fallback toast.
+     * @param {Record<string, any>} match @param {{mode?: string, trigger?: HTMLElement}} [options]
+     */
+    async openPlayback(match, options = {}) {
+        const mode = options.mode ?? this.readPlayerMode();
+        const mobile = this.isMobile();
+        if (mode !== "potplayer" || mobile) {
+            const href = this.match.resolvePlayHref(match, { mode, mobile });
+            if (!href) {
+                this.notifications.error("该匹配项暂不可播放");
+                return false;
+            }
+            this.window.open(href, "_blank", "noopener,noreferrer");
+            return true;
+        }
+        const releaseBusy = options.trigger ? acquireButtonBusy(options.trigger) : null;
+        if (options.trigger && !releaseBusy) return false;
+        try {
+            const action = await this.match.resolvePlayAction(match, {
+                mode: "potplayer",
+                mobile: false,
+                scope: this.lifecycleScope ?? this.scope,
+                clipboard: this.clipboard,
+                userAgent: this.window.navigator?.userAgent,
+            });
+            if (action.ok && action.launchHref === POTPLAYER_CLIPBOARD_URI) {
+                const anchor = this.document.createElement("a");
+                anchor.href = POTPLAYER_CLIPBOARD_URI;
+                anchor.rel = "noopener noreferrer";
+                this.document.body.append(anchor);
+                anchor.click();
+                anchor.remove();
+                this.notifications.info("已写入 PotPlayer 播放命令到剪贴板，正在唤起播放器");
+                return true;
+            }
+            this.showPotPlayerFallbackToast(action.fallbackHref);
+            return false;
+        } catch (error) {
+            if (error instanceof Error && error.name === "AbortError") return false;
+            this.report("PotPlayer 直链唤起失败", error);
+            this.showPotPlayerFallbackToast(this.match.resolvePlayHref(match, { mode: "official", mobile: false }));
+            return false;
+        } finally {
+            releaseBusy?.();
+        }
+    }
+
+    /** @param {string | null} fallbackHref */
+    showPotPlayerFallbackToast(fallbackHref) {
+        const toast = this.notifications.error("PotPlayer 直链唤起失败，可改用 115 官方网页播放", { duration: 8000, close: true });
+        const container = toast?.toastElement?.querySelector?.(".jhs-toast__content") ?? toast?.toastElement;
+        if (!container || !fallbackHref) return;
+        const button = this.document.createElement("button");
+        button.type = "button";
+        button.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+        button.textContent = "改用 115 官方网页播放";
+        button.addEventListener("click", () => {
+            this.window.open(fallbackHref, "_blank", "noopener,noreferrer");
+            toast.closeShow?.();
+        });
+        container.append(button);
     }
 
     /** @param {LifecycleScope} scope */
@@ -341,8 +757,8 @@ export class OneOneFiveMatchController {
         this.dialog.open({ type: 1, title: `${carNum} ${PRODUCT_NAMES.one115} 匹配`, ui: { size: "md", body: "scroll" }, content: `<div class="jhs-dialog-content jhs-ui">${links}</div>` });
     }
 
-    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent */
-    openRenamePreview(matches, carNum, trigger, parent) {
+    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent @param {() => void} [onComplete] */
+    openRenamePreview(matches, carNum, trigger, parent, onComplete) {
         if (this.renameScope || parent.disposed || !this.isCurrent(this.lifecycleScope)) return;
         const scope = this.renameScope = new LifecycleScope("115-rename-preview");
         scope.addCleanup(() => { this.renameScope = null; });
@@ -371,8 +787,7 @@ export class OneOneFiveMatchController {
                     this.activeFileRenames.add(fileId);
                     entry.status.textContent = "处理中";
                     try {
-                        await this.offline.renameFile("one115", fileId, entry.record.nextName, { scope, expectedAccountId: entry.record.accountId });
-                        this.match.clear();
+                        await this.match.renameMatchWithSiblings(entry.record, entry.record.nextName, { scope });
                         if (scope.disposed) break;
                         entry.status.textContent = "成功";
                         entry.checkbox.dataset.done = "1";
@@ -383,7 +798,7 @@ export class OneOneFiveMatchController {
                     } catch (error) {
                         if (scope.disposed) break;
                         failed++;
-                        const authRequired = ["AUTH_REQUIRED", "LOGIN_REQUIRED"].includes(/** @type {any} */ (error)?.code);
+                        const authRequired = ["AUTH_REQUIRED", "LOGIN_REQUIRED", "SUBMISSION_ACCOUNT_CHANGED"].includes(/** @type {any} */ (error)?.code);
                         entry.status.textContent = authRequired ? "登录失效，请登录 115" : "网络或服务错误，请重试";
                         this.report("115 批量重命名失败", error);
                         if (authRequired) break;
@@ -397,6 +812,7 @@ export class OneOneFiveMatchController {
                     view.progress.textContent = `成功 ${succeeded} · 失败 ${failed} · 未开始 ${selected.length - succeeded - failed}`;
                     for (const entry of view.entries) entry.checkbox.disabled = !entry.eligible || entry.checkbox.dataset.done === "1";
                     view.sync();
+                    if (succeeded > 0) onComplete?.();
                 }
             }
         });
@@ -414,7 +830,12 @@ export class OneOneFiveMatchController {
         for (const row of this.document.querySelectorAll("[data-jhs115-file-id]")) {
             if (row.getAttribute("data-jhs115-file-id") !== match.fileId) continue;
             const label = row.querySelector(".jhs-115-match-filename");
-            if (label) label.textContent = `${nextName}（${format115Size(match.size)}）${label.matches("a") ? "" : " · 不可播放"}`;
+            if (!label) continue;
+            if (row.classList.contains("jhs-115-chooser__row")) {
+                label.textContent = nextName;
+            } else {
+                label.textContent = `${nextName}（${format115Size(match.size)}）${label.matches("a") ? "" : " · 不可播放"}`;
+            }
         }
     }
 
@@ -497,10 +918,26 @@ export class OneOneFiveMatchController {
 
     /** @param {any} match */
     safePlayUrl(match) {
+        return this.match.resolvePlayHref(match, { mode: this.readPlayerMode(), mobile: this.isMobile() });
+    }
+
+    /** @param {unknown} folderId */
+    safeFolderUrl(folderId) {
+        const cid = String(folderId ?? "").trim();
+        if (!cid || typeof this.offline.getFolderUrl !== "function") return null;
         try {
-            const url = new URL(this.offline.getPlayUrl("one115", match));
+            const url = new URL(this.offline.getFolderUrl("one115", cid));
             return ["http:", "https:"].includes(url.protocol) ? url.href : null;
         } catch { return null; }
+    }
+
+    readPlayerMode() {
+        const mode = this.settings.snapshot().oneOneFivePlayerMode;
+        return mode === "115master" || mode === "potplayer" ? mode : "official";
+    }
+
+    isMobile() {
+        return isMobileMode(this.settings.snapshot().mobileMode, this.window);
     }
 
     readConcurrency() {

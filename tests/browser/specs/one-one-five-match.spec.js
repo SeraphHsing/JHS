@@ -4,9 +4,15 @@ import { test, expect } from "@playwright/test";
 import { fulfillHostFixtures, injectUserscriptRuntime } from "../harness/runtime.js";
 
 const fixture = JSON.parse(await readFile(new URL("../../fixtures/integrations/one115/mixed-matches.json", import.meta.url), "utf8"));
-const candidates = fixture.data.filter(item => /\.(mp4|mkv)$/i.test(item.n)).map(item => ({ name: item.n, fileId: item.fid }));
+const candidates = fixture.data.filter(item => /\.(mp4|mkv)$/i.test(item.n)).map(item => ({ name: item.n, fileId: item.fid, videoId: item.pc, folderId: "10" }));
 
-async function boot(page, context, route, names = candidates, realLayer = false) {
+async function boot(page, context, route, names = candidates, realLayer = false, extraRuntimeOptions = {}) {
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
     await fulfillHostFixtures(context);
     // Keep the real HostAdapter parsing paths, with the issue's movie identity in the fixture DOM.
     await page.goto(route === "detail" ? "https://javdb.com/v/test-id" : "https://javdb.com/");
@@ -25,7 +31,11 @@ async function boot(page, context, route, names = candidates, realLayer = false)
             document.querySelector(".column-video-info").append(panel);
         }
     }, route);
-    await injectUserscriptRuntime(page, { beforeUserscriptInjection: realLayer ? host => host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) }) : undefined, settingOverrides: { enable115Match: false, enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" } });
+    await injectUserscriptRuntime(page, {
+        beforeUserscriptInjection: realLayer ? host => host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) }) : undefined,
+        settingOverrides: { enable115Match: false, enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+        ...extraRuntimeOptions,
+    });
     await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
     await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
     await page.evaluate(async names => {
@@ -37,21 +47,166 @@ async function boot(page, context, route, names = candidates, realLayer = false)
         offline.getPlayUrl = (_provider, match) => `https://115.com/?fixture=${match.fileId}`;
         await controller.getRuntimeService("settings").set("enable115Match", true);
     }, names);
+    return {
+        assertZeroErrors: () => {
+            expect(pageErrors).toEqual([]);
+            expect(consoleErrors).toEqual([]);
+        },
+    };
 }
 
 for (const theme of ["light", "dark"]) {
     test(`115 exact detail matching excludes neighbours (${theme})`, async ({ page, context }, info) => {
-        await boot(page, context, "detail");
-        await page.evaluate(theme => window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin").getRuntimeService("settings").set("themeMode", theme), theme);
+        const { assertZeroErrors } = await boot(page, context, "detail", candidates, true);
+        await page.evaluate(theme => {
+            window.singleRenameCalls = [];
+            window.singleDeleteCalls = [];
+            const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+            owner.getRuntimeService("settings").set("themeMode", theme);
+            owner.offline.listDirectory = async (_id, cid) => ({
+                items: [
+                    { fileId: "correct-c", name: "start_657-C.mp4", isFolder: false },
+                    { fileId: "sub-c", name: "start_657-C.srt", isFolder: false },
+                ],
+                hasMore: false,
+                path: `/媒体库/${cid || "root"}`,
+            });
+            owner.offline.renameFile = async (provider, fileId, name, options) => {
+                window.singleRenameCalls.push({ provider, fileId, name, accountId: options.expectedAccountId });
+                return { success: true };
+            };
+            owner.offline.deleteFiles = async (provider, fileIds, options) => {
+                window.singleDeleteCalls.push({ provider, fileIds, accountId: options.expectedAccountId });
+                return { success: true, deleted: fileIds.length, batches: 1 };
+            };
+        }, theme);
         const block = page.locator(".jhs-115-match");
-        await expect(block.locator(".jhs-115-match-row")).toHaveCount(2);
-        await expect(block.locator("a")).toHaveText(["start_657-C.mp4（0 B）", "START657-CD2.mkv（0 B）"]);
-        await expect(block.locator(".jhs-115-rename")).toHaveCount(2);
+        const bar = block.locator(".jhs-115-detail-bar");
+        await expect(bar).toBeVisible();
+        await expect(bar.locator(".jhs-115-detail-badge")).toHaveText("115 ×2");
+        await expect(bar.locator(".jhs-115-detail-play")).toHaveText("播放");
+        await expect(bar.locator(".jhs-115-manage-all")).toHaveText("管理全部 (2)");
         await expect(block).not.toContainText("START-651");
-        expect(await block.locator("a").evaluateAll(nodes => nodes.map(node => node.href))).toEqual(["https://115.com/?fixture=correct-c", "https://115.com/?fixture=correct-cd2"]);
-        await block.screenshot({ path: info.outputPath(`115-detail-${theme}.png`) });
+
+        // Q20 A compact detail bar layout & mobile 44px touch target check
+        const barOverflow = await bar.evaluate(node => node.scrollWidth > node.clientWidth + 1);
+        expect(barOverflow).toBe(false);
+        if (info.project.name === "mobile") {
+            const playBox = await bar.locator(".jhs-115-detail-play").boundingBox();
+            const manageBox = await bar.locator(".jhs-115-manage-all").boundingBox();
+            expect(playBox.height).toBeGreaterThanOrEqual(44);
+            expect(manageBox.height).toBeGreaterThanOrEqual(44);
+        } else {
+            const leftBox = await bar.locator(".jhs-115-detail-bar__left").boundingBox();
+            const actionsBox = await bar.locator(".jhs-115-detail-bar__actions").boundingBox();
+            expect(Math.abs((leftBox.y + leftBox.height / 2) - (actionsBox.y + actionsBox.height / 2))).toBeLessThan(12);
+        }
+        await bar.screenshot({ path: info.outputPath(`115-detail-${theme}.png`) });
+
+        // Right-click on Q20 A detail bar opens UI-03 chooser, Escape closes it
+        await bar.locator(".jhs-115-detail-badge").click({ button: "right" });
+        const chooserFromCtx = page.getByRole("dialog", { name: "START-657 的 115 匹配 (2)" });
+        await expect(chooserFromCtx).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(chooserFromCtx).toHaveCount(0);
+
+        await bar.locator(".jhs-115-manage-all").click();
+        const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (2)" });
+        await expect(chooser).toBeVisible();
+        await expect(chooser.locator(".jhs-115-chooser__row")).toHaveCount(2);
+        await expect(chooser.locator(".jhs-115-chooser__row .jhs-115-match-filename")).toHaveText(["start_657-C.mp4", "START657-CD2.mkv"]);
+        await expect(chooser).not.toContainText("START-651");
+
+        // Split play dropdown lists 3 players with default marker, Esc closes popover first
+        await chooser.locator(".jhs-115-split-caret").first().click();
+        await expect(page.locator('.jhs-owned-popover [role="menuitem"]')).toHaveCount(3);
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".jhs-owned-popover")).toHaveCount(0);
+        await expect(chooser).toBeVisible();
+
+        // [显示路径] expands directory breadcrumbs
+        await chooser.getByRole("button", { name: "显示路径" }).click();
+        await expect(chooser.locator(".jhs-115-chooser__path").first()).toContainText("/媒体库/");
+
+        // Mobile viewport has zero horizontal overflow and >=44px action buttons
+        const overflow = await chooser.evaluate(node => node.scrollWidth > node.clientWidth + 1);
+        expect(overflow).toBe(false);
+        if (info.project.name === "mobile") {
+            const delBox = await chooser.locator(".jhs-115-chooser__delete").first().boundingBox();
+            expect(delBox.height).toBeGreaterThanOrEqual(44);
+        }
+
+        // Single-row [改名] syncs sibling subtitle
+        await chooser.locator(".jhs-115-chooser__rename").first().click();
+        const renameDlg = page.getByRole("dialog", { name: "重命名 115 文件" });
+        await expect(renameDlg).toBeVisible();
+        await expect(renameDlg).toContainText("1 个同名字幕/封面");
+        await renameDlg.locator("input").fill("START-657-C.mp4");
+        await renameDlg.getByRole("button", { name: "确认改名" }).click();
+        await expect(chooser.locator(".jhs-115-chooser__row .jhs-115-match-filename").first()).toHaveText("START-657-C.mp4");
+        expect(await page.evaluate(() => window.singleRenameCalls)).toEqual([
+            { provider: "one115", fileId: "correct-c", name: "START-657-C.mp4", accountId: "fixture-account" },
+            { provider: "one115", fileId: "sub-c", name: "START-657-C.srt", accountId: "fixture-account" },
+        ]);
+
+        // Single-layer delete confirm includes default-checked sibling checkbox, Esc closes confirm only
+        await chooser.locator(".jhs-115-chooser__delete").first().click();
+        const confirm = page.getByRole("dialog", { name: "移入回收站" });
+        await expect(confirm).toBeVisible();
+        await expect(confirm.getByRole("checkbox")).toBeChecked();
+        await expect(confirm).toContainText("同时移入回收站：1 个同名字幕/封面");
+        await page.keyboard.press("Escape");
+        await expect(confirm).toHaveCount(0);
+        await expect(chooser).toBeVisible();
+
+        // Confirm deletion moves video + sibling to recycle bin and updates chooser & detail bar
+        await chooser.locator(".jhs-115-chooser__delete").first().click();
+        const confirmAgain = page.getByRole("dialog", { name: "移入回收站" });
+        await confirmAgain.getByRole("button", { name: "移入回收站" }).click();
+        await expect(chooser.locator(".jhs-115-chooser__row")).toHaveCount(1);
+        await expect(bar.locator(".jhs-115-manage-all")).toHaveText("管理全部 (1)");
+        expect(await page.evaluate(() => window.singleDeleteCalls)).toEqual([
+            { provider: "one115", fileIds: ["correct-c", "sub-c"], accountId: "fixture-account" },
+        ]);
+        await chooser.screenshot({ path: info.outputPath(`115-chooser-${theme}.png`) });
+        assertZeroErrors();
     });
 }
+
+test("115 desktop PotPlayer failure shows 1-click official fallback toast", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "desktop-only PotPlayer fallback flow");
+    const { assertZeroErrors } = await boot(page, context, "detail", [{ name: "start_657-C.mp4", fileId: "correct-c", videoId: "pick-c", folderId: "10" }], true, {
+        realFeedback: true,
+        settingOverrides: {
+            enable115Match: false,
+            oneOneFivePlayerMode: "potplayer",
+            mobileMode: "off",
+            enableLoadReview: "no",
+            enableLoadRelated: "no",
+            enableLoadPreviewVideo: "no",
+            defaultQuickFilterTab: "all",
+        },
+    });
+    await page.evaluate(() => {
+        window.openedPlayUrls = [];
+        window.open = (url, target, features) => {
+            window.openedPlayUrls.push({ url, target, features });
+            return null;
+        };
+        const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        owner.offline.getDirectUrl = async () => { throw new Error("proapi changed"); };
+    });
+    const playBtn = page.locator(".jhs-115-detail-play");
+    await expect(playBtn).toBeVisible();
+    await playBtn.click();
+    const fallbackBtn = page.locator(".toastify").getByRole("button", { name: "改用 115 官方网页播放" });
+    await expect(fallbackBtn).toBeVisible();
+    await fallbackBtn.click();
+    expect(await page.evaluate(() => window.openedPlayUrls)).toEqual([
+        { url: "https://115.com/?fixture=correct-c", target: "_blank", features: "noopener,noreferrer" },
+    ]);
+    assertZeroErrors();
+});
 
 test("115 list count and dialog contain only the exact movie", async ({ page, context }) => {
     await boot(page, context, "list");
@@ -76,13 +231,15 @@ test("115 empty filtered list retries without navigating", async ({ page, contex
 for (const theme of ["light", "dark"]) test(`115 batch rename preselects eligible files and retains disc and quality suffixes ${theme}`, async ({ page, context }, info) => {
     await boot(page, context, "detail", [{ name: "start00657-3-4K-C.mp4", fileId: "rename-one" }, { name: "START657-CD2.mkv", fileId: "rename-two" }], true);
     await page.evaluate(theme => window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin").getRuntimeService("settings").set("themeMode", theme), theme);
-    await expect(page.locator(".jhs-115-match-row")).toHaveCount(2);
+    await expect(page.locator(".jhs-115-manage-all")).toHaveText("管理全部 (2)");
     await page.evaluate(() => {
         window.renameCalls = [];
         const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
         owner.offline.renameFile = async (provider, fileId, name, options) => { window.renameCalls.push({ provider, fileId, name, accountId: options.expectedAccountId }); return { success: true }; };
     });
-    const trigger = page.getByRole("button", { name: "预览与批量重命名" });
+    await page.locator(".jhs-115-manage-all").click();
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (2)" });
+    const trigger = chooser.getByRole("button", { name: "批量重命名" });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "START-657 115 重命名预览" });
     await expect(dialog).toContainText("→ START-657-3-4K-C.mp4");
@@ -112,11 +269,13 @@ test("115 incomplete matching exposes continuation and retains earlier matches",
         owner.match.matchMovie = async (_movie, options) => ({ matches: options.continuation ? [first, second] : [first], complete: Boolean(options.continuation), continuation: options.continuation ? null : { offset: 1000 } });
         await owner.configureMatching();
     });
-    await expect(page.locator(".jhs-115-match-row")).toHaveCount(1);
+    await expect(page.locator(".jhs-115-detail-badge")).toHaveText("115");
+    await expect(page.locator(".jhs-115-manage-all")).toHaveText("管理全部 (1)");
     await page.getByRole("button", { name: "结果未完整 · 继续加载" }).click();
-    await expect(page.locator(".jhs-115-match-row")).toHaveCount(2);
+    await expect(page.locator(".jhs-115-detail-badge")).toHaveText("115 ×2");
+    await expect(page.locator(".jhs-115-manage-all")).toHaveText("管理全部 (2)");
     await expect(page.getByRole("button", { name: "结果未完整 · 继续加载" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "预览与批量重命名" })).toBeFocused();
+    await expect(page.locator(".jhs-115-detail-play")).toBeFocused();
 });
 
 test("115 saves cloud settings as a draft and previews the custom filename", async ({ page, context }, info) => {
@@ -137,7 +296,8 @@ test("115 saves cloud settings as a draft and previews the custom filename", asy
         return [settings.oneOneFiveOfflineFolderId, settings.oneOneFiveRenameTemplate];
     })).toEqual(["001234", template]);
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: "预览与批量重命名" }).click();
+    await page.locator(".jhs-115-manage-all").click();
+    await page.getByRole("button", { name: "批量重命名" }).click();
     const preview = page.getByRole("dialog", { name: "START-657 115 重命名预览" });
     await expect(preview).toContainText("→ START-657START-657 Browser Fixture-3-4K-C.mp4");
     await preview.screenshot({ path: info.outputPath("rename-template.png") });

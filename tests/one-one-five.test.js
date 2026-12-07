@@ -10,7 +10,7 @@ import { format115Size, matches115FileName, normalize115Keyword, preview115Renam
 
 const mixedMatches = normalize115SearchResults(JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/integrations/one115/mixed-matches.json"), "utf8")));
 
-function createController({ enabled = false, route = "detail", carNum = "ABC-123", searchFiles = vi.fn(async () => []) } = {}) {
+function createController({ enabled = false, route = "detail", carNum = "ABC-123", playerMode = "official", mobileMode = "auto", searchFiles = vi.fn(async () => []) } = {}) {
     if (!window.IntersectionObserver) {
         window.IntersectionObserver = class {
             constructor(callback) { this.callback = callback; }
@@ -21,10 +21,22 @@ function createController({ enabled = false, route = "detail", carNum = "ABC-123
     }
     const settings = new EventTarget();
     let value = enabled;
-    settings.snapshot = () => ({ enable115Match: value, oneOneFiveConcurrency: 4, oneOneFiveCacheMinutes: 60 });
+    let currentPlayerMode = playerMode;
+    let currentMobileMode = mobileMode;
+    settings.snapshot = () => ({
+        enable115Match: value,
+        oneOneFiveConcurrency: 4,
+        oneOneFiveCacheMinutes: 60,
+        oneOneFivePlayerMode: currentPlayerMode,
+        mobileMode: currentMobileMode,
+    });
     settings.setEnabled = (next) => {
         value = next;
         settings.dispatchEvent(new CustomEvent("settings.changed", { detail: { names: ["enable115Match"] } }));
+    };
+    settings.setPlayerMode = (next) => {
+        currentPlayerMode = next;
+        settings.dispatchEvent(new CustomEvent("settings.changed", { detail: { names: ["oneOneFivePlayerMode"] } }));
     };
     const eventListeners = new Map();
     const events = {
@@ -47,20 +59,61 @@ function createController({ enabled = false, route = "detail", carNum = "ABC-123
         locateListRoot: () => root,
     };
     const scope = new LifecycleScope("test-one-one-five");
-    const dialog = { open: vi.fn(), close: vi.fn(), confirm: vi.fn((_message, _options, accept) => { queueMicrotask(() => accept(20)); return 20; }) };
+    let layerSeq = 100;
+    const activeLayers = new Map();
+    const dialog = {
+        open: vi.fn((opts) => {
+            const id = ++layerSeq;
+            const layer = document.createElement("div");
+            layer.id = `layui-layer${id}`;
+            layer.className = "layui-layer";
+            const title = document.createElement("div");
+            title.className = "layui-layer-title";
+            title.textContent = opts.title || "";
+            const content = document.createElement("div");
+            content.className = "layui-layer-content";
+            if (typeof opts.content === "string") content.innerHTML = opts.content;
+            else if (opts.content?.[0]) {
+                opts.content[0].style.display = "";
+                content.append(opts.content[0]);
+            }
+            layer.append(title, content);
+            document.body.append(layer);
+            activeLayers.set(id, { layer, opts });
+            opts.success?.(jquery(layer), id);
+            return id;
+        }),
+        close: vi.fn((id) => {
+            const entry = activeLayers.get(id);
+            if (!entry) return;
+            activeLayers.delete(id);
+            entry.layer.remove();
+            entry.opts.end?.();
+        }),
+        confirm: vi.fn((_message, _options, accept) => { queueMicrotask(() => accept(20)); return 20; }),
+    };
     const ui = { jquery, getResponsiveArea: area => area };
     const notifications = { error: vi.fn(), info: vi.fn(), ok: vi.fn(), debug: vi.fn() };
+    const clipboard = { writeRaw: vi.fn(async () => true), copyText: vi.fn(async () => true) };
+    const openSubtitle = vi.fn(async () => {});
     const offline = {
         searchFiles,
-        getPlayUrl: (_provider, match) => `https://115.com/?file=${match.fileId}`,
+        getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+        getPlayUrl: (_provider, match, mode = "official") => mode === "115master"
+            ? `https://115.com/web/lixian/master/video/?pick_code=${match.videoId || match.fileId}`
+            : `https://115vod.com/?pickcode=${match.videoId || match.fileId}&share_id=0`,
+        getFolderUrl: (_provider, folderId) => `https://115.com/?cid=${folderId}&offset=0&mode=wangpan`,
+        getDirectUrl: vi.fn(async () => "https://cdn.115.com/stream.mp4"),
         getIntegrationHomeUrl: () => "https://115.com/",
-        renameFile: vi.fn(async () => {}),
+        listDirectory: vi.fn(async (_provider, folderId) => ({ items: [], hasMore: false, path: `/媒体库/${folderId}` })),
+        renameFile: vi.fn(async () => ({ success: true })),
+        deleteFiles: vi.fn(async () => ({ success: true, deleted: 1, batches: 1 })),
     };
     const controller = new OneOneFiveMatchController({
-        document, window, route, host, offline, settings, events, dialog, ui, notifications, scope,
+        document, window, route, host, offline, settings, events, dialog, ui, notifications, clipboard, openSubtitle, scope,
         diagnostics: { recordError: vi.fn() },
     });
-    return { controller, scope, settings, events, root, summary, offline, dialog, ui, notifications };
+    return { controller, scope, settings, events, root, summary, offline, dialog, ui, notifications, clipboard, openSubtitle, activeLayers };
 }
 
 describe("115 domain", () => {
@@ -99,7 +152,7 @@ describe("115 domain", () => {
         const loading = h.controller.mountDetailMatching(matching, { offset: 1000 });
         resolve({ matches: [first], complete: true, continuation: null });
         await loading;
-        expect(document.activeElement.textContent).toBe("预览与批量重命名");
+        expect(document.activeElement.textContent).toBe("播放");
         const next = h.controller.mountDetailMatching(matching, { offset: 1000 });
         const elsewhere = document.createElement("button");
         document.body.append(elsewhere); elsewhere.focus();
@@ -209,15 +262,17 @@ describe("115 complete movie identity matching", () => {
                 await controller.matchCard(item, controller.lifecycleScope);
                 expect(item.querySelector(".jhs-115-list-match").textContent).toBe("匹配2个");
                 item.querySelector(".jhs-115-list-match").click();
-                expect(dialog.open.mock.calls[0][0].content).toContain("file=correct-c");
-                expect(dialog.open.mock.calls[0][0].content).not.toContain("wrong-");
+                expect(dialog.open.mock.calls[0][0].content).toContain("pickcode=pick-c");
+                expect(dialog.open.mock.calls[0][0].content).not.toContain("pick-651");
             } else {
-                await vi.waitFor(() => expect(summary.querySelectorAll(".jhs-115-match-row")).toHaveLength(2));
-                expect([...summary.querySelectorAll("a")].map(link => link.textContent)).toEqual(["start_657-C.mp4（0 B）", "START657-CD2.mkv（0 B）"]);
-                expect(summary.querySelectorAll(".jhs-115-rename")).toHaveLength(2);
-                summary.querySelector(".jhs-115-rename").click();
-                await vi.waitFor(() => expect(offline.renameFile).toHaveBeenCalledWith("one115", "correct-c", expect.any(String), expect.any(Object)));
+                await vi.waitFor(() => expect(summary.querySelector(".jhs-115-detail-bar")).not.toBeNull());
+                expect(summary.querySelector(".jhs-115-detail-badge").textContent).toBe("115 ×2");
+                expect(summary.querySelector(".jhs-115-manage-all").textContent).toBe("管理全部 (2)");
                 expect(summary.innerHTML).not.toContain("wrong-");
+                summary.querySelector(".jhs-115-manage-all").click();
+                await vi.waitFor(() => expect(document.querySelectorAll(".jhs-115-chooser__row")).toHaveLength(2));
+                expect([...document.querySelectorAll(".jhs-115-chooser__row .jhs-115-match-filename")].map(el => el.textContent)).toEqual(["start_657-C.mp4", "START657-CD2.mkv"]);
+                expect(document.querySelector(".jhs-115-chooser__row .jhs-115-chooser__folder").tagName).toBe("BUTTON");
             }
             expect(searchFiles).toHaveBeenCalledWith("one115", "START-657", expect.any(Object));
             expect(mixedMatches).toHaveLength(8);
@@ -335,4 +390,192 @@ it("unlocks a single rename if opening its confirmation throws", async () => {
     await vi.waitFor(() => expect(offline.renameFile).toHaveBeenCalledOnce());
     expect(trigger.disabled).toBe(false);
     scope.dispose();
+});
+
+describe("115 Q20 A detail bar, 3 play modes, and UI-03 chooser", () => {
+    it("supports split play modes, desktop PotPlayer clipboard launch with fallback toast, and mobile downgrade", async () => {
+        const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+        const searchFiles = vi.fn(async () => [{ name: "ABC-123.mp4", fileId: "f1", videoId: "pc1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 }]);
+        const h = createController({ enabled: true, route: "detail", carNum: "ABC-123", playerMode: "potplayer", mobileMode: "off", searchFiles });
+        const toastBtnSpy = [];
+        h.notifications.error.mockImplementation(() => {
+            const toastElement = document.createElement("div");
+            toastElement.innerHTML = '<span class="jhs-toast__content"><span class="jhs-toast__message"></span></span>';
+            document.body.append(toastElement);
+            const handle = { toastElement, closeShow: () => toastElement.remove() };
+            toastBtnSpy.push(handle);
+            return handle;
+        });
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-detail-play")).not.toBeNull());
+            expect(h.summary.querySelector(".jhs-115-detail-badge").textContent).toBe("115");
+
+            // Desktop PotPlayer: writes clipboard and clicks potplayer:///clipboard
+            const anchors = [];
+            const origClick = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () { anchors.push(this.getAttribute("href")); };
+            try {
+                h.summary.querySelector(".jhs-115-detail-play").click();
+                await vi.waitFor(() => expect(h.clipboard.writeRaw).toHaveBeenCalledOnce());
+            } finally {
+                HTMLAnchorElement.prototype.click = origClick;
+            }
+            expect(anchors).toEqual(["potplayer:///clipboard"]);
+
+            // PotPlayer failure (directUrl or clipboard=false): error toast provides 1-click official fallback
+            h.offline.getDirectUrl.mockRejectedValueOnce(new Error("downurl failed"));
+            h.summary.querySelector(".jhs-115-detail-play").click();
+            await vi.waitFor(() => expect(toastBtnSpy).toHaveLength(1));
+            const fallbackBtn = [...toastBtnSpy[0].toastElement.querySelectorAll("button")].find(b => b.textContent.includes("改用 115 官方网页播放"));
+            expect(fallbackBtn).toBeDefined();
+            fallbackBtn.click();
+            expect(openSpy).toHaveBeenCalledWith("https://115vod.com/?pickcode=pc1&share_id=0", "_blank", "noopener,noreferrer");
+
+            h.clipboard.writeRaw.mockResolvedValueOnce(false);
+            h.summary.querySelector(".jhs-115-detail-play").click();
+            await vi.waitFor(() => expect(toastBtnSpy).toHaveLength(2));
+            expect(toastBtnSpy[1].toastElement.querySelector("button")?.textContent).toContain("改用 115 官方网页播放");
+
+            // Split dropdown switches to 115master temporarily and marks default
+            const caret = h.summary.querySelector(".jhs-115-split-caret");
+            caret.click();
+            const items = [...document.querySelectorAll('.jhs-owned-popover [role="menuitem"]')];
+            expect(items).toHaveLength(3);
+            expect(items.find(i => i.textContent.includes("PotPlayer"))?.textContent).toContain("默认");
+            items.find(i => i.textContent.includes("115 Master")).click();
+            expect(openSpy).toHaveBeenCalledWith("https://115.com/web/lixian/master/video/?pick_code=pc1", "_blank", "noopener,noreferrer");
+
+            // Mobile mode downgrades potplayer to official synchronously
+            h.settings.snapshot = () => ({ enable115Match: true, oneOneFivePlayerMode: "potplayer", mobileMode: "on" });
+            h.summary.querySelector(".jhs-115-detail-play").click();
+            expect(openSpy).toHaveBeenLastCalledWith("https://115vod.com/?pickcode=pc1&share_id=0", "_blank", "noopener,noreferrer");
+        } finally {
+            openSpy.mockRestore();
+            h.scope.dispose();
+        }
+    });
+
+    it("supports UI-03 chooser path expansion, subtitle lock, sibling rename, single-dialog sibling delete, and Esc stack", async () => {
+        const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+        const files = [
+            { name: "ABC-123 <img src=x onerror=alert(1)>.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 3 * 1024 ** 3 },
+            { name: "ABC-123-trailer.mp4", fileId: "v2", videoId: "pc2", folderId: "20", accountId: "1", size: 500 * 1024 ** 2 },
+        ];
+        const h = createController({ enabled: true, route: "detail", carNum: "ABC-123", searchFiles: vi.fn(async () => files) });
+        h.offline.listDirectory.mockImplementation(async (_id, cid) => cid === "10" ? ({
+            items: [
+                { fileId: "v1", name: "ABC-123 <img src=x onerror=alert(1)>.mp4", isFolder: false },
+                { fileId: "s1", name: "ABC-123 <img src=x onerror=alert(1)>.srt", isFolder: false },
+                { fileId: "c1", name: "ABC-123 <img src=x onerror=alert(1)>.jpg", isFolder: false },
+            ],
+            hasMore: false,
+            path: "/电影/精品",
+        }) : ({ items: [], hasMore: false, path: "/预告" }));
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-detail-bar")).not.toBeNull());
+            // Right-click on detail bar opens UI-03 chooser
+            h.summary.querySelector(".jhs-115-detail-bar").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            expect(chooser.querySelector(".jhs-115-chooser__title").textContent).toBe("ABC-123 的 115 匹配 (2)");
+            expect(chooser.querySelectorAll("img")).toHaveLength(0);
+            const rows = [...chooser.querySelectorAll(".jhs-115-chooser__row")];
+            expect(rows[1].classList.contains("is-low-priority")).toBe(true);
+            expect(rows[1].textContent).toContain("疑似预告");
+
+            // [显示路径] expands folder paths
+            const pathBtn = [...chooser.querySelectorAll("button")].find(b => b.textContent === "显示路径");
+            pathBtn.click();
+            await vi.waitFor(() => expect(rows[0].querySelector(".jhs-115-chooser__path").textContent).toBe("/电影/精品"));
+
+            // [目录] is a <button type="button">, not <a>
+            const folderBtn = rows[0].querySelector(".jhs-115-chooser__folder");
+            expect(folderBtn.tagName).toBe("BUTTON");
+            folderBtn.click();
+            expect(openSpy).toHaveBeenCalledWith("https://115.com/?cid=10&offset=0&mode=wangpan", "_blank", "noopener,noreferrer");
+
+            // [字幕] passes lockedMatch
+            rows[0].querySelector(".jhs-115-chooser__subtitle").click();
+            expect(h.openSubtitle).toHaveBeenCalledWith(expect.objectContaining({ carNum: "ABC-123", lockedMatch: expect.objectContaining({ fileId: "v1" }) }));
+
+            // [改名] syncs siblings and sets aria-busy="true" while pending
+            let releaseRename;
+            h.offline.renameFile.mockImplementationOnce(() => new Promise(done => { releaseRename = done; }));
+            rows[0].querySelector(".jhs-115-chooser__rename").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-rename")).not.toBeNull());
+            const renameForm = document.querySelector(".jhs-115-chooser-rename");
+            expect(renameForm.textContent).toContain("2 个同名字幕/封面");
+            renameForm.querySelector("input").value = "ABC-123-RENAMED.mp4";
+            renameForm.querySelector(".jhs-btn--primary").click();
+            await vi.waitFor(() => expect(h.offline.renameFile).toHaveBeenCalledTimes(1));
+            expect(rows[0].getAttribute("aria-busy")).toBe("true");
+            releaseRename({ success: true });
+            await vi.waitFor(() => expect(h.offline.renameFile).toHaveBeenCalledTimes(3));
+            expect(h.offline.renameFile).toHaveBeenNthCalledWith(2, "one115", "s1", "ABC-123-RENAMED.srt", expect.objectContaining({ expectedAccountId: "1" }));
+            expect(h.offline.renameFile).toHaveBeenNthCalledWith(3, "one115", "c1", "ABC-123-RENAMED.jpg", expect.objectContaining({ expectedAccountId: "1" }));
+            await vi.waitFor(() => expect(chooser.querySelector(".jhs-115-match-filename").textContent).toBe("ABC-123-RENAMED.mp4"));
+
+            // Esc closes play dropdown popover without closing chooser
+            const currentRows = [...chooser.querySelectorAll(".jhs-115-chooser__row")];
+            currentRows[0].querySelector(".jhs-115-split-caret").click();
+            expect(document.querySelector(".jhs-owned-popover")).not.toBeNull();
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+            expect(document.querySelector(".jhs-owned-popover")).toBeNull();
+            expect(document.querySelector(".jhs-115-chooser")).not.toBeNull();
+
+            // [删除] opens single confirmation with default-checked sibling checkbox, Cancel on left, Danger on right
+            currentRows[0].querySelector(".jhs-115-chooser__delete").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-confirm")).not.toBeNull());
+            const confirmBox = document.querySelector(".jhs-115-chooser-confirm");
+            const checkbox = confirmBox.querySelector('input[type="checkbox"]');
+            expect(checkbox.checked).toBe(true);
+            expect(confirmBox.textContent).toContain("同时移入回收站：2 个同名字幕/封面");
+            const confirmBtns = [...confirmBox.querySelectorAll(".jhs-115-chooser-confirm__footer button")];
+            expect(confirmBtns.map(b => b.textContent)).toEqual(["取消", "移入回收站"]);
+            expect(confirmBtns[1].classList.contains("jhs-btn--danger")).toBe(true);
+
+            // Esc priority: close confirm dialog without closing chooser
+            const chooserLayer = chooser.closest(".layui-layer");
+            const confirmLayer = confirmBox.closest(".layui-layer");
+            expect(chooserLayer).not.toBeNull();
+            expect(confirmLayer).not.toBeNull();
+            // Simulate top confirm close via close button / Escape
+            confirmBtns[0].click();
+            expect(document.querySelector(".jhs-115-chooser-confirm")).toBeNull();
+            expect(document.querySelector(".jhs-115-chooser")).not.toBeNull();
+
+            // Re-open delete and confirm deletion; deleting last match closes chooser and restores empty retry bar
+            currentRows[0].querySelector(".jhs-115-chooser__delete").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-confirm")).not.toBeNull());
+            expect(document.querySelectorAll(".jhs-115-chooser-confirm img")).toHaveLength(0);
+            document.querySelector(".jhs-115-chooser-confirm .jhs-btn--danger").click();
+            await vi.waitFor(() => expect(h.offline.deleteFiles).toHaveBeenCalledWith("one115", ["v1", "s1", "c1"], expect.objectContaining({ expectedAccountId: "1" })));
+            await vi.waitFor(() => expect(chooser.querySelectorAll(".jhs-115-chooser__row")).toHaveLength(1));
+            expect(h.summary.querySelector(".jhs-115-manage-all").textContent).toBe("管理全部 (1)");
+            expect(h.summary.querySelector(".jhs-115-detail-bar__left").textContent).toContain("疑似预告");
+
+            // Cancel single rename leaves chooser open and makes zero renameFile calls
+            chooser.querySelector(".jhs-115-chooser__rename").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-rename")).not.toBeNull());
+            expect(document.querySelectorAll(".jhs-115-chooser-rename img")).toHaveLength(0);
+            document.querySelector(".jhs-115-chooser-rename .jhs-btn--secondary").click();
+            expect(document.querySelector(".jhs-115-chooser-rename")).toBeNull();
+            expect(h.offline.renameFile).toHaveBeenCalledTimes(3);
+
+            // Deleting the last item closes the chooser and restores empty retry state
+            chooser.querySelector(".jhs-115-chooser__delete").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-confirm")).not.toBeNull());
+            document.querySelector(".jhs-115-chooser-confirm .jhs-btn--danger").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).toBeNull());
+            expect(h.summary.querySelector(".jhs-115-match")?.textContent).toBe("115 匹配：未匹配 重试");
+        } finally {
+            openSpy.mockRestore();
+            h.scope.dispose();
+        }
+    });
 });
