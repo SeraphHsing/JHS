@@ -62,6 +62,35 @@ function spread(values) {
     return Math.max(...values) - Math.min(...values);
 }
 
+/**
+ * Stub the shared offline service BEFORE releasing held idle callbacks inside one atomic evaluate,
+ * preventing OneOneFiveMatchController's 50ms flushTimer from racing ahead of CDP stub injection.
+ */
+async function stubOfflineAndFlushIdle(page, { deferredKey = "", matchCode = "", matchedItem = null } = {}) {
+    await page.evaluate(({ deferredKey, matchCode, matchedItem }) => {
+        const offline = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin")?.offline;
+        if (!offline) {
+            throw new Error("UnifiedOfflinePlugin offline service is not ready before flushing idle callbacks");
+        }
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.getPlayUrl = (_provider, match) => `https://115.com/?fixture=${match.fileId}`;
+        offline.searchFilePage = deferredKey
+            ? (_provider, query) => new Promise((resolve) => {
+                window[deferredKey] ||= [];
+                window[deferredKey].push({ query: String(query || ""), resolve });
+            })
+            : async (_provider, query) => ({
+                items: !matchCode || String(query || "").includes(matchCode) ? (matchedItem ? [matchedItem] : []) : [],
+                hasMore: false,
+                nextOffset: 1,
+            });
+        for (const cb of (window.__heldIdleCallbacks || []).splice(0)) {
+            cb({ didTimeout: false, timeRemaining: () => 50 });
+        }
+    }, { deferredKey, matchCode, matchedItem });
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+}
+
 for (const theme of ["light", "dark"]) {
     for (const vertical of ["yes", "no"]) {
         test(`JavDB cards align across 1/2/3/4-line titles without clipping (${theme}, vertical=${vertical})`, async ({ page, context }, info) => {
@@ -326,33 +355,9 @@ test("JavDB first-frame pre-reserve stays zero-jump through slot mount, badge re
         expect(Math.abs(card.gapFromCover - 32)).toBeLessThanOrEqual(0.5);
     }
 
-    // Prepare mock offline search deferred promise so we also capture mounted empty slot BEFORE badge arrives
-    await page.evaluate(() => {
-        window.__resolveSearch = null;
-        window.__flushIdle = () => {
-            const list = window.__heldIdleCallbacks.splice(0);
-            for (const cb of list) cb({ didTimeout: false, timeRemaining: () => 50 });
-        };
-    });
-
-    // Release idle callbacks and intercept offline search before it resolves
-    await page.evaluate(() => {
-        window.__flushIdle();
-    });
-    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
-
-    // Wait for OneOneFiveMatchController to be ready; replace offline before/on first mount or observe immediate slot mount
-    // Note: searchFilePage runs after microtasks / IntersectionObserver; wrap offline immediately
-    await page.evaluate(() => {
-        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
-        const offline = controller.getRuntimeService("offline");
-        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
-        offline.searchFilePage = (_provider, query) => new Promise((resolve) => {
-            window.__pendingResolvers ||= [];
-            window.__pendingResolvers.push({ query: String(query || ""), resolve });
-        });
-        offline.getPlayUrl = (_provider, match) => `https://115.com/?fixture=${match.fileId}`;
-    });
+    // Stub offline search with deferred promises BEFORE releasing idle callbacks in one atomic step
+    // so 50ms flushTimer cannot fire against an unstubbed offline service between CDP round-trips.
+    await stubOfflineAndFlushIdle(page, { deferredKey: "__pendingResolvers" });
 
     // Stage 2: Slot mounted (before match badge arrives)
     await expect(page.locator(".jhs-card-match-slot")).toHaveCount(2);
@@ -552,20 +557,8 @@ test("JavBus first-frame pre-reserve stays zero-jump before and after 115 slot m
         };
     });
 
-    await page.evaluate(() => {
-        for (const cb of window.__heldIdleCallbacks.splice(0)) cb({ didTimeout: false, timeRemaining: () => 50 });
-    });
-    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
-    await page.evaluate(() => {
-        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
-        const offline = controller.getRuntimeService("offline");
-        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
-        offline.searchFilePage = async () => ({
-            items: [{ name: "ZJP-301-C.mp4", fileId: "b1", videoId: "bv1", folderId: "10" }],
-            hasMore: false,
-            nextOffset: 1,
-        });
-        offline.getPlayUrl = (_provider, match) => `https://115.com/?fixture=${match.fileId}`;
+    await stubOfflineAndFlushIdle(page, {
+        matchedItem: { name: "ZJP-301-C.mp4", fileId: "b1", videoId: "bv1", folderId: "10" },
     });
 
     await expect(page.locator(".masonry .jhs-card-match-slot .jhs-115-badge")).toHaveCount(1);
@@ -729,20 +722,7 @@ test("JavDB first-frame pre-reserve stays zero-jump with enableVerticalModel=yes
         expect(Math.abs(card.gapFromCover - 32)).toBeLessThanOrEqual(0.5);
     }
 
-    await page.evaluate(() => {
-        for (const cb of window.__heldIdleCallbacks.splice(0)) cb({ didTimeout: false, timeRemaining: () => 50 });
-    });
-    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
-    await page.evaluate(() => {
-        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
-        const offline = controller.getRuntimeService("offline");
-        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
-        offline.searchFilePage = (_p, query) => new Promise((resolve) => {
-            window.__vrtResolvers ||= [];
-            window.__vrtResolvers.push({ query: String(query || ""), resolve });
-        });
-        offline.getPlayUrl = (_p, match) => `https://115.com/?fixture=${match.fileId}`;
-    });
+    await stubOfflineAndFlushIdle(page, { deferredKey: "__vrtResolvers" });
 
     await expect(page.locator(".jhs-card-match-slot")).toHaveCount(2);
     const slotStage = await page.evaluate(() => [...document.querySelectorAll("[data-jhs-primary-list] > .item")].map((item) => {
@@ -879,22 +859,9 @@ test("JavBus multi-card masonry aligns across enableVerticalModel=no and enable1
     }));
     expect(spread(frame0.map((m) => m.itemBottom))).toBeLessThanOrEqual(1);
 
-    await page.evaluate(() => {
-        for (const cb of window.__heldIdleCallbacks.splice(0)) cb({ didTimeout: false, timeRemaining: () => 50 });
-    });
-    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
-    await page.evaluate(() => {
-        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
-        const offline = controller.getRuntimeService("offline");
-        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
-        offline.searchFilePage = async (_p, query) => ({
-            items: String(query || "").includes("BUS-202")
-                ? [{ name: "BUS-202-C.mp4", fileId: "bb2", videoId: "bv2", folderId: "10" }]
-                : [],
-            hasMore: false,
-            nextOffset: 1,
-        });
-        offline.getPlayUrl = (_p, match) => `https://115.com/?fixture=${match.fileId}`;
+    await stubOfflineAndFlushIdle(page, {
+        matchCode: "BUS-202",
+        matchedItem: { name: "BUS-202-C.mp4", fileId: "bb2", videoId: "bv2", folderId: "10" },
     });
 
     await expect(page.locator(".masonry .jhs-card-match-slot")).toHaveCount(3);

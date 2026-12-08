@@ -900,8 +900,21 @@ export function buildUiPrimitivesCss() {
         line-height: 1.2;
         white-space: nowrap;
     }
-    @container (max-width: 185px) {
-        .jhs-115-badge__tag--secondary { display: none; }
+    @container (max-width: 195px) {
+        .jhs-115-badge {
+            padding-inline: var(--jhs-space-1);
+            gap: var(--jhs-space-half);
+        }
+        .jhs-115-badge__tag,
+        .jhs-115-badge__sub {
+            padding-inline: var(--jhs-space-half);
+            font-size: 11px;
+        }
+    }
+    @container (max-width: 128px) {
+        .jhs-115-badge__tag--secondary:not([data-jhs-115-tag="4K"]) {
+            display: none;
+        }
     }
     .jhs-115-filter {
         display: grid;

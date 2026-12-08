@@ -1,6 +1,7 @@
 // @ts-check
 import { acquireButtonBusy } from "../../core/button-busy.js";
 import { openOwnedDialog } from "../../core/dialog-shell.js";
+import { dismissActiveTooltip } from "../../core/tooltip-controller.js";
 import { isMobileMode } from "../../core/dom-actions.js";
 import { observeDocumentElements } from "../../core/document-element-observer.js";
 
@@ -133,16 +134,21 @@ export class OneOneFiveMatchController {
             }
         });
         if (this.events?.on) {
-            this.scope.addCleanup(this.events.on("subtitle.uploaded", () => {
-                this.match.clear();
-                this.uploadedSubtitleLoadedAccount = "";
-                return this.configureMatching().catch(error => this.report("115 字幕状态刷新失败", error));
+            this.scope.addCleanup(this.events.on("subtitle.uploaded", (/** @type {any} */ payload) => {
+                return this.handleSubtitleUploaded(payload).catch(error => this.report("115 字幕状态刷新失败", error));
             }));
             this.scope.addCleanup(this.events.on("offline-history-changed", (/** @type {any} */ payload) => {
                 void this.handleOfflineHistoryChanged(payload).catch(error => this.report("115 离线记录刷新失败", error));
             }));
             this.scope.addCleanup(this.events.on("car-state-changed", () => {
                 this.downloadedLoaded = false;
+            }));
+            this.scope.addCleanup(this.events.on("one115.subtitles.updated", (/** @type {any} */ payload) => {
+                this.refreshMatchedSubtitleViews(payload);
+            }));
+            this.scope.addCleanup(this.events.on("one115.auth.updated", (/** @type {any} */ payload) => {
+                if (payload?.authenticated === true) this.match.resetAuthCircuit?.();
+                this.syncFilterAuthStatus();
             }));
         }
         this.scope.addCleanup(() => this.dispose());
@@ -222,18 +228,84 @@ export class OneOneFiveMatchController {
         }
     }
 
+    /** Reload local subtitle upload records and refresh matched slots in place without clearing match caches.
+     * @param {{accountId?: unknown, folderId?: unknown, folderIds?: readonly unknown[], carNum?: unknown, carNums?: readonly unknown[]}} [payload]
+     */
+    async handleSubtitleUploaded(payload = {}) {
+        const scope = this.lifecycleScope;
+        if (this.disposed || this.scope.disposed || !scope || !this.isCurrent(scope)) return;
+        const eventAccountId = String(payload?.accountId ?? "").trim();
+        const currentAccountId = String(this.match.accountId ?? "").trim();
+        if (eventAccountId && currentAccountId && eventAccountId !== currentAccountId) return;
+        this.uploadedSubtitleLoadedAccount = "";
+        await this.refreshUploadedSubtitles(scope, eventAccountId || currentAccountId);
+        if (this.disposed || this.scope.disposed || !this.isCurrent(scope)) return;
+        this.refreshMatchedSubtitleViews(payload);
+    }
+
     /** @param {LifecycleScope} scope @param {string} [accountId] */
     async refreshUploadedSubtitles(scope, accountId = this.match.accountId) {
         if (typeof this.subtitleUpload?.records !== "function") return;
         const resolvedAccount = String(accountId || this.match.accountId || "").trim();
-        if (!resolvedAccount || this.uploadedSubtitleLoadedAccount === resolvedAccount) return;
+        if (!resolvedAccount && typeof this.subtitleUpload?.currentAccount !== "function") return;
+        if (resolvedAccount && this.uploadedSubtitleLoadedAccount === resolvedAccount) return;
         try {
             const next = await this.match.readUploadedSubtitleCarNums?.(this.subtitleUpload, { accountId: resolvedAccount, scope });
             if (scope.disposed || !(next instanceof Set)) return;
             this.uploadedSubtitleCarNums = next;
-            this.uploadedSubtitleLoadedAccount = resolvedAccount;
+            if (resolvedAccount) this.uploadedSubtitleLoadedAccount = resolvedAccount;
         } catch (error) {
             if (!scope.disposed) this.report("读取字幕上传记录失败", error);
+        }
+    }
+
+    /** In-place re-render matched list cards and detail surfaces whose carNum or folderId has updated subtitle state.
+     * @param {{accountId?: unknown, folderId?: unknown, folderIds?: readonly unknown[], carNum?: unknown, carNums?: readonly unknown[]}} [payload]
+     */
+    refreshMatchedSubtitleViews(payload = {}) {
+        const scope = this.lifecycleScope;
+        if (this.disposed || this.scope.disposed || !scope || !this.isCurrent(scope)) return;
+        const eventAccountId = String(payload?.accountId ?? "").trim();
+        const currentAccountId = String(this.match.accountId ?? "").trim();
+        if (eventAccountId && currentAccountId && eventAccountId !== currentAccountId) return;
+
+        const rawCarNums = [
+            ...(Array.isArray(payload?.carNums) ? payload.carNums : []),
+            ...(payload?.carNum != null ? [payload.carNum] : []),
+        ];
+        const targetCarNums = new Set(rawCarNums.map(code => normalizeCarNum(code)).filter(Boolean));
+        const rawFolderIds = [
+            ...(Array.isArray(payload?.folderIds) ? payload.folderIds : []),
+            ...(payload?.folderId != null ? [payload.folderId] : []),
+        ];
+        const targetFolderIds = new Set(rawFolderIds.map(id => String(id ?? "").trim()).filter(Boolean));
+        const hasExplicitFilter = targetCarNums.size > 0 || targetFolderIds.size > 0;
+
+        const isExplicitHit = (/** @type {unknown} */ carNum, /** @type {readonly any[]} */ matches) => {
+            const normalizedCar = normalizeCarNum(carNum);
+            if (normalizedCar && targetCarNums.has(normalizedCar)) return true;
+            return targetFolderIds.size > 0 && matches.some((/** @type {any} */ item) => targetFolderIds.has(String(item?.folderId ?? "").trim()));
+        };
+
+        for (const [element, entry] of this.listCards) {
+            if (!element.isConnected || entry.status !== "matched") continue;
+            const matches = entry.result?.matches || [];
+            if (!matches.length) continue;
+            const hasSubDom = Boolean(element.querySelector(".jhs-card-match-slot .jhs-115-badge__sub"));
+            if (hasExplicitFilter && !isExplicitHit(entry.carNum, matches) && hasSubDom === this.hasSubtitleAsset(entry.carNum, matches)) continue;
+            this.renderCardSlot(element, scope, entry);
+        }
+
+        for (const [surfaceKey, ctx] of [...this.detailSurfaces]) {
+            if (!ctx?.block?.isConnected || ctx.owner?.disposed || !this.isCurrent(ctx.scope)) {
+                this.detailSurfaces.delete(surfaceKey);
+                continue;
+            }
+            const matches = ctx.result?.matches || [];
+            if (!matches.length) continue;
+            const hasSubDom = Boolean(ctx.block.querySelector(".jhs-115-detail-bar .jhs-115-badge__sub"));
+            if (hasExplicitFilter && !isExplicitHit(ctx.carNum, matches) && hasSubDom === this.hasSubtitleAsset(ctx.carNum, matches)) continue;
+            this.renderDetailBlock(ctx);
         }
     }
 
@@ -243,7 +315,7 @@ export class OneOneFiveMatchController {
         const meta = extract115BadgeMeta(matches);
         if (meta.hasHardSubtitle) return true;
         if (normalized && this.uploadedSubtitleCarNums.has(normalized)) return true;
-        if (this.match.hasSessionExternalSubtitle?.(matches)) return true;
+        if (this.match.hasSessionExternalSubtitle?.(matches, carNum)) return true;
         return false;
     }
 
@@ -397,6 +469,7 @@ export class OneOneFiveMatchController {
         this.recheckingAuth = false;
         this.observer?.disconnect();
         this.observer = null;
+        dismissActiveTooltip(this.document);
         for (const node of this.document.querySelectorAll(".jhs-115-match,.jhs-115-list-match,.jhs-115-filter,[data-jhs-115-slot-item],[data-jhs-115-sub-badge]")) node.remove();
         for (const slot of this.document.querySelectorAll(".jhs-card-match-slot")) {
             if (slot.children.length === 0) slot.remove();
@@ -529,6 +602,7 @@ export class OneOneFiveMatchController {
         for (const tag of meta.visibleTags) {
             const tagEl = this.document.createElement("span");
             tagEl.className = "jhs-115-badge__tag";
+            tagEl.setAttribute("data-jhs-115-tag", tag);
             tagEl.textContent = tag;
             left.append(tagEl);
         }
@@ -591,7 +665,18 @@ export class OneOneFiveMatchController {
         });
         actions.append(split.group, manageBtn);
         bar.append(left, actions);
+        const activeEl = /** @type {HTMLElement | null} */ (this.document.activeElement);
+        const hadFocusInBlock = Boolean(activeEl && block.contains(activeEl));
+        const focusSelector = hadFocusInBlock
+            ? (activeEl?.classList.contains("jhs-115-manage-all") ? ".jhs-115-manage-all"
+                : activeEl?.classList.contains("jhs-115-split-caret") ? ".jhs-115-split-caret"
+                : ".jhs-115-detail-play")
+            : "";
+        dismissActiveTooltip(this.document, block);
         block.replaceChildren(bar);
+        if (hadFocusInBlock && this.document.activeElement === this.document.body) {
+            /** @type {HTMLElement | null} */ (bar.querySelector(focusSelector) || bar.querySelector("button,a[href]"))?.focus({ preventScroll: true });
+        }
     }
 
     /** Idempotently attach or remove a low-saturation subtitle badge on detail subtitle action buttons.
@@ -708,6 +793,7 @@ export class OneOneFiveMatchController {
             },
             onDelete: async (targetMatch, row, btn) => {
                 await this.runChooserSingleDelete({
+                    carNum,
                     match: targetMatch,
                     row,
                     trigger: btn,
@@ -736,7 +822,7 @@ export class OneOneFiveMatchController {
                 content: this.ui.jquery(view.root),
                 area: this.ui.getResponsiveArea(["720px", "700px"]),
                 scrollbar: false,
-                ui: { size: "md", body: "table" },
+                ui: { size: "md", body: "table", canShadeClose: () => this.activeFileRenames.size === 0 },
                 success: (/** @type {any} */ layer) => {
                     const rootEl = layer?.nodeType === 1 ? layer : layer?.[0];
                     rootEl?.classList?.add?.("jhs-115-chooser-dialog");
@@ -753,10 +839,18 @@ export class OneOneFiveMatchController {
         if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
         const releaseBusy = acquireButtonBusy(trigger);
         if (!releaseBusy) return;
-        /** @type {{all: any[]}} */
-        let siblings = { all: [] };
+        /** @type {{subtitles?: any[], covers?: any[], all: any[]}} */
+        let siblings = { subtitles: [], covers: [], all: [] };
         try {
             siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+            if (!chooserScope.disposed && (siblings.subtitles?.length ?? 0) > 0) {
+                this.match.recordCarSubtitleState?.(match?.accountId || this.match.accountId || "", carNum, true);
+                this.refreshMatchedSubtitleViews({
+                    accountId: match?.accountId,
+                    folderIds: match?.folderId ? [match.folderId] : [],
+                    carNums: [carNum],
+                });
+            }
         } catch (error) {
             if (chooserScope.disposed) { releaseBusy(); return; }
             this.report("读取同目录关联文件失败", error);
@@ -771,7 +865,10 @@ export class OneOneFiveMatchController {
         subScope.addCleanup(releaseParent);
         subScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
         let subId = /** @type {number | null} */ (null);
+        let closing = false;
         const closeSub = () => {
+            if (closing) return;
+            closing = true;
             if (subId !== null) { const id = subId; subId = null; this.dialog.close(id); }
             subScope.dispose();
         };
@@ -783,13 +880,13 @@ export class OneOneFiveMatchController {
             siblings,
             onCancel: closeSub,
             onConfirm: async (nextName) => {
+                if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
                 if (!nextName || nextName === match.name) {
                     closeSub();
                     if (nextName === match.name) this.notifications.info("名称未变化");
                     return;
                 }
                 closeSub();
-                if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
                 this.activeFileRenames.add(match.fileId);
                 this.setChooserRowBusy(row, true);
                 try {
@@ -816,7 +913,17 @@ export class OneOneFiveMatchController {
                 title: "重命名 115 文件",
                 content: this.ui.jquery(view.root),
                 scrollbar: false,
-                ui: { size: "sm", body: "scroll", initialFocus: view.input },
+                ui: {
+                    size: "sm",
+                    body: "scroll",
+                    initialFocus: view.input,
+                    canShadeClose: () => !this.activeFileRenames.has(match.fileId),
+                },
+                cancel: () => {
+                    if (this.activeFileRenames.has(match.fileId)) return false;
+                    closeSub();
+                    return false;
+                },
             });
         } catch (error) {
             subScope.dispose();
@@ -824,15 +931,23 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** @param {{match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, onDeleted: (deletedSiblingsCount: number) => void}} options */
-    async runChooserSingleDelete({ match, row, trigger, chooserScope, onDeleted }) {
+    /** @param {{carNum?: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, onDeleted: (deletedSiblingsCount: number) => void}} options */
+    async runChooserSingleDelete({ carNum = "", match, row, trigger, chooserScope, onDeleted }) {
         if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
         const releaseBusy = acquireButtonBusy(trigger);
         if (!releaseBusy) return;
-        /** @type {{all: any[]}} */
-        let siblings = { all: [] };
+        /** @type {{subtitles?: any[], covers?: any[], all: any[]}} */
+        let siblings = { subtitles: [], covers: [], all: [] };
         try {
             siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+            if (!chooserScope.disposed && (siblings.subtitles?.length ?? 0) > 0) {
+                this.match.recordCarSubtitleState?.(match?.accountId || this.match.accountId || "", carNum, true);
+                this.refreshMatchedSubtitleViews({
+                    accountId: match?.accountId,
+                    folderIds: match?.folderId ? [match.folderId] : [],
+                    carNums: carNum ? [carNum] : [],
+                });
+            }
         } catch (error) {
             if (chooserScope.disposed) { releaseBusy(); return; }
             this.report("检查同目录关联文件失败", error);
@@ -888,6 +1003,7 @@ export class OneOneFiveMatchController {
                 type: 1,
                 title: "移入回收站",
                 content: this.ui.jquery(view.root),
+                shadeClose: false,
                 scrollbar: false,
                 ui: { size: "sm", body: "scroll", initialFocus: view.cancelBtn },
             });
@@ -1167,6 +1283,8 @@ export class OneOneFiveMatchController {
     renderCardSlot(element, scope, entry) {
         const slot = this.ensureCardSlot(element);
         if (!slot) return;
+        const hadFocusInSlot = Boolean(this.document.activeElement && slot.contains(this.document.activeElement));
+        dismissActiveTooltip(this.document, slot);
         slot.querySelector('[data-jhs-115-slot-item="true"]')?.remove();
         element.querySelector(".jhs-115-list-match")?.remove();
 
@@ -1252,6 +1370,7 @@ export class OneOneFiveMatchController {
         meta.visibleTags.forEach((tag, index) => {
             const tagEl = this.document.createElement("span");
             tagEl.className = index > 0 ? "jhs-115-badge__tag jhs-115-badge__tag--secondary" : "jhs-115-badge__tag";
+            tagEl.setAttribute("data-jhs-115-tag", tag);
             tagEl.textContent = tag;
             badge.append(tagEl);
         });
@@ -1299,6 +1418,9 @@ export class OneOneFiveMatchController {
             openChooser();
         });
         slot.append(badge);
+        if (hadFocusInSlot && this.document.activeElement === this.document.body) {
+            badge.focus({ preventScroll: true });
+        }
     }
 
     /** @param {Element} element */
@@ -1463,7 +1585,14 @@ export class OneOneFiveMatchController {
         view.root.style.display = "none";
         this.document.body.append(view.root);
         try {
-            openOwnedDialog(this.dialog, scope, { root: view.root, type: 1, title: `${carNum} 115 重命名预览`, content: this.ui.jquery(view.root), area: this.ui.getResponsiveArea(["70%", "76%"]), scrollbar: false, ui: { body: "scroll" },
+            openOwnedDialog(this.dialog, scope, {
+                root: view.root,
+                type: 1,
+                title: `${carNum} 115 重命名预览`,
+                content: this.ui.jquery(view.root),
+                area: this.ui.getResponsiveArea(["70%", "76%"]),
+                scrollbar: false,
+                ui: { body: "scroll", canShadeClose: () => !running },
             });
         } catch (error) { scope.dispose(); this.report("115 重命名预览失败", error); }
     }

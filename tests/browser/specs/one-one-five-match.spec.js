@@ -372,6 +372,7 @@ test("115 saves cloud settings as a draft and previews the custom filename", asy
     await boot(page, context, "detail", [{ name: "start00657-3-4K-C.mp4", fileId: "rename-one" }], true);
     const template = "${code}/${title}${suffix}";
     await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog("cloud-panel"));
+    await expect(page.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
     const folder = page.locator("#oneOneFiveOfflineFolderId"), rename = page.locator("#oneOneFiveRenameTemplate");
     await folder.fill("12/34");
     await rename.fill(template);
@@ -392,7 +393,7 @@ test("115 saves cloud settings as a draft and previews the custom filename", asy
     await preview.screenshot({ path: info.outputPath("rename-template.png") });
 });
 
-test("115 disabled leaves zero card slots and narrow <=185px cards collapse secondary tags on one 22px row", async ({ page, context }, info) => {
+test("115 disabled leaves zero card slots, 170px narrow cards keep C/破解/4K/字幕 visible on one 22px row, and 120px prioritizes 4K", async ({ page, context }, info) => {
     test.skip(info.project.name !== "desktop-wide", "deterministic narrow container and disabled baseline check");
     const pageErrors = [];
     const consoleErrors = [];
@@ -416,25 +417,50 @@ test("115 disabled leaves zero card slots and narrow <=185px cards collapse seco
         const offline = controller.getRuntimeService("offline");
         offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
         offline.searchFilePage = async () => ({
-            items: [{ name: "START-657-4K-C-LTX.mp4", fileId: "c1", videoId: "p1", folderId: "10" }],
+            items: [
+                { name: "START-657-4K-UC.mp4", fileId: "c1", videoId: "p1", folderId: "10" },
+                { name: "START-657-CD2.mp4", fileId: "c2", videoId: "p2", folderId: "10" },
+            ],
+            subtitles: [{ name: "START-657.srt", fileId: "s1", folderId: "10" }],
             hasMore: false,
-            nextOffset: 1,
+            nextOffset: 2,
         });
         await controller.getRuntimeService("settings").set("enable115Match", true);
     });
     await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveCount(1);
 
-    // Constrain card width <= 185px to verify @container (max-width: 185px) hides secondary tags without wrapping
-    await page.addStyleTag({ content: ".movie-list .item { width: 170px !important; max-width: 170px !important; }" });
+    // 170px narrow card (typical 5-6 column desktop card) renders 115 ×2 + C + 破解 + 4K + 字幕 on one 22px row without overflow
+    const widthStyle = await page.addStyleTag({ content: ".movie-list .item { width: 170px !important; max-width: 170px !important; }" });
     const slot = page.locator(".jhs-card-match-slot").first();
-    const secondaryTags = slot.locator(".jhs-115-badge__tag--secondary");
-    await expect(slot.locator(".jhs-115-badge__tag").first()).toBeVisible();
-    await expect(secondaryTags).toHaveCount(2);
-    await expect(secondaryTags.nth(0)).toBeHidden();
-    await expect(secondaryTags.nth(1)).toBeHidden();
-    const box = await slot.boundingBox();
-    expect(box.height).toBeCloseTo(22, 1);
-    await slot.screenshot({ path: info.outputPath("115-narrow-slot.png") });
+    const badge = slot.locator(".jhs-115-badge");
+    await expect(badge.locator(".jhs-115-badge__label")).toHaveText("115 ×2");
+    await expect(badge.locator('[data-jhs-115-tag="C"]')).toBeVisible();
+    await expect(badge.locator('[data-jhs-115-tag="破解"]')).toBeVisible();
+    await expect(badge.locator('[data-jhs-115-tag="4K"]')).toBeVisible();
+    await expect(badge.locator(".jhs-115-badge__sub")).toBeVisible();
+    const metrics170 = await slot.evaluate((el) => {
+        const btn = el.querySelector(".jhs-115-badge");
+        return {
+            slotOverflow: el.scrollWidth > el.clientWidth + 1,
+            badgeOverflow: btn ? btn.scrollWidth > btn.clientWidth + 1 : true,
+            tops: [...el.querySelectorAll(".jhs-115-badge__label,.jhs-115-badge__tag,.jhs-115-badge__sub")].map(n => n.getBoundingClientRect().top),
+        };
+    });
+    expect(metrics170.slotOverflow).toBe(false);
+    expect(metrics170.badgeOverflow).toBe(false);
+    expect(Math.max(...metrics170.tops) - Math.min(...metrics170.tops)).toBeLessThanOrEqual(2);
+    const box170 = await slot.boundingBox();
+    expect(box170.height).toBeCloseTo(22, 1);
+    await slot.screenshot({ path: info.outputPath("115-narrow-slot-170px.png") });
+
+    // 120px extreme ultra-narrow container preserves 4K and primary/subtitle tags while hiding other secondary tags
+    await widthStyle.evaluate((el) => { el.textContent = ".movie-list .item { width: 120px !important; max-width: 120px !important; }"; });
+    await expect(badge.locator('[data-jhs-115-tag="C"]')).toBeVisible();
+    await expect(badge.locator('[data-jhs-115-tag="破解"]')).toBeHidden();
+    await expect(badge.locator('[data-jhs-115-tag="4K"]')).toBeVisible();
+    await expect(badge.locator(".jhs-115-badge__sub")).toBeVisible();
+    const box120 = await slot.boundingBox();
+    expect(box120.height).toBeCloseTo(22, 1);
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
 });
@@ -601,4 +627,197 @@ test("115 single card ordinary NETWORK_ERROR still renders error retry badge", a
     await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveText(/115/);
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
+});
+
+test("115 lights subtitle badge on initial .srt search and re-renders in place on one115.subtitles.updated", async ({ page, context }) => {
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        document.querySelector(".video-title strong").textContent = "ABC-101";
+        const listRoot = document.querySelector(".movie-list");
+        const second = document.createElement("div");
+        second.className = "item";
+        second.innerHTML = '<a href="/v/abc-102"><div class="video-title"><strong>ABC-102</strong> Second Fixture</div></a>';
+        listRoot.append(second);
+    });
+    await injectUserscriptRuntime(page, {
+        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        window.__subSearchCalls = 0;
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async (_p, kw) => {
+            window.__subSearchCalls += 1;
+            if (kw === "ABC-101") {
+                return {
+                    items: [{ name: "ABC-101-4K.mp4", fileId: "v101", videoId: "pc101", folderId: "10" }],
+                    subtitles: [{ name: "ABC-101.srt", fileId: "s101", folderId: "99" }],
+                    hasMore: false,
+                    nextOffset: 1,
+                };
+            }
+            return {
+                items: [{ name: "ABC-102-4K.mp4", fileId: "v102", videoId: "pc102", folderId: "20" }],
+                subtitles: [],
+                hasMore: false,
+                nextOffset: 1,
+            };
+        };
+        offline.getPlayUrl = (_p, match) => `https://115.com/?fixture=${match.fileId}`;
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+
+    const cards = page.locator(".movie-list .item");
+    await expect(cards.nth(0).locator(".jhs-115-badge__sub")).toHaveText("字幕");
+    await expect(cards.nth(1).locator(".jhs-115-badge")).toBeVisible();
+    await expect(cards.nth(1).locator(".jhs-115-badge__sub")).toHaveCount(0);
+
+    const callsBeforeEvent = await page.evaluate(() => window.__subSearchCalls);
+    await page.evaluate(() => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        controller.match.recordFolderSubtitleState("fixture-account", "20", true);
+        controller.events.emit("one115.subtitles.updated", {
+            accountId: "fixture-account",
+            folderIds: ["20"],
+            carNums: ["ABC-102"],
+        });
+    });
+
+    await expect(cards.nth(1).locator(".jhs-115-badge__sub")).toHaveText("字幕");
+    expect(await page.evaluate(() => window.__subSearchCalls)).toBe(callsBeforeEvent);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});
+
+test("115 badge tooltip dismisses cleanly on chooser open/close and during slot re-render", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "desktop pointer hover tooltip lifecycle");
+    const { assertZeroErrors } = await boot(page, context, "list", [
+        { name: "START-657-4K.mp4", fileId: "v1", videoId: "pc1", folderId: "10" },
+    ], true, {
+        settingOverrides: {
+            enable115Match: false,
+            autoPage: "no",
+            enableLoadReview: "no",
+            enableLoadRelated: "no",
+            enableLoadPreviewVideo: "no",
+            defaultQuickFilterTab: "all",
+        },
+    });
+    const badge = page.locator(".jhs-card-match-slot .jhs-115-badge").first();
+    await expect(badge).toBeVisible();
+
+    // Hovering activates tooltip; in-place slot re-render synchronously clears the old tooltip without leaving an orphan
+    await badge.hover();
+    const activeTooltip = page.locator(".js-tooltip.is-active");
+    await expect(activeTooltip).toHaveCount(1);
+    await expect(activeTooltip).not.toContainText("字幕");
+    const clearedSynchronously = await page.evaluate(() => {
+        window.__openedPlayUrls = [];
+        window.open = (url) => { window.__openedPlayUrls.push(url); return null; };
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        controller.match.recordCarSubtitleState("fixture-account", "START-657", true);
+        controller.events.emit("one115.subtitles.updated", {
+            accountId: "fixture-account",
+            folderIds: ["10"],
+            carNums: ["START-657"],
+        });
+        return document.querySelector(".js-tooltip.is-active") === null;
+    });
+    expect(clearedSynchronously).toBe(true);
+    await expect(badge.locator(".jhs-115-badge__sub")).toHaveText("字幕");
+    await page.mouse.move(0, 0);
+    await expect(activeTooltip).toHaveCount(0);
+
+    // Hover -> left-click dismisses tooltip immediately
+    await badge.hover();
+    await expect(activeTooltip).toHaveCount(1);
+    await badge.click();
+    await expect(activeTooltip).toHaveCount(0);
+    expect(await page.evaluate(() => window.__openedPlayUrls)).toEqual(["https://115.com/?fixture=v1"]);
+    await page.mouse.move(0, 0);
+
+    // Hover -> right-click opens chooser -> Escape returns focus -> moving pointer away leaves zero tooltips
+    await badge.hover();
+    await expect(activeTooltip).toHaveCount(1);
+    await badge.click({ button: "right" });
+    await expect(activeTooltip).toHaveCount(0);
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (1)" });
+    await expect(chooser).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(chooser).toHaveCount(0);
+    await page.mouse.move(0, 0);
+    await expect(activeTooltip).toHaveCount(0);
+    assertZeroErrors();
+});
+
+test("115 chooser closes on shade click when idle while delete confirm keeps shadeClose disabled", async ({ page, context }) => {
+    const { assertZeroErrors } = await boot(page, context, "detail", candidates, true);
+    await page.evaluate(() => {
+        const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        owner.offline.listDirectory = async (_id, cid) => ({
+            items: [{ fileId: "correct-c", name: "start_657-C.mp4", isFolder: false }],
+            hasMore: false,
+            path: `/媒体库/${cid || "root"}`,
+        });
+        owner.offline.renameFile = () => new Promise((resolve) => {
+            window.__releaseBrowserBatchRename = () => resolve({ success: true });
+        });
+    });
+    const manageBtn = page.locator(".jhs-115-manage-all");
+    await expect(manageBtn).toBeVisible();
+
+    // Tier 1: idle chooser closes on shade click at (4, 4)
+    await manageBtn.click();
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (2)" });
+    await expect(chooser).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(chooser).toHaveCount(0);
+
+    // Tier 2: single rename closes via cancel guard on idle shade click; batch rename blocks shade click while running
+    await manageBtn.click();
+    await expect(chooser).toBeVisible();
+    await chooser.locator(".jhs-115-chooser__rename").first().click();
+    const singleRename = page.getByRole("dialog", { name: "重命名 115 文件" });
+    await expect(singleRename).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(singleRename).toHaveCount(0);
+    await expect(chooser).toBeVisible();
+
+    await chooser.getByRole("button", { name: "批量重命名" }).click();
+    const batchRename = page.getByRole("dialog", { name: "START-657 115 重命名预览" });
+    await expect(batchRename).toBeVisible();
+    await batchRename.getByRole("checkbox").last().uncheck();
+    await batchRename.getByRole("button", { name: "确认重命名所选文件" }).click();
+    await page.waitForFunction(() => typeof window.__releaseBrowserBatchRename === "function");
+    await page.mouse.click(4, 4);
+    await expect(batchRename).toBeVisible();
+    await page.evaluate(() => window.__releaseBrowserBatchRename());
+    await expect(batchRename.getByRole("status")).toContainText("成功");
+    await page.mouse.click(4, 4);
+    await expect(batchRename).toHaveCount(0);
+    await expect(chooser).toBeVisible();
+
+    // Tier 3: delete confirmation ignores shade click at (4, 4)
+    await chooser.locator(".jhs-115-chooser__delete").first().click();
+    const confirm = page.getByRole("dialog", { name: "移入回收站" });
+    await expect(confirm).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(confirm).toBeVisible();
+    await expect(chooser).toBeVisible();
+    await confirm.getByRole("button", { name: "取消" }).click();
+    await expect(confirm).toHaveCount(0);
+    await expect(chooser).toBeVisible();
+    assertZeroErrors();
 });
