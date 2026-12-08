@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { ONE115_VIDEO_EXTENSIONS } from "../../src/core/one-one-five-file-identity.js";
 import { createPan123Adapter } from "../../src/integrations/pan123/manifest.js";
 import { OfflineService } from "../../src/services/offline-service.js";
-import one115Manifest, { classify115OfflineError, createOne115Adapter, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
+import one115Manifest, { classify115OfflineError, createOne115Adapter, normalize115SearchEntries, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
 
 const fixture = JSON.parse(readFileSync(join(import.meta.dirname, "../fixtures/integrations/one115/search.json"), "utf8"));
 
@@ -57,12 +57,12 @@ it("normalizes 115 file search contracts and play/folder URLs", async () => {
 
 it("normalizes 115 account, offline and rename operations", async () => {
     const request = vi.fn()
-        .mockResolvedValueOnce({ data: { state: true, data: ["folder"] } })
+        .mockResolvedValueOnce({ data: { sign: "s", uid: 1 } })
         .mockResolvedValueOnce({ data: { sign: "s", time: "t", uid: 1 } })
         .mockResolvedValueOnce({ data: JSON.stringify({ state: true, task_id: "task" }) })
         .mockResolvedValueOnce({ data: { state: true } });
     const adapter = createOne115Adapter({ request });
-    await expect(adapter.checkAccount()).resolves.toEqual({ authenticated: true });
+    await expect(adapter.checkAccount()).resolves.toEqual({ authenticated: true, accountId: "1" });
     await expect(adapter.submit("magnet:?xt=urn:btih:abc", { folderId: "001234567890123456789" })).resolves.toEqual({ success: true, taskId: "task" });
     await expect(adapter.renameFile("1", "ABC-1.mkv")).resolves.toEqual({ success: true });
     expect(request.mock.calls[2][0]).toMatchObject({ method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } });
@@ -80,8 +80,91 @@ it("exposes pagination metadata using all raw entries and confirms the account i
     const request = vi.fn().mockResolvedValueOnce({ data: { sign: "fixture", uid: 12 } }).mockResolvedValueOnce({ data: { count: 3, data: [{ n: "ABC-123.mp4", fid: "1" }, { n: "notes.txt", fid: "2" }] } });
     const adapter = createOne115Adapter({ request });
     await expect(adapter.getAccountIdentity()).resolves.toEqual({ accountId: "12" });
-    await expect(adapter.searchFilePage("ABC-123", { limit: 2 })).resolves.toMatchObject({ nextOffset: 2, hasMore: true, total: 3, scanned: 2, items: [{ name: "ABC-123.mp4" }] });
+    await expect(adapter.searchFilePage("ABC-123", { limit: 2 })).resolves.toMatchObject({ nextOffset: 2, hasMore: true, total: 3, scanned: 2, items: [{ name: "ABC-123.mp4" }], subtitles: [] });
+    expect(new URL(request.mock.calls[1][0].url).searchParams.has("type")).toBe(false);
+});
+
+it("searches all types by default, splits videos and subtitles, and supports mediaType=video fallback", async () => {
+    const request = vi.fn(async (options) => {
+        if (options.url.includes("/files/search")) {
+            return {
+                data: {
+                    count: 4,
+                    data: [
+                        { fid: "1", pid: "10", pc: "pick-1", n: "ABC-123.mp4", s: 2048, t: "2026-01-01" },
+                        { fid: "2", pid: "11", n: "ABC-123.chs.srt", s: 4096, t: "2026-01-02" },
+                        { fid: "0", pid: "12", cid: "12", n: "ABC-123.srt" },
+                        { fid: "3", pid: "10", n: "ABC-123.jpg" },
+                    ],
+                },
+            };
+        }
+        return { data: { state: true } };
+    });
+    const adapter = createOne115Adapter({ request });
+
+    const normalized = normalize115SearchEntries({
+        data: [
+            { fid: "1", pid: "10", pc: "pick-1", n: "ABC-123.mp4", s: 2048, t: "2026-01-01" },
+            { fid: "2", pid: "11", n: "ABC-123.chs.srt", s: 4096, t: "2026-01-02" },
+            { fid: "0", pid: "12", n: "ABC-123.srt" },
+            { fid: "3", pid: "10", n: "ABC-123.jpg" },
+        ],
+    });
+    expect(normalized.videos).toHaveLength(1);
+    expect(normalized.subtitles).toEqual([
+        { folderId: "11", fileId: "2", name: "ABC-123.chs.srt", size: 4096, createTime: "2026-01-02", isSubtitle: true },
+    ]);
+    expect(normalize115SearchResults({ data: [{ fid: "1", pid: "10", n: "ABC-123.mp4" }, { fid: "2", pid: "11", n: "ABC-123.srt" }] })).toHaveLength(1);
+
+    const allPage = await adapter.searchFilePage("ABC-123");
+    expect(new URL(request.mock.calls[0][0].url).searchParams.has("type")).toBe(false);
+    expect(allPage.items).toHaveLength(1);
+    expect(allPage.subtitles).toHaveLength(1);
+    expect(allPage.scanned).toBe(4);
+
+    await adapter.searchFilePage("ABC-123", { mediaType: "video" });
     expect(new URL(request.mock.calls[1][0].url).searchParams.get("type")).toBe("4");
+});
+
+it("resolves checkAccount via 3-tier getAccountIdentity even with empty downpath, distinguishes auth failures from transient errors", async () => {
+    const fallbackRequest = vi.fn(async (options) => {
+        if (options.url.includes("/offine/downpath")) return { data: { state: true, data: [] } };
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "only-sign" } };
+        if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: true, data: { user_id: 77001 } } };
+        throw new Error(`Unexpected url: ${options.url}`);
+    });
+    const fallbackAdapter = createOne115Adapter({ request: fallbackRequest });
+    await expect(fallbackAdapter.checkAccount()).resolves.toEqual({ authenticated: true, accountId: "77001" });
+    expect(fallbackRequest.mock.calls.some(([opt]) => opt.url.includes("downpath"))).toBe(false);
+
+    const unauthAdapter = createOne115Adapter({
+        request: vi.fn(async () => ({ data: { state: false, errNo: 990001 } })),
+    });
+    await expect(unauthAdapter.checkAccount()).resolves.toEqual({ authenticated: false, accountId: "" });
+
+    const tier3Adapter = createOne115Adapter({
+        request: vi.fn(async (options) => {
+            if (options.url.includes("ct=offline&ac=space")) return { status: 401, data: { state: false } };
+            if (options.url === "https://my.115.com/?ct=ajax&ac=nav") return { data: { state: false } };
+            if (options.url === "https://webapi.115.com/files/index_info") return { data: { state: true, data: { uid: "99003" } } };
+            throw new Error(`Unexpected url: ${options.url}`);
+        }),
+    });
+    await expect(tier3Adapter.checkAccount()).resolves.toEqual({ authenticated: true, accountId: "99003" });
+
+    for (const transient of [
+        Object.assign(new Error("offline"), { code: "NETWORK_ERROR" }),
+        Object.assign(new Error("timeout"), { code: "TIMEOUT" }),
+        Object.assign(new Error("rate limited"), { code: "RATE_LIMITED" }),
+        Object.assign(new Error("aborted"), { code: "ABORTED" }),
+        Object.assign(new Error("circuit open"), { code: "CIRCUIT_OPEN" }),
+    ]) {
+        const transientAdapter = createOne115Adapter({
+            request: vi.fn().mockRejectedValueOnce(transient),
+        });
+        await expect(transientAdapter.checkAccount()).rejects.toBe(transient);
+    }
 });
 
 it("soft-deletes files in batches of 60 and moves items with conflict policies", async () => {

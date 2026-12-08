@@ -2,7 +2,7 @@
 
 import { defineIntegration } from "../../contracts/manifests.js";
 import { SERVICE } from "../../contracts/tokens.js";
-import { ONE115_VIDEO_EXTENSIONS } from "../../core/one-one-five-file-identity.js";
+import { ONE115_SUBTITLE_EXTENSIONS, ONE115_VIDEO_EXTENSIONS } from "../../core/one-one-five-file-identity.js";
 import { JhsError } from "../../core/jhs-error.js";
 import { request115DirectUrl } from "./direct-url.js";
 import { list115Directory, upload115Asset, upload115Subtitle } from "./file-transfers.js";
@@ -15,6 +15,7 @@ const ONE115_REQUEST_HEADERS = Object.freeze({
 });
 const AUTH_ERROR_NUMBERS = new Set([99, 990001, 990002]);
 const VIDEO_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_VIDEO_EXTENSIONS.join("|")})$`, "i");
+const SUBTITLE_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_SUBTITLE_EXTENSIONS.join("|")})$`, "i");
 const DELETE_BATCH_SIZE = 60;
 const INVALID_SEGMENT_CHARS = /[\\/:*?"<>|\x00-\x1f]/;
 
@@ -84,22 +85,50 @@ function parse115ResponseOrThrow(response) {
     return /** @type {any} */ (parsePayload(response?.data));
 }
 
-/** @param {unknown} payload */
-export function normalize115SearchResults(payload) {
+/** Split a 115 search response payload into normalized video and external subtitle entries in a single pass.
+ * @param {unknown} payload
+ */
+export function normalize115SearchEntries(payload) {
     const value = /** @type {any} */ (payload);
     if (!value || !Array.isArray(value.data)) throw new JhsError("INVALID_RESPONSE", "115 文件搜索响应无效", { source: "one115" });
-    return Object.freeze(value.data.map((/** @type {any} */ item) => {
+    /** @type {any[]} */ const videos = [];
+    /** @type {any[]} */ const subtitles = [];
+    for (const item of value.data) {
+        if (!item || typeof item !== "object") continue;
         const name = String(item.n || item.file_name || "");
-        return Object.freeze({
-            folderId: String(item.pid ?? item.cid ?? ""),
-            fileId: item.fid ? String(item.fid) : null,
-            videoId: String(item.pc || item.pick_code || ""),
-            name,
-            size: Number(item.s || item.size) || 0,
-            createTime: String(item.t || item.create_time || ""),
-            isVideo: VIDEO_EXTENSION_PATTERN.test(name),
-        });
-    }).filter((/** @type {{isVideo: boolean}} */ item) => item.isVideo));
+        if (VIDEO_EXTENSION_PATTERN.test(name)) {
+            videos.push(Object.freeze({
+                folderId: String(item.pid ?? item.cid ?? ""),
+                fileId: item.fid ? String(item.fid) : null,
+                videoId: String(item.pc || item.pick_code || ""),
+                name,
+                size: Number(item.s || item.size) || 0,
+                createTime: String(item.t || item.create_time || ""),
+                isVideo: true,
+            }));
+            continue;
+        }
+        const fileId = item.fid ? String(item.fid).trim() : "";
+        if (fileId && fileId !== "0" && SUBTITLE_EXTENSION_PATTERN.test(name)) {
+            subtitles.push(Object.freeze({
+                folderId: String(item.pid ?? item.cid ?? ""),
+                fileId,
+                name,
+                size: Number(item.s || item.size) || 0,
+                createTime: String(item.t || item.create_time || ""),
+                isSubtitle: true,
+            }));
+        }
+    }
+    return Object.freeze({
+        videos: Object.freeze(videos),
+        subtitles: Object.freeze(subtitles),
+    });
+}
+
+/** @param {unknown} payload */
+export function normalize115SearchResults(payload) {
+    return normalize115SearchEntries(payload).videos;
 }
 
 /** @param {unknown} fileIds @param {string} errorMessage */
@@ -219,9 +248,16 @@ export function createOne115Adapter(http) {
         },
         /** @param {{scope?: any}} [options] */
         async checkAccount(options = {}) {
-            const response = await request("https://webapi.115.com/offine/downpath", { capability: "account.status", scope: options.scope });
-            const payload = /** @type {any} */ (response.data);
-            return Object.freeze({ authenticated: Boolean(payload?.state && payload?.data?.length) });
+            try {
+                const { accountId } = await adapter.getAccountIdentity(options);
+                return Object.freeze({ authenticated: true, accountId });
+            } catch (error) {
+                const code = /** @type {any} */ (error)?.code;
+                if (code === "AUTH_REQUIRED" || code === "LOGIN_REQUIRED") {
+                    return Object.freeze({ authenticated: false, accountId: "" });
+                }
+                throw error;
+            }
         },
         /** @param {{scope?: any}} [options] */
         async getAccountIdentity(options = {}) {
@@ -265,7 +301,7 @@ export function createOne115Adapter(http) {
             }
             throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
         },
-        /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
+        /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean, mediaType?: "video" | string}} [options] */
         async searchFilePage(keyword, options = {}) {
             const offset = Math.max(0, Math.trunc(Number(options.offset) || 0));
             const limit = Math.max(1, Math.min(100, Math.trunc(Number(options.limit) || 50)));
@@ -273,20 +309,20 @@ export function createOne115Adapter(http) {
             url.searchParams.set("search_value", keyword);
             url.searchParams.set("offset", String(offset));
             url.searchParams.set("limit", String(limit));
-            url.searchParams.set("type", "4");
+            if (options.mediaType === "video") url.searchParams.set("type", "4");
             const response = await request(url.href, { capability: "file.search", scope: options.scope });
             const payload = parse115ResponseOrThrow(response);
             if (payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(Number(payload?.errNo ?? payload?.errno))) {
                 throw new JhsError(classify115OfflineError(payload?.error || payload?.error_msg || payload?.msg || "", payload), "115 文件查询失败", { source: "one115" });
             }
-            const items = normalize115SearchResults(payload);
+            const { videos: items, subtitles } = normalize115SearchEntries(payload);
             if (payload.data.length > limit) throw new JhsError("INVALID_RESPONSE", "115 返回条目超过请求分页上限", { source: "one115" });
             const count = payload.count == null ? null : Number(payload.count);
             const total = count !== null && Number.isSafeInteger(count) && count >= 0 ? count : null;
             const nextOffset = offset + payload.data.length;
             const hasMore = total === null ? payload.data.length === limit : nextOffset < total;
             if (hasMore && !payload.data.length) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
-            return Object.freeze({ items, total, nextOffset, hasMore, scanned: payload.data.length });
+            return Object.freeze({ items, subtitles, total, nextOffset, hasMore, scanned: payload.data.length });
         },
         /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
         async searchFiles(keyword, options = {}) { return (await adapter.searchFilePage(keyword, options)).items; },

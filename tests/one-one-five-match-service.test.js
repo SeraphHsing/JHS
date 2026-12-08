@@ -3,6 +3,7 @@ import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
 import {
     ONE115_MGSTAGE_PREFIX_MAP,
+    ONE115_SUBTITLE_EXTENSIONS,
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
     build115SearchVariants,
@@ -102,14 +103,17 @@ describe("115 file identity pure core", () => {
             { fileId: "v1", name: "ABC-123-C.mp4", isFolder: false },
             { fileId: "s1", name: "abc-123-c.srt", isFolder: false },
             { fileId: "s2", name: "ABC-123-C.chs.ass", isFolder: false },
+            { fileId: "s3", name: "ABC-123-C.ssa", isFolder: false },
+            { fileId: "s4", name: "ABC-123-C.vtt", isFolder: false },
+            { fileId: "s5", name: "ABC-123-C.sub", isFolder: false },
             { fileId: "c1", name: "ABC-123-C.jpg", isFolder: false },
             { fileId: "other", name: "ABC-123-CD2.srt", isFolder: false },
             { fileId: "dir", name: "ABC-123-C", isFolder: true },
         ];
         const siblings = findSiblingAssets(entries, "ABC-123-C.mp4");
-        expect(siblings.subtitles.map(item => item.fileId)).toEqual(["s1", "s2"]);
+        expect(siblings.subtitles.map(item => item.fileId)).toEqual(["s1", "s2", "s3", "s4", "s5"]);
         expect(siblings.covers.map(item => item.fileId)).toEqual(["c1"]);
-        expect(siblings.all.map(item => item.fileId)).toEqual(["s1", "s2", "c1"]);
+        expect(siblings.all.map(item => item.fileId)).toEqual(["s1", "s2", "s3", "s4", "s5", "c1"]);
     });
 
     it("extracts deduplicated C/破解/4K/LTX badge tags in priority order and detects hard subtitles", () => {
@@ -142,6 +146,43 @@ describe("115 file identity pure core", () => {
             visibleTags: ["C"],
             hasHardSubtitle: true,
         });
+    });
+
+    it("recognizes 4K/8K/UHD/fps/bracket variants without false positives and allows 4K fps tokens in identity matching", () => {
+        expect(ONE115_SUBTITLE_EXTENSIONS).toEqual(["srt", "ass", "ssa", "vtt", "sub"]);
+        for (const name of [
+            "ABC-123 (4K).mp4",
+            "ABC-123 （4K）.mp4",
+            "ABC-123 【4K】.mp4",
+            "ABC-123-4K中字.mp4",
+            "ABC-123-4K破解.mp4",
+            "ABC-123-4K60.mp4",
+            "ABC-123-4K60FPS.mp4",
+            "ABC-123-4K120.mp4",
+            "ABC-123-2160P60.mp4",
+            "ABC-123-3840x2160.mp4",
+            "ABC-123-UHD.mp4",
+            "ABC-123-8K.mp4",
+        ]) {
+            expect(extract115BadgeMeta([{ name }]).tags).toContain("4K");
+        }
+        expect(extract115BadgeMeta([{ name: "F4K-123.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "ABC-4K123.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "ABC-123【UC】(LTX).mp4" }])).toEqual({
+            tags: ["C", "破解", "LTX"],
+            visibleTags: ["C", "破解", "LTX"],
+            hasHardSubtitle: true,
+        });
+
+        expect(matches115FileName("ABP-101-4K60.mp4", "ABP-101")).toBe(true);
+        expect(matches115FileName("STARS-303-C-UC-LTX-4K60.mp4", "STARS-303")).toBe(true);
+        expect(matches115FileName("ABP-101-4K-60.mp4", "ABP-101")).toBe(true);
+        expect(matches115FileName("ABP-101-4K120.mp4", "ABP-101")).toBe(true);
+        expect(matches115FileName("ABP-101-8K60.mp4", "ABP-101")).toBe(true);
+        expect(matches115FileName("ABP-101-720P60.mp4", "ABP-101")).toBe(true);
+        expect(matches115FileName("ABP-101-CD-1.mp4", "ABP-101")).toBe(true);
+        expect(matches115FileName("ABC-123_DEF-456-4K60.mp4", "ABC-123")).toBe(false);
+        expect(matches115FileName("259LUXU-1234_300MIUM-5678.mp4", "LUXU-1234")).toBe(false);
     });
 });
 
@@ -619,5 +660,394 @@ describe("115 shared matching", () => {
             expect(searchFailService.isAuthPaused()).toBe(false);
             expect(searchFailService.getAuthCircuitState()).toMatchObject({ paused: false, noticePending: false });
         }
+    });
+
+    it("caches same-page matched external subtitles in memory only and cleans them on invalidateMovies/clear", async () => {
+        const openSpy = vi.fn(() => { throw new Error("unexpected indexedDB access"); });
+        vi.stubGlobal("indexedDB", { open: openSpy });
+        try {
+            const { service } = setup(async (_id, keyword) => {
+                if (keyword === "SUB-101") {
+                    return {
+                        items: [file("SUB-101.mp4", "v1", { folderId: "vid-dir", size: 1024 ** 3 })],
+                        subtitles: [
+                            { folderId: "sub-dir", fileId: "s1", name: "SUB-101.chs.srt", isSubtitle: true },
+                            { folderId: "other-dir", fileId: "s2", name: "OTHER-999.srt", isSubtitle: true },
+                        ],
+                        hasMore: false,
+                        nextOffset: 3,
+                        scanned: 3,
+                    };
+                }
+                return page([]);
+            });
+
+            const res = await service.matchMovie({ carNum: "SUB-101" });
+            expect(res.matches).toHaveLength(1);
+            expect(service.hasSessionExternalSubtitle(res.matches, "SUB-101")).toBe(true);
+            expect(service.hasSessionExternalSubtitle([{ folderId: "sub-dir", accountId: "1" }])).toBe(true);
+            expect(service.hasSessionExternalSubtitle([], "OTHER-999")).toBe(false);
+            expect(openSpy).not.toHaveBeenCalled();
+
+            service.invalidateMovies(["SUB-101"]);
+            expect(service.hasSessionExternalSubtitle([], "SUB-101")).toBe(false);
+
+            service.recordCarSubtitleState("1", "SUB-202", true);
+            expect(service.hasSessionExternalSubtitle([], "SUB-202")).toBe(true);
+            service.clear();
+            expect(service.hasSessionExternalSubtitle([], "SUB-202")).toBe(false);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("falls back to mediaType=video after 2 consecutive non-video full pages or 10 exhausted pages without a main feature", async () => {
+        const crowded = setup(async (_id, keyword, opts) => {
+            if (opts.mediaType === "video") {
+                return {
+                    items: [file("CROWD-101.mp4", "v-crowd", { size: 2 * 1024 ** 3 })],
+                    subtitles: [],
+                    hasMore: true,
+                    nextOffset: 100,
+                    scanned: 1,
+                };
+            }
+            return {
+                items: [],
+                subtitles: [],
+                hasMore: true,
+                nextOffset: opts.offset + 100,
+                scanned: 100,
+            };
+        });
+        const crowdedResult = await crowded.service.matchMovie({ carNum: "CROWD-101" });
+        expect(crowdedResult.complete).toBe(true);
+        expect(crowdedResult.matches.map(item => item.fileId)).toEqual(["v-crowd"]);
+        expect(crowded.offline.searchFilePage).toHaveBeenCalledTimes(3);
+        expect(crowded.offline.searchFilePage.mock.calls[2][2]).toMatchObject({ offset: 0, mediaType: "video" });
+
+        const exhausted = setup(async (_id, _keyword, opts) => {
+            if (opts.mediaType === "video") {
+                return {
+                    items: [file("EXHAUST-202.mp4", "v-exhaust", { size: 2 * 1024 ** 3 })],
+                    subtitles: [],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                };
+            }
+            return {
+                items: [file("EXHAUST-202-trailer.mp4", `t-${opts.offset}`, { size: 50 * 1024 * 1024 })],
+                subtitles: [],
+                hasMore: true,
+                nextOffset: opts.offset + 100,
+                scanned: 100,
+            };
+        });
+        const exhaustedResult = await exhausted.service.matchMovie({ carNum: "EXHAUST-202" });
+        expect(exhaustedResult.complete).toBe(true);
+        expect(exhaustedResult.matches[0].fileId).toBe("v-exhaust");
+        expect(exhausted.offline.searchFilePage).toHaveBeenCalledTimes(11);
+        expect(exhausted.offline.searchFilePage.mock.calls[10][2]).toMatchObject({ offset: 0, mediaType: "video" });
+    });
+
+    it("reports getKnownAuthState tri-state and deduplicates/recovers probeAccountStatus without tripping on transient errors", async () => {
+        vi.useFakeTimers();
+        try {
+            let now = new Date("2026-12-08T00:00:00Z").getTime();
+            let resolveId;
+            const offline = {
+                getAccountIdentity: vi.fn(() => new Promise(resolve => { resolveId = resolve; })),
+            };
+            const service = new OneOneFiveMatchService(offline, { clock: () => now });
+            expect(service.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
+
+            const p1 = service.probeAccountStatus();
+            const p2 = service.probeAccountStatus();
+            await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1));
+            resolveId({ accountId: "12345" });
+            const [r1, r2] = await Promise.all([p1, p2]);
+            expect(r1).toEqual({ status: "authenticated", authenticated: true, accountId: "12345" });
+            expect(r2).toEqual({ status: "authenticated", authenticated: true, accountId: "12345" });
+            expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "12345", verifiedAt: now });
+
+            const transient = Object.assign(new Error("network"), { code: "NETWORK_ERROR" });
+            offline.getAccountIdentity.mockRejectedValueOnce(transient);
+            await expect(service.probeAccountStatus({ force: true })).rejects.toBe(transient);
+            expect(service.isAuthPaused()).toBe(false);
+            expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "12345", verifiedAt: now });
+
+            offline.getAccountIdentity.mockRejectedValueOnce(Object.assign(new Error("expired"), { code: "AUTH_REQUIRED" }));
+            await expect(service.probeAccountStatus({ force: true })).resolves.toEqual({ status: "unauthenticated", authenticated: false, accountId: "" });
+            expect(service.isAuthPaused()).toBe(true);
+            expect(service.getKnownAuthState()).toEqual({ status: "expired", accountId: "", pausedUntil: now + 10 * 60_000 });
+
+            offline.getAccountIdentity.mockResolvedValueOnce({ accountId: "12345" });
+            await expect(service.probeAccountStatus({ force: true })).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "12345" });
+            expect(service.isAuthPaused()).toBe(false);
+            expect(service.getKnownAuthState().status).toBe("authenticated");
+
+            const fallbackService = new OneOneFiveMatchService({
+                checkAccount: vi.fn()
+                    .mockResolvedValueOnce({ authenticated: true, accountId: "99" })
+                    .mockResolvedValueOnce({ authenticated: false, accountId: "" })
+                    .mockRejectedValueOnce(Object.assign(new Error("timeout"), { code: "TIMEOUT" })),
+            }, { clock: () => now });
+            await expect(fallbackService.probeAccountStatus()).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "99" });
+            await expect(fallbackService.probeAccountStatus({ force: true })).resolves.toEqual({ status: "unauthenticated", authenticated: false, accountId: "" });
+            expect(fallbackService.isAuthPaused()).toBe(true);
+            await expect(fallbackService.probeAccountStatus({ force: true })).rejects.toMatchObject({ code: "TIMEOUT" });
+            now += 10 * 60_000;
+            expect(fallbackService.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("enforces 1000-entry FIFO bound, accountId isolation, and unmatchedOnly invalidation on subtitle caches", () => {
+        const service = new OneOneFiveMatchService({ getAccountIdentity: vi.fn() });
+        for (let i = 1; i <= 1005; i++) {
+            service.recordCarSubtitleState("1", `CAR-${String(i).padStart(4, "0")}`, true);
+        }
+        expect(service.movieSubtitleCache.size).toBe(1000);
+        expect(service.hasSessionExternalSubtitle([], "CAR-0001")).toBe(false);
+        expect(service.hasSessionExternalSubtitle([{ accountId: "1" }], "CAR-0006")).toBe(true);
+        expect(service.hasSessionExternalSubtitle([{ accountId: "2", folderId: "f1" }], "CAR-0006")).toBe(false);
+
+        service.recordFolderSubtitleState("1", "f1", true);
+        expect(service.hasSessionExternalSubtitle([{ accountId: "1", folderId: "f1" }])).toBe(true);
+        expect(service.hasSessionExternalSubtitle([{ accountId: "2", folderId: "f1" }])).toBe(false);
+
+        service.cache.set("1:CAR-0006", { expires: Date.now() + 60_000, result: { matches: [{ fileId: "v1" }], complete: true, continuation: null } });
+        service.cache.set("1:CAR-0007", { expires: Date.now() + 60_000, result: { matches: [], complete: true, continuation: null } });
+        expect(service.invalidateMovies(["CAR-0006", "CAR-0007"], { unmatchedOnly: true })).toBe(1);
+        expect(service.hasSessionExternalSubtitle([{ accountId: "1" }], "CAR-0006")).toBe(true);
+        expect(service.hasSessionExternalSubtitle([{ accountId: "1" }], "CAR-0007")).toBe(false);
+    });
+
+    it("caps mediaType=video fallback at 3 pages, stops early on main feature, and avoids redundant video calls on normal hits", async () => {
+        const normal = setup(async () => ({
+            items: [file("NORM-101.mp4", "v1", { size: 2 * 1024 ** 3 })],
+            subtitles: [],
+            hasMore: false,
+            nextOffset: 1,
+            scanned: 1,
+        }));
+        await normal.service.matchMovie({ carNum: "NORM-101" });
+        expect(normal.offline.searchFilePage).toHaveBeenCalledTimes(1);
+        expect(normal.offline.searchFilePage.mock.calls[0][2]?.mediaType).toBeUndefined();
+
+        const alreadyMatched = setup(async (_id, _kw, opts) => {
+            if (opts.offset === 0) {
+                return {
+                    items: [file("NORM-202.mp4", "v2", { size: 2 * 1024 ** 3 })],
+                    subtitles: [],
+                    hasMore: true,
+                    nextOffset: 100,
+                    scanned: 100,
+                };
+            }
+            return { items: [], subtitles: [], hasMore: false, nextOffset: 200, scanned: 100 };
+        });
+        await alreadyMatched.service.matchMovie({ carNum: "NORM-202" });
+        expect(alreadyMatched.offline.searchFilePage).toHaveBeenCalledTimes(2);
+        expect(alreadyMatched.offline.searchFilePage.mock.calls.every(([, , o]) => o.mediaType === undefined)).toBe(true);
+
+        let videoPageCalls = 0;
+        const capped = setup(async (_id, _kw, opts) => {
+            if (opts.mediaType === "video") {
+                videoPageCalls += 1;
+                return {
+                    items: videoPageCalls === 2 ? [file("CAP-101.mp4", "v-cap", { size: 2 * 1024 ** 3 })] : [],
+                    subtitles: [],
+                    hasMore: true,
+                    nextOffset: opts.offset + 100,
+                    scanned: 100,
+                };
+            }
+            return { items: [], subtitles: [], hasMore: true, nextOffset: opts.offset + 100, scanned: 100 };
+        });
+        const cappedResult = await capped.service.matchMovie({ carNum: "CAP-101" });
+        expect(cappedResult.complete).toBe(true);
+        expect(cappedResult.matches.map(item => item.fileId)).toEqual(["v-cap"]);
+        // 2 non-video pages + 2 video fallback pages (stopped early before 3rd page)
+        expect(capped.offline.searchFilePage).toHaveBeenCalledTimes(4);
+
+        const exhausted3 = setup(async (_id, _kw, opts) => {
+            if (opts.mediaType === "video") {
+                return { items: [], subtitles: [], hasMore: true, nextOffset: opts.offset + 100, scanned: 100 };
+            }
+            return { items: [], subtitles: [], hasMore: true, nextOffset: opts.offset + 100, scanned: 100 };
+        });
+        await exhausted3.service.matchMovie({ carNum: "CAP-202" });
+        // 2 non-video pages + 3 video fallback pages for stage 0, then 2 non-video + 3 video for stage 1 ("CAP202")
+        const videoCalls = exhausted3.offline.searchFilePage.mock.calls.filter(([, , o]) => o.mediaType === "video");
+        expect(videoCalls).toHaveLength(6);
+    });
+
+    it("clears cached verification state when matchMovie trips the auth circuit so probeAccountStatus/getKnownAuthState do not report stale authenticated", async () => {
+        let now = new Date("2026-12-08T00:00:00Z").getTime();
+        const offline = {
+            getAccountIdentity: vi.fn()
+                .mockResolvedValueOnce({ accountId: "12345" })
+                .mockRejectedValueOnce(Object.assign(new Error("expired"), { code: "AUTH_REQUIRED" })),
+            searchFilePage: vi.fn()
+                .mockRejectedValueOnce(Object.assign(new Error("expired"), { code: "AUTH_REQUIRED" })),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now });
+
+        await expect(service.probeAccountStatus()).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "12345" });
+        now += 2_000;
+        await expect(service.matchMovie({ carNum: "ABC-123" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+        expect(service.isAuthPaused()).toBe(true);
+
+        // Within 15s TTL after matchMovie tripped auth circuit, probeAccountStatus() must NOT trust stale cache or reset the circuit
+        await expect(service.probeAccountStatus()).resolves.toEqual({ status: "unauthenticated", authenticated: false, accountId: "" });
+        expect(service.isAuthPaused()).toBe(true);
+
+        // After 10-minute cooldown expires, getKnownAuthState() must return unknown rather than authenticated
+        now += 10 * 60_000;
+        expect(service.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
+    });
+
+    it("ignores stale in-flight accountPending responses across tripAuthCircuit and recovery", async () => {
+        let now = new Date("2026-12-08T00:00:00Z").getTime();
+        const deferred = [];
+        const offline = {
+            getAccountIdentity: vi.fn(() => new Promise((resolve, reject) => {
+                deferred.push({ resolve, reject });
+            })),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now });
+
+        // 1. Stale probe starts before tripAuthCircuit; a post-trip probe must NOT join it
+        const staleProbe = service.probeAccountStatus();
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1));
+        service.tripAuthCircuit();
+        expect(service.isAuthPaused()).toBe(true);
+
+        const freshProbe = service.probeAccountStatus();
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2));
+
+        // Even if the stale pre-trip identity lookup resolves with an accountId, it must not restore auth or lift the breaker
+        deferred[0].resolve({ accountId: "12345" });
+        await expect(staleProbe).resolves.toEqual({ status: "unauthenticated", authenticated: false, accountId: "" });
+        expect(service.isAuthPaused()).toBe(true);
+        expect(service.getKnownAuthState()).toEqual({ status: "expired", accountId: "", pausedUntil: now + 10 * 60_000 });
+
+        // Fresh post-trip probe succeeds (user re-logged in) and lifts the breaker
+        deferred[1].resolve({ accountId: "12345" });
+        await expect(freshProbe).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "12345" });
+        expect(service.isAuthPaused()).toBe(false);
+        expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "12345", verifiedAt: now });
+
+        // 2. A stale pre-recovery probe rejecting with AUTH_REQUIRED later must NOT re-trip the newly recovered auth state
+        const oldBeforeTrip = service.probeAccountStatus({ force: true });
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(3));
+        service.tripAuthCircuit();
+        const recovered = service.probeAccountStatus({ force: true });
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(4));
+        deferred[3].resolve({ accountId: "12345" });
+        await expect(recovered).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "12345" });
+
+        deferred[2].reject(Object.assign(new Error("late expired"), { code: "AUTH_REQUIRED" }));
+        await expect(oldBeforeTrip).resolves.toEqual({ status: "unauthenticated", authenticated: false, accountId: "" });
+        expect(service.isAuthPaused()).toBe(false);
+        expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "12345", verifiedAt: now });
+    });
+
+    it("ignores stale in-flight accountVerifyPending and search completions across tripAuthCircuit without polluting state or cache", async () => {
+        let now = new Date("2026-12-08T00:00:00Z").getTime();
+        const idQueue = [];
+        let resolveSearch;
+        const offline = {
+            getAccountIdentity: vi.fn(() => new Promise((resolve, reject) => {
+                idQueue.push({ resolve, reject });
+            })),
+            searchFilePage: vi.fn(() => new Promise((resolve) => {
+                resolveSearch = resolve;
+            })),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now });
+
+        // 1. M1 completes initial identity lookup (refreshed=true) and search, then blocks on verifyRefreshedAccount (accountVerifyPending)
+        const m1 = service.matchMovie({ carNum: "RACE-101" });
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1));
+        idQueue[0].resolve({ accountId: "1" });
+        await vi.waitFor(() => expect(offline.searchFilePage).toHaveBeenCalledTimes(1));
+        resolveSearch(page([file("RACE-101.mp4", "v1", { size: 1024 ** 3 })]));
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2));
+
+        // Trip auth circuit while M1's verifyRefreshedAccount is in flight, then recover with account "2"
+        service.tripAuthCircuit();
+        now += 1_000;
+        const recover = service.probeAccountStatus();
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(3));
+        idQueue[2].resolve({ accountId: "2" });
+        await expect(recover).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "2" });
+
+        // Late resolution of M1's stale accountVerifyPending (even with a different accountId) must NOT clear/overwrite account "2",
+        // must NOT re-trip circuit, and must NOT write RACE-101 into cache
+        now += 2_000;
+        idQueue[1].resolve({ accountId: "9" });
+        await expect(m1).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+        expect(service.isAuthPaused()).toBe(false);
+        expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "2", verifiedAt: now - 2_000 });
+        expect(service.cache.size).toBe(0);
+
+        // 2. M2 starts within 15s TTL (refreshed=false) and blocks on searchFilePage; tripAuthCircuit occurs before search resolves
+        const m2 = service.matchMovie({ carNum: "RACE-201" });
+        await vi.waitFor(() => expect(offline.searchFilePage).toHaveBeenCalledTimes(2));
+        service.tripAuthCircuit();
+        resolveSearch(page([file("RACE-201.mp4", "v2", { size: 1024 ** 3 })]));
+        await expect(m2).resolves.toMatchObject({ complete: true });
+        expect(service.isAuthPaused()).toBe(true);
+        expect(service.getKnownAuthState().status).toBe("expired");
+        expect(service.cache.size).toBe(0);
+    });
+
+    it("keeps authEpoch isolation intact across clear(), invalidateMovies(), and resetAuthCircuit() with no dangling state", async () => {
+        let now = new Date("2026-12-08T00:00:00Z").getTime();
+        const idQueue = [];
+        const offline = {
+            getAccountIdentity: vi.fn(() => new Promise((resolve, reject) => {
+                idQueue.push({ resolve, reject });
+            })),
+            searchFilePage: vi.fn(async (_id, kw) => page([file(`${kw}.mp4`, `id-${kw}`, { size: 1024 ** 3 })])),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now });
+
+        // Start a pre-trip probe, then trip circuit and invoke resetAuthCircuit/clear/invalidateMovies before stale probe settles
+        const staleProbe = service.probeAccountStatus();
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1));
+        service.tripAuthCircuit();
+        service.resetAuthCircuit();
+        service.clear();
+        expect(service.invalidateMovies(["ABC-123"])).toBe(0);
+        expect(service.isAuthPaused()).toBe(false);
+        expect(service.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
+
+        // Stale pre-trip probe resolving after resetAuthCircuit/clear must STILL be rejected by authEpoch
+        idQueue[0].resolve({ accountId: "999" });
+        await expect(staleProbe).resolves.toEqual({ status: "unauthenticated", authenticated: false, accountId: "" });
+        expect(service.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
+
+        // Subsequent fresh probe + matchMovie + invalidateMovies + clear behave cleanly
+        const freshProbe = service.probeAccountStatus();
+        await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2));
+        idQueue[1].resolve({ accountId: "999" });
+        await expect(freshProbe).resolves.toEqual({ status: "authenticated", authenticated: true, accountId: "999" });
+
+        await service.matchMovie({ carNum: "ABC-123" });
+        await service.matchMovie({ carNum: "DEF-456" });
+        expect(service.cache.size).toBe(2);
+        expect(service.invalidateMovies(["ABC-123"])).toBe(1);
+        expect(service.cache.has("999:ABC-123")).toBe(false);
+        expect(service.cache.has("999:DEF-456")).toBe(true);
+        expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "999", verifiedAt: now });
+
+        service.clear();
+        expect(service.cache.size).toBe(0);
+        expect(service.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
     });
 });

@@ -44,17 +44,21 @@ export const ONE115_UNCENSORED_SOURCE_ALIASES = Object.freeze({
     HEYZO: Object.freeze(["HEYZO"]),
 });
 
-const SUBTITLE_SIBLING_EXTENSIONS = new Set(["srt", "ass", "ssa", "vtt", "sub"]);
+/** Supported 115 external subtitle file extensions shared across sibling matching and cloud search. @type {readonly string[]} */
+export const ONE115_SUBTITLE_EXTENSIONS = Object.freeze(["srt", "ass", "ssa", "vtt", "sub"]);
+
+const SUBTITLE_SIBLING_EXTENSIONS = new Set(ONE115_SUBTITLE_EXTENSIONS);
 const COVER_SIBLING_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp"]);
 const SUBTITLE_LANG_SUFFIX = /^(\.(?:chs|cht|jpn|eng|zh|cn|sc|tc))$/i;
 const TRAILER_KEYWORD_PATTERN = /(?:^|[.\-_\s])(?:tp|trailer|sample|preview|pv|cm|予告|预告|試看|试看)(?:[.\-_\s]|$)/i;
 const SMALL_FEATURE_THRESHOLD_BYTES = 180 * 1024 * 1024;
 const KNOWN_UNCENSORED_SOURCES = new Set(Object.keys(ONE115_UNCENSORED_SOURCE_ALIASES));
 const BADGE_TAG_PRIORITY = Object.freeze(["C", "破解", "4K", "LTX"]);
-const BADGE_SUBTITLE_PATTERN = /(?:[-_.\s\[](?:UC|C))(?=$|[-_.\s\]\)])(?![-_]?\d)|中字|中文|简中|繁中|双语|硬字幕|内嵌字幕|(?:^|[-_.\s\[])(?:CHS|CHT|CN)(?=$|[-_.\s\]])/i;
-const BADGE_UNCENSORED_PATTERN = /(?:[-_.\s\[](?:UC|U))(?=$|[-_.\s\]\)])(?![-_]?\d)|破解|无码|無碼|流出|uncensored|leaked/i;
-const BADGE_4K_PATTERN = /(?:^|[-_.\s\[])(?:4K|2160P|UHD)(?=$|[-_.\s\]\)])/i;
-const BADGE_LTX_PATTERN = /(?:^|[-_.\s\[])LTX(?=$|[-_.\s\]\)])/i;
+const BADGE_SUBTITLE_PATTERN = /(?:[-_.\s\[【(](?:UC|C))(?=$|[-_.\s\]】)])(?![-_]?\d)|中字|中文|简中|繁中|双语|硬字幕|内嵌字幕|(?:^|[-_.\s\[【(])(?:CHS|CHT|CN)(?=$|[-_.\s\]】)])/i;
+const BADGE_UNCENSORED_PATTERN = /(?:[-_.\s\[【(](?:UC|U))(?=$|[-_.\s\]】)])(?![-_]?\d)|破解|无码|無碼|流出|uncensored|leaked/i;
+const BADGE_4K_PATTERN = /(?:^|[-_.\s\[【(])(?:(?:4K|8K)(?:30|60|120)?(?:FPS)?|2160P(?:30|60|120)?(?:FPS)?|3840[x×*]2160|UHD)(?=$|[-_.\s\]】)]|[\u4e00-\u9fff])/i;
+const BADGE_LTX_PATTERN = /(?:^|[-_.\s\[【(])LTX(?=$|[-_.\s\]】)])/i;
+const NON_IDENTITY_TECH_TOKEN = /^(?:(?:CD|DISC|PART)[\s_-]*\d+|[HX][\s_-]*26[45]|(?:4|8)K[\s_-]*(?:30|60|120)|(?:480|540|720)P[\s_-]*(?:30|60|120)|3840X2160|1920X1080|1280X720)$/;
 
 /** @param {string} value */
 function escapeRegex(value) {
@@ -114,8 +118,8 @@ function buildStandardPattern(code) {
 /** @param {string} evidence @param {string | null} fc2Num */
 function hasConflictingIdentity(evidence, fc2Num) {
     const identities = evidence.match(/(?<![A-Z0-9])(?:FC2[\s_-]*(?:PPV[\s_-]*)?\d+|(?:[A-Z][A-Z0-9]{0,9}|\d{1,3}[A-Z]{1,8})[\s_-]*\d+|\d{6}[\s_-]+\d+|[A-Z][A-Z0-9]*[._\s-]+\d{4}[._\s-]+\d{1,2}[._\s-]+\d{1,2})(?![A-Z0-9])/g) || [];
-    // These compact tokens describe encodings or separate discs, not movie identities.
-    if (identities.some(identity => !/^(?:(?:CD|DISC|PART)\d+|[HX]26[45])$/.test(identity))) return true;
+    // These compact tokens describe encodings, resolutions, frame rates, or separate discs, not movie identities.
+    if (identities.some(identity => !NON_IDENTITY_TECH_TOKEN.test(identity))) return true;
     if (fc2Num) {
         const numericIds = evidence.match(/(?<![A-Z0-9])\d{5,}(?![A-Z0-9])/g) || [];
         if (numericIds.some(identity => identity !== fc2Num)) return true;
@@ -314,6 +318,7 @@ export function build115PotPlayerCommand(directUrl, options = {}) {
 export function format115Size(/** @type {unknown} */ bytes) { const value = Number(bytes) || 0; if (!value) return "0 B"; const units = ["B", "KB", "MB", "GB", "TB"], index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024))); return `${(value / 1024 ** index).toFixed(index ? 2 : 0)} ${units[index]}`; }
 
 /** Extract deduplicated version micro-tags (C / 破解 / 4K / LTX) and hard-subtitle state from matched 115 filenames.
+ * Note: keep 4K detection filename-based for now; do not hardcode unverified 115 vdi clarity enum values.
  * @param {unknown} matches
  * @param {{maxTags?: number}} [options]
  * @returns {{tags: string[], visibleTags: string[], hasHardSubtitle: boolean}}

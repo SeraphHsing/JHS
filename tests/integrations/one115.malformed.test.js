@@ -1,9 +1,29 @@
 import { expect, it, vi } from "vitest";
 import { JhsError } from "../../src/core/jhs-error.js";
-import { classify115OfflineError, createOne115Adapter, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
+import { classify115OfflineError, createOne115Adapter, normalize115SearchEntries, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
 
 it("rejects malformed 115 search responses", () => {
     expect(() => normalize115SearchResults({ state: true })).toThrow(/搜索响应无效/);
+    expect(() => normalize115SearchEntries({ state: true })).toThrow(/搜索响应无效/);
+});
+
+it("ignores malformed, directory, or non-subtitle entries when normalizing search entries", () => {
+    const result = normalize115SearchEntries({
+        data: [
+            null,
+            "invalid",
+            { fid: "", n: "ABC-123.srt" },
+            { fid: "0", cid: "10", n: "ABC-123.ass" },
+            { fid: "11", n: "ABC-123.nfo" },
+            { fid: "12", n: "ABC-123.SRT" },
+            { fid: "13", pid: 0, file_name: "ABC-123.vtt", size: "bad", create_time: 12345 },
+        ],
+    });
+    expect(result.videos).toEqual([]);
+    expect(result.subtitles).toEqual([
+        { folderId: "", fileId: "12", name: "ABC-123.SRT", size: 0, createTime: "", isSubtitle: true },
+        { folderId: "0", fileId: "13", name: "ABC-123.vtt", size: 0, createTime: "12345", isSubtitle: true },
+    ]);
 });
 
 it("normalizes duplicate and login-required offline responses", async () => {
@@ -247,9 +267,17 @@ it("classifies 115 auth error codes/redirects as AUTH_REQUIRED and never turns t
         request: vi.fn()
             .mockResolvedValueOnce({ data: { state: false, errNo: 990001 } })
             .mockResolvedValueOnce({ data: { state: false, errno: 99 } })
-            .mockResolvedValueOnce({ finalUrl: "https://passport.115.com/", data: "<html>login</html>" }),
+            .mockResolvedValueOnce({ finalUrl: "https://passport.115.com/", data: "<html>login</html>" })
+            .mockResolvedValueOnce({ status: 429, data: {} })
+            .mockResolvedValueOnce({ status: 502, data: {} })
+            .mockResolvedValueOnce({ data: { count: 10, data: [{ fid: "1", n: "A.mp4" }, { fid: "2", n: "B.mp4" }] } })
+            .mockResolvedValueOnce({ data: { count: 5, data: [] } }),
     });
     await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
     await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
     await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123")).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123", { limit: 1 })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(searchAuthAdapter.searchFilePage("ABC-123", { offset: 0, limit: 10 })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
 });
