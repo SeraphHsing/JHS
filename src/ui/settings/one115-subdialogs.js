@@ -476,13 +476,19 @@ export function openOne115Subdialog(options) {
         restoreTriggerFocus();
     };
 
-    subScope.listen(cancelBtn, "click", () => closeSubdialog(true));
+    const requestCancelClose = () => {
+        if (applying || subScope.disposed) return false;
+        closeSubdialog(true);
+        return false;
+    };
+
+    subScope.listen(cancelBtn, "click", () => { requestCancelClose(); });
     subScope.listen(shell, "keydown", (/** @type {Event} */ rawEvent) => {
         const event = /** @type {KeyboardEvent} */ (rawEvent);
         if (event.key !== "Escape" || event.defaultPrevented) return;
         event.preventDefault();
         event.stopPropagation();
-        closeSubdialog(true);
+        requestCancelClose();
     });
 
     subScope.listen(applyBtn, "click", async () => {
@@ -529,13 +535,12 @@ export function openOne115Subdialog(options) {
             scrollbar: false,
             area: ui?.getDialogArea?.("md"),
             ui: { size: "md", body: "scroll" },
+            cancel: requestCancelClose,
             success: (/** @type {unknown} */ _element, /** @type {number} */ layerId) => {
                 dialogId = layerId;
                 shell.style.display = "";
                 ui?.setupEscClose?.(layerId, {
-                    requestClose: () => {
-                        if (!subScope.disposed) closeSubdialog(true);
-                    },
+                    requestClose: () => { requestCancelClose(); },
                 });
             },
             end: () => {

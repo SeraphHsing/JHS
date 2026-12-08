@@ -139,7 +139,7 @@ export async function editActress(owner, /** @type {ActorRecord} */ record) {
     const dialog = owner.getRuntimeService("dialog");
     root.hide().appendTo(owner.document.body);
     const id = openOwnedDialog(dialog, scope, {
-        root, type: 1, title: `编辑演员：${safe(record.name)}`, ui: { size: "sm", body: "scroll" }, skin: "jhs-confirm-actions", content: root, btn: ["取消", "保存"],
+        root, type: 1, title: `编辑演员：${safe(record.name)}`, ui: { size: "sm", body: "scroll", canShadeClose: () => !editor.savePending }, skin: "jhs-confirm-actions", content: root, btn: ["取消", "保存"],
         success: (/** @type {HTMLElement | {0: HTMLElement}} */ layer, /** @type {number} */ id) => {
             editor.id = id;
             editor.mounted = true;

@@ -14,7 +14,8 @@ export function patchLayerRuntime(layer, esc, doc) {
     };
     const originalOpen = layer.open;
     layer.open = function(options = {}) {
-        const prepared = prepareDialogOptions(options, { getDialogArea });
+        const close = typeof layer?.close === "function" ? (/** @type {number} */ id) => layer.close(id) : undefined;
+        const prepared = prepareDialogOptions(options, close ? { getDialogArea, close } : { getDialogArea });
         const success = prepared.success;
         const id = originalOpen.call(this, { ...prepared, success(/** @type {unknown} */ element, /** @type {number} */ id) {
             if (typeof success === "function") success.call(this, element, id);
@@ -28,12 +29,12 @@ export function patchLayerRuntime(layer, esc, doc) {
 /** @typedef {import("../../contracts/ports.js").DialogPort} DialogPort */
 /** @implements {DialogPort} */
 export class LayerDialogAdapter {
-    /** @param {{open: (options: Record<string, unknown>) => number, close: (id: number) => void, confirm: (message: string, options: Record<string, unknown>, yes: (id: number) => void, no?: (id: number) => void) => number, alert: (message: string, options?: Record<string, unknown>) => number}} layerRuntime @param {any} [utilities] */
+    /** @param {{open: (options: Record<string, unknown>) => number, close?: (id: number) => void, confirm?: (message: string, options: Record<string, unknown>, yes: (id: number) => void, no?: (id: number) => void) => number, alert?: (message: string, options?: Record<string, unknown>) => number}} layerRuntime @param {any} [utilities] */
     constructor(layerRuntime, utilities) { this.layer = layerRuntime; this.utilities = utilities; }
     /** @param {Record<string, unknown>} options */
     open(options) { return this.layer.open(this.withDefaultLayer(options)); }
     /** @param {number} id */
-    close(id) { this.layer.close(id); }
+    close(id) { this.layer.close?.(id); }
     /** @param {string} message @param {Record<string, unknown>} options @param {(id: number) => void} yes @param {(id: number) => void} [onCancel] */
     confirm(message, options = {}, yes, onCancel) {
         const { confirmText, cancelText, tone, ...dialogOptions } = options;
@@ -41,10 +42,20 @@ export class LayerDialogAdapter {
         for (const cls of ["jhs-confirm-actions", tone === "danger" ? "jhs-confirm-actions--danger" : ""]) {
             if (cls && !classes.includes(cls)) classes.push(cls);
         }
-        return this.layer.confirm(message, this.withDefaultLayer({ ...dialogOptions, skin: classes.join(" "), btn: [ cancelText || "取消", confirmText || "确定" ] }), (id) => { try { onCancel?.(id); } finally { this.layer.close(id); } }, yes);
+        return /** @type {number} */ (this.layer.confirm?.(message, this.withDefaultLayer({
+            ...dialogOptions,
+            shadeClose: dialogOptions.shadeClose ?? false,
+            skin: classes.join(" "),
+            btn: [cancelText || "取消", confirmText || "确定"],
+        }), (id) => { try { onCancel?.(id); } finally { this.layer.close?.(id); } }, yes));
     }
     /** @param {string} message @param {Record<string, unknown>} [options] */
-    alert(message, options) { return this.layer.alert(message, this.withDefaultLayer(options)); }
+    alert(message, options = {}) {
+        return /** @type {number} */ (this.layer.alert?.(message, this.withDefaultLayer({
+            ...options,
+            shadeClose: options.shadeClose ?? false,
+        })));
+    }
     /** @param {Record<string, unknown> | undefined} options */
     withDefaultLayer(options = {}) {
         if (typeof document !== "undefined") closeOwnedPopover(document);
@@ -53,6 +64,8 @@ export class LayerDialogAdapter {
             plain.zIndex ??= nextDialogZIndex();
             return plain;
         }
-        return prepareDialogOptions(options, this.utilities);
+        const close = typeof this.layer?.close === "function" ? (/** @type {number} */ id) => this.layer.close?.(id) : undefined;
+        const utils = close ? { ...this.utilities, close } : this.utilities;
+        return prepareDialogOptions(options, utils);
     }
 }

@@ -3,8 +3,11 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import { openOwnedDialog, prepareDialogOptions, trapDialogFocus } from "../src/core/dialog-shell.js";
+import { DialogEscController } from "../src/core/dialog-esc-controller.js";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { OwnedPopover } from "../src/core/owned-popover.js";
+import { LayerDialogAdapter } from "../src/platform/userscript/layer-dialog-adapter.js";
+import { openOne115Subdialog } from "../src/ui/settings/one115-subdialogs.js";
 import jquery from "jquery";
 
 let dom;
@@ -298,4 +301,313 @@ it("stops trapping focus while layer-anim-close is animating out and preserves f
     childOpts.end();
     expect(doc.activeElement).toBe(input);
     parentOpts.end();
+});
+
+it("closes tier-1 dialogs on genuine shade click and blocks drag-out or non-primary pointer clicks", () => {
+    dom = new JSDOM('<div class="layui-layer-shade" id="layui-layer-shade7"></div><div class="layui-layer" id="layui-layer7" style="z-index:10"><div id="inner">文本内容</div></div>', { url: "https://example.test/" });
+    vi.stubGlobal("window", dom.window);
+    const doc = dom.window.document;
+    const root = doc.querySelector("#layui-layer7"), shade = doc.querySelector("#layui-layer-shade7"), inner = doc.querySelector("#inner");
+    const addDocSpy = vi.spyOn(doc, "addEventListener");
+    const removeDocSpy = vi.spyOn(doc, "removeEventListener");
+    const removeShadeSpy = vi.spyOn(shade, "removeEventListener");
+    const close = vi.fn();
+    const options = prepareDialogOptions({ type: 1, ui: { body: "scroll" } }, { close });
+    expect(options.shadeClose).toBe(false);
+    options.success(root, 7);
+
+    inner.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    shade.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    expect(close).not.toHaveBeenCalled();
+
+    if (dom.window.PointerEvent) {
+        inner.dispatchEvent(new dom.window.PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        shade.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+        expect(close).not.toHaveBeenCalled();
+    }
+
+    shade.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    inner.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    shade.click();
+    expect(close).toHaveBeenCalledTimes(1);
+
+    shade.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true, button: 2 }));
+    shade.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    expect(close).toHaveBeenCalledTimes(1);
+
+    shade.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    shade.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenLastCalledWith(7);
+
+    shade.click();
+    expect(close).toHaveBeenCalledTimes(3);
+
+    options.end();
+    shade.click();
+    expect(close).toHaveBeenCalledTimes(3);
+
+    const capturedEvents = addDocSpy.mock.calls.filter(([, , capture]) => capture === true).map(([event]) => event);
+    for (const eventName of ["pointerdown", "mousedown", "click"]) {
+        expect(capturedEvents).toContain(eventName);
+        expect(removeDocSpy.mock.calls.some(([event, , capture]) => event === eventName && capture === true)).toBe(true);
+    }
+    expect(removeShadeSpy.mock.calls.some(([event]) => event === "click")).toBe(true);
+});
+
+it("routes tier-2 shade clicks through cancel before closing", () => {
+    dom = new JSDOM('<div class="layui-layer-shade" id="layui-layer-shade8"></div><div class="layui-layer" id="layui-layer8" style="z-index:10"><button>内容</button></div>', { url: "https://example.test/" });
+    vi.stubGlobal("window", dom.window);
+    const doc = dom.window.document, root = doc.querySelector("#layui-layer8"), shade = doc.querySelector("#layui-layer-shade8");
+    const close = vi.fn();
+    let allow = false;
+    const cancel = vi.fn(() => allow);
+    const options = prepareDialogOptions({ type: 1, cancel }, { close });
+    options.success(root, 8);
+
+    shade.click();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledWith(8, root);
+    expect(close).not.toHaveBeenCalled();
+
+    allow = true;
+    shade.click();
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledExactlyOnceWith(8);
+    options.end();
+});
+
+it("blocks tier-3, busy state, and higher-overlay shade clicks without leaking listeners", () => {
+    dom = new JSDOM('<div class="layui-layer-shade" id="layui-layer-shade9"></div><div class="layui-layer" id="layui-layer9" style="z-index:10"><span id="child"></span></div>', { url: "https://example.test/" });
+    vi.stubGlobal("window", dom.window);
+    const doc = dom.window.document, root = doc.querySelector("#layui-layer9"), shade = doc.querySelector("#layui-layer-shade9"), child = doc.querySelector("#child");
+
+    for (const blockedConfig of [{ type: 1, shadeClose: false }, { type: 3 }, { type: 1, shade: false }, { type: 1, shade: 0 }]) {
+        const close = vi.fn();
+        const opts = prepareDialogOptions(blockedConfig, { close });
+        opts.success(root, 9);
+        shade.click();
+        expect(close).not.toHaveBeenCalled();
+        opts.end();
+    }
+
+    let canClose = false;
+    const close = vi.fn();
+    const opts = prepareDialogOptions({ type: 1, ui: { canShadeClose: () => canClose } }, { close });
+    opts.success(root, 9);
+    shade.click();
+    expect(close).not.toHaveBeenCalled();
+
+    canClose = true;
+    root.setAttribute("aria-busy", "true");
+    shade.click();
+    expect(close).not.toHaveBeenCalled();
+    root.removeAttribute("aria-busy");
+
+    child.setAttribute("data-jhs-dialog-busy", "true");
+    shade.click();
+    expect(close).not.toHaveBeenCalled();
+    child.removeAttribute("data-jhs-dialog-busy");
+
+    const higher = doc.createElement("div");
+    higher.className = "layui-layer";
+    higher.style.zIndex = "20";
+    doc.body.append(higher);
+    shade.click();
+    expect(close).not.toHaveBeenCalled();
+    higher.remove();
+
+    for (const [overlayClass, zIndex] of [
+        ["loading-container", "5"],
+        ["fancybox-container fancybox-is-open", "5"],
+        ["viewer-container", "5"],
+        ["jhs-quick-setting-sheet", "20"],
+    ]) {
+        const blocker = doc.createElement("div");
+        blocker.className = overlayClass;
+        blocker.style.zIndex = zIndex;
+        doc.body.append(blocker);
+        shade.click();
+        expect(close).not.toHaveBeenCalled();
+        blocker.remove();
+    }
+
+    shade.click();
+    expect(close).toHaveBeenCalledExactlyOnceWith(9);
+    opts.end();
+});
+
+it("prevents real Layer shadeClose from bypassing cancel guard", () => {
+    dom = new JSDOM('<script src="https://example.test/layer.js"></script>', { runScripts: "outside-only" });
+    const { window } = dom, doc = window.document;
+    window.jQuery = jquery(window);
+    window.eval(readFileSync(join(import.meta.dirname, "browser/fixtures/layer-runtime/layer-1.0.9.min.js"), "utf8"));
+    vi.stubGlobal("window", window);
+    const cancel = vi.fn(() => false);
+    const id = window.layer.open(prepareDialogOptions({
+        type: 1, title: "守卫弹窗", content: "<div>内容</div>", shadeClose: true, anim: -1, cancel,
+    }, { close: layerId => window.layer.close(layerId) }));
+    const shade = doc.querySelector(`#layui-layer-shade${id}`);
+    expect(shade).not.toBeNull();
+    shade.click();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(doc.querySelector(`#layui-layer${id}`)).not.toBeNull();
+    window.layer.close(id);
+});
+
+it("closes real Layer tier-1 dialogs on shade click while blocking drag-out and right-click", async () => {
+    dom = new JSDOM('<script src="https://example.test/layer.js"></script>', { url: "https://example.test/", runScripts: "outside-only" });
+    const { window } = dom, doc = window.document;
+    window.jQuery = jquery(window);
+    window.eval(readFileSync(join(import.meta.dirname, "browser/fixtures/layer-runtime/layer-1.0.9.min.js"), "utf8"));
+    vi.stubGlobal("window", window);
+    const close = vi.fn(layerId => window.layer.close(layerId));
+    const id = window.layer.open(prepareDialogOptions({
+        type: 1, title: "普通弹窗", content: '<div id="real-layer-inner">正文</div>', anim: -1, isOutAnim: false,
+    }, { close }));
+    const shade = doc.querySelector(`#layui-layer-shade${id}`);
+    const inner = doc.querySelector("#real-layer-inner");
+    expect(Boolean(shade)).toBe(true);
+
+    inner.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    shade.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    expect(close).not.toHaveBeenCalled();
+    expect(Boolean(doc.querySelector(`#layui-layer${id}`))).toBe(true);
+
+    shade.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 2 }));
+    shade.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    expect(close).not.toHaveBeenCalled();
+    expect(Boolean(doc.querySelector(`#layui-layer${id}`))).toBe(true);
+
+    shade.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    shade.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    expect(close).toHaveBeenCalledExactlyOnceWith(id);
+    await vi.waitFor(() => expect(Boolean(doc.querySelector(`#layui-layer${id}`))).toBe(false));
+});
+
+it('blocks shade clicks when a descendant carries aria-busy="true" and resumes after removal', () => {
+    dom = new JSDOM('<div class="layui-layer-shade" id="layui-layer-shade10"></div><div class="layui-layer" id="layui-layer10" style="z-index:10"><button id="busy-btn">核实</button></div>', { url: "https://example.test/" });
+    vi.stubGlobal("window", dom.window);
+    const doc = dom.window.document;
+    const root = doc.querySelector("#layui-layer10");
+    const shade = doc.querySelector("#layui-layer-shade10");
+    const busyBtn = doc.querySelector("#busy-btn");
+    const close = vi.fn();
+    const options = prepareDialogOptions({ type: 1, ui: { body: "scroll" } }, { close });
+    options.success(root, 10);
+
+    busyBtn.setAttribute("aria-busy", "true");
+    shade.click();
+    expect(close).not.toHaveBeenCalled();
+
+    busyBtn.removeAttribute("aria-busy");
+    shade.click();
+    expect(close).toHaveBeenCalledExactlyOnceWith(10);
+    options.end();
+});
+
+it("blocks Escape, cancel button, and shade clicks while openOne115Subdialog is applying async patch", async () => {
+    dom = new JSDOM('<!doctype html><html><body><button id="opener">打开</button></body></html>', { url: "https://example.test/" });
+    const doc = dom.window.document;
+    const $ = jquery(dom.window);
+    vi.stubGlobal("$", $);
+    vi.stubGlobal("window", dom.window);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("HTMLElement", dom.window.HTMLElement);
+
+    let nextId = 0;
+    const layers = new Map();
+    const layerRuntime = {
+        open: vi.fn((opts) => {
+            const id = ++nextId;
+            const shade = doc.createElement("div");
+            shade.id = `layui-layer-shade${id}`;
+            shade.className = "layui-layer-shade";
+            const box = doc.createElement("div");
+            box.id = `layui-layer${id}`;
+            box.className = "layui-layer";
+            box.style.zIndex = String(opts.zIndex || 100);
+            const title = doc.createElement("div");
+            title.className = "layui-layer-title";
+            title.textContent = opts.title || "";
+            const contentEl = opts.content?.jquery ? opts.content[0] : opts.content;
+            box.append(title, contentEl);
+            doc.body.append(shade, box);
+            layers.set(id, { box, shade, end: opts.end });
+            opts.success?.(box, id);
+            return id;
+        }),
+        close: vi.fn((id) => {
+            const layer = layers.get(id);
+            if (!layer) return;
+            layers.delete(id);
+            layer.shade.remove();
+            layer.box.remove();
+            layer.end?.();
+        }),
+    };
+    const esc = new DialogEscController({ jquery: $, close: (id) => layerRuntime.close(id), document: doc });
+    const dialog = new LayerDialogAdapter(layerRuntime);
+
+    let resolvePatch;
+    const patchPromise = new Promise((resolve) => { resolvePatch = resolve; });
+    const session = {
+        snapshot: () => ({ oneOneFiveSubtitleDefaultDir: "/初始" }),
+        patch: vi.fn(() => patchPromise),
+    };
+    const onApplied = vi.fn();
+    const onCancel = vi.fn();
+    const trigger = doc.querySelector("#opener");
+    trigger.focus();
+
+    openOne115Subdialog({
+        document: doc,
+        dialog,
+        ui: {
+            jquery: $,
+            getDialogArea: () => ["720px", "700px"],
+            setupEscClose: esc.setupEscClose.bind(esc),
+            releaseEscClose: esc.releaseEscClose.bind(esc),
+        },
+        jquery: $,
+        session,
+        title: "异步提交守卫测试",
+        trigger,
+        keys: ["oneOneFiveSubtitleDefaultDir"],
+        renderBody: ({ document: bodyDoc, body, draft }) => {
+            const input = bodyDoc.createElement("input");
+            input.type = "text";
+            input.value = draft.oneOneFiveSubtitleDefaultDir || "";
+            input.addEventListener("input", () => { draft.oneOneFiveSubtitleDefaultDir = input.value; });
+            body.append(input);
+        },
+        onApplied,
+        onCancel,
+    });
+
+    const shell = doc.querySelector("[data-jhs-115-subdialog-shell]");
+    const layerBox = doc.querySelector("#layui-layer1");
+    const shade = doc.querySelector("#layui-layer-shade1");
+    const input = shell.querySelector("input");
+    input.value = "/新目录";
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+
+    shell.querySelector("[data-jhs-115-subdialog-apply]").click();
+    expect(session.patch).toHaveBeenCalledExactlyOnceWith({ oneOneFiveSubtitleDefaultDir: "/新目录" });
+
+    shell.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    layerBox.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    shell.querySelector("[data-jhs-115-subdialog-cancel]").click();
+    shade.click();
+
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(layerRuntime.close).not.toHaveBeenCalled();
+    expect(doc.querySelector("[data-jhs-115-subdialog-shell]")).toBe(shell);
+
+    resolvePatch();
+    await vi.waitFor(() => expect(doc.querySelector("[data-jhs-115-subdialog-shell]")).toBeNull());
+    expect(onApplied).toHaveBeenCalledExactlyOnceWith({ oneOneFiveSubtitleDefaultDir: "/新目录" });
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(layerRuntime.close).toHaveBeenCalledExactlyOnceWith(1);
+    esc.dispose();
 });

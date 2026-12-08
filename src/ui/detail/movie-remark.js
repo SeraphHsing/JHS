@@ -65,7 +65,7 @@ export function mountMovieRemark({ host, scope, getRecord, state, events, dialog
             /** @type {HTMLElement | null} */ let saveButton = null;
             let saving = false;
             layer = dialog.open({
-                type: 1, title: "作品备注", skin: "jhs-confirm-actions", ui: { size: "sm", body: "scroll" },
+                type: 1, title: "作品备注", skin: "jhs-confirm-actions", ui: { size: "sm", body: "scroll", canShadeClose: () => !saving },
                 content: '<div class="jhs-form-dialog"><textarea class="jhs-textarea" aria-label="作品备注"></textarea><div class="jhs-toolbar"><button type="button" class="jhs-btn jhs-btn--ghost" data-jhs-remark-clear>清空备注</button></div></div>',
                 btn: ["取消", "保存"],
                 success: (/** @type {HTMLElement | {0: HTMLElement}} */ root) => {

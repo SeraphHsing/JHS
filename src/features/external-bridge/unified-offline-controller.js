@@ -454,7 +454,7 @@ export class UnifiedOfflineController {
             release = this.ownCleanup(() => finish(false));
             index = this.dialog.open({
                 type: 0, title: "确认重新提交", content: content[0].outerHTML, ui: { size: "sm", body: "scroll", initialFocus: ".layui-layer-btn0" },
-                skin: "jhs-confirm-actions", scrollbar: false, anim: -1, area: [this.ui.getDialogArea?.("sm")?.[0] || "480px", ""],
+                skin: "jhs-confirm-actions", scrollbar: false, shadeClose: false, anim: -1, area: [this.ui.getDialogArea?.("sm")?.[0] || "480px", ""],
                 success: (/** @type {unknown} */ _root, /** @type {number} */ id) => this.ui.setupEscClose?.(id),
                 btn: ["取消", "已核实，重新提交"],
                 yes: () => finish(false), btn2: () => { finish(true); return false; },

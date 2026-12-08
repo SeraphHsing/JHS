@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { LayerDialogAdapter } from "../src/platform/userscript/layer-dialog-adapter.js";
+import { LayerDialogAdapter, patchLayerRuntime } from "../src/platform/userscript/layer-dialog-adapter.js";
 import { JHS_Z_INDEX } from "../src/core/theme.js";
 import { JSDOM } from "jsdom";
 
@@ -61,5 +61,64 @@ describe("dialog service", () => {
         const service = new LayerDialogAdapter(layer);
         service.open({ zIndex: 42, ui: false });
         expect(layer.open).toHaveBeenCalledWith({ zIndex: 42 });
+    });
+
+    it("defaults confirm and alert shadeClose to false and forwards close for controlled shade click", () => {
+        const dom = new JSDOM('<div class="layui-layer-shade" id="layui-layer-shade5"></div><div class="layui-layer" id="layui-layer5" style="z-index:10"></div>');
+        const doc = dom.window.document;
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", doc);
+        try {
+            const layer = { open: vi.fn(() => 5), close: vi.fn(), confirm: vi.fn(() => 6), alert: vi.fn(() => 7) };
+            const service = new LayerDialogAdapter(layer);
+
+            service.confirm("确认操作？", {}, vi.fn());
+            expect(layer.confirm.mock.calls[0][1].shadeClose).toBe(false);
+
+            service.alert("完成");
+            expect(layer.alert.mock.calls[0][1].shadeClose).toBe(false);
+
+            service.open({ title: "受控弹窗" });
+            const openOptions = layer.open.mock.calls[0][0];
+            expect(openOptions.shadeClose).toBe(false);
+            openOptions.success(doc.querySelector("#layui-layer5"), 5);
+            doc.querySelector("#layui-layer-shade5").click();
+            expect(layer.close).toHaveBeenCalledExactlyOnceWith(5);
+            openOptions.end();
+
+            const cancel = vi.fn(() => false);
+            service.confirm("允许受控遮罩但保留取消守卫", { shadeClose: true, cancel }, vi.fn());
+            const optInConfirm = layer.confirm.mock.calls[1][1];
+            expect(optInConfirm.shadeClose).toBe(false);
+            optInConfirm.success(doc.querySelector("#layui-layer5"), 5);
+            doc.querySelector("#layui-layer-shade5").click();
+            expect(cancel).toHaveBeenCalledOnce();
+            expect(layer.close).toHaveBeenCalledTimes(1);
+            optInConfirm.end();
+        } finally { vi.unstubAllGlobals(); dom.window.close(); }
+    });
+
+    it("forwards close and escapes through patchLayerRuntime", () => {
+        const dom = new JSDOM('<div class="layui-layer-shade" id="layui-layer-shade3"></div><div class="layui-layer" id="layui-layer3" style="z-index:10"></div>');
+        const doc = dom.window.document;
+        vi.stubGlobal("window", dom.window);
+        try {
+            const originalClose = vi.fn();
+            const originalOpen = vi.fn(options => {
+                options.success(doc.querySelector("#layui-layer3"), 3);
+                return 3;
+            });
+            const layer = { open: originalOpen, close: originalClose };
+            const esc = { setupEscClose: vi.fn(), releaseEscClose: vi.fn() };
+            patchLayerRuntime(layer, esc, doc);
+
+            layer.open({ type: 1, title: "原生通道" });
+            expect(originalOpen.mock.calls[0][0].shadeClose).toBe(false);
+            expect(esc.setupEscClose).toHaveBeenCalledWith(3);
+
+            doc.querySelector("#layui-layer-shade3").click();
+            expect(originalClose).toHaveBeenCalledExactlyOnceWith(3);
+            expect(esc.releaseEscClose).toHaveBeenCalledExactlyOnceWith(3);
+        } finally { vi.unstubAllGlobals(); dom.window.close(); }
     });
 });

@@ -185,3 +185,85 @@ test("a keyboard confirmation is centered and shields the parent layer", async (
     await expect(confirmation).toHaveCount(0);
     await expect(parent).toBeVisible();
 });
+
+test("tier-1 dialogs close on shade click while ignoring drag-out text selection", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "standard desktop pointer");
+    await boot(page, context);
+    await page.evaluate(() => {
+        window.layer.open({
+            type: 1, title: "档1普通弹窗",
+            content: '<div id="jhs-drag-select-probe">可拖选的弹窗正文内容</div>',
+            area: ["480px", "260px"], anim: -1,
+        });
+    });
+    const dialog = page.locator(".layui-layer").filter({ hasText: "档1普通弹窗" });
+    await expect(dialog).toBeVisible();
+    const probeBox = await page.locator("#jhs-drag-select-probe").boundingBox();
+    expect(probeBox).not.toBeNull();
+    await page.mouse.move(probeBox.x + probeBox.width / 2, probeBox.y + probeBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(4, 4);
+    await page.mouse.up();
+    await page.evaluate(() => {
+        const probe = document.getElementById("jhs-drag-select-probe");
+        const layer = probe.closest(".layui-layer");
+        const id = layer.id.replace("layui-layer", "");
+        const shade = document.getElementById("layui-layer-shade" + id);
+        probe.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        shade.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await expect(dialog).toBeVisible();
+    await page.mouse.click(4, 4, { button: "right" });
+    await expect(dialog).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(dialog).toHaveCount(0);
+});
+
+test("log panel closes on shade click unless a higher loading overlay is active", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "standard desktop pointer");
+    await boot(page, context);
+
+    await page.evaluate(() => window.unsafeWindow.clog.openDialog());
+    const logDialog = page.locator(".layui-layer").filter({ hasText: "JHS 运行日志" });
+    await expect(logDialog).toBeVisible();
+
+    await page.evaluate(() => window.unsafeWindow.loading());
+    await expect(page.locator(".loading-container")).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(logDialog).toBeVisible();
+
+    await page.evaluate(() => document.querySelector(".loading-container")?.remove());
+    await page.mouse.click(4, 4);
+    await expect(logDialog).toHaveCount(0);
+});
+
+test("full settings routes shade clicks through unsaved-draft guard and protects discard confirmation", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "standard desktop pointer");
+    await boot(page, context);
+
+    await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog());
+    await expect(page.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
+    await page.mouse.click(4, 4);
+    await expect(page.locator(".jhs-setting-layout")).toHaveCount(0);
+
+    await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog());
+    const saveBtn = page.locator("#saveBtn");
+    await expect(saveBtn).toHaveAttribute("data-jhs-settings-ready", "true");
+    const borderInput = page.locator("#highlightedTagNumber");
+    const nextValue = (await borderInput.inputValue()) === "17" ? "16" : "17";
+    await borderInput.fill(nextValue);
+    await expect(saveBtn).toHaveAttribute("data-jhs-dirty-count", "1");
+
+    await page.mouse.click(4, 4);
+    const confirmation = page.locator(".layui-layer-dialog").filter({ hasText: "放弃尚未保存的修改？" });
+    await expect(confirmation).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(confirmation).toBeVisible();
+    await expect(page.locator(".jhs-setting-layout")).toBeVisible();
+
+    await confirmation.locator(".layui-layer-btn0").click();
+    await expect(confirmation).toHaveCount(0);
+    await expect(page.locator(".jhs-setting-layout")).toBeVisible();
+    await expect(borderInput).toHaveValue(nextValue);
+    await expect(saveBtn).toHaveAttribute("data-jhs-dirty-count", "1");
+});

@@ -6,7 +6,7 @@ import { closeOwnedPopover } from "./owned-popover.js";
 
 /** @typedef {"base" | "warn" | "error" | "debug"} LogLevel */
 /** @typedef {{message: string, type: LogLevel, json: boolean, html: boolean, timestamp: Date}} LogEntry */
-/** @typedef {{getDialogArea: (size?: string) => [string, string], setupEscClose?: (index: number) => void, releaseEscClose?: (index: number) => void}} DialogUi */
+/** @typedef {{getDialogArea: (size?: string) => [string, string], setupEscClose?: (index: number) => void, releaseEscClose?: (index: number) => void, close?: (id: number) => unknown}} DialogUi */
 
 const labels = { base: "信息", warn: "警告", error: "错误", debug: "调试" };
 const filters = { base: ["base", "warn", "error"], warn: ["warn"], error: ["error"], debug: Object.keys(labels) };
@@ -248,6 +248,7 @@ export function createLogPanel(scope, model) {
                 finally { restore(); }
             });
             try {
+                const dialogUtils = typeof layer?.close === "function" ? { ...dialog, close: (/** @type {number} */ id) => layer.close(id) } : dialog;
                 index = layer.open(prepareDialogOptions({
                     type: 1, scrollbar: false, ui: { size: "md", body: "scroll" },
                     title: "JHS 运行日志", content: '<div class="jhs-ui jhs-logger-dialog"></div>', area: dialog.getDialogArea("md"), anim: -1,
@@ -260,7 +261,7 @@ export function createLogPanel(scope, model) {
                         update();
                     },
                     end: restore,
-                }, dialog));
+                }, dialogUtils));
             } catch (error) {
                 restore();
                 throw error;

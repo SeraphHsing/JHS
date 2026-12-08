@@ -164,8 +164,52 @@ export function mountPendingDialogShell(options, id, doc) {
     return Boolean(root && shellMounts.get(options.success)?.(root, id));
 }
 
+/** Bind controlled shade-click closing so Layer never bypasses cancel, drag-select, busy, or overlay guards.
+ * @param {LifecycleScope} scope @param {HTMLElement} root @param {number} id @param {Record<string, any> | undefined} ui
+ * @param {((id: number, root: HTMLElement) => unknown) | null} cancelHandler @param {unknown} cancelContext
+ * @param {(id: number) => unknown} closeDialog @param {() => boolean} isEnded
+ */
+function bindControlledShadeClose(scope, root, id, ui, cancelHandler, cancelContext, closeDialog, isEnded) {
+    const doc = root.ownerDocument || globalThis.document;
+    const shade = doc?.getElementById(`layui-layer-shade${id}`);
+    if (!doc || !shade) return;
+    /** @type {EventTarget | null} */
+    let lastDownTarget = null;
+    let lastDownButton = -1;
+    const resetPointer = () => {
+        lastDownTarget = null;
+        lastDownButton = -1;
+    };
+    const recordPointerDown = (/** @type {Event} */ event) => {
+        const pointer = /** @type {MouseEvent} */ (event);
+        lastDownTarget = event.target;
+        lastDownButton = typeof pointer.button === "number" ? pointer.button : 0;
+    };
+    const resetOutsideShadeClick = (/** @type {Event} */ event) => {
+        const target = /** @type {Node | null} */ (event.target);
+        if (target !== shade && !(target && "nodeType" in target && shade.contains(target))) resetPointer();
+    };
+    scope.listen(doc, "pointerdown", recordPointerDown, true);
+    scope.listen(doc, "mousedown", recordPointerDown, true);
+    scope.listen(doc, "click", resetOutsideShadeClick, true);
+    scope.listen(shade, "click", () => {
+        const target = lastDownTarget;
+        const button = lastDownButton;
+        resetPointer();
+        if (target !== null && (target !== shade || button !== 0)) return;
+        if (isEnded() || !root.isConnected || root.classList.contains("layer-anim-close") || hasHigherOverlay(root)) return;
+        if (ui?.canShadeClose?.(root, id) === false) return;
+        if (root.matches('[aria-busy="true"],[data-jhs-dialog-busy="true"]') || Boolean(root.querySelector('[aria-busy="true"],[data-jhs-dialog-busy="true"]'))) return;
+        if (cancelHandler) {
+            const shouldClose = cancelHandler.call(cancelContext, id, root);
+            if (shouldClose === false) return;
+        }
+        if (!isEnded() && root.isConnected) closeDialog(id);
+    });
+}
+
 /** 消费内部 UI 配置，保留 vendor 回调、返回值和关闭策略。 */
-/** @param {Record<string, any>} options @param {{getDialogArea?: (size: string) => string[]}} [utils] */
+/** @param {Record<string, any>} options @param {{getDialogArea?: (size: string) => string[], close?: (id: number) => unknown}} [utils] */
 export function prepareDialogOptions(options = {}, utils = {}) {
     if (prepared.has(options) || prepared.has(options.success)) return options;
     const { ui, ...vendor } = options;
@@ -174,6 +218,10 @@ export function prepareDialogOptions(options = {}, utils = {}) {
     if (lockScroll) vendor.scrollbar = true;
     const body = ["scroll", "table", "media"].includes(ui?.body) ? ui.body : "scroll";
     if (ui?.size && utils.getDialogArea) vendor.area = utils.getDialogArea(ui.size);
+    const allowShadeClose = vendor.shadeClose !== false && Number(vendor.type) !== 3 && vendor.shade !== false && vendor.shade !== 0;
+    const closeDialog = typeof utils?.close === "function" ? utils.close : null;
+    const cancelHandler = typeof vendor.cancel === "function" ? vendor.cancel : null;
+    if (allowShadeClose && closeDialog) vendor.shadeClose = false;
     /** @type {LifecycleScope | undefined} */
     let scope;
     /** @type {HTMLElement | undefined} */
@@ -240,6 +288,9 @@ export function prepareDialogOptions(options = {}, utils = {}) {
                 scope.ownObserver(observer);
             }
             resize();
+            if (allowShadeClose && closeDialog) {
+                bindControlledShadeClose(scope, root, id, ui, cancelHandler, vendor, closeDialog, () => ended);
+            }
         }
         return true;
     };
