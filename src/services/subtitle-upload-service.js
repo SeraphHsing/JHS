@@ -1,4 +1,5 @@
 // @ts-check
+import { normalizeCarNum } from "../core/movie-identity.js";
 import { ONE115_VIDEO_EXTENSIONS, rank115Candidates } from "../core/one-one-five-file-identity.js";
 import { formatSubtitleUploadName, parseSubtitleAsset, SUBTITLE_EXTENSIONS, subtitleFilename } from "../core/subtitle-asset.js";
 
@@ -48,6 +49,17 @@ function isAuthOrAbortError(error) {
     const code = String(error?.code || "");
     const msg = String(error?.message || "");
     return name === "AbortError" || code === "ABORTED" || code === "AUTH_REQUIRED" || /账号|登录|auth|abort|disposed/i.test(msg);
+}
+
+/** @param {readonly unknown[]} candidates */
+function collectCarNums(candidates) {
+    /** @type {string[]} */
+    const out = [];
+    for (const raw of candidates) {
+        const normalized = normalizeCarNum(raw);
+        if (normalized && !out.includes(normalized)) out.push(normalized);
+    }
+    return out;
 }
 
 /** @param {string} filename @param {Set<string>} existingNames */
@@ -131,7 +143,7 @@ export class SubtitleUploadService {
     resolveTargets(options) { return resolveTargets(options); }
 
     /** Inspect up to 6 matched movie directories for readable paths and subtitle signals.
-     * @param {readonly any[]} targets @param {{scope?: any}} [options]
+     * @param {readonly any[]} targets @param {{scope?: any, carNum?: string, accountId?: string}} [options]
      * @returns {Promise<Record<string, {folderPath: string, hasExternalSubtitle: boolean, hasHardSubtitle: boolean}>>}
      */
     async inspectTargets(targets, options = {}) {
@@ -151,12 +163,20 @@ export class SubtitleUploadService {
                 if (options.scope?.disposed || isAuthOrAbortError(error)) throw error;
             }
         }
+        /** @type {Set<string>} */
+        const updatedFolderIds = new Set();
+        /** @type {Set<string>} */
+        const updatedCarNums = new Set();
+        let emitAccountId = String(options.accountId || this.options.matching?.accountId || "").trim();
+        let hasUpdatedState = false;
         for (const target of candidates) {
             options.scope?.assertActive();
             const folderId = String(target.folderId);
+            const targetAccountId = String(target.accountId || options.accountId || this.options.matching?.accountId || "").trim();
             let folderPath = resolvedPaths[folderId] || String(target.folderPath || "");
             let hasExternalSubtitle = false;
             let hasHardSubtitle = (Array.isArray(target.videos) ? target.videos : []).some((/** @type {any} */ video) => hasHardSubtitleSignal(video?.name));
+            let scanComplete = false;
             if (typeof this.options.offline?.listDirectory === "function") {
                 try {
                     let offset = 0;
@@ -175,7 +195,10 @@ export class SubtitleUploadService {
                             if (isExternalSubtitleItem(item)) hasExternalSubtitle = true;
                             if (isVideoItem(item) && hasHardSubtitleSignal(item?.name)) hasHardSubtitle = true;
                         }
-                        if (!dir?.hasMore || !(dir.nextOffset > offset)) break;
+                        if (!dir?.hasMore || !(dir.nextOffset > offset)) {
+                            scanComplete = !dir?.hasMore;
+                            break;
+                        }
                         offset = dir.nextOffset;
                     }
                 } catch (error) {
@@ -183,6 +206,34 @@ export class SubtitleUploadService {
                 }
             }
             summary[folderId] = { folderPath, hasExternalSubtitle, hasHardSubtitle };
+            if (hasExternalSubtitle || scanComplete) {
+                const hadExternalBefore = !hasExternalSubtitle
+                    && this.options.matching?.hasSessionExternalSubtitle?.([{ accountId: targetAccountId, folderId }]) === true;
+                this.options.matching?.recordFolderSubtitleState?.(targetAccountId, folderId, Boolean(hasExternalSubtitle));
+                if (hasExternalSubtitle) {
+                    hasUpdatedState = true;
+                    if (!emitAccountId && targetAccountId) emitAccountId = targetAccountId;
+                    updatedFolderIds.add(folderId);
+                    for (const carNum of collectCarNums([target.carNum, options.carNum])) {
+                        updatedCarNums.add(carNum);
+                        this.options.matching?.recordCarSubtitleState?.(targetAccountId, carNum, true);
+                    }
+                } else if (hadExternalBefore) {
+                    hasUpdatedState = true;
+                    if (!emitAccountId && targetAccountId) emitAccountId = targetAccountId;
+                    updatedFolderIds.add(folderId);
+                    for (const carNum of collectCarNums([target.carNum, options.carNum])) {
+                        updatedCarNums.add(carNum);
+                    }
+                }
+            }
+        }
+        if (hasUpdatedState) {
+            await this.options.events?.emit("one115.subtitles.updated", {
+                accountId: emitAccountId,
+                folderIds: [...updatedFolderIds],
+                carNums: [...updatedCarNums],
+            });
         }
         return summary;
     }
@@ -284,8 +335,26 @@ export class SubtitleUploadService {
     /** @param {any} record @param {string} fileId @param {string} [message] */
     async finish(record, fileId, message = "已核实上传完成") {
         const next = await this.save({ ...record, fileId }, "success", message);
-        this.options.matching.clear();
+        const matching = this.options.matching;
+        const accountId = String(record.accountId || matching?.accountId || "").trim();
+        const folderId = String(record.folderId || "").trim();
+        const carNums = collectCarNums([record.carNum]);
+        const hasGranularWriteback = typeof matching?.recordFolderSubtitleState === "function"
+            || typeof matching?.recordCarSubtitleState === "function";
+        if (hasGranularWriteback) {
+            if (folderId) matching.recordFolderSubtitleState?.(accountId, folderId, true);
+            for (const carNum of carNums) matching.recordCarSubtitleState?.(accountId, carNum, true);
+        } else {
+            matching?.clear?.();
+        }
         await this.options.events?.emit("subtitle.uploaded", { carNum: record.carNum, folderId: record.folderId, accountId: record.accountId });
+        if (folderId || carNums.length) {
+            await this.options.events?.emit("one115.subtitles.updated", {
+                accountId,
+                folderIds: folderId ? [folderId] : [],
+                carNums,
+            });
+        }
         return next;
     }
 

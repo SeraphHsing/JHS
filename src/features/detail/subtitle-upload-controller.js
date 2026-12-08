@@ -81,8 +81,10 @@ export class SubtitleUploadController {
         view.controls.hidden = true;
         view.alignRow.hidden = true;
         view.targets.hidden = true;
-        let index = /** @type {number | null} */ (null);
+        let index = /** @type {number | null} */ (null), busy = false;
         const refresh = async () => {
+            if (busy) return;
+            busy = true;
             button.disabled = true;
             try {
                 const { accountId } = await uploads.currentAccount({ scope });
@@ -96,18 +98,18 @@ export class SubtitleUploadController {
                         catch (error) { current = { ...record, message: error instanceof Error ? error.message : String(error) }; }
                     }
                     scope.assertActive();
-                    this.renderRecordResult(view, current, scope);
+                    this.renderRecordResult(view, current, scope, () => busy, value => { busy = value; button.disabled = value; });
                 }
                 view.message(records.length ? "当前账号上传记录已读取，待确认项已核对远端" : "当前账号暂无该影片的上传记录");
             } catch (error) { if (!scope.disposed) view.message(error instanceof Error ? error.message : String(error)); }
-            finally { if (!scope.disposed) button.disabled = false; }
+            finally { busy = false; if (!scope.disposed) button.disabled = false; }
         };
         const button = view.button("重新核对", () => void refresh());
         scope.addCleanup(() => { if (index !== null) { const id = index; index = null; dialog.close(id); } view.root.remove(); if (input.trigger.isConnected) input.trigger.focus({ preventScroll: true }); });
         view.root.style.display = "none";
         document.body.append(view.root);
         try {
-            index = dialog.open({ type: 1, title: `字幕上传记录 ${input.movie.carNum}`, content: ui.jquery(view.root), area: ui.getResponsiveArea(["70%", "76%"]), scrollbar: false, anim: -1, ui: { body: "table" },
+            index = dialog.open({ type: 1, title: `字幕上传记录 ${input.movie.carNum}`, content: ui.jquery(view.root), area: ui.getResponsiveArea(["70%", "76%"]), scrollbar: false, anim: -1, ui: { body: "table", canShadeClose: () => !busy },
                 success: (/** @type {any} */ _root, /** @type {number} */ id) => { index = id; ui.setupEscClose(id); void refresh(); }, end: () => { index = null; scope.dispose(); },
             });
         } catch (error) { scope.dispose(); throw error; }
@@ -229,7 +231,7 @@ export class SubtitleUploadController {
 
         const inspectNewTargets = async (/** @type {any[]} */ targetList) => {
             if (typeof uploads.inspectTargets !== "function" || !targetList.length) return;
-            const info = await uploads.inspectTargets(targetList, { scope });
+            const info = await uploads.inspectTargets(targetList, { scope, carNum: input.movie?.carNum || "" });
             scope.assertActive();
             view.applyInspection(info);
         };
@@ -407,7 +409,7 @@ export class SubtitleUploadController {
         view.root.style.display = "none";
         document.body.append(view.root);
         try {
-            index = dialog.open({ type: 1, title: `字幕上传 ${input.movie.carNum}`, content: ui.jquery(view.root), area: ui.getResponsiveArea(["70%", "76%"]), scrollbar: false, anim: -1, ui: { body: "table" },
+            index = dialog.open({ type: 1, title: `字幕上传 ${input.movie.carNum}`, content: ui.jquery(view.root), area: ui.getResponsiveArea(["70%", "76%"]), scrollbar: false, anim: -1, ui: { body: "table", canShadeClose: () => !busy },
                 success: (/** @type {any} */ _root, /** @type {number} */ id) => { index = id; ui.setupEscClose(id); void load(); },
                 end: () => { index = null; scope.dispose(); },
             });

@@ -406,3 +406,133 @@ it("toggles auto-align switch round-trip, updates custom name on language change
     expect(root.textContent).toContain("落盘文件名：ABC-123-RAW.jpn.srt");
     h.scope.dispose();
 });
+
+it("forwards carNum to inspectTargets and guards shade close via ui.canShadeClose while upload dialog is busy", async () => {
+    const h = harness();
+    const settings = Object.assign(new EventTarget(), { snapshot: () => ({ enable115Match: true }) });
+    let resolveMatch;
+    const matching = {
+        matchMovie: vi.fn(() => new Promise(resolve => { resolveMatch = resolve; })),
+    };
+    let resolveSubmit;
+    const uploads = {
+        availability: () => null,
+        inspectTargets: vi.fn(async () => ({ "10": { folderPath: "/AV/10", hasExternalSubtitle: true, hasHardSubtitle: false } })),
+        submit: vi.fn(() => new Promise(resolve => { resolveSubmit = resolve; })),
+    };
+    const uploader = new SubtitleUploadController({ ...h, document, settings, matching, uploads });
+    await uploader.open({ movie: { carNum: "ABC-123" }, filename: "ABC-123.srt", asset: { extension: "srt", bytes: new ArrayBuffer(4) }, scope: h.scope, trigger: h.trigger });
+
+    const openOptions = h.dialog.open.mock.calls[0][0];
+    expect(typeof openOptions.ui?.canShadeClose).toBe("function");
+    expect(openOptions.ui.canShadeClose()).toBe(false);
+
+    resolveMatch({ matches: [{ accountId: "1", folderId: "10", name: "ABC-123.mp4", fileId: "v1" }], complete: true, continuation: null });
+    await flush();
+    expect(uploads.inspectTargets).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ carNum: "ABC-123" }));
+    expect(openOptions.ui.canShadeClose()).toBe(true);
+
+    const root = document.querySelector(".jhs-subtitles");
+    const uploadBtn = [...root.querySelectorAll("button")].find(b => b.textContent === "上传至所选目录");
+    uploadBtn.click();
+    expect(openOptions.ui.canShadeClose()).toBe(false);
+
+    resolveSubmit({ state: "success", message: "已核实上传完成", folderId: "10" });
+    await flush();
+    expect(openOptions.ui.canShadeClose()).toBe(true);
+    h.scope.dispose();
+});
+
+it("forwards carNum on lockedMatch inspection and guards openRecords shade close while reconciling", async () => {
+    const h = harness();
+    const settings = Object.assign(new EventTarget(), { snapshot: () => ({ enable115Match: false, oneOneFiveSubtitleDefaultDir: "/默认" }) });
+    const matching = { matchMovie: vi.fn() };
+    let resolveReconcile;
+    const uploads = {
+        availability: () => null,
+        inspectTargets: vi.fn(async () => ({ "10": { folderPath: "/AV/10", hasExternalSubtitle: false, hasHardSubtitle: false } })),
+        currentAccount: vi.fn(async () => ({ accountId: "1" })),
+        records: vi.fn(async () => [{ key: "k1", version: 2, state: "pending", folderId: "10", filename: "ABC-123.srt" }]),
+        reconcile: vi.fn(() => new Promise(resolve => { resolveReconcile = resolve; })),
+    };
+    const uploader = new SubtitleUploadController({ ...h, document, settings, matching, uploads });
+    await uploader.open({
+        movie: { carNum: "ABC-123" },
+        lockedMatch: { accountId: "1", folderId: "10", name: "ABC-123.mp4", fileId: "v1" },
+        filename: "ABC-123.srt",
+        asset: { extension: "srt", bytes: new ArrayBuffer(4) },
+        scope: h.scope,
+        trigger: h.trigger,
+    });
+    await flush();
+    expect(matching.matchMovie).not.toHaveBeenCalled();
+    expect(uploads.inspectTargets).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ carNum: "ABC-123" }));
+
+    await uploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    const recordsDialogOptions = h.dialog.open.mock.calls[1][0];
+    expect(typeof recordsDialogOptions.ui?.canShadeClose).toBe("function");
+    expect(recordsDialogOptions.ui.canShadeClose()).toBe(false);
+    await flush();
+    expect(uploads.reconcile).toHaveBeenCalledTimes(1);
+    expect(recordsDialogOptions.ui.canShadeClose()).toBe(false);
+    resolveReconcile({ key: "k1", version: 2, state: "success", folderId: "10", filename: "ABC-123.srt", message: "已核实上传完成" });
+    await flush();
+    expect(recordsDialogOptions.ui.canShadeClose()).toBe(true);
+    h.scope.dispose();
+});
+
+it("guards shade close via ui.canShadeClose during openRecords retry/recheck and open recover actions", async () => {
+    const h = harness();
+    const settings = Object.assign(new EventTarget(), { snapshot: () => ({ enable115Match: false, oneOneFiveSubtitleDefaultDir: "/默认" }) });
+    let resolveRetry, resolveRecheck, resolveRecover;
+    const uploads = {
+        availability: () => null,
+        currentAccount: vi.fn(async () => ({ accountId: "1" })),
+        records: vi.fn(async () => [
+            { key: "k-fail", version: 2, state: "pending", cleanupState: "failed", folderId: "20", filename: "ABC-123.srt", message: "清理旧同名文件失败" },
+        ]),
+        reconcile: vi.fn()
+            .mockResolvedValueOnce({ key: "k-fail", version: 2, state: "pending", cleanupState: "failed", folderId: "20", filename: "ABC-123.srt", message: "清理旧同名文件失败" })
+            .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }))
+            .mockImplementationOnce(() => new Promise(resolve => { resolveRecheck = resolve; }))
+            .mockImplementationOnce(() => new Promise(resolve => { resolveRecover = resolve; })),
+    };
+    const uploader = new SubtitleUploadController({ ...h, document, settings, matching: { matchMovie: vi.fn() }, uploads });
+
+    await uploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    const recordsOptions = h.dialog.open.mock.calls[0][0];
+    await flush();
+    expect(recordsOptions.ui.canShadeClose()).toBe(true);
+
+    const retryBtn = [...document.querySelectorAll(".jhs-subtitles button")].find(b => b.textContent === "重试删旧");
+    retryBtn.click();
+    expect(recordsOptions.ui.canShadeClose()).toBe(false);
+    resolveRetry({ key: "k-fail", version: 2, state: "pending", cleanupState: "failed", folderId: "20", filename: "ABC-123.srt", message: "清理旧同名文件失败" });
+    await flush();
+    expect(recordsOptions.ui.canShadeClose()).toBe(true);
+
+    const recheckBtn = [...document.querySelectorAll(".jhs-subtitles button")].find(b => b.textContent === "重新核对");
+    recheckBtn.click();
+    expect(recordsOptions.ui.canShadeClose()).toBe(false);
+    await flush();
+    resolveRecheck({ key: "k-fail", version: 2, state: "success", cleanupState: "done", folderId: "20", filename: "ABC-123.srt", message: "已核实上传完成并清理旧同名文件" });
+    await flush();
+    expect(recordsOptions.ui.canShadeClose()).toBe(true);
+
+    h.dialog.close(1);
+    document.body.replaceChildren();
+
+    await uploader.open({ movie: { carNum: "ABC-123" }, filename: "ABC-123.srt", asset: { extension: "srt", bytes: new ArrayBuffer(4) }, scope: h.scope, trigger: h.trigger });
+    const uploadOptions = h.dialog.open.mock.calls[1][0];
+    await flush();
+    expect(uploadOptions.ui.canShadeClose()).toBe(true);
+
+    const recoverBtn = [...document.querySelectorAll(".jhs-subtitles button")].find(b => b.textContent === "核对待确认记录");
+    recoverBtn.click();
+    expect(uploadOptions.ui.canShadeClose()).toBe(false);
+    await flush();
+    resolveRecover({ key: "k-fail", version: 2, state: "success", cleanupState: "done", folderId: "20", filename: "ABC-123.srt", message: "已核实上传完成并清理旧同名文件" });
+    await flush();
+    expect(uploadOptions.ui.canShadeClose()).toBe(true);
+    h.scope.dispose();
+});

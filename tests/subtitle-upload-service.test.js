@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
 import { normalizeFolderPath, RECORD_VERSION, resolveTargets, SubtitleUploadService } from "../src/services/subtitle-upload-service.js";
 
 const bytes = new TextEncoder().encode("1\n00:00:01,000 --> 00:00:02,000\n字幕\n").buffer;
@@ -359,4 +360,204 @@ it("collects multi-page same-name files in overwrite mode, upgrades v1 records, 
     h.offline.getAccountIdentity.mockResolvedValueOnce({ accountId: "2" });
     await expect(h.service.settleAfterLanding({ ...upgraded, replaceFileIds: ["old-x"], cleanupState: "pending" }, "new-p2")).rejects.toThrow("账号已切换");
     expect(h.offline.deleteFiles).toHaveBeenCalledTimes(1);
+});
+
+it("writes inspectTargets external subtitle hits back to matching memory cache only and emits one115.subtitles.updated", async () => {
+    const openSpy = vi.fn(() => { throw new Error("unexpected indexedDB access"); });
+    vi.stubGlobal("indexedDB", { open: openSpy });
+    try {
+        const h = harness();
+        const matching = new OneOneFiveMatchService(h.offline);
+        matching.accountId = "1";
+        const recordFolderSpy = vi.spyOn(matching, "recordFolderSubtitleState");
+        const recordCarSpy = vi.spyOn(matching, "recordCarSubtitleState");
+        const service = new SubtitleUploadService({ offline: h.offline, storage: h.storage, matching, events: h.events, locks: h.service.locks });
+
+        h.offline.listDirectory.mockImplementation(async (_provider, folderId) => {
+            if (folderId === "10") return { items: [{ fileId: "s1", name: "chs.ass", isFolder: false }], hasMore: false };
+            if (folderId === "20") return { items: [{ fileId: "s2", name: "ABC-123.zh.srt", isFolder: false }], hasMore: false };
+            return { items: [{ fileId: "v3", name: "ABC-123.mp4", isFolder: false }], hasMore: false };
+        });
+
+        await service.inspectTargets([
+            { accountId: "1", folderId: "10", carNum: "abc-123", videos: [] },
+            { accountId: "1", folderId: "20", videos: [] },
+            { accountId: "1", folderId: "30", videos: [] },
+        ], { carNum: "abc-123" });
+
+        expect(recordFolderSpy).toHaveBeenCalledWith("1", "10", true);
+        expect(recordFolderSpy).toHaveBeenCalledWith("1", "20", true);
+        expect(recordFolderSpy).toHaveBeenCalledWith("1", "30", false);
+        expect(recordCarSpy).toHaveBeenCalledWith("1", "ABC-123", true);
+        expect(recordCarSpy).not.toHaveBeenCalledWith("1", "ABC-123", false);
+        expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "10" }])).toBe(true);
+        expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "20" }])).toBe(true);
+        expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "30" }])).toBe(false);
+        expect(matching.hasSessionExternalSubtitle([], "ABC-123")).toBe(true);
+        expect(h.events.emit).toHaveBeenCalledTimes(1);
+        expect(h.events.emit).toHaveBeenCalledWith("one115.subtitles.updated", {
+            accountId: "1",
+            folderIds: ["10", "20"],
+            carNums: ["ABC-123"],
+        });
+        expect(h.storage.setValue).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
+it("records false only on complete subtitle-free inspection and preserves prior true when truncated or failed", async () => {
+    const h = harness();
+    const matching = new OneOneFiveMatchService(h.offline);
+    matching.accountId = "1";
+    const recordFolderSpy = vi.spyOn(matching, "recordFolderSubtitleState");
+    const service = new SubtitleUploadService({ offline: h.offline, storage: h.storage, matching, events: h.events, locks: h.service.locks });
+
+    for (const folderId of ["10", "20", "30", "40"]) matching.recordFolderSubtitleState("1", folderId, true);
+
+    h.offline.listDirectory.mockImplementation(async (_provider, folderId, opts) => {
+        if (folderId === "10") return { items: [], hasMore: false };
+        if (folderId === "20") return { items: [], hasMore: true, nextOffset: opts.offset };
+        if (folderId === "30") return { items: [], hasMore: true, nextOffset: opts.offset + 100 };
+        if (folderId === "40") throw new Error("network timeout");
+        if (folderId === "50") {
+            if (opts.offset === 0) return { items: [{ fileId: "s5", name: "chs.srt", isFolder: false }], hasMore: true, nextOffset: 100 };
+            throw new Error("page 2 failed");
+        }
+        return { items: [], hasMore: false };
+    });
+
+    await service.inspectTargets([
+        { accountId: "1", folderId: "10", videos: [] },
+        { accountId: "1", folderId: "20", videos: [] },
+        { accountId: "1", folderId: "30", videos: [] },
+        { accountId: "1", folderId: "40", videos: [] },
+        { accountId: "1", folderId: "50", videos: [] },
+    ], { carNum: "XYZ-789" });
+
+    expect(recordFolderSpy).toHaveBeenCalledWith("1", "10", false);
+    expect(recordFolderSpy).not.toHaveBeenCalledWith("1", "20", false);
+    expect(recordFolderSpy).not.toHaveBeenCalledWith("1", "30", false);
+    expect(recordFolderSpy).not.toHaveBeenCalledWith("1", "40", false);
+    expect(recordFolderSpy).toHaveBeenCalledWith("1", "50", true);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "10" }])).toBe(false);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "20" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "30" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "40" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "50" }])).toBe(true);
+    expect(h.events.emit).toHaveBeenCalledWith("one115.subtitles.updated", {
+        accountId: "1",
+        folderIds: ["10", "50"],
+        carNums: ["XYZ-789"],
+    });
+});
+
+it("updates memory subtitle cache and emits one115.subtitles.updated on upload finish without breaking subtitle.uploaded", async () => {
+    const h = harness();
+    const matching = new OneOneFiveMatchService(h.offline);
+    matching.accountId = "1";
+    matching.recordFolderSubtitleState("1", "77", true);
+    matching.recordCarSubtitleState("1", "OLD-777", true);
+    matching.folderPathCache.set("1:77", "/AV/77");
+    const clearSpy = vi.spyOn(matching, "clear");
+    const service = new SubtitleUploadService({ offline: h.offline, storage: h.storage, matching, events: h.events, locks: h.service.locks });
+    h.offline.listDirectory.mockImplementation(async () => ({
+        items: h.offline.uploadSubtitle.mock.calls.length ? [{ name: file.filename, size: bytes.byteLength, fileId: "55" }] : [],
+        hasMore: false,
+    }));
+
+    const result = await service.submit({ ...file, carNum: "abc-123" });
+    expect(result).toMatchObject({ state: "success", fileId: "55" });
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "10" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([], "ABC-123")).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "77" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([], "OLD-777")).toBe(true);
+    expect(matching.folderPathCache.get("1:77")).toBe("/AV/77");
+    expect(h.events.emit).toHaveBeenNthCalledWith(1, "subtitle.uploaded", { carNum: "abc-123", folderId: "10", accountId: "1" });
+    expect(h.events.emit).toHaveBeenNthCalledWith(2, "one115.subtitles.updated", {
+        accountId: "1",
+        folderIds: ["10"],
+        carNums: ["ABC-123"],
+    });
+});
+
+it("recognizes .ssa/.vtt/.sub external subtitles, avoids emitting when nothing changes, and preserves writeback on lazy default-dir and multi-dir uploads", async () => {
+    const h = harness();
+    const matching = new OneOneFiveMatchService(h.offline);
+    matching.accountId = "1";
+    const service = new SubtitleUploadService({ offline: h.offline, storage: h.storage, matching, events: h.events, locks: h.service.locks });
+
+    // Clean initial scan with no external subtitles should record false without emitting.
+    h.offline.listDirectory.mockResolvedValue({ items: [{ fileId: "v1", name: "NO-SUB.mp4", isFolder: false }], hasMore: false });
+    await service.inspectTargets([{ accountId: "1", folderId: "40", videos: [] }], { carNum: "NO-SUB-01" });
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "40" }], "NO-SUB-01")).toBe(false);
+    expect(h.events.emit).not.toHaveBeenCalled();
+
+    // .ssa / .vtt / .sub (including non-carNum filenames) should all count as external subtitles.
+    h.offline.listDirectory.mockImplementation(async (_provider, folderId) => {
+        if (folderId === "41") return { items: [{ fileId: "s1", name: "jpn.ssa", isFolder: false }], hasMore: false };
+        if (folderId === "42") return { items: [{ fileId: "s2", name: "eng.vtt", isFolder: false }], hasMore: false };
+        if (folderId === "43") return { items: [{ fileId: "s3", name: "chs.sub", isFolder: false }], hasMore: false };
+        return { items: [], hasMore: false };
+    });
+    const inspected = await service.inspectTargets([
+        { accountId: "1", folderId: "41", videos: [] },
+        { accountId: "1", folderId: "42", videos: [] },
+        { accountId: "1", folderId: "43", videos: [] },
+    ], { carNum: "sub-002" });
+    expect(inspected["41"].hasExternalSubtitle).toBe(true);
+    expect(inspected["42"].hasExternalSubtitle).toBe(true);
+    expect(inspected["43"].hasExternalSubtitle).toBe(true);
+    expect(h.events.emit).toHaveBeenCalledWith("one115.subtitles.updated", {
+        accountId: "1",
+        folderIds: ["41", "42", "43"],
+        carNums: ["SUB-002"],
+    });
+
+    // Lazy default-dir creation + multi-directory consecutive uploads write back each folderId after matching.clear().
+    h.events.emit.mockClear();
+    const uploadedByFolder = new Map();
+    h.offline.ensureFolderPath.mockResolvedValueOnce({ folderId: "99", path: "/字幕/默认", created: true });
+    h.offline.uploadSubtitle.mockImplementation(async (_provider, target, opts) => {
+        uploadedByFolder.set(target.folderId, { name: target.filename, size: bytes.byteLength, fileId: `fid-${target.folderId}` });
+        opts.onMutationDispatch();
+        return { fileId: `fid-${target.folderId}` };
+    });
+    h.offline.listDirectory.mockImplementation(async (_provider, folderId) => ({
+        items: uploadedByFolder.has(folderId) ? [uploadedByFolder.get(folderId)] : [],
+        hasMore: false,
+    }));
+
+    const lazyResult = await service.submit({
+        carNum: "def-777",
+        accountId: "1",
+        folderId: "",
+        folderPath: "/字幕/默认/",
+        filename: "DEF-777.zh.srt",
+        bytes,
+    });
+    const extraResult = await service.submit({
+        carNum: "def-777",
+        accountId: "1",
+        folderId: "88",
+        filename: "DEF-777.zh.srt",
+        bytes,
+    });
+    expect(lazyResult).toMatchObject({ state: "success", folderId: "99", fileId: "fid-99" });
+    expect(extraResult).toMatchObject({ state: "success", folderId: "88", fileId: "fid-88" });
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "99" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([{ accountId: "1", folderId: "88" }])).toBe(true);
+    expect(matching.hasSessionExternalSubtitle([], "DEF-777")).toBe(true);
+    expect(h.events.emit).toHaveBeenCalledWith("one115.subtitles.updated", {
+        accountId: "1",
+        folderIds: ["99"],
+        carNums: ["DEF-777"],
+    });
+    expect(h.events.emit).toHaveBeenCalledWith("one115.subtitles.updated", {
+        accountId: "1",
+        folderIds: ["88"],
+        carNums: ["DEF-777"],
+    });
 });
