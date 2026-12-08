@@ -48,6 +48,7 @@ export const ONE115_UNCENSORED_SOURCE_ALIASES = Object.freeze({
 export const ONE115_SUBTITLE_EXTENSIONS = Object.freeze(["srt", "ass", "ssa", "vtt", "sub"]);
 
 const SUBTITLE_SIBLING_EXTENSIONS = new Set(ONE115_SUBTITLE_EXTENSIONS);
+const VIDEO_EXTENSION_SET = new Set(ONE115_VIDEO_EXTENSIONS);
 const COVER_SIBLING_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp"]);
 const SUBTITLE_LANG_SUFFIX = /^(\.(?:chs|cht|jpn|eng|zh|cn|sc|tc))$/i;
 const TRAILER_KEYWORD_PATTERN = /(?:^|[.\-_\s])(?:tp|trailer|sample|preview|pv|cm|予告|预告|試看|试看)(?:[.\-_\s]|$)/i;
@@ -56,9 +57,31 @@ const KNOWN_UNCENSORED_SOURCES = new Set(Object.keys(ONE115_UNCENSORED_SOURCE_AL
 const BADGE_TAG_PRIORITY = Object.freeze(["C", "破解", "4K", "LTX"]);
 const BADGE_SUBTITLE_PATTERN = /(?:[-_.\s\[【(](?:UC|C))(?=$|[-_.\s\]】)])(?![-_]?\d)|中字|中文|简中|繁中|双语|硬字幕|内嵌字幕|(?:^|[-_.\s\[【(])(?:CHS|CHT|CN)(?=$|[-_.\s\]】)])/i;
 const BADGE_UNCENSORED_PATTERN = /(?:[-_.\s\[【(](?:UC|U))(?=$|[-_.\s\]】)])(?![-_]?\d)|破解|无码|無碼|流出|uncensored|leaked/i;
+const BADGE_COMPACT_SUBTITLE_PATTERN = /(?<![A-Z0-9])(?:\d{4})?[A-Z]{2,8}[-_\s]?\d{2,7}(?:FHD|UHD|HD)?(?:UC|CU|CHS|CHT|CH|C)(?=$|[-_.\s\]】)]|(?:FHD|UHD|HD)(?=$|[-_.\s\]】)]))/i;
+const BADGE_COMPACT_UNCENSORED_PATTERN = /(?<![A-Z0-9])(?:\d{4})?[A-Z]{2,8}[-_\s]?\d{2,7}(?:FHD|UHD|HD)?(?:UC|CU|U)(?=$|[-_.\s\]】)]|(?:FHD|UHD|HD)(?=$|[-_.\s\]】)]))/i;
 const BADGE_4K_PATTERN = /(?:^|[-_.\s\[【(])(?:(?:4K|8K)(?:30|60|120)?(?:FPS)?|2160P(?:30|60|120)?(?:FPS)?|3840[x×*]2160|UHD)(?=$|[-_.\s\]】)]|[\u4e00-\u9fff])/i;
 const BADGE_LTX_PATTERN = /(?:^|[-_.\s\[【(])LTX(?=$|[-_.\s\]】)])/i;
 const NON_IDENTITY_TECH_TOKEN = /^(?:(?:CD|DISC|PART)[\s_-]*\d+|[HX][\s_-]*26[45]|(?:4|8)K[\s_-]*(?:30|60|120)|(?:480|540|720)P[\s_-]*(?:30|60|120)|3840X2160|1920X1080|1280X720)$/;
+const NON_TLD_CORE = "ZH|CHS|CHT|JPN|ENG|SC|TC|UHD|FHD|HD|MP4|MKV|AVI|MOV|FLV|WMV|TS|M2TS|M4V|RMVB|WEBM|MPG|MPEG|SRT|ASS|SSA|VTT|SUB|JPG|JPEG|PNG|WEBP|NFO";
+const WWW_NON_TLD_SUFFIX = `(?:${NON_TLD_CORE})`;
+const DOMAIN_HOST_LABELS = "(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\\.)+";
+const EXACT_DOMAIN_CANDIDATE = new RegExp(`^(?:HTTPS?:\\/\\/)?(${DOMAIN_HOST_LABELS})(?!${WWW_NON_TLD_SUFFIX}$)([A-Z]{2,12})$`, "i");
+const BRACKETED_DOMAIN_CANDIDATE = new RegExp(
+    `[\\[【(]\\s*((?:HTTPS?:\\/\\/)?${DOMAIN_HOST_LABELS}(?!${WWW_NON_TLD_SUFFIX}\\b)[A-Z]{2,12})\\s*[\\]】)]`,
+    "gi",
+);
+const LEADING_BARE_DOMAIN_PATTERN = new RegExp(
+    `^((?:HTTPS?:\\/\\/)?(?:WWW\\.(?:[A-Z0-9-]+\\.)+(?!${WWW_NON_TLD_SUFFIX}\\b)[A-Z]{2,12}|[A-Z0-9-]{2,}\\.(?:COM|NET|ORG|CC|ME|TV|XYZ|TOP|VIP|INFO|CLUB|SITE|LIVE|PRO|IO|CO|LA|IN|US|PW|WS|TW|HK|JP|KR|SX|TO|GG|APP|DEV|ONE|RUN|FUN|LINK|SHOP|ONLINE|WORK|WORLD|CLOUD|STORE|SPACE|TODAY|MEDIA|VIDEO|SEX|XXX|PORN|ADULT|ASIA|MOE|AC|IM|SO|VC|BZ|NU|SE|NL|DE|RU|UK|CA|AU|EU)))(?=[@\\-_\\s\\[【(])`,
+    "i",
+);
+const EXPLICIT_IDENTITY_IN_SEGMENT = /(?<![A-Z0-9])(?:FC2[\s_-]*(?:PPV[\s_-]*)?\d+|[A-Z]{2,8}[\s_-]+\d{2,7}|\d{3}[A-Z]{2,8}[\s_-]+\d{2,6}|\d{6}[\s_-]+\d{2,4}|[A-Z][A-Z0-9]*[._\s-]+\d{4}[._\s-]+\d{1,2}[._\s-]+\d{1,2})(?![A-Z0-9])/i;
+const COMPACT_ATTACHED_SUFFIX = "(?:(?:FHD|UHD|HD)(?:UC|CU|CHS|CHT|CH|C|U)?|(?:UC|CU|CHS|CHT|CH|C|U)(?:FHD|UHD|HD)?)";
+const KNOWN_SITE_WATERMARK_TOKENS = new Set(["SIS001", "THZ", "T66Y", "98T", "1024"]);
+const COMPACT_IDENTITY_SEGMENT = new RegExp(
+    `^(?:FC2(?:PPV)?\\d+|(?:\\d{1,4})?[A-Z]{2,8}\\d{2,7}|[A-Z]\\d{4,7})(?:${COMPACT_ATTACHED_SUFFIX})?$`,
+    "i",
+);
+const PROMO_VIDEO_KEYWORD_PATTERN = /宣传|广告|推广|福利|游戏大全|澳门|赌场|博彩|新葡京|网址|官网|最新地址|加群|公众号|联系客服/;
 
 /** @param {string} value */
 function escapeRegex(value) {
@@ -105,19 +128,101 @@ function parseWesternRelease(target) {
     return { label: match[1], year: match[2], shortYear: match[2].slice(-2), month: match[3], day: match[4] };
 }
 
+/** @param {string} seg */
+function isPromoDomainSegment(seg) {
+    const trimmed = String(seg ?? "").trim();
+    const match = trimmed.match(EXACT_DOMAIN_CANDIDATE);
+    if (!match) return false;
+    const tld = match[2].toUpperCase();
+    const hostWithoutWww = trimmed.replace(/^https?:\/\//i, "");
+    if (/^www\./i.test(hostWithoutWww)) return true;
+    const firstLabel = hostWithoutWww.split(".")[0];
+    if (EXPLICIT_IDENTITY_IN_SEGMENT.test(firstLabel)) return false;
+    if (tld === "CN" && COMPACT_IDENTITY_SEGMENT.test(firstLabel) && !NON_IDENTITY_TECH_TOKEN.test(firstLabel.toUpperCase())) {
+        return false;
+    }
+    return true;
+}
+
+/** @param {string} text */
+function stripBracketedDomains(text) {
+    return text.replace(BRACKETED_DOMAIN_CANDIDATE, (full, inner) => (isPromoDomainSegment(inner) ? " " : full));
+}
+
+/** @param {string} rest */
+function hasRemainingIdentity(rest) {
+    if (EXPLICIT_IDENTITY_IN_SEGMENT.test(rest)) return true;
+    const compactMatches = rest.toUpperCase().match(/(?<![A-Z0-9])(?:FC2(?:PPV)?\d+|(?:\d{1,4})?[A-Z]{2,8}\d{2,7}|[A-Z]\d{4,7})(?![A-Z0-9])/g) || [];
+    return compactMatches.some(token => !NON_IDENTITY_TECH_TOKEN.test(token) && !KNOWN_SITE_WATERMARK_TOKENS.has(token));
+}
+
+/** @param {string} text */
+function stripLeadingBareDomain(text) {
+    const trimmed = text.trimStart();
+    const match = trimmed.match(LEADING_BARE_DOMAIN_PATTERN);
+    if (!match) return text;
+    const matchedDomain = match[1];
+    const rest = trimmed.slice(matchedDomain.length);
+    if (!/[A-Z0-9]/i.test(rest) && !/[^\x00-\x7F]/.test(rest)) return text;
+    const withoutScheme = matchedDomain.replace(/^https?:\/\//i, "");
+    if (!/^www\./i.test(withoutScheme)) {
+        const host = withoutScheme.split(".")[0];
+        if (EXPLICIT_IDENTITY_IN_SEGMENT.test(host)) return text;
+        if (!NON_IDENTITY_TECH_TOKEN.test(host.toUpperCase()) && COMPACT_IDENTITY_SEGMENT.test(host) && !hasRemainingIdentity(rest)) {
+            return text;
+        }
+    }
+    return ` ${rest}`;
+}
+
+/** Strip promo domain and site watermark noise from a NFKC/dash-normalized, extension-less stem.
+ * @param {unknown} stem
+ * @returns {string}
+ */
+export function strip115WatermarkNoise(stem) {
+    if (typeof stem !== "string" || !stem) return "";
+    let cleaned = stripBracketedDomains(stem);
+    if (cleaned.includes("@")) {
+        const segments = cleaned.split("@").map(seg => seg.trim()).filter(Boolean);
+        if (segments.length >= 2 && isPromoDomainSegment(segments[segments.length - 1])) {
+            segments.pop();
+        }
+        if (segments.length > 0) {
+            const lastIndex = segments.length - 1;
+            /** @type {string[]} */
+            const kept = [];
+            for (let i = 0; i < lastIndex; i++) {
+                const seg = segments[i];
+                const upper = seg.toUpperCase();
+                if (isPromoDomainSegment(seg) || /[^\x00-\x7F]/.test(seg) || KNOWN_SITE_WATERMARK_TOKENS.has(upper)) {
+                    continue;
+                }
+                if (EXPLICIT_IDENTITY_IN_SEGMENT.test(seg) || (!NON_IDENTITY_TECH_TOKEN.test(upper) && COMPACT_IDENTITY_SEGMENT.test(seg))) {
+                    kept.push(seg);
+                }
+            }
+            kept.push(segments[lastIndex]);
+            cleaned = stripBracketedDomains(kept.join(" "));
+        }
+    }
+    cleaned = stripLeadingBareDomain(cleaned);
+    return cleaned.replace(/\s+/g, " ").trim();
+}
+
 /** @param {string} code */
 function buildStandardPattern(code) {
     const separator = "[\\s_-]*";
     const simple = code.match(/^([A-Z]{2,8})-?(\d{2,7})$/);
     if (simple) {
-        return `(?:${escapeRegex(simple[1])}[\\s_-]+${escapeRegex(simple[2])}|${escapeRegex(simple[1])}0*${escapeRegex(simple[2].replace(/^0+(?=\d)/, ""))})`;
+        const core = `(?:${escapeRegex(simple[1])}[\\s_-]+${escapeRegex(simple[2])}|${escapeRegex(simple[1])}0*${escapeRegex(simple[2].replace(/^0+(?=\d)/, ""))})`;
+        return `(?:\\d{4})?${core}`;
     }
     return code.split("-").map(escapeRegex).join(separator);
 }
 
 /** @param {string} evidence @param {string | null} fc2Num */
 function hasConflictingIdentity(evidence, fc2Num) {
-    const identities = evidence.match(/(?<![A-Z0-9])(?:FC2[\s_-]*(?:PPV[\s_-]*)?\d+|(?:[A-Z][A-Z0-9]{0,9}|\d{1,3}[A-Z]{1,8})[\s_-]*\d+|\d{6}[\s_-]+\d+|[A-Z][A-Z0-9]*[._\s-]+\d{4}[._\s-]+\d{1,2}[._\s-]+\d{1,2})(?![A-Z0-9])/g) || [];
+    const identities = evidence.match(new RegExp(`(?<![A-Z0-9])(?:FC2[\\s_-]*(?:PPV[\\s_-]*)?\\d+|(?:[A-Z][A-Z0-9]{0,9}|\\d{1,3}[A-Z]{1,8})[\\s_-]*\\d+|\\d{6}[\\s_-]+\\d+|[A-Z][A-Z0-9]*[._\\s-]+\\d{4}[._\\s-]+\\d{1,2}[._\\s-]+\\d{1,2})(?:${COMPACT_ATTACHED_SUFFIX})?(?![A-Z0-9])`, "g")) || [];
     // These compact tokens describe encodings, resolutions, frame rates, or separate discs, not movie identities.
     if (identities.some(identity => !NON_IDENTITY_TECH_TOKEN.test(identity))) return true;
     if (fc2Num) {
@@ -173,7 +278,8 @@ export function matches115FileName(fileName, carNum) {
     const uncensored = western ? null : parseUncensored6Digit(target);
     if (!western && (!/^(?:[A-Z0-9]+-)*[A-Z]*\d+$/.test(target) || /^FC2(?:-?PPV)?$/.test(target))) return false;
 
-    const text = fileName.normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-").toUpperCase().replace(/\.[A-Z0-9]{1,6}$/, "");
+    const rawStem = fileName.normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-").replace(/\.[A-Za-z0-9]{1,6}$/, "");
+    const text = strip115WatermarkNoise(rawStem).toUpperCase();
     const number = fc2Number(target);
 
     if (western) {
@@ -201,7 +307,7 @@ export function matches115FileName(fileName, carNum) {
 
     const candidates = [target, ...resolveMgsEquivalents(target)];
     const pattern = number ? `FC2[\\s_-]*(?:PPV[\\s_-]*)?${number}` : `(?:${candidates.map(buildStandardPattern).join("|")})`;
-    const explicitRegex = new RegExp(`(?<![A-Z0-9])${pattern}(?![A-Z0-9])`, "g");
+    const explicitRegex = new RegExp(`(?<![A-Z0-9])${pattern}(?:${COMPACT_ATTACHED_SUFFIX})?(?![A-Z0-9])`, "g");
     const explicit = [...text.matchAll(explicitRegex)];
     // Remove only complete target occurrences before checking for conflicting identities.
     let evidence = text.replace(explicitRegex, " ");
@@ -213,6 +319,36 @@ export function matches115FileName(fileName, carNum) {
         evidence = text;
     }
     return !hasConflictingIdentity(evidence, number);
+}
+
+/** Detect promo/ad video filenames that should be ignored during folder fallback.
+ * @param {unknown} fileName
+ * @returns {boolean}
+ */
+export function is115PromoVideoName(fileName) {
+    if (typeof fileName !== "string" || !fileName.trim()) return false;
+    const stem = fileName.normalize("NFKC").replace(/\.[^.]{1,6}$/, "");
+    return PROMO_VIDEO_KEYWORD_PATTERN.test(stem);
+}
+
+/** Validate an unnamed large video inside a matched folder when no identity-bearing video exists.
+ * @param {Record<string, any> | null | undefined} entry
+ * @param {unknown} carNum
+ * @returns {boolean}
+ */
+export function is115UnnamedMainFeatureCandidate(entry, carNum) {
+    if (!entry || entry.isFolder || typeof entry.name !== "string") return false;
+    const name = entry.name.trim();
+    const ext = name.match(/\.([^.]+)$/)?.[1]?.toLowerCase() || "";
+    if (!ext || !VIDEO_EXTENSION_SET.has(ext)) return false;
+    const size = Number(entry.size);
+    if (!Number.isFinite(size) || size < SMALL_FEATURE_THRESHOLD_BYTES) return false;
+    if (get115LowPriorityReason(entry) || is115PromoVideoName(name)) return false;
+    const rawStem = name.normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-").replace(/\.[A-Za-z0-9]{1,6}$/, "");
+    const cleaned = strip115WatermarkNoise(rawStem).toUpperCase();
+    const normalizedCarNum = normalizeCarNum(carNum);
+    const fc2Num = normalizedCarNum ? fc2Number(normalizedCarNum) : null;
+    return !hasConflictingIdentity(cleaned, fc2Num);
 }
 
 /** Return low-priority reason for trailers/samples or small videos (< 180 MB), or empty string for main features.
@@ -329,9 +465,10 @@ export function extract115BadgeMeta(matches, options = {}) {
     for (const item of list) {
         const raw = typeof item === "string" ? item : item?.name;
         if (typeof raw !== "string" || !raw.trim()) continue;
-        const stem = raw.normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-").replace(/\.[^.]{1,6}$/, "");
-        if (BADGE_SUBTITLE_PATTERN.test(stem)) found.add("C");
-        if (BADGE_UNCENSORED_PATTERN.test(stem)) found.add("破解");
+        const rawStem = raw.normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-").replace(/\.[^.]{1,6}$/, "");
+        const stem = strip115WatermarkNoise(rawStem);
+        if (BADGE_SUBTITLE_PATTERN.test(stem) || BADGE_COMPACT_SUBTITLE_PATTERN.test(stem)) found.add("C");
+        if (BADGE_UNCENSORED_PATTERN.test(stem) || BADGE_COMPACT_UNCENSORED_PATTERN.test(stem)) found.add("破解");
         if (BADGE_4K_PATTERN.test(stem)) found.add("4K");
         if (BADGE_LTX_PATTERN.test(stem)) found.add("LTX");
     }

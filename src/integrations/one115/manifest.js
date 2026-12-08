@@ -85,7 +85,7 @@ function parse115ResponseOrThrow(response) {
     return /** @type {any} */ (parsePayload(response?.data));
 }
 
-/** Split a 115 search response payload into normalized video and external subtitle entries in a single pass.
+/** Split a 115 search response payload into normalized video, external subtitle, and folder entries in a single pass.
  * @param {unknown} payload
  */
 export function normalize115SearchEntries(payload) {
@@ -93,13 +93,28 @@ export function normalize115SearchEntries(payload) {
     if (!value || !Array.isArray(value.data)) throw new JhsError("INVALID_RESPONSE", "115 文件搜索响应无效", { source: "one115" });
     /** @type {any[]} */ const videos = [];
     /** @type {any[]} */ const subtitles = [];
+    /** @type {any[]} */ const folders = [];
     for (const item of value.data) {
         if (!item || typeof item !== "object") continue;
         const name = String(item.n || item.file_name || "");
+        const rawFileId = item.fid == null ? "" : String(item.fid).trim();
+        if (!rawFileId || rawFileId === "0") {
+            const folderId = String(item.cid ?? item.category_id ?? "").trim();
+            if (/^\d+$/.test(folderId) && folderId !== "0" && name.trim()) {
+                folders.push(Object.freeze({
+                    folderId,
+                    parentFolderId: String(item.pid ?? ""),
+                    name,
+                    createTime: String(item.t || item.create_time || ""),
+                    isFolder: true,
+                }));
+            }
+            continue;
+        }
         if (VIDEO_EXTENSION_PATTERN.test(name)) {
             videos.push(Object.freeze({
                 folderId: String(item.pid ?? item.cid ?? ""),
-                fileId: item.fid ? String(item.fid) : null,
+                fileId: rawFileId,
                 videoId: String(item.pc || item.pick_code || ""),
                 name,
                 size: Number(item.s || item.size) || 0,
@@ -108,11 +123,10 @@ export function normalize115SearchEntries(payload) {
             }));
             continue;
         }
-        const fileId = item.fid ? String(item.fid).trim() : "";
-        if (fileId && fileId !== "0" && SUBTITLE_EXTENSION_PATTERN.test(name)) {
+        if (SUBTITLE_EXTENSION_PATTERN.test(name)) {
             subtitles.push(Object.freeze({
                 folderId: String(item.pid ?? item.cid ?? ""),
-                fileId,
+                fileId: rawFileId,
                 name,
                 size: Number(item.s || item.size) || 0,
                 createTime: String(item.t || item.create_time || ""),
@@ -123,6 +137,7 @@ export function normalize115SearchEntries(payload) {
     return Object.freeze({
         videos: Object.freeze(videos),
         subtitles: Object.freeze(subtitles),
+        folders: Object.freeze(folders),
     });
 }
 
@@ -315,14 +330,14 @@ export function createOne115Adapter(http) {
             if (payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(Number(payload?.errNo ?? payload?.errno))) {
                 throw new JhsError(classify115OfflineError(payload?.error || payload?.error_msg || payload?.msg || "", payload), "115 文件查询失败", { source: "one115" });
             }
-            const { videos: items, subtitles } = normalize115SearchEntries(payload);
+            const { videos: items, subtitles, folders } = normalize115SearchEntries(payload);
             if (payload.data.length > limit) throw new JhsError("INVALID_RESPONSE", "115 返回条目超过请求分页上限", { source: "one115" });
             const count = payload.count == null ? null : Number(payload.count);
             const total = count !== null && Number.isSafeInteger(count) && count >= 0 ? count : null;
             const nextOffset = offset + payload.data.length;
             const hasMore = total === null ? payload.data.length === limit : nextOffset < total;
             if (hasMore && !payload.data.length) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
-            return Object.freeze({ items, subtitles, total, nextOffset, hasMore, scanned: payload.data.length });
+            return Object.freeze({ items, subtitles, folders, total, nextOffset, hasMore, scanned: payload.data.length });
         },
         /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
         async searchFiles(keyword, options = {}) { return (await adapter.searchFilePage(keyword, options)).items; },

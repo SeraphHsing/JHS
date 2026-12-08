@@ -10,9 +10,12 @@ import {
     extract115BadgeMeta,
     findSiblingAssets,
     get115LowPriorityReason,
+    is115PromoVideoName,
+    is115UnnamedMainFeatureCandidate,
     matches115FileName,
     preview115Rename,
     rank115Candidates,
+    strip115WatermarkNoise,
 } from "../src/core/one-one-five-file-identity.js";
 
 const file = (name, fileId = "1", extra = {}) => ({ name, fileId, folderId: "folder", ...extra });
@@ -183,6 +186,122 @@ describe("115 file identity pure core", () => {
         expect(matches115FileName("ABP-101-CD-1.mp4", "ABP-101")).toBe(true);
         expect(matches115FileName("ABC-123_DEF-456-4K60.mp4", "ABC-123")).toBe(false);
         expect(matches115FileName("259LUXU-1234_300MIUM-5678.mp4", "LUXU-1234")).toBe(false);
+    });
+
+    it("strips promo domain watermarks without false 4K badges and preserves dual-identity conflict guards", () => {
+        expect(strip115WatermarkNoise("4k688.com@FAYS-019")).toBe("FAYS-019");
+        expect(matches115FileName("4k688.com@FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("4k688.com@FAYS-019.zh.ass", "FAYS-019")).toBe(true);
+        expect(matches115FileName("4k2.me@jur-941.mp4", "JUR-941")).toBe(true);
+        expect(matches115FileName("yyk11.cc@FTHTD-247.mp4", "FTHTD-247")).toBe(true);
+        expect(matches115FileName("hhd800.com@jur-941.mp4", "JUR-941")).toBe(true);
+        expect(matches115FileName("kcf9.com@FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("sex8.cc@FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("第一會所新片@SIS001@FNS-280.mp4", "FNS-280")).toBe(true);
+        expect(matches115FileName("4k2.me_jur-941.mp4", "JUR-941")).toBe(true);
+        expect(matches115FileName("www.4k.cc-FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("[www.4k.cc]FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("(4k2.me)JUR-941.mp4", "JUR-941")).toBe(true);
+        expect(matches115FileName("【sex8.cc】FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("FAYS-019@4k688.com.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("1024@FNS-280.mp4", "FNS-280")).toBe(true);
+        expect(matches115FileName("98T@FNS-280.mp4", "FNS-280")).toBe(true);
+        expect(matches115FileName("T66Y@FNS-280.mp4", "FNS-280")).toBe(true);
+        expect(matches115FileName("THZ@FNS-280.mp4", "FNS-280")).toBe(true);
+
+        expect(extract115BadgeMeta([{ name: "4k.me@FAYS-019.mp4" }])).toEqual({ tags: [], visibleTags: [], hasHardSubtitle: false });
+        expect(extract115BadgeMeta([{ name: "[www.4k.cc]FAYS-019.mp4" }])).toEqual({ tags: [], visibleTags: [], hasHardSubtitle: false });
+        expect(extract115BadgeMeta([{ name: "4k688.com@FAYS-019-4K.mp4" }])).toEqual({ tags: ["4K"], visibleTags: ["4K"], hasHardSubtitle: false });
+
+        expect(matches115FileName("ABC-123@DEF-456.mp4", "DEF-456")).toBe(false);
+        expect(matches115FileName("ABC123@DEF-456.mp4", "DEF-456")).toBe(false);
+        expect(matches115FileName("START-657@START-651.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("START657@START651.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("259LUXU-1234@300MIUM-5678.mp4", "LUXU-1234")).toBe(false);
+        expect(matches115FileName("FC2-1234567@FC2-7654321.mp4", "FC2-1234567")).toBe(false);
+        expect(matches115FileName("010123-001@020223-002.mp4", "010123-001")).toBe(false);
+        expect(matches115FileName("Brazzers.2024.01.02.Scene.mp4", "BRAZZERS.2024.01.02")).toBe(true);
+        expect(strip115WatermarkNoise("Brazzers.2024.01.02.Scene")).toBe("Brazzers.2024.01.02.Scene");
+        expect(strip115WatermarkNoise("START.657.UHD")).toBe("START.657.UHD");
+        expect(extract115BadgeMeta([{ name: "START.657.UHD.mp4" }]).tags).toEqual(["4K"]);
+    });
+
+    it("supports compact 4-digit date prefixes, whitelisted attached suffixes, and compact C/UC badges without weakening boundaries", () => {
+        expect(matches115FileName("0628eyan090FHD.mp4", "EYAN-090")).toBe(true);
+        expect(matches115FileName("0628eyan090FHD_1.mp4", "EYAN-090")).toBe(true);
+        expect(matches115FileName("PPPD510c.mp4", "PPPD-510")).toBe(true);
+        expect(matches115FileName("PPPD510c_1.mp4", "PPPD-510")).toBe(true);
+        expect(matches115FileName("SSIS402UC.mp4", "SSIS-402")).toBe(true);
+
+        expect(extract115BadgeMeta([{ name: "PPPD510c.mp4" }])).toEqual({ tags: ["C"], visibleTags: ["C"], hasHardSubtitle: true });
+        expect(extract115BadgeMeta([{ name: "PPPD510c_1.mp4" }])).toEqual({ tags: ["C"], visibleTags: ["C"], hasHardSubtitle: true });
+        expect(extract115BadgeMeta([{ name: "SSIS402UC.mp4" }])).toEqual({ tags: ["C", "破解"], visibleTags: ["C", "破解"], hasHardSubtitle: true });
+        expect(extract115BadgeMeta([{ name: "ABC-123C4.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "C-123-CD1.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "0628eyan090FHD.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "MUSIC.mp4" }]).tags).toEqual([]);
+
+        expect(matches115FileName("START-657C4.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("12345EYAN090.mp4", "EYAN-090")).toBe(false);
+        expect(matches115FileName("START-657X.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("XSTART-657.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("START-0657.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("START-6570.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("START-657_START-651.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("START-657 ABC123.mp4", "START-657")).toBe(false);
+        expect(matches115FileName("ABC-123.zh.ass", "ABC-123")).toBe(true);
+    });
+
+    it("preserves .cn subtitle language suffix and trailing non-domain pseudo-TLD tokens", () => {
+        expect(strip115WatermarkNoise("ABC-123.cn")).toBe("ABC-123.cn");
+        expect(matches115FileName("ABC-123.cn.ass", "ABC-123")).toBe(true);
+        expect(matches115FileName("ABC-123.cn.srt", "ABC-123")).toBe(true);
+        expect(matches115FileName("4k688.com@ABC-123.cn.ass", "ABC-123")).toBe(true);
+        expect(matches115FileName("START-657.tv.mp4", "START-657")).toBe(true);
+        expect(matches115FileName("START-657.pro.mp4", "START-657")).toBe(true);
+    });
+
+    it("rejects dual compact-with-numeric-prefix or multi-prefix @ identities", () => {
+        expect(matches115FileName("259LUXU1234@300MIUM-5678.mp4", "MIUM-5678")).toBe(false);
+        expect(matches115FileName("T28123@DEF-456.mp4", "DEF-456")).toBe(false);
+        expect(matches115FileName("START657C@START-651.mp4", "START-651")).toBe(false);
+        expect(matches115FileName("第一會所新片@ABC123@DEF-456.mp4", "DEF-456")).toBe(false);
+    });
+
+    it("guards .cn/.tv suffixes with trailing tags, .cn promo domains, and multi-@ numeric-prefix compact conflicts", () => {
+        expect(matches115FileName("ABC-123.cn [中字].ass", "ABC-123")).toBe(true);
+        expect(matches115FileName("START-657.tv [1080p].mp4", "START-657")).toBe(true);
+        expect(matches115FileName("START657.tv [1080p].mp4", "START-657")).toBe(true);
+        expect(matches115FileName("4k688.com_FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("hhd800.com_jur-941.mp4", "JUR-941")).toBe(true);
+        expect(matches115FileName("www.4k.cn-FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("[4k688.cn]FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("4k.cn@FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("4K60@FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(matches115FileName("H265@FAYS-019.mp4", "FAYS-019")).toBe(true);
+        expect(extract115BadgeMeta([{ name: "4k.cn@FAYS-019.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "[4k688.cn]FAYS-019.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "www.4k.cn-FAYS-019.mp4" }]).tags).toEqual([]);
+        expect(extract115BadgeMeta([{ name: "4k688.cn@FAYS-019-4K.mp4" }]).tags).toEqual(["4K"]);
+        expect(matches115FileName("ABC123@DEF456.mp4", "DEF-456")).toBe(false);
+        expect(matches115FileName("ABC123@DEF456.mp4", "ABC-123")).toBe(false);
+        expect(matches115FileName("START-657.tv_DEF-456.mp4", "DEF-456")).toBe(false);
+        expect(matches115FileName("第一會所新片@259LUXU1234@300MIUM-5678.mp4", "MIUM-5678")).toBe(false);
+    });
+
+    it("identifies promo video names and unnamed main feature candidates for folder fallback", () => {
+        expect(is115PromoVideoName("18+游戏大全.mp4")).toBe(true);
+        expect(is115PromoVideoName("最新地址_福利宣传.mp4")).toBe(true);
+        expect(is115PromoVideoName("正片.mp4")).toBe(false);
+
+        expect(is115UnnamedMainFeatureCandidate({ name: "正片.mp4", size: 200 * 1024 * 1024, isFolder: false }, "ABC-123")).toBe(true);
+        expect(is115UnnamedMainFeatureCandidate({ name: "4k688.com@1080p.mp4", size: 200 * 1024 * 1024, isFolder: false }, "ABC-123")).toBe(true);
+        expect(is115UnnamedMainFeatureCandidate({ name: "正片.mp4", size: 180 * 1024 * 1024, isFolder: false }, "ABC-123")).toBe(true);
+        expect(is115UnnamedMainFeatureCandidate({ name: "正片.mp4", size: 180 * 1024 * 1024 - 1, isFolder: false }, "ABC-123")).toBe(false);
+        expect(is115UnnamedMainFeatureCandidate({ name: "18+游戏大全.mp4", size: 500 * 1024 * 1024, isFolder: false }, "ABC-123")).toBe(false);
+        expect(is115UnnamedMainFeatureCandidate({ name: "DEF-456.mp4", size: 2 * 1024 ** 3, isFolder: false }, "ABC-123")).toBe(false);
+        expect(is115UnnamedMainFeatureCandidate({ name: "正片", size: 2 * 1024 ** 3, isFolder: true }, "ABC-123")).toBe(false);
+        expect(is115UnnamedMainFeatureCandidate({ name: "正片.srt", size: 2 * 1024 ** 3, isFolder: false }, "ABC-123")).toBe(false);
     });
 });
 
@@ -1049,5 +1168,199 @@ describe("115 shared matching", () => {
         service.clear();
         expect(service.cache.size).toBe(0);
         expect(service.getKnownAuthState()).toEqual({ status: "unknown", accountId: "" });
+    });
+
+    it("does not reset video fallback counter when pages only contain mismatched ad videos", async () => {
+        let videoFallbackCalled = false;
+        const { service, offline } = setup(async (_id, _kw, opts) => {
+            if (opts.mediaType === "video") {
+                videoFallbackCalled = true;
+                return {
+                    items: [file("AD-101.mp4", "v-main", { size: 2 * 1024 ** 3 })],
+                    subtitles: [],
+                    folders: [],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                };
+            }
+            return {
+                items: [file("18+游戏大全.mp4", `ad-${opts.offset}`, { size: 15 * 1024 * 1024 })],
+                subtitles: [],
+                folders: [],
+                hasMore: true,
+                nextOffset: opts.offset + 100,
+                scanned: 100,
+            };
+        });
+        const res = await service.matchMovie({ carNum: "AD-101" });
+        expect(videoFallbackCalled).toBe(true);
+        expect(res.complete).toBe(true);
+        expect(res.matches.map(item => item.fileId)).toEqual(["v-main"]);
+        expect(offline.searchFilePage).toHaveBeenCalledTimes(3);
+    });
+
+    it("lazily inspects at most 2 matched folders only when direct search yields zero matches, mapping pickCode and caching subtitles in memory only", async () => {
+        const openSpy = vi.fn(() => { throw new Error("unexpected indexedDB access"); });
+        vi.stubGlobal("indexedDB", { open: openSpy });
+        try {
+            // 1. Direct video hit -> 0 listDirectory calls
+            const directListDir = vi.fn();
+            const directService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async () => ({
+                    items: [file("DIR-101.mp4", "v-direct", { size: 2 * 1024 ** 3 })],
+                    subtitles: [],
+                    folders: [{ folderId: "101", name: "DIR-101", isFolder: true }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                })),
+                listDirectory: directListDir,
+            });
+            const directRes = await directService.matchMovie({ carNum: "DIR-101" });
+            expect(directRes.matches.map(m => m.fileId)).toEqual(["v-direct"]);
+            expect(directListDir).not.toHaveBeenCalled();
+
+            // 2. Zero direct matches, 3 matched folders -> inspects at most 2, filters ads/small/conflict, picks unnamed main feature, maps pickCode->videoId, records subtitle in memory
+            const listDir = vi.fn(async (_id, folderId) => {
+                if (folderId === "f1") {
+                    throw new Error("temporary dir error");
+                }
+                if (folderId === "f2") {
+                    return {
+                        items: [
+                            { fileId: "s-sub", folderId: "f2", name: "01.srt", size: 1024, isFolder: false },
+                            { fileId: "ad-1", folderId: "f2", pickCode: "pc-ad", name: "18+游戏大全.mp4", size: 500 * 1024 * 1024, isFolder: false },
+                            { fileId: "small-1", folderId: "f2", pickCode: "pc-sm", name: "正片.mp4", size: 100 * 1024 * 1024, isFolder: false },
+                            { fileId: "other-1", folderId: "f2", pickCode: "pc-ot", name: "OTHER-999.mp4", size: 2 * 1024 ** 3, isFolder: false },
+                            { fileId: "main-2", folderId: "f2", pickCode: "pc-main-2", name: "4k688.com@1080p.mp4", size: 2.2 * 1024 ** 3, isFolder: false },
+                        ],
+                        hasMore: false,
+                    };
+                }
+                throw new Error("should not query 3rd folder");
+            });
+            const fallbackService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async (_id, kw) => ({
+                    items: [],
+                    subtitles: [],
+                    folders: kw === "DIR-202" ? [
+                        { folderId: "f1", name: "4k688.com@DIR-202", isFolder: true },
+                        { folderId: "f2", name: "DIR-202", isFolder: true },
+                        { folderId: "f3", name: "DIR-202 [4K]", isFolder: true },
+                    ] : [],
+                    hasMore: false,
+                    nextOffset: 3,
+                    scanned: 3,
+                })),
+                listDirectory: listDir,
+            });
+            const fallbackRes = await fallbackService.matchMovie({ carNum: "DIR-202" });
+            expect(listDir).toHaveBeenCalledTimes(2);
+            expect(listDir.mock.calls.map(c => c[1])).toEqual(["f1", "f2"]);
+            expect(listDir.mock.calls[0][2]).toMatchObject({ offset: 0, limit: 100 });
+            expect(fallbackRes.matches).toHaveLength(1);
+            expect(fallbackRes.matches[0]).toMatchObject({
+                videoId: "pc-main-2",
+                folderId: "f2",
+                fileId: "main-2",
+                name: "4k688.com@1080p.mp4",
+                isVideo: true,
+                accountId: "1",
+            });
+            expect(fallbackService.hasSessionExternalSubtitle(fallbackRes.matches, "DIR-202")).toBe(true);
+            expect(openSpy).not.toHaveBeenCalled();
+
+            // 3. Named videos inside folder take priority over unnamed main feature; AUTH_REQUIRED in listDirectory trips circuit
+            const namedListDir = vi.fn(async () => ({
+                items: [
+                    { fileId: "unnamed-big", folderId: "f10", pickCode: "pc-u", name: "花絮.mp4", size: 2 * 1024 ** 3, isFolder: false },
+                    { fileId: "named-1", folderId: "f10", pickCode: "pc-n", name: "DIR-303-C.mp4", size: 1.5 * 1024 ** 3, isFolder: false },
+                    { fileId: "sub-1", folderId: "f10", name: "DIR-303.srt", size: 1024, isFolder: false },
+                ],
+                hasMore: false,
+            }));
+            const namedService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async () => ({
+                    items: [],
+                    subtitles: [],
+                    folders: [{ folderId: "f10", name: "DIR-303", isFolder: true }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                })),
+                listDirectory: namedListDir,
+            });
+            const namedRes = await namedService.matchMovie({ carNum: "DIR-303" });
+            expect(namedRes.matches.map(m => m.fileId)).toEqual(["named-1"]);
+
+            const authService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async () => ({
+                    items: [],
+                    subtitles: [],
+                    folders: [{ folderId: "f99", name: "DIR-404", isFolder: true }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                })),
+                listDirectory: vi.fn(async () => {
+                    throw Object.assign(new Error("expired"), { code: "AUTH_REQUIRED" });
+                }),
+            });
+            await expect(authService.matchMovie({ carNum: "DIR-404" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+            expect(authService.isAuthPaused()).toBe(true);
+
+            const abortError = Object.assign(new Error("aborted"), { name: "AbortError" });
+            const abortListDir = vi.fn(async () => { throw abortError; });
+            const abortService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async () => ({
+                    items: [],
+                    subtitles: [],
+                    folders: [
+                        { folderId: "f20", name: "DIR-505", isFolder: true },
+                        { folderId: "f21", name: "DIR-505 [4K]", isFolder: true },
+                    ],
+                    hasMore: false,
+                    nextOffset: 2,
+                    scanned: 2,
+                })),
+                listDirectory: abortListDir,
+            });
+            await expect(abortService.matchMovie({ carNum: "DIR-505" })).rejects.toBe(abortError);
+            expect(abortListDir).toHaveBeenCalledTimes(1);
+
+            let epochService;
+            epochService = new OneOneFiveMatchService({
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async () => ({
+                    items: [],
+                    subtitles: [],
+                    folders: [{ folderId: "f30", name: "DIR-606", isFolder: true }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                })),
+                listDirectory: vi.fn(async () => {
+                    epochService.tripAuthCircuit();
+                    return {
+                        items: [
+                            { fileId: "v-606", folderId: "f30", pickCode: "pc-606", name: "DIR-606.mp4", size: 2 * 1024 ** 3, isFolder: false },
+                            { fileId: "s-606", folderId: "f30", name: "DIR-606.srt", size: 1024, isFolder: false },
+                        ],
+                        hasMore: false,
+                    };
+                }),
+            });
+            const epochRes = await epochService.matchMovie({ carNum: "DIR-606" });
+            expect(epochRes.matches.map(m => m.fileId)).toEqual(["v-606"]);
+            expect(epochService.hasSessionExternalSubtitle(epochRes.matches, "DIR-606")).toBe(false);
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 });

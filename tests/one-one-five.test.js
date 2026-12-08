@@ -232,10 +232,10 @@ describe("115 domain", () => {
 });
 
 describe("115 complete movie identity matching", () => {
-    it.each(["START-657.mp4", "start_657.mkv", "START657.mp4", "ＳＴＡＲＴ－６５７.mp4", "标题 START 657-C.mp4", "START-657-4K-H265.mp4", "START-657-CD1.mp4", "START-657-CD12.mp4", "START-657 普通标题.mp4"])("accepts equivalent complete filenames: %s", name => {
+    it.each(["START-657.mp4", "start_657.mkv", "START657.mp4", "ＳＴＡＲＴ－６５７.mp4", "标题 START 657-C.mp4", "START-657-4K-H265.mp4", "START-657-CD1.mp4", "START-657-CD12.mp4", "START-657 普通标题.mp4", "4k688.com@START-657.mp4", "4k2.me_START-657.mp4", "www.4k.cc-START-657.mp4", "第一會所新片@SIS001@START-657.mp4", "0628start657FHD.mp4", "START657c.mp4"])("accepts equivalent complete filenames: %s", name => {
         expect(matches115FileName(name, "START-657")).toBe(true);
     });
-    it.each(["START-651.mp4", "START-6570.mp4", "START-0657.mp4", "XSTART-657.mp4", "START-657X.mp4", "START-657_START-651.mp4", "START-657 ABC123.mp4", "unknown.mp4", "657.mp4", ""])("rejects unrelated or conflicting filenames: %s", name => {
+    it.each(["START-651.mp4", "START-6570.mp4", "START-0657.mp4", "XSTART-657.mp4", "START-657X.mp4", "START-657C4.mp4", "12345START657.mp4", "START-657_START-651.mp4", "START-657 ABC123.mp4", "ABC-123@START-657.mp4", "ABC123@START-657.mp4", "unknown.mp4", "657.mp4", ""])("rejects unrelated or conflicting filenames: %s", name => {
         expect(matches115FileName(name, "START-657")).toBe(false);
     });
     it.each(["FC2-1234567.mp4", "FC2-PPV-1234567.mp4", "fc2ppv1234567.mp4", "FC2_PPV_1234567-CD1.mp4", "1234567.mp4", "1234567-C.mp4"])("accepts FC2 aliases and standalone numbers: %s", name => {

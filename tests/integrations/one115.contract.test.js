@@ -107,7 +107,11 @@ it("searches all types by default, splits videos and subtitles, and supports med
         data: [
             { fid: "1", pid: "10", pc: "pick-1", n: "ABC-123.mp4", s: 2048, t: "2026-01-01" },
             { fid: "2", pid: "11", n: "ABC-123.chs.srt", s: 4096, t: "2026-01-02" },
-            { fid: "0", pid: "12", n: "ABC-123.srt" },
+            { fid: "0", pid: "12", cid: "12", n: "ABC-123.srt" },
+            { fid: "", pid: "12", cid: "22", n: "ABC-123.mp4", t: "2026-01-03" },
+            { fid: "0", pid: "0", cid: "0", n: "ROOT.mp4" },
+            { fid: "", pid: "12", cid: "bad-id", n: "INVALID.mp4" },
+            { fid: "0", pid: "12", cid: "33", n: "   " },
             { fid: "3", pid: "10", n: "ABC-123.jpg" },
         ],
     });
@@ -115,12 +119,19 @@ it("searches all types by default, splits videos and subtitles, and supports med
     expect(normalized.subtitles).toEqual([
         { folderId: "11", fileId: "2", name: "ABC-123.chs.srt", size: 4096, createTime: "2026-01-02", isSubtitle: true },
     ]);
+    expect(normalized.folders).toEqual([
+        { folderId: "12", parentFolderId: "12", name: "ABC-123.srt", createTime: "", isFolder: true },
+        { folderId: "22", parentFolderId: "12", name: "ABC-123.mp4", createTime: "2026-01-03", isFolder: true },
+    ]);
     expect(normalize115SearchResults({ data: [{ fid: "1", pid: "10", n: "ABC-123.mp4" }, { fid: "2", pid: "11", n: "ABC-123.srt" }] })).toHaveLength(1);
 
     const allPage = await adapter.searchFilePage("ABC-123");
     expect(new URL(request.mock.calls[0][0].url).searchParams.has("type")).toBe(false);
     expect(allPage.items).toHaveLength(1);
     expect(allPage.subtitles).toHaveLength(1);
+    expect(allPage.folders).toEqual([
+        { folderId: "12", parentFolderId: "12", name: "ABC-123.srt", createTime: "", isFolder: true },
+    ]);
     expect(allPage.scanned).toBe(4);
 
     await adapter.searchFilePage("ABC-123", { mediaType: "video" });

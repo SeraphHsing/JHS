@@ -821,3 +821,117 @@ test("115 chooser closes on shade click when idle while delete confirm keeps sha
     await expect(chooser).toBeVisible();
     assertZeroErrors();
 });
+
+test("115 matches watermarked filenames, compact date codes, and lazy folder fallback end-to-end with clickable playback", async ({ page, context }) => {
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        document.querySelector(".video-title strong").textContent = "FAYS-019";
+        const listRoot = document.querySelector(".movie-list");
+        for (const [id, code] of [["jur-941", "JUR-941"], ["eyan-090", "EYAN-090"], ["dir-505", "DIR-505"]]) {
+            const card = document.createElement("div");
+            card.className = "item";
+            card.innerHTML = `<a href="/v/${id}"><div class="video-title"><strong>${code}</strong> Fixture</div></a>`;
+            listRoot.append(card);
+        }
+    });
+    await injectUserscriptRuntime(page, {
+        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        window.__openedFallbackUrls = [];
+        window.open = (url) => { window.__openedFallbackUrls.push(url); return null; };
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async (_p, kw) => {
+            if (kw === "FAYS-019") {
+                return {
+                    items: [{ name: "4k688.com@FAYS-019.mp4", fileId: "v-fays", videoId: "pc-fays", folderId: "11", size: 2 * 1024 ** 3 }],
+                    subtitles: [{ name: "4k688.com@FAYS-019.zh.ass", fileId: "s-fays", folderId: "11" }],
+                    folders: [],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 2,
+                };
+            }
+            if (kw === "JUR-941") {
+                return {
+                    items: [{ name: "4k2.me@jur-941.mp4", fileId: "v-jur", videoId: "pc-jur", folderId: "12", size: 2 * 1024 ** 3 }],
+                    subtitles: [],
+                    folders: [],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                };
+            }
+            if (kw === "EYAN-090") {
+                return {
+                    items: [{ name: "0628eyan090FHD.mp4", fileId: "v-eyan", videoId: "pc-eyan", folderId: "13", size: 2 * 1024 ** 3 }],
+                    subtitles: [],
+                    folders: [],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                };
+            }
+            if (kw === "DIR-505") {
+                return {
+                    items: [],
+                    subtitles: [],
+                    folders: [{ folderId: "505", name: "4k688.com@DIR-505", isFolder: true }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    scanned: 1,
+                };
+            }
+            return { items: [], subtitles: [], folders: [], hasMore: false, nextOffset: 0, scanned: 0 };
+        };
+        offline.listDirectory = async (_p, folderId) => {
+            if (folderId === "505") {
+                return {
+                    items: [
+                        { fileId: "ad-505", folderId: "505", pickCode: "pc-ad", name: "18+游戏大全.mp4", size: 500 * 1024 * 1024, isFolder: false },
+                        { fileId: "v-505", folderId: "505", pickCode: "pc-dir-505", name: "正片.mp4", size: 2 * 1024 ** 3, isFolder: false },
+                        { fileId: "s-505", folderId: "505", name: "01.srt", size: 1024, isFolder: false },
+                    ],
+                    hasMore: false,
+                };
+            }
+            return { items: [], hasMore: false };
+        };
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+
+    const cards = page.locator(".movie-list .item");
+    await expect(cards.nth(0).locator(".jhs-115-badge__label")).toHaveText("115");
+    await expect(cards.nth(0).locator(".jhs-115-badge__tag")).toHaveCount(0);
+    await expect(cards.nth(0).locator(".jhs-115-badge__sub")).toHaveText("字幕");
+
+    await expect(cards.nth(1).locator(".jhs-115-badge__label")).toHaveText("115");
+    await expect(cards.nth(1).locator(".jhs-115-badge__tag")).toHaveCount(0);
+
+    await expect(cards.nth(2).locator(".jhs-115-badge__label")).toHaveText("115");
+    await expect(cards.nth(2).locator(".jhs-115-badge__tag")).toHaveCount(0);
+
+    const dirBadge = cards.nth(3).locator(".jhs-115-badge");
+    await expect(dirBadge.locator(".jhs-115-badge__label")).toHaveText("115");
+    await expect(dirBadge.locator(".jhs-115-badge__sub")).toHaveText("字幕");
+    await dirBadge.click();
+    expect(await page.evaluate(() => window.__openedFallbackUrls)).toEqual([
+        "https://115vod.com/?pickcode=pc-dir-505&share_id=0",
+    ]);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});

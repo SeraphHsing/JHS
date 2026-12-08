@@ -4,10 +4,13 @@ import { JhsError } from "../core/jhs-error.js";
 import { normalizeCarNum, assertMovieStateEligible } from "../core/movie-identity.js";
 import { mapLimit } from "../core/feature-helpers.js";
 import {
+    ONE115_SUBTITLE_EXTENSIONS,
+    ONE115_VIDEO_EXTENSIONS,
     build115PotPlayerCommand,
     build115SearchVariants,
     findSiblingAssets,
     get115LowPriorityReason,
+    is115UnnamedMainFeatureCandidate,
     matches115FileName,
     normalize115Keyword,
     rank115Candidates,
@@ -21,6 +24,9 @@ const AUTH_CIRCUIT_BREAKER_MS = 10 * 60_000;
 const INVALID_FILENAME_CHARS = /[\\/:*?"<>|\x00-\x1f]/;
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
 const ACTIVE_OFFLINE_STATUSES = new Set([0, 1, "0", "1", "等待", "下载中"]);
+const VIDEO_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_VIDEO_EXTENSIONS.join("|")})$`, "i");
+const SUBTITLE_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_SUBTITLE_EXTENSIONS.join("|")})$`, "i");
+const MAX_FALLBACK_MATCHED_FOLDERS = 2;
 
 /** @param {unknown} error */
 function isAbortError(error) {
@@ -413,9 +419,20 @@ export class OneOneFiveMatchService {
             }
             let stage = cursor?.stage ?? 0, offset = cursor?.offset ?? 0;
             const matches = new Map((cursor?.matches || []).map(file => [file.fileId || `${file.folderId}:${file.name}`, file]));
+            /** @type {Map<string, any>} */
+            const matchedFolders = new Map();
+            const collectMatchedFolders = (/** @type {unknown} */ folders) => {
+                for (const folder of Array.isArray(folders) ? folders : []) {
+                    const folderId = String(folder?.folderId ?? "").trim();
+                    if (!folderId || folderId === "0" || matchedFolders.has(folderId)) continue;
+                    if (matches115FileName(folder?.name, carNum)) {
+                        matchedFolders.set(folderId, { ...folder, folderId });
+                    }
+                }
+            };
             const seenPages = new Set();
             let complete = false;
-            let consecutiveNonVideoPages = 0;
+            let consecutiveMissPages = 0;
             let lastPageHasMore = false;
             const fallbackVideoSearch = async (/** @type {string} */ targetKeyword) => {
                 let videoOffset = 0;
@@ -435,6 +452,7 @@ export class OneOneFiveMatchService {
                             matches.set(file.fileId || `${file.folderId}:${file.name}`, { ...file, accountId });
                         }
                     }
+                    collectMatchedFolders(videoPage.folders);
                     if ([...matches.values()].some(item => !get115LowPriorityReason(item))) {
                         return { foundMainFeature: true, hasMore: Boolean(videoPage.hasMore) };
                     }
@@ -455,23 +473,28 @@ export class OneOneFiveMatchService {
                 const fingerprint = `${stage}:` + JSON.stringify(page.items.map((/** @type {any} */ file) => file.fileId || `${file.folderId}:${file.name}`));
                 if (page.items.length && seenPages.has(fingerprint)) throw new Error("115 返回了重复分页，请稍后重试");
                 seenPages.add(fingerprint);
+                let pageMatchedVideos = 0;
                 for (const file of page.items) {
-                    if (matches115FileName(file.name, carNum)) matches.set(file.fileId || `${file.folderId}:${file.name}`, { ...file, accountId });
+                    if (matches115FileName(file.name, carNum)) {
+                        pageMatchedVideos += 1;
+                        matches.set(file.fileId || `${file.folderId}:${file.name}`, { ...file, accountId });
+                    }
                 }
                 for (const sub of Array.isArray(page.subtitles) ? page.subtitles : []) {
-                    if (matches115FileName(sub?.name, carNum)) {
+                    if (matches115FileName(sub?.name, carNum) && authEpoch === this.authEpoch) {
                         this.recordCarSubtitleState(accountId, carNum, true);
                         if (sub.folderId) this.recordFolderSubtitleState(accountId, sub.folderId, true);
                     }
                 }
-                const scanned = Number(page.scanned) || 0;
-                if (page.items.length > 0) {
-                    consecutiveNonVideoPages = 0;
+                collectMatchedFolders(page.folders);
+                const scanned = Number(page.scanned ?? page.items?.length) || 0;
+                if (pageMatchedVideos > 0) {
+                    consecutiveMissPages = 0;
                 } else if (scanned > 0 && page.hasMore) {
-                    consecutiveNonVideoPages += 1;
+                    consecutiveMissPages += 1;
                 }
                 const hasMainFeature = [...matches.values()].some(item => !get115LowPriorityReason(item));
-                if (!hasMainFeature && consecutiveNonVideoPages >= 2) {
+                if (!hasMainFeature && consecutiveMissPages >= 2) {
                     const fallback = await fallbackVideoSearch(keywords[stage]);
                     if (fallback.foundMainFeature || stage + 1 >= keywords.length) {
                         complete = true;
@@ -479,7 +502,7 @@ export class OneOneFiveMatchService {
                     }
                     stage++;
                     offset = 0;
-                    consecutiveNonVideoPages = 0;
+                    consecutiveMissPages = 0;
                     lastPageHasMore = false;
                     continue;
                 }
@@ -491,7 +514,7 @@ export class OneOneFiveMatchService {
                     if (!hasMainFeature && stage + 1 < keywords.length) {
                         stage++;
                         offset = 0;
-                        consecutiveNonVideoPages = 0;
+                        consecutiveMissPages = 0;
                         lastPageHasMore = false;
                     } else {
                         complete = true;
@@ -513,6 +536,56 @@ export class OneOneFiveMatchService {
                     }
                 }
             }
+            if (complete && matches.size === 0 && matchedFolders.size > 0 && typeof this.offline.listDirectory === "function") {
+                for (const folder of [...matchedFolders.values()].slice(0, MAX_FALLBACK_MATCHED_FOLDERS)) {
+                    options.scope?.assertActive();
+                    let dir;
+                    try {
+                        dir = await this.offline.listDirectory("one115", folder.folderId, {
+                            scope: options.scope,
+                            offset: 0,
+                            limit: 100,
+                        });
+                    } catch (error) {
+                        if (options.scope?.disposed || isAbortError(error) || /** @type {any} */ (error)?.code === "ABORTED" || isAuthError(error)) {
+                            throw error;
+                        }
+                        continue;
+                    }
+                    options.scope?.assertActive();
+                    const entries = Array.isArray(dir?.items) ? dir.items : [];
+                    const namedVideos = entries.filter((/** @type {any} */ entry) => entry
+                        && !entry.isFolder
+                        && typeof entry.name === "string"
+                        && VIDEO_EXTENSION_PATTERN.test(entry.name.trim())
+                        && matches115FileName(entry.name, carNum));
+                    const pickedVideos = namedVideos.length > 0
+                        ? namedVideos
+                        : entries.filter((/** @type {any} */ entry) => is115UnnamedMainFeatureCandidate(entry, carNum));
+                    if (!pickedVideos.length) continue;
+                    for (const entry of pickedVideos) {
+                        const mapped = {
+                            videoId: String(entry.videoId || entry.pickCode || ""),
+                            folderId: String(entry.folderId || folder.folderId),
+                            fileId: String(entry.fileId || ""),
+                            name: String(entry.name || ""),
+                            size: Number(entry.size) || 0,
+                            createTime: String(entry.createTime || ""),
+                            isVideo: true,
+                            accountId,
+                        };
+                        matches.set(mapped.fileId || `${mapped.folderId}:${mapped.name}`, mapped);
+                    }
+                    const hasSubtitles = entries.some((/** @type {any} */ entry) => entry
+                        && !entry.isFolder
+                        && typeof entry.name === "string"
+                        && SUBTITLE_EXTENSION_PATTERN.test(entry.name.trim()));
+                    if (hasSubtitles && authEpoch === this.authEpoch) {
+                        this.recordFolderSubtitleState(accountId, folder.folderId, true);
+                        this.recordCarSubtitleState(accountId, carNum, true);
+                    }
+                }
+            }
             if (refreshed) {
                 await this.verifyRefreshedAccount(accountId, { scope: options.scope, force: Boolean(options.force) });
             }
@@ -523,7 +596,7 @@ export class OneOneFiveMatchService {
                 complete,
                 continuation: complete ? null : { accountId, carNum, stage, offset, matches: ranked },
             };
-            if (complete && generation === this.generation && movieGeneration === (this.movieGenerations.get(carNum) || 0) && this.accountId === accountId) {
+            if (complete && authEpoch === this.authEpoch && generation === this.generation && movieGeneration === (this.movieGenerations.get(carNum) || 0) && this.accountId === accountId) {
                 const ttl = Math.min(86_400_000, Math.max(0, options.ttlMs ?? 3_600_000));
                 this.cache.set(key, { expires: this.clock() + ttl, result: structuredClone(result) });
                 while (this.cache.size > 1000) this.cache.delete(/** @type {string} */ (this.cache.keys().next().value));
