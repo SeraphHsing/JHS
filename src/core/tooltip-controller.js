@@ -21,16 +21,20 @@ export function initializeTooltips(scope, doc) {
     if (!view) return;
     /** @type {HTMLElement | null} */ let trigger = null;
     /** @type {HTMLElement | null} */ let tooltip = null;
+    /** @type {"pointer" | "focus" | null} */ let openedBy = null;
+    let pointerModality = false;
+    /** @type {MutationObserver | null} */ let observer = null;
     /** @type {ReturnType<typeof setTimeout> | undefined} */ let showTimer;
     /** @type {ReturnType<typeof setTimeout> | undefined} */ let hideTimer;
     const hide = () => {
         clearTimeout(showTimer); clearTimeout(hideTimer);
+        observer?.disconnect(); observer = null;
         if (trigger && tooltip) {
             const descriptions = (trigger.getAttribute("aria-describedby") || "").split(/\s+/).filter(id => id && id !== tooltip?.id);
             if (descriptions.length) trigger.setAttribute("aria-describedby", descriptions.join(" "));
             else trigger.removeAttribute("aria-describedby");
         }
-        tooltip?.remove(); tooltip = null; trigger = null;
+        tooltip?.remove(); tooltip = null; trigger = null; openedBy = null;
         activeTooltips.delete(doc);
     };
     const privacyTarget = "[data-jhs-privacy-text],[data-jhs-privacy-media],[data-jhs-privacy-kind],[data-jhs-privacy-sensitive]";
@@ -75,45 +79,65 @@ export function initializeTooltips(scope, doc) {
         tooltip.style.left = `${Math.max(8, Math.min(left, view.innerWidth - rect.width - 8))}px`;
         tooltip.style.top = `${Math.max(8, Math.min(top, view.innerHeight - rect.height - 8))}px`;
     };
-    const show = (/** @type {HTMLElement} */ element) => {
+    const show = (/** @type {HTMLElement} */ element, /** @type {"pointer" | "focus"} */ modality) => {
         clearTimeout(hideTimer);
-        if (trigger === element && tooltip) return;
+        if (trigger === element && tooltip) {
+            if (modality === "focus") openedBy = "focus";
+            return;
+        }
         hide();
         const text = ["bottom", "left", "right", "top"].map(side => element.getAttribute(`data-tip-${side}`)?.trim()).find(Boolean) || element.getAttribute("data-tip")?.trim();
         if (!text || !element.isConnected || isMasked(element)) return;
-        trigger = element; tooltip = doc.createElement("div");
+        trigger = element; openedBy = modality; tooltip = doc.createElement("div");
         tooltip.className = "js-tooltip jhs-ui is-active";
         const id = tooltipIds.get(element) || `jhs-tooltip-${++nextTooltipId}`;
         tooltipIds.set(element, id);
         tooltip.id = id; tooltip.setAttribute("role", "tooltip"); tooltip.textContent = text;
         element.setAttribute("aria-describedby", [...new Set([...(element.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean), tooltip.id])].join(" "));
         doc.body.append(tooltip); activeTooltips.set(doc, { trigger: element, dismiss: hide }); position();
+        const Observer = view.MutationObserver || globalThis.MutationObserver;
+        if (trigger === element && tooltip && typeof Observer === "function") {
+            observer = new Observer(() => { if (!trigger?.isConnected) hide(); });
+            for (let node = element.parentNode; node; node = node.parentNode) observer.observe(node, { childList: true });
+        }
     };
     const scheduleHide = () => {
         clearTimeout(showTimer); clearTimeout(hideTimer);
+        if (trigger && !trigger.isConnected) return hide();
         hideTimer = setTimeout(() => {
-            if (trigger && candidate(doc.activeElement, true) === trigger || trigger?.matches(":hover") || tooltip?.matches(":hover")) return;
+            if (trigger && !trigger.isConnected) return hide();
+            if ((openedBy === "focus" && candidate(doc.activeElement, true) === trigger) || trigger?.matches(":hover") || tooltip?.matches(":hover")) return;
             hide();
         }, 120);
     };
     scope.listen(doc, "pointerover", event => {
+        if (trigger && !trigger.isConnected) hide();
         if (tooltip?.contains(/** @type {Node} */ (event.target))) return void clearTimeout(hideTimer);
         const element = candidate(event.target);
         if (!element || element.contains(/** @type {Node | null} */ (/** @type {PointerEvent} */ (event).relatedTarget))) return;
         clearTimeout(showTimer); clearTimeout(hideTimer);
-        showTimer = setTimeout(() => show(element), 50);
+        showTimer = setTimeout(() => show(element, "pointer"), 50);
     });
     scope.listen(doc, "pointerout", event => {
+        if (trigger && !trigger.isConnected) return hide();
         const related = /** @type {PointerEvent} */ (event).relatedTarget;
         if (related && (trigger?.contains(/** @type {Node} */ (related)) || tooltip?.contains(/** @type {Node} */ (related)))) return;
         if (candidate(event.target) || tooltip?.contains(/** @type {Node} */ (event.target))) scheduleHide();
     });
-    scope.listen(doc, "focusin", event => { const element = candidate(event.target, true); if (element) show(element); });
+    scope.listen(doc, "focusin", event => {
+        if (trigger && !trigger.isConnected) hide();
+        if (pointerModality) return;
+        const element = candidate(event.target, true);
+        if (element) show(element, "focus");
+    });
     scope.listen(doc, "focusout", scheduleHide);
-    scope.listen(doc, "pointerdown", () => hide(), true);
+    scope.listen(doc, "pointerdown", () => { pointerModality = true; hide(); }, true);
     scope.listen(doc, "keydown", event => {
         const key = /** @type {KeyboardEvent} */ (event).key;
-        if (key !== "Escape") return;
+        if (key !== "Escape") {
+            if (/^(Tab|Arrow.*|Enter| |Home|End)$/.test(key)) pointerModality = false;
+            return;
+        }
         clearTimeout(showTimer);
         if (dismissActiveTooltip(doc)) { event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);

@@ -95,4 +95,183 @@ describe("owned tooltips", () => {
         expect(document.querySelector("[role=tooltip]")).toBeNull();
         expect(dismissActiveTooltip(document)).toBe(false);
     });
+    it("dismisses a pointer tooltip after mouse click leaves activeElement on the trigger", () => {
+        const owned = document.querySelector("#owned");
+        owned.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        owned.focus();
+        expect(document.activeElement).toBe(owned);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+        owned.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+        vi.advanceTimersByTime(50);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+        owned.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+        vi.advanceTimersByTime(150);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+    });
+    it("suppresses focusin tooltip on programmatic refocus after pointer interaction while allowing subsequent hover", () => {
+        const owned = document.querySelector("#owned");
+        owned.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+        owned.blur();
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+        owned.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+        vi.advanceTimersByTime(50);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+        owned.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+        vi.advanceTimersByTime(150);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+    });
+    it("restores keyboard focus tooltips after pointer interaction when navigating with Tab", () => {
+        const owned = document.querySelector("#owned");
+        owned.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+        owned.blur();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+        owned.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+        owned.blur();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+        owned.blur();
+        vi.advanceTimersByTime(150);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+    });
+    it.each(["Tab", "ArrowDown", "Enter", " ", "Home", "End"])("re-enables focus tooltips after pointer interaction on %j keydown", key => {
+        const owned = document.querySelector("#owned");
+        owned.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+        owned.blur();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+    });
+    it("keeps a focus-opened tooltip visible across pointerout and still dismisses on Escape or focusout", () => {
+        const owned = document.querySelector("#owned");
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+
+        owned.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+        vi.advanceTimersByTime(50);
+        owned.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+        vi.advanceTimersByTime(150);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+
+        owned.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+
+        owned.blur();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+        owned.focus();
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+        owned.blur();
+        vi.advanceTimersByTime(120);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+    });
+    it("suppresses tooltip when OwnedPopover restores focus on Escape close after pointer open", () => {
+        const owned = document.querySelector("#owned"), menu = document.querySelector("#menu"), popover = new OwnedPopover(owned, menu);
+        owned.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        popover.open();
+        expect(popover.opened).toBe(true);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+
+        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        expect(popover.opened).toBe(false);
+        expect(document.activeElement).toBe(owned);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+
+        owned.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+        vi.advanceTimersByTime(50);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+        owned.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+        vi.advanceTimersByTime(120);
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+    });
+    it("cleans up orphan tooltips and disconnects its observer when the trigger or its ancestor is removed", async () => {
+        const owned = document.querySelector("#owned");
+        const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
+        try {
+            owned.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+            vi.advanceTimersByTime(50);
+            expect(document.querySelector("[role=tooltip]")?.textContent).toBe("详细说明");
+            owned.remove();
+            await Promise.resolve();
+            expect(document.querySelector("[role=tooltip]")).toBeNull();
+            expect(dismissActiveTooltip(document)).toBe(false);
+            expect(disconnectSpy).toHaveBeenCalled();
+
+            const wrapper = document.createElement("div");
+            wrapper.className = "jhs-ui";
+            const nested = document.createElement("button");
+            nested.setAttribute("data-tip", "嵌套提示");
+            wrapper.append(nested);
+            document.body.append(wrapper);
+            nested.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+            vi.advanceTimersByTime(50);
+            expect(document.querySelector("[role=tooltip]")?.textContent).toBe("嵌套提示");
+            const callsBeforeWrapperRemove = disconnectSpy.mock.calls.length;
+            wrapper.remove();
+            await Promise.resolve();
+            expect(document.querySelector("[role=tooltip]")).toBeNull();
+            expect(disconnectSpy.mock.calls.length).toBeGreaterThan(callsBeforeWrapperRemove);
+
+            const disposable = document.createElement("button");
+            disposable.className = "jhs-btn";
+            disposable.setAttribute("data-tip", "销毁前提示");
+            document.body.append(disposable);
+            disposable.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+            vi.advanceTimersByTime(50);
+            expect(document.querySelector("[role=tooltip]")?.textContent).toBe("销毁前提示");
+            const callsBeforeDispose = disconnectSpy.mock.calls.length;
+            scope.dispose();
+            expect(disconnectSpy.mock.calls.length).toBeGreaterThan(callsBeforeDispose);
+            expect(document.querySelector("[role=tooltip]")).toBeNull();
+        } finally {
+            disconnectSpy.mockRestore();
+        }
+    });
+    it("switches cleanly between adjacent triggers without stale text or broken observation", async () => {
+        const container = document.querySelector(".jhs-ui");
+        const first = document.createElement("button");
+        first.setAttribute("data-tip", "按钮A");
+        const second = document.createElement("button");
+        second.setAttribute("data-tip", "按钮B");
+        container.append(first, second);
+
+        first.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+        vi.advanceTimersByTime(20);
+        first.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: second }));
+        second.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, relatedTarget: first }));
+        vi.advanceTimersByTime(50);
+        expect(document.querySelectorAll("[role=tooltip]")).toHaveLength(1);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("按钮B");
+        expect(first.hasAttribute("aria-describedby")).toBe(false);
+
+        second.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: first }));
+        first.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, relatedTarget: second }));
+        vi.advanceTimersByTime(50);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("按钮A");
+        expect(second.hasAttribute("aria-describedby")).toBe(false);
+
+        first.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: second }));
+        second.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, relatedTarget: first }));
+        vi.advanceTimersByTime(50);
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("按钮B");
+        expect(first.hasAttribute("aria-describedby")).toBe(false);
+
+        first.remove();
+        await Promise.resolve();
+        expect(document.querySelector("[role=tooltip]")?.textContent).toBe("按钮B");
+
+        second.remove();
+        await Promise.resolve();
+        expect(document.querySelector("[role=tooltip]")).toBeNull();
+    });
 });
