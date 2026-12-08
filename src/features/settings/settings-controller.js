@@ -12,7 +12,7 @@ import { FullSettingsSession } from "../../ui/settings/full-settings-session.js"
 import { activateFeatureSurface, disposeQuickSettings, syncDesktopSettingNav, mountDesktopSettingNav, mountDesktopQuickSettings, unmountDesktopSettingNav, openQuickSetting } from "./quick-settings-controller.js";
 import { openSettingDialog, loadSettingDialog, requestSettingsClose, syncFullConnection, updateSettingsReady, hydrateSettingForm, renderTaskStatuses, activateSettingPanel, hasUnsavedConnection } from "./full-settings-dialog.js";
 import { hydrateLiveSettings, bindClick, previewCarNumbers, confirmCarNumbers } from "./settings-form-actions.js";
-import { loadResourceSettings, renderCloudSettings, renderResourceSettings, renderRules, openSourceDialog, openRuleDialog, checkOneOneFiveLogin, cancelResourceTests, testSource } from "./resource-settings-controller.js";
+import { loadResourceSettings, renderCloudSettings, renderResourceSettings, renderRules, openSourceDialog, openRuleDialog, checkOneOneFiveLogin, syncOneOneFiveLoginState, cancelResourceTests, testSource } from "./resource-settings-controller.js";
 /** @typedef {import("../../services/resource-settings-service.js").ResourceRecord} ResourceRecord */
 /** @typedef {MouseEvent & {currentTarget: HTMLElement, target: HTMLElement, key: string, delegateTarget: HTMLElement}} JQueryEvent */
 /** @typedef {Event & {currentTarget: HTMLInputElement, target: HTMLElement}} JQueryInputEvent */
@@ -23,7 +23,7 @@ import { loadResourceSettings, renderCloudSettings, renderResourceSettings, rend
 /** @typedef {{panel: string, root: any, id: number | null, generation: number, scope: LifecycleScope, formReady: boolean, resourcesReady: boolean, session: FullSettingsSession, resources: ResourceSettingsService, closing?: boolean, closed?: Promise<void>, resolveClosed?: () => void, closeConfirmation?: number | null, pendingClose?: boolean, connectionGeneration?: number}} SettingsDialog */
 /** @typedef {ReturnType<typeof parseCarNumberText> & {actionType: string, revision: number, raw: string, running?: boolean}} CarImport */
 /** @typedef {{custom: ResourceRecord[], tags: ResourceRecord[], filters: ResourceRecord[], builtIn: ResourceRecord[], screenshot: {mode: string, providers: ResourceRecord[]}}} ResourceState */
-/** @typedef {{jquery: (value: any) => any, utilities: DomUi, notifications: {error: (message: string) => unknown, ok: (message: string) => unknown, info: (message: string) => unknown}, logger: Pick<Console, "warn" | "error" | "debug" | "log"> & {lowZIndex: () => void}, events: {on: (type: string, handler: (payload: any) => unknown) => () => void, emit: (type: string, payload?: any) => Promise<unknown>}, domUi: DomUi, document: Document, window: Window & typeof globalThis, site: string, route: string, runtimeServices: Record<string, any> & {dialog: DialogPort, settings: import("../../services/settings-service.js").SettingsService, resourceSettings: ResourceSettingsService, settingsRegistry: import("../../app/settings-registry.js").SettingsRegistry}, readTask?: () => any, readBlacklist?: () => any, readListPage?: () => any, readNewVideo?: () => any, readExternalSites?: () => any, readCoverButtons?: () => any}} SettingsControllerOptions */
+/** @typedef {{jquery: (value: any) => any, utilities: DomUi, notifications: {error: (message: string) => unknown, ok: (message: string) => unknown, info: (message: string) => unknown}, logger: Pick<Console, "warn" | "error" | "debug" | "log"> & {lowZIndex: () => void}, events: {on: (type: string, handler: (payload: any) => unknown) => () => void, emit: (type: string, payload?: any) => Promise<unknown>}, domUi: DomUi, document: Document, window: Window & typeof globalThis, site: string, route: string, one115Match?: any, runtimeServices: Record<string, any> & {dialog: DialogPort, settings: import("../../services/settings-service.js").SettingsService, resourceSettings: ResourceSettingsService, settingsRegistry: import("../../app/settings-registry.js").SettingsRegistry}, readTask?: () => any, readBlacklist?: () => any, readListPage?: () => any, readNewVideo?: () => any, readExternalSites?: () => any, readCoverButtons?: () => any}} SettingsControllerOptions */
 
 /** @template {(...args: any[]) => unknown} F @typedef {Parameters<F> extends [any, ...infer Args] ? Args : never} ActionArgs */
 export class SettingPlugin {
@@ -49,6 +49,7 @@ export class SettingPlugin {
         this._resourceTestScopes = new Set();
         this._sourceRenderGeneration = 0;
         this._carImportRevision = 0;
+        this.one115Match = options.one115Match ?? options.runtimeServices?.one115Match ?? null;
         /** @type {LifecycleScope | null} */ this._cloudLoginScope = null;
         this._desktopQuickSurfaces = new Map();
         /** @type {QuickSettings | null} */ this._quickSettingInstance = null;
@@ -190,6 +191,8 @@ export class SettingPlugin {
     openRuleDialog(...args) { return openRuleDialog(this, ...args); }
     /** @param {ActionArgs<typeof checkOneOneFiveLogin>} args */
     checkOneOneFiveLogin(...args) { return checkOneOneFiveLogin(this, ...args); }
+    /** @param {ActionArgs<typeof syncOneOneFiveLoginState>} args */
+    syncOneOneFiveLoginState(...args) { return syncOneOneFiveLoginState(this, ...args); }
     cancelResourceTests() { return cancelResourceTests(this); }
     /** @param {ActionArgs<typeof testSource>} args */
     testSource(...args) { return testSource(this, ...args); }

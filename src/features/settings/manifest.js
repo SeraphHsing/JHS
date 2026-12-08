@@ -14,7 +14,7 @@ export default defineFeature({
                 runtimeServices: {
                     ...deps[SERVICE.settingsTools], host: deps[PORT.host], diagnostics: runtime.diagnostics, profile: deps[SERVICE.profile],
                     dialog: deps[SERVICE.dialog], storage: deps[SERVICE.storage], settings: deps[SERVICE.settings], keywordRules: deps[SERVICE.keywordRules],
-                    http: deps[SERVICE.http], offline: deps[SERVICE.offline].api, magnet: deps[SERVICE.magnet], movie: deps[SERVICE.movie],
+                    http: deps[SERVICE.http], offline: deps[SERVICE.offline]?.api ?? deps[SERVICE.offline], magnet: deps[SERVICE.magnet], movie: deps[SERVICE.movie],
                     state: deps[SERVICE.state], translation: deps[SERVICE.translation], mediaLibrary: deps[SERVICE.mediaLibrary], busImageLayout: deps[SERVICE.busImageLayout],
                     scope: () => runtime.scope,
                 },
@@ -26,6 +26,7 @@ export default defineFeature({
                 readBlacklist: () => runtime.getCapability?.("library.blacklist"),
                 jquery: deps[SERVICE.domUi].jquery, utilities: deps[SERVICE.domUi], notifications: deps[SERVICE.notifications],
                 logger: deps[SERVICE.clog], events: deps[SERVICE.events], domUi: deps[SERVICE.domUi],
+                one115Match: deps[SERVICE.offline]?.match ?? null,
                 document: pageDocument, window: pageWindow, site: runtime.site, route: runtime.route,
             });
             runtime.onCapabilityChanged("discovery.scheduler", () => adapter.renderTaskStatuses());

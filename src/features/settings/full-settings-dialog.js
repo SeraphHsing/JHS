@@ -282,6 +282,11 @@ export function activateSettingPanel(owner, /** @type {any} */ layerRoot, /** @t
     const target = templates.resolveSettingPanel(panel);
     if (root.hasClass("jhs-settings-searching")) root.find("#jhs-settings-search").val("").trigger("input");
     if (root.data("jhsActiveSettingGroup") === "resources-panel" && target.group !== "resources-panel") owner.cancelResourceTests();
+    if (root.data("jhsActiveSettingGroup") === "cloud-panel" && target.group !== "cloud-panel") {
+        const activeProbe = owner._cloudLoginScope;
+        owner._cloudLoginScope = null;
+        activeProbe?.dispose();
+    }
     root.data("jhsActiveSettingGroup", target.group);
     root.find("#jhs-settings-category").val(target.group);
     JhsSelect.refresh(root.find("#jhs-settings-category"));
@@ -293,6 +298,7 @@ export function activateSettingPanel(owner, /** @type {any} */ layerRoot, /** @t
     groups.prop("hidden", true);
     group.prop("hidden", false);
     if (target.section) group.find(`#${target.section}`)[0]?.scrollIntoView?.({ block: "start" });
+    if (target.group === "cloud-panel") owner.syncOneOneFiveLoginState?.(root, { autoProbe: true });
     const dependencies = owner.getFormDependencies();
     const actions = target.group === "data-panel" ? [() => panels.renderSnapshotPanel(dependencies)]
         : target.group === "advanced-panel" ? [

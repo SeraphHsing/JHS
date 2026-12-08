@@ -52,8 +52,77 @@ for(const theme of ['light','dark'])test(`import feedback and sibling cloud sett
  if(!before){await expect(dialog.locator('#cloud-settings-catalog > section h4')).toHaveText(['通用设置','123 云盘','115']);await expect(dialog.locator('[data-jhs-cloud-group="115"] #one-one-five-state')).toHaveCount(1);await expect(dialog.locator('[data-jhs-cloud-group="123"] #enable123Offline')).toHaveCount(1);await expect(dialog.locator('#cloud-settings-catalog [data-jhs-setting]')).toHaveCount(13);}
 });
 
-test('115 login check is explicit, single-flight and cannot update a closed dialog',async({page,context},info)=>{
- test.skip(info.project.name!=='desktop-wide','one project covers request lifecycle');await boot(page,context,'light');await page.evaluate(()=>{const plugin=window.unsafeWindow.pluginManager.getBean('SettingPlugin');window.__loginCalls=0;plugin.getRuntimeService('offline').checkAccount=(_provider,{scope})=>{window.__loginCalls++;window.__loginScope=scope;return new Promise(resolve=>window.__loginResolve=resolve);};return plugin.openSettingDialog('cloud-panel');});const button=page.locator('#check-one-one-five-login');expect(await page.evaluate(()=>window.__loginCalls)).toBe(0);await button.click();await expect(button).toBeDisabled();await button.dispatchEvent('click');expect(await page.evaluate(()=>window.__loginCalls)).toBe(1);await page.keyboard.press('Escape');await expect(page.locator('#saveBtn')).toHaveCount(0);expect(await page.evaluate(()=>window.__loginScope.disposed)).toBe(true);await page.evaluate(()=>window.__loginResolve({authenticated:true}));await page.evaluate(()=>window.unsafeWindow.pluginManager.getBean('SettingPlugin').openSettingDialog('cloud-panel'));await expect(page.locator('#one-one-five-state')).toHaveText('未知');await expect(page.locator('#check-one-one-five-login')).toBeEnabled();
+test('115 login check auto-probes once on cloud-panel, respects single-flight/abort, caches known state and recovers circuit',async({page,context},info)=>{
+ test.skip(info.project.name!=='desktop-wide','one project covers request lifecycle');
+ await boot(page,context,'light');
+ await page.evaluate(()=>{
+  const plugin=window.unsafeWindow.pluginManager.getBean('SettingPlugin');
+  window.__loginCalls=0;
+  window.__authEvents=[];
+  window.__loginMode='deferred';
+  plugin.events.on('one115.auth.updated',payload=>window.__authEvents.push(payload));
+  plugin.getRuntimeService('offline').getAccountIdentity=(_provider,{scope})=>{
+   window.__loginCalls++;
+   window.__loginScope=scope;
+   if(window.__loginMode==='deferred'){
+    return new Promise(resolve=>{window.__loginResolve=resolve;});
+   }
+   return Promise.resolve({accountId:'12345'});
+  };
+  return plugin.openSettingDialog('appearance-panel');
+ });
+ const dialog=page.locator('.layui-layer').filter({has:page.locator('#saveBtn')});
+ await expect(dialog.locator('#saveBtn')).toHaveAttribute('data-jhs-settings-ready','true');
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(0);
+
+ await clickSettingsCategory(dialog.locator('[data-panel="cloud-panel"]'));
+ const badge=page.locator('#one-one-five-state');
+ const button=page.locator('#check-one-one-five-login');
+ await expect(badge).toHaveText('检测中');
+ await expect(button).toBeDisabled();
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(1);
+ await button.dispatchEvent('click');
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(1);
+
+ await page.keyboard.press('Escape');
+ await expect(page.locator('#saveBtn')).toHaveCount(0);
+ expect(await page.evaluate(()=>window.__loginScope.disposed)).toBe(true);
+ await page.evaluate(()=>window.__loginResolve({accountId:'12345'}));
+ expect(await page.evaluate(()=>({events:window.__authEvents,status:window.unsafeWindow.pluginManager.getBean('SettingPlugin').one115Match.getKnownAuthState().status}))).toEqual({events:[],status:'unknown'});
+
+ await page.evaluate(()=>{
+  window.__loginMode='resolve';
+  return window.unsafeWindow.pluginManager.getBean('SettingPlugin').openSettingDialog('cloud-panel');
+ });
+ await expect(badge).toHaveText('已登录');
+ await expect(button).toBeEnabled();
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(2);
+ expect(await page.evaluate(()=>window.__authEvents)).toEqual([{authenticated:true,accountId:'12345'}]);
+ const one115Group=dialog.locator('[data-jhs-cloud-group="115"]');
+ await one115Group.scrollIntoViewIfNeeded();
+ await expect(one115Group).toBeVisible();
+
+ await page.keyboard.press('Escape');
+ await expect(page.locator('#saveBtn')).toHaveCount(0);
+ await page.evaluate(()=>window.unsafeWindow.pluginManager.getBean('SettingPlugin').openSettingDialog('cloud-panel'));
+ await expect(badge).toHaveText('已登录');
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(2);
+
+ await page.keyboard.press('Escape');
+ await expect(page.locator('#saveBtn')).toHaveCount(0);
+ await page.evaluate(()=>{
+  const plugin=window.unsafeWindow.pluginManager.getBean('SettingPlugin');
+  plugin.one115Match.tripAuthCircuit({force:true});
+  return plugin.openSettingDialog('cloud-panel');
+ });
+ await expect(badge).toHaveText('登录已失效');
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(2);
+ await button.click();
+ await expect(badge).toHaveText('已登录');
+ expect(await page.evaluate(()=>window.__loginCalls)).toBe(3);
+ expect(await page.evaluate(()=>window.__authEvents)).toEqual([{authenticated:true,accountId:'12345'},{authenticated:true,accountId:'12345'}]);
+ await one115Group.scrollIntoViewIfNeeded();
+ await expect(one115Group).toBeVisible();
 });
 
 for(const theme of ['light','dark'])test(`JavBus host cover remains isolated ${theme}`,async({page,context},info)=>{

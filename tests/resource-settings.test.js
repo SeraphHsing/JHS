@@ -4,7 +4,12 @@ import { SettingsRegistry } from "../src/app/settings-registry.js";
 import { registerDefaultSettings } from "../src/app/settings-catalog.js";
 import { FullSettingsSession } from "../src/ui/settings/full-settings-session.js";
 import { openOne115Subdialog } from "../src/ui/settings/one115-subdialogs.js";
-import { renderCloudSettings, renderResourceSettings } from "../src/features/settings/resource-settings-controller.js";
+import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
+import { SettingPlugin } from "../src/features/settings/settings-controller.js";
+import { checkOneOneFiveLogin, loadResourceSettings, openRuleDialog, openSourceDialog, renderCloudSettings, renderResourceSettings, syncOneOneFiveLoginState } from "../src/features/settings/resource-settings-controller.js";
+import * as templates from "../src/ui/settings/setting-templates.js";
+import { JhsError } from "../src/core/jhs-error.js";
+import { initializeRuntimeConstants } from "../src/core/constants.js";
 import { JSDOM } from "jsdom";
 import jquery from "jquery";
 import { describe, expect, it, vi } from "vitest";
@@ -334,6 +339,287 @@ describe("115 cloud layout, sync validation and subdialog draft shell", () => {
             await vi.waitFor(() => expect(dom.window.document.querySelectorAll('[data-jhs-115-subdialog-shell]')).toHaveLength(0));
             expect(session.snapshot().oneOneFivePlayerMode).toBe("potplayer");
             session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+});
+
+describe("115 auth sync, auto-probe and dialog busy shade guards", () => {
+    function setupDom() {
+        const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: "https://javdb.com/" });
+        const $ = jquery(dom.window);
+        vi.stubGlobal("$", $);
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+        vi.stubGlobal("HTMLElement", dom.window.HTMLElement);
+        initializeRuntimeConstants(new URL("https://javdb.com/"));
+        return { dom, $ };
+    }
+
+    async function createPluginHarness(dom, $, { withMatch = true, offlineImpl = {} } = {}) {
+        const { settings, instance } = await load();
+        const registry = new SettingsRegistry();
+        registerDefaultSettings(registry);
+        dom.window.document.body.innerHTML = templates.buildSettingDialogHtml("appearance-panel", [], registry);
+        const root = $(dom.window.document.body);
+        templates.injectResourceSourcesPanel($, root);
+        const session = new FullSettingsSession(settings);
+        const resources = new ResourceSettingsService(session);
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "12345" })),
+            checkAccount: vi.fn(async () => ({ authenticated: true, accountId: "12345" })),
+            ...offlineImpl,
+        };
+        const match = withMatch ? new OneOneFiveMatchService(offline) : null;
+        const events = { on: vi.fn(() => () => {}), emit: vi.fn(async () => {}) };
+        const notifications = { ok: vi.fn(), info: vi.fn(), error: vi.fn() };
+        const plugin = new SettingPlugin({
+            runtimeServices: {
+                settings,
+                settingsRegistry: registry,
+                resourceSettings: instance,
+                offline,
+                magnet: { getBuiltInSources: () => [] },
+                host: {},
+                movie: {},
+                storage: {},
+                diagnostics: { recordError: vi.fn() },
+            },
+            one115Match: match,
+            jquery: $,
+            utilities: { isMobileMode: () => false, q: vi.fn() },
+            notifications,
+            logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn(), log: vi.fn(), lowZIndex: vi.fn() },
+            events,
+            domUi: {},
+            document: dom.window.document,
+            window: dom.window,
+            site: "javdb",
+            route: "list",
+        });
+        plugin._settingTemplates = templates;
+        plugin._settingPanels = {
+            renderSnapshotPanel: vi.fn(),
+            renderDataHealthPanel: vi.fn(),
+            renderPluginMgmtPanel: vi.fn(),
+            renderNetworkPanel: vi.fn(),
+        };
+        plugin._settingsDialog = { panel: "appearance-panel", root, id: 1, generation: 1, scope: { disposed: false, addCleanup: vi.fn(() => () => {}) }, formReady: true, resourcesReady: true, session, resources };
+        plugin._settingsDialogGeneration = 1;
+        root.data("jhsSettingsGeneration", 1);
+        root.data("jhsActiveSettingGroup", "appearance-panel");
+        return { plugin, root, session, offline, match, events, notifications };
+    }
+
+    it("renders tri-state in-memory auth synchronously without probing on non-cloud panels", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const { plugin, root, session, offline, match } = await createPluginHarness(dom, $);
+            await loadResourceSettings(plugin, root, 1);
+            expect(offline.getAccountIdentity).not.toHaveBeenCalled();
+            expect(root.find("#one-one-five-state").text()).toBe("未知");
+            expect(root.find("#one-one-five-state").hasClass("jhs-badge--neutral")).toBe(true);
+
+            await match.probeAccountStatus();
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1);
+            syncOneOneFiveLoginState(plugin, root, { autoProbe: false });
+            expect(root.find("#one-one-five-state").text()).toBe("已登录");
+            expect(root.find("#one-one-five-state").hasClass("jhs-badge--success")).toBe(true);
+
+            match.tripAuthCircuit({ force: true });
+            renderCloudSettings(plugin, root, plugin.fullResources.getCloudSettings());
+            expect(root.find("#one-one-five-state").text()).toBe("登录已失效");
+            expect(root.find("#one-one-five-state").hasClass("jhs-badge--danger")).toBe(true);
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1);
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("auto-probes once on entering cloud-panel when unknown, emits one115.auth.updated, and skips probe when already known", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            let resolveIdentity;
+            const getAccountIdentity = vi.fn(() => new Promise(resolve => { resolveIdentity = resolve; }));
+            const { plugin, root, session, events } = await createPluginHarness(dom, $, { offlineImpl: { getAccountIdentity } });
+            await loadResourceSettings(plugin, root, 1);
+            expect(getAccountIdentity).not.toHaveBeenCalled();
+
+            plugin.activateSettingPanel(root, "cloud-panel");
+            expect(getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(root.find("#one-one-five-state").text()).toBe("检测中");
+            expect(root.find("#check-one-one-five-login").prop("disabled")).toBe(true);
+
+            // Re-syncing or clicking while in-flight stays single-flight
+            plugin.syncOneOneFiveLoginState(root, { autoProbe: true });
+            root.find("#check-one-one-five-login").trigger("click");
+            expect(getAccountIdentity).toHaveBeenCalledTimes(1);
+
+            resolveIdentity({ accountId: "12345" });
+            await vi.waitFor(() => expect(root.find("#one-one-five-state").text()).toBe("已登录"));
+            expect(root.find("#check-one-one-five-login").prop("disabled")).toBe(false);
+            expect(events.emit).toHaveBeenCalledWith("one115.auth.updated", { authenticated: true, accountId: "12345" });
+
+            // Re-entering cloud-panel with cached authenticated state sends zero requests
+            plugin.activateSettingPanel(root, "appearance-panel");
+            plugin.activateSettingPanel(root, "cloud-panel");
+            expect(root.find("#one-one-five-state").text()).toBe("已登录");
+            expect(getAccountIdentity).toHaveBeenCalledTimes(1);
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("triggers auto-probe when loadResourceSettings finishes directly on cloud-panel and handles transient errors silently", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const getAccountIdentity = vi.fn(async () => { throw new JhsError("NETWORK_ERROR", "offline"); });
+            const { plugin, root, session, notifications, events } = await createPluginHarness(dom, $, { offlineImpl: { getAccountIdentity } });
+            root.data("jhsActiveSettingGroup", "cloud-panel");
+            await loadResourceSettings(plugin, root, 1);
+            await vi.waitFor(() => expect(root.find("#check-one-one-five-login").prop("disabled")).toBe(false));
+            expect(getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(root.find("#one-one-five-state").text()).toBe("未知");
+            expect(notifications.error).not.toHaveBeenCalled();
+            expect(events.emit).not.toHaveBeenCalled();
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("recovers expired circuit on manual force check and falls back to offline.checkAccount when one115Match is absent", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const getAccountIdentity = vi.fn(async () => ({ accountId: "9988" }));
+            const { plugin, root, session, match, events } = await createPluginHarness(dom, $, { offlineImpl: { getAccountIdentity } });
+            match.tripAuthCircuit({ force: true });
+            await loadResourceSettings(plugin, root, 1);
+            plugin.activateSettingPanel(root, "cloud-panel");
+            expect(root.find("#one-one-five-state").text()).toBe("登录已失效");
+            expect(getAccountIdentity).not.toHaveBeenCalled();
+
+            root.find("#check-one-one-five-login").trigger("click");
+            await vi.waitFor(() => expect(root.find("#one-one-five-state").text()).toBe("已登录"));
+            expect(getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(match.getKnownAuthState().status).toBe("authenticated");
+            expect(events.emit).toHaveBeenCalledWith("one115.auth.updated", { authenticated: true, accountId: "9988" });
+            session.dispose();
+
+            const checkAccount = vi.fn(async () => ({ authenticated: false, accountId: "" }));
+            const fallback = await createPluginHarness(dom, $, { withMatch: false, offlineImpl: { checkAccount } });
+            await loadResourceSettings(fallback.plugin, fallback.root, 1);
+            await checkOneOneFiveLogin(fallback.plugin, fallback.root, { auto: false, force: true });
+            expect(checkAccount).toHaveBeenCalledWith("one115", { scope: expect.any(Object) });
+            expect(fallback.root.find("#one-one-five-state").text()).toBe("未登录");
+            expect(fallback.events.emit).toHaveBeenCalledWith("one115.auth.updated", { authenticated: false, accountId: "" });
+            fallback.session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("aborts in-flight probe when switching away from cloud-panel and shows error feedback on manual transient failure", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            let resolveIdentity;
+            let capturedScope;
+            const getAccountIdentity = vi.fn((_provider, { scope }) => {
+                capturedScope = scope;
+                return new Promise(resolve => { resolveIdentity = resolve; });
+            });
+            const { plugin, root, session, events, notifications, match } = await createPluginHarness(dom, $, { offlineImpl: { getAccountIdentity } });
+            await loadResourceSettings(plugin, root, 1);
+
+            plugin.activateSettingPanel(root, "cloud-panel");
+            expect(root.find("#one-one-five-state").text()).toBe("检测中");
+            expect(root.find("#check-one-one-five-login").prop("disabled")).toBe(true);
+
+            plugin.activateSettingPanel(root, "appearance-panel");
+            expect(capturedScope.disposed).toBe(true);
+            expect(root.find("#check-one-one-five-login").prop("disabled")).toBe(false);
+            expect(root.find("#one-one-five-state").text()).toBe("未知");
+
+            resolveIdentity({ accountId: "12345" });
+            await Promise.resolve();
+            expect(match.getKnownAuthState().status).toBe("unknown");
+            expect(events.emit).not.toHaveBeenCalled();
+
+            // Manual transient error shows error badge and notification
+            getAccountIdentity.mockRejectedValueOnce(new JhsError("NETWORK_ERROR", "offline"));
+            plugin.activateSettingPanel(root, "cloud-panel");
+            await vi.waitFor(() => expect(root.find("#check-one-one-five-login").prop("disabled")).toBe(false));
+            getAccountIdentity.mockRejectedValueOnce(new JhsError("NETWORK_ERROR", "offline"));
+            await checkOneOneFiveLogin(plugin, root, { auto: false, force: true });
+            expect(root.find("#one-one-five-state").text()).toBe("检测失败");
+            expect(notifications.error).toHaveBeenCalledTimes(1);
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("blocks shade closing on source and rule dialogs while saving is in progress", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            let resolveSave;
+            const opened = [];
+            const dialog = {
+                open: vi.fn((opts) => { opened.push(opts); return opened.length; }),
+                close: vi.fn(),
+            };
+            const updateArray = vi.fn(() => new Promise(resolve => { resolveSave = resolve; }));
+            const owner = {
+                jquery: $,
+                document: dom.window.document,
+                fullResources: {
+                    updateArray,
+                    getMagnetSources: () => [],
+                    getArray: async () => [],
+                },
+                getRuntimeService: (name) => name === "dialog" ? dialog : null,
+                _settingsDialog: { scope: { addCleanup: vi.fn(() => () => {}) } },
+                resourceState: { custom: [], tags: [], filters: [], builtIn: [], screenshot: { mode: "auto", providers: [] } },
+                renderResourceSettings: vi.fn(),
+                renderRules: vi.fn(),
+                logger: { error: vi.fn() },
+                notifications: { error: vi.fn() },
+            };
+            const root = $("<div></div>").appendTo(dom.window.document.body);
+
+            openSourceDialog(owner, null, root);
+            const sourceOpts = opened[0];
+            expect(typeof sourceOpts.ui?.canShadeClose).toBe("function");
+            expect(sourceOpts.ui.canShadeClose()).toBe(true);
+            sourceOpts.content.find('[name="name"]').val("新来源");
+            sourceOpts.content.find('[name="searchUrlTemplate"]').val("https://example.test/s?q={keyword}");
+            sourceOpts.content.find('[name="targetUrlTemplate"]').val("https://example.test/t/{keyword}");
+            const sourceSave = sourceOpts.btn2(1);
+            expect(sourceOpts.ui.canShadeClose()).toBe(false);
+            resolveSave();
+            await sourceSave;
+            expect(sourceOpts.ui.canShadeClose()).toBe(true);
+
+            openRuleDialog(owner, "tag", null, root);
+            const ruleOpts = opened[1];
+            expect(typeof ruleOpts.ui?.canShadeClose).toBe("function");
+            expect(ruleOpts.ui.canShadeClose()).toBe(true);
+            ruleOpts.content.find('[name="name"]').val("新标签");
+            ruleOpts.content.find('[name="pattern"]').val("4K");
+            const ruleSave = ruleOpts.btn2(2);
+            expect(ruleOpts.ui.canShadeClose()).toBe(false);
+            resolveSave();
+            await ruleSave;
+            expect(ruleOpts.ui.canShadeClose()).toBe(true);
         } finally {
             vi.unstubAllGlobals();
             dom.window.close();

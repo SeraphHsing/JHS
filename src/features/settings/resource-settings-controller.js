@@ -8,7 +8,7 @@ import { BUILT_IN_SCREENSHOT_SOURCES } from "../../services/screenshot-sources.j
 import { createOne115SubdialogEntriesHost, ensureOne115SubdialogStyles, getRegisteredOne15SubdialogEntries, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
 import { bindSettingRows, enhanceSettingRows, renderSettingRow } from "../../ui/settings/setting-control-renderer.js";
 import { acquireButtonBusy } from "../../core/button-busy.js";
-import { JhsError } from "../../core/jhs-error.js";
+import { JhsError, isAbortError } from "../../core/jhs-error.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 
 /** @typedef {import("./settings-controller.js").SettingPlugin} SettingPlugin */
@@ -72,7 +72,42 @@ export async function loadResourceSettings(owner, /** @type {any} */ layerRoot =
         result.empty().prop("hidden", true);
         root.find("#confirm-car-number-import").prop("disabled", true).text("导入记录");
     }));
-    root.find("#check-one-one-five-login").off("click.jhsResource").on("click.jhsResource", (() => owner.checkOneOneFiveLogin(root)));
+    root.find("#check-one-one-five-login").off("click.jhsResource").on("click.jhsResource", (() => owner.checkOneOneFiveLogin(root, { auto: false, force: true })));
+    if (root.data("jhsActiveSettingGroup") === "cloud-panel") syncOneOneFiveLoginState(owner, root, { autoProbe: true });
+}
+
+const ONE115_BADGE_STATES = Object.freeze({
+    authenticated: { text: "已登录", modifier: "jhs-badge--success" },
+    expired: { text: "登录已失效", modifier: "jhs-badge--danger" },
+    unauthenticated: { text: "未登录", modifier: "jhs-badge--danger" },
+    checking: { text: "检测中", modifier: "jhs-badge--accent" },
+    error: { text: "检测失败", modifier: "jhs-badge--danger" },
+    unknown: { text: "未知", modifier: "jhs-badge--neutral" },
+});
+
+/** @param {JQueryHandle} badge @param {keyof typeof ONE115_BADGE_STATES} state */
+function applyOneOneFiveBadgeState(badge, state) {
+    if (!badge?.length) return;
+    const config = ONE115_BADGE_STATES[state] || ONE115_BADGE_STATES.unknown;
+    badge.attr("class", `jhs-badge ${config.modifier}`).text(config.text);
+}
+
+/** Synchronize the 115 login state badge from in-memory service state and optionally start a single-flight probe.
+ * @param {SettingPlugin} owner
+ * @param {JQueryHandle} [root]
+ * @param {{autoProbe?: boolean}} [options]
+ */
+export function syncOneOneFiveLoginState(owner, root = owner.jquery(owner.document), options = {}) {
+    const targetRoot = root ? owner.jquery(root) : owner.jquery(owner.document);
+    const badge = targetRoot.find("#one-one-five-state");
+    if (!badge.length) return null;
+    const known = owner.one115Match?.getKnownAuthState?.() ?? { status: "unknown", accountId: "" };
+    const status = known?.status === "authenticated" || known?.status === "expired" ? known.status : "unknown";
+    if (!owner._cloudLoginScope) applyOneOneFiveBadgeState(badge, status);
+    if (options.autoProbe === true && status === "unknown" && !owner._cloudLoginScope) {
+        void owner.checkOneOneFiveLogin(targetRoot, { auto: true, force: false });
+    }
+    return known;
 }
 
 /** Render cloud controls from the canonical settings catalog and bind them to SettingsService. */
@@ -90,6 +125,7 @@ export function renderCloudSettings(owner, root, cloud) {
         owner._cloudSettingBinding.sync(settings.snapshot());
         root.data("jhsCloudValidationSync")?.();
         root.data("jhsOne115SubdialogRefresh")?.(settings.snapshot());
+        syncOneOneFiveLoginState(owner, root, { autoProbe: false });
         return;
     }
     host.empty();
@@ -97,7 +133,7 @@ export function renderCloudSettings(owner, root, cloud) {
     for (const [key,title] of [["general","通用设置"],["123","123 云盘"],["115","115"]]) {
         const group = owner.jquery('<section class="jhs-setting-section jhs-cloud-section"></section>').attr("data-jhs-cloud-group", key);
         group.append(owner.jquery('<header class="jhs-setting-section__header"></header>').append(owner.jquery("<h4></h4>").text(title)));
-        if (key === "115") group.append(owner.jquery('<div class="jhs-toolbar"></div>').append(owner.jquery("<span></span>").text("登录状态：").append(owner.jquery('<span id="one-one-five-state" class="jhs-badge" role="status"></span>').text("未知")), '<button type="button" id="check-one-one-five-login" class="jhs-btn jhs-btn--secondary">检测登录</button>'));
+        if (key === "115") group.append(owner.jquery('<div class="jhs-toolbar"></div>').append(owner.jquery("<span></span>").text("登录状态：").append(owner.jquery('<span id="one-one-five-state" class="jhs-badge jhs-badge--neutral" role="status"></span>')), '<button type="button" id="check-one-one-five-login" class="jhs-btn jhs-btn--secondary">检测登录</button>'));
         host.append(group); groups.set(key,group);
     }
     const one115Grid = owner.jquery('<div class="jhs-cloud-115-grid"></div>');
@@ -178,7 +214,8 @@ export function renderCloudSettings(owner, root, cloud) {
     root.data("jhsOne115SubdialogRefresh", subdialogHost.sync);
     groups.get("115").append(subdialogHost.root);
     owner._cloudSettingBinding = bindSettingRows(host, descriptors, { settings, onWriteError: () => owner.notifications.error("设置保存失败，已恢复原设置") });
-    host.find("#check-one-one-five-login").on("click.jhsResource", () => owner.checkOneOneFiveLogin(root));
+    host.find("#check-one-one-five-login").on("click.jhsResource", () => owner.checkOneOneFiveLogin(root, { auto: false, force: true }));
+    syncOneOneFiveLoginState(owner, root, { autoProbe: false });
 }
 
 /** @param {SettingPlugin} owner */
@@ -317,7 +354,7 @@ export function openSourceDialog(owner, /** @type {ResourceRecord | null} */ exi
     content.on("change", '[name="parserType"]', renderFields), renderFields(), content.appendTo("body").hide();
     let saving = false;
     /** @type {(() => void) | undefined} */ let releaseOwner;
-    const editorId = dialog.open({ type: 1, title: existing ? "编辑自定义磁力源" : "添加自定义磁力源", content, skin: "jhs-confirm-actions", ui: { size: "md", body: "scroll" }, btn: ["取消", "保存"], success: () => content.show(), end: () => { releaseOwner?.(); content.remove(); }, btn2: async (/** @type {number} */ index) => {
+    const editorId = dialog.open({ type: 1, title: existing ? "编辑自定义磁力源" : "添加自定义磁力源", content, skin: "jhs-confirm-actions", ui: { size: "md", body: "scroll", canShadeClose: () => !saving }, btn: ["取消", "保存"], success: () => content.show(), end: () => { releaseOwner?.(); content.remove(); }, btn2: async (/** @type {number} */ index) => {
         if (saving || root && !owner.jquery(root)[0]?.isConnected) return;
         saving = true;
         try {
@@ -363,7 +400,7 @@ export function openRuleDialog(owner, /** @type {"tag" | "filter"} */ kind, /** 
     content.appendTo("body").hide();
     let saving = false;
     /** @type {(() => void) | undefined} */ let releaseOwner;
-    const editorId = dialog.open({ type: 1, title: `${existing ? "编辑" : "新建"}${isTag ? "标签" : "过滤"}规则`, content, skin: "jhs-confirm-actions", ui: { size: "sm", body: "scroll" }, btn: ["取消", "保存"], success: () => content.show(), end: () => { releaseOwner?.(); content.remove(); }, btn2: async (/** @type {number} */ index) => {
+    const editorId = dialog.open({ type: 1, title: `${existing ? "编辑" : "新建"}${isTag ? "标签" : "过滤"}规则`, content, skin: "jhs-confirm-actions", ui: { size: "sm", body: "scroll", canShadeClose: () => !saving }, btn: ["取消", "保存"], success: () => content.show(), end: () => { releaseOwner?.(); content.remove(); }, btn2: async (/** @type {number} */ index) => {
         if (saving || root && !owner.jquery(root)[0]?.isConnected) return;
         saving = true;
         try {
@@ -388,31 +425,73 @@ export function openRuleDialog(owner, /** @type {"tag" | "filter"} */ kind, /** 
     releaseOwner = owner._settingsDialog?.scope.addCleanup(() => dialog.close(editorId));
 }
 
-/** @param {SettingPlugin} owner */
-export async function checkOneOneFiveLogin(owner, root = owner.jquery(owner.document)) {
-    const button = root.find("#check-one-one-five-login");
-    if (button.prop("disabled")) return;
+/** @param {SettingPlugin} owner @param {JQueryHandle} [root] @param {{auto?: boolean, force?: boolean}} [options] */
+export async function checkOneOneFiveLogin(owner, root = owner.jquery(owner.document), options = {}) {
+    const auto = options?.auto === true;
+    const force = options?.force !== undefined ? Boolean(options.force) : !auto;
+    const targetRoot = root ? owner.jquery(root) : owner.jquery(owner.document);
+    const button = targetRoot.find("#check-one-one-five-login");
+    if (!button.length || button.prop("disabled") || owner._cloudLoginScope) return null;
     const generation = owner._settingsDialogGeneration;
     const scope = new LifecycleScope(`settings-cloud-login-${generation}`);
     let releaseParent;
-    owner._cloudLoginScope?.dispose();
+    let releaseDialog;
+    let settled = false;
     owner._cloudLoginScope = scope;
     button.prop("disabled", true);
-    const isCurrent = () => !scope.disposed && generation === owner._settingsDialogGeneration && button[0]?.isConnected;
-    const badge = root.find("#one-one-five-state").text("检测中");
-    try {
-        const parentScope = await owner.getRuntimeService("scope")?.();
-        if (!isCurrent()) return;
-        releaseParent = parentScope?.addCleanup?.(() => scope.dispose());
-        const result = await owner.getRuntimeService("offline").checkAccount("one115", { scope });
-        if (isCurrent()) badge.text(result.authenticated ? "已登录" : "未登录");
-    } catch {
-        if (isCurrent()) badge.text("检测失败");
-    } finally {
-        if (isCurrent()) button.prop("disabled", false);
-        scope.dispose();
-        releaseParent?.();
+    const isCurrent = () => !scope.disposed && generation === owner._settingsDialogGeneration && !owner._settingsDialog?.scope?.disposed && Boolean(button[0]?.isConnected);
+    const badge = targetRoot.find("#one-one-five-state");
+    scope.addCleanup(() => {
         if (owner._cloudLoginScope === scope) owner._cloudLoginScope = null;
+        const stillMounted = generation === owner._settingsDialogGeneration && !owner._settingsDialog?.scope?.disposed && Boolean(button[0]?.isConnected);
+        if (stillMounted && !owner._cloudLoginScope) {
+            button.prop("disabled", false);
+            if (!settled) syncOneOneFiveLoginState(owner, targetRoot, { autoProbe: false });
+        }
+    });
+    applyOneOneFiveBadgeState(badge, "checking");
+    try {
+        releaseDialog = owner._settingsDialog?.scope?.addCleanup?.(() => scope.dispose());
+        const rawParentScope = owner.getRuntimeService?.("scope")?.();
+        const parentScope = rawParentScope && typeof rawParentScope.then === "function" ? await rawParentScope : rawParentScope;
+        if (!isCurrent()) return null;
+        releaseParent = parentScope?.addCleanup?.(() => scope.dispose());
+        let result;
+        if (typeof owner.one115Match?.probeAccountStatus === "function") {
+            result = await owner.one115Match.probeAccountStatus({ scope, force });
+        } else {
+            const offline = owner.getRuntimeService?.("offline");
+            if (typeof offline?.checkAccount !== "function") {
+                throw new JhsError("UNSUPPORTED", "115 登录检测不可用", { source: "settings" });
+            }
+            result = await offline.checkAccount("one115", { scope });
+        }
+        if (!isCurrent()) return null;
+        const authenticated = Boolean(result?.authenticated);
+        const accountId = String(result?.accountId || "");
+        settled = true;
+        applyOneOneFiveBadgeState(badge, authenticated ? "authenticated" : "unauthenticated");
+        try {
+            await owner.events?.emit?.("one115.auth.updated", { authenticated, accountId });
+        } catch (error) {
+            owner.logger?.warn?.("115 登录态同步事件派发失败", error);
+        }
+        return { authenticated, accountId };
+    } catch (error) {
+        if (!isCurrent() || isAbortError(error)) return null;
+        settled = true;
+        if (auto) {
+            const known = owner.one115Match?.getKnownAuthState?.() ?? { status: "unknown" };
+            applyOneOneFiveBadgeState(badge, known.status === "authenticated" || known.status === "expired" ? known.status : "unknown");
+            return null;
+        }
+        applyOneOneFiveBadgeState(badge, "error");
+        owner.notifications?.error?.("115 登录状态检测失败，请稍后重试");
+        return null;
+    } finally {
+        scope.dispose();
+        releaseDialog?.();
+        releaseParent?.();
     }
 }
 
