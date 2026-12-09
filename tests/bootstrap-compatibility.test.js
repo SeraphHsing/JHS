@@ -181,4 +181,117 @@ describe("bootstrap compatibility P0", () => {
             }
         }
     });
+
+    it("forwards options and defaults to {} in services.notifications.info while returning ToastHandle", async () => {
+        vi.resetModules();
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia ||= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+        const previous = {
+            window: globalThis.window,
+            document: globalThis.document,
+            localStorage: globalThis.localStorage,
+        };
+        globalThis.window = dom.window;
+        globalThis.document = dom.window.document;
+        globalThis.localStorage = dom.window.localStorage;
+        let context;
+        try {
+            const [{ createAppContext }, { IndexedDbStorageAdapter }, { StorageService }] = await Promise.all([
+                import("../src/app/create-app-context.js?notifications-info=" + Date.now()),
+                import("../src/platform/userscript/indexeddb-storage-adapter.js"),
+                import("../src/services/storage-service.js"),
+            ]);
+            const values = new Map([["setting", {}]]);
+            const forage = {
+                getItem: async (key) => values.get(key),
+                setItem: async (key, value) => { values.set(key, value); },
+                removeItem: async (key) => { values.delete(key); },
+                keys: async () => [...values.keys()],
+            };
+            const storage = new StorageService(new IndexedDbStorageAdapter(forage, dom.window.localStorage, (_key, fallback) => fallback, vi.fn()));
+            const toastHandle = { showToast: vi.fn(), closeShow: vi.fn() };
+            const info = vi.fn(() => toastHandle);
+            context = createAppContext({
+                gmRequest: vi.fn(),
+                storage,
+                localStorage: dom.window.localStorage,
+                layer: {},
+                createFeedback: () => ({ clog: console, show: { info, error: vi.fn(), ok: vi.fn() } }),
+            });
+
+            const customOptions = { duration: 10_000, close: true };
+            const handleWithOptions = context.services.notifications.info("115 请求受限或响应异常，已暂停自动匹配 30 秒", customOptions);
+            expect(info).toHaveBeenNthCalledWith(1, "115 请求受限或响应异常，已暂停自动匹配 30 秒", customOptions);
+            expect(handleWithOptions).toBe(toastHandle);
+
+            const handleDefault = context.services.notifications.info("常规提示");
+            expect(info).toHaveBeenNthCalledWith(2, "常规提示", {});
+            expect(handleDefault).toBe(toastHandle);
+        } finally {
+            context?.rootScope.dispose();
+            globalThis.window = previous.window;
+            globalThis.document = previous.document;
+            globalThis.localStorage = previous.localStorage;
+        }
+    }, 15_000);
+
+    it("degrades silently when window.sessionStorage throws in one115SessionStore", async () => {
+        vi.resetModules();
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia ||= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+        const getItem = vi.fn(() => { throw new Error("storage disabled"); });
+        const setItem = vi.fn(() => { throw new Error("quota exceeded"); });
+        const removeItem = vi.fn(() => { throw new Error("remove denied"); });
+        Object.defineProperty(dom.window, "sessionStorage", {
+            configurable: true,
+            value: { getItem, setItem, removeItem },
+        });
+        const previous = {
+            window: globalThis.window,
+            document: globalThis.document,
+            localStorage: globalThis.localStorage,
+        };
+        globalThis.window = dom.window;
+        globalThis.document = dom.window.document;
+        globalThis.localStorage = dom.window.localStorage;
+        let context;
+        try {
+            const [{ createAppContext }, { IndexedDbStorageAdapter }, { StorageService }] = await Promise.all([
+                import("../src/app/create-app-context.js?session-store-error=" + Date.now()),
+                import("../src/platform/userscript/indexeddb-storage-adapter.js"),
+                import("../src/services/storage-service.js"),
+            ]);
+            const values = new Map([["setting", {}]]);
+            const forage = {
+                getItem: async (key) => values.get(key),
+                setItem: async (key, value) => { values.set(key, value); },
+                removeItem: async (key) => { values.delete(key); },
+                keys: async () => [...values.keys()],
+            };
+            const storage = new StorageService(new IndexedDbStorageAdapter(forage, dom.window.localStorage, (_key, fallback) => fallback, vi.fn()));
+            context = createAppContext({
+                gmRequest: vi.fn(),
+                storage,
+                localStorage: dom.window.localStorage,
+                layer: {},
+                createFeedback: () => ({ clog: console, show: { info: vi.fn(), error: vi.fn(), ok: vi.fn() } }),
+            });
+
+            const { one115Match } = context.services;
+            expect(one115Match.sessionStore).toBeTruthy();
+            expect(one115Match.sessionStore.read()).toBeNull();
+            expect(() => one115Match.sessionStore.write("{}")).not.toThrow();
+            expect(() => one115Match.sessionStore.remove()).not.toThrow();
+            expect(() => one115Match.writeSessionBadgeSummary("acc1", "ABC-123", { complete: true, matches: [] }, "video", 60_000)).not.toThrow();
+            expect(() => one115Match.clearSessionStoreAll()).not.toThrow();
+            expect(getItem).toHaveBeenCalled();
+            expect(setItem).toHaveBeenCalled();
+            expect(removeItem).toHaveBeenCalled();
+        } finally {
+            context?.rootScope.dispose();
+            globalThis.window = previous.window;
+            globalThis.document = previous.document;
+            globalThis.localStorage = previous.localStorage;
+        }
+    }, 15_000);
 });

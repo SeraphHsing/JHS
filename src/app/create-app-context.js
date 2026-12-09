@@ -95,7 +95,7 @@ export function createAppContext(runtime) {
     }, normalizers: settingsRegistry.normalizers() });
     const notifications = Object.freeze({
         error: (/** @type {string} */ message, /** @type {Record<string, unknown>} */ options = {}) => deliverFeedback(() => feedback.show?.error?.(message, options)),
-        info: (/** @type {string} */ message) => deliverFeedback(() => feedback.show?.info?.(message)),
+        info: (/** @type {string} */ message, /** @type {Record<string, unknown>} */ options = {}) => deliverFeedback(() => feedback.show?.info?.(message, options)),
         ok: (/** @type {string} */ message, /** @type {Record<string, unknown>} */ options = {}) => deliverFeedback(() => feedback.show?.ok?.(message, options)),
         debug: (/** @type {string} */ message, /** @type {unknown} */ error) => deliverFeedback(() => feedback.clog.debug?.(message, error)),
     });
@@ -213,10 +213,10 @@ export function createAppContext(runtime) {
             try { return window.sessionStorage?.getItem(ONE115_BADGE_SESSION_KEY) ?? null; } catch { return null; }
         },
         write: (/** @type {string} */ value) => {
-            try { window.sessionStorage?.setItem(ONE115_BADGE_SESSION_KEY, value); } catch {}
+            try { window.sessionStorage?.setItem(ONE115_BADGE_SESSION_KEY, value); } catch { /* Best-effort per-tab session cache write; ignore storage errors. */ }
         },
         remove: () => {
-            try { window.sessionStorage?.removeItem(ONE115_BADGE_SESSION_KEY); } catch {}
+            try { window.sessionStorage?.removeItem(ONE115_BADGE_SESSION_KEY); } catch { /* Best-effort per-tab session cache removal; ignore storage errors. */ }
         },
     } : null;
     const one115Match = new OneOneFiveMatchService(offline, one115SessionStore ? { sessionStore: one115SessionStore } : undefined);
