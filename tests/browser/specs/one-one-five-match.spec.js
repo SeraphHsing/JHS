@@ -63,16 +63,19 @@ for (const theme of ["light", "dark"]) {
             window.singleDeleteCalls = [];
             const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
             owner.getRuntimeService("settings").set("themeMode", theme);
+            window.__dirFiles10 = new Map([
+                ["correct-c", { fileId: "correct-c", name: "start_657-C.mp4", isFolder: false }],
+                ["sub-c", { fileId: "sub-c", name: "start_657-C.srt", isFolder: false }],
+            ]);
             owner.offline.listDirectory = async (_id, cid) => ({
-                items: [
-                    { fileId: "correct-c", name: "start_657-C.mp4", isFolder: false },
-                    { fileId: "sub-c", name: "start_657-C.srt", isFolder: false },
-                ],
+                items: [...window.__dirFiles10.values()].map(item => ({ ...item })),
                 hasMore: false,
                 path: `/媒体库/${cid || "root"}`,
             });
             owner.offline.renameFile = async (provider, fileId, name, options) => {
                 window.singleRenameCalls.push({ provider, fileId, name, accountId: options.expectedAccountId });
+                const entry = window.__dirFiles10.get(fileId);
+                if (entry) entry.name = name;
                 return { success: true };
             };
             owner.offline.deleteFiles = async (provider, fileIds, options) => {
@@ -648,7 +651,7 @@ test("115 lights subtitle badge on initial .srt search and re-renders in place o
         listRoot.append(second);
     });
     await injectUserscriptRuntime(page, {
-        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+        settingOverrides: { enable115Match: false, oneOneFiveSearchScope: "all", autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
     });
     await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
     await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
@@ -843,7 +846,7 @@ test("115 matches watermarked filenames, compact date codes, and lazy folder fal
         }
     });
     await injectUserscriptRuntime(page, {
-        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+        settingOverrides: { enable115Match: false, oneOneFiveSearchScope: "all", autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
     });
     await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
     await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
@@ -931,6 +934,305 @@ test("115 matches watermarked filenames, compact date codes, and lazy folder fal
     expect(await page.evaluate(() => window.__openedFallbackUrls)).toEqual([
         "https://115vod.com/?pickcode=pc-dir-505&share_id=0",
     ]);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});
+
+test("115 list restores sessionStorage summary on reload with zero search calls and hydrates on demand", async ({ page, context }) => {
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        document.querySelector(".video-title strong").textContent = "SES-901";
+    });
+    await injectUserscriptRuntime(page, {
+        beforeUserscriptInjection: host => host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) }),
+        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        window.__firstMediaTypes = [];
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async (_p, kw, opts) => {
+            window.__firstMediaTypes.push({ kw, mediaType: opts?.mediaType || "all" });
+            return {
+                items: [{ name: "SES-901-4K-C.mp4", fileId: "f-ses-901", videoId: "pc-ses-901", folderId: "10", size: 2 * 1024 ** 3 }],
+                hasMore: false,
+                nextOffset: 1,
+            };
+        };
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+    await expect(page.locator(".jhs-card-match-slot .jhs-115-badge")).toHaveCount(1);
+    expect(await page.evaluate(() => window.__firstMediaTypes)).toEqual([{ kw: "SES-901", mediaType: "video" }]);
+
+    // Reload page preserving same-tab sessionStorage
+    await page.reload();
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        document.querySelector(".video-title strong").textContent = "SES-901";
+    });
+    await injectUserscriptRuntime(page, {
+        beforeUserscriptInjection: host => host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) }),
+        settingOverrides: { enable115Match: false, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        window.__reloadSearchCalls = [];
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async (_p, kw, opts) => {
+            window.__reloadSearchCalls.push({ kw, mediaType: opts?.mediaType || "all" });
+            return {
+                items: [{ name: "SES-901-4K-C.mp4", fileId: "f-ses-901", videoId: "pc-ses-901", folderId: "10", size: 2 * 1024 ** 3 }],
+                hasMore: false,
+                nextOffset: 1,
+            };
+        };
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+
+    const badge = page.locator(".jhs-card-match-slot .jhs-115-badge").first();
+    await expect(badge).toBeVisible();
+    await expect(badge.locator('[data-jhs-115-tag="C"]')).toHaveText("C");
+    await expect(badge.locator('[data-jhs-115-tag="4K"]')).toHaveText("4K");
+    await expect(badge.locator(".jhs-115-badge__sub")).toHaveText("字幕");
+    expect(await page.evaluate(() => window.__reloadSearchCalls)).toEqual([]);
+
+    // Contextmenu hydrates full match details on demand (videoOnly: false -> mediaType: "all") and opens chooser
+    await badge.click({ button: "right" });
+    const chooser = page.getByRole("dialog", { name: "SES-901 的 115 匹配 (1)" });
+    await expect(chooser).toBeVisible();
+    await expect(chooser.locator(".jhs-115-match-filename")).toHaveText("SES-901-4K-C.mp4");
+    expect(await page.evaluate(() => window.__reloadSearchCalls)).toEqual([{ kw: "SES-901", mediaType: "all" }]);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});
+
+test("115 viewport-first pool prioritizes visible cards over offscreen downloaded cards and brakes cleanly on RATE_LIMITED", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "deterministic viewport geometry and transient brake check");
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        const listRoot = document.querySelector(".movie-list");
+        const firstCard = listRoot.querySelector(".item");
+        firstCard.querySelector(".video-title strong").textContent = "VIS-101";
+        firstCard.style.cssText = "position:fixed;top:120px;left:20px;width:180px;height:180px;";
+        const visDown = document.createElement("div");
+        visDown.className = "item";
+        visDown.setAttribute("data-jhs-flags", JSON.stringify({ downloaded: true }));
+        visDown.style.cssText = "position:fixed;top:120px;left:240px;width:180px;height:180px;";
+        visDown.innerHTML = '<a href="/v/vis-102"><div class="video-title"><strong>VIS-102</strong> Vis Down</div></a>';
+        const offDown = document.createElement("div");
+        offDown.className = "item";
+        offDown.setAttribute("data-jhs-flags", JSON.stringify({ downloaded: true }));
+        offDown.style.cssText = "margin-top:2400px;width:180px;height:180px;";
+        offDown.innerHTML = '<a href="/v/off-103"><div class="video-title"><strong>OFF-103</strong> Off Down</div></a>';
+        listRoot.prepend(offDown);
+        listRoot.append(visDown);
+    });
+    await injectUserscriptRuntime(page, {
+        realFeedback: true,
+        settingOverrides: { enable115Match: false, oneOneFiveConcurrency: 1, autoPage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadPreviewVideo: "no", defaultQuickFilterTab: "all" },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        window.__order = [];
+        window.__rateLimit = true;
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async (_p, kw) => {
+            window.__order.push(kw);
+            if (window.__rateLimit) {
+                throw Object.assign(new Error("429 too fast"), { code: "RATE_LIMITED" });
+            }
+            return {
+                items: [{ name: `${kw}.mp4`, fileId: `f-${kw}`, videoId: `pc-${kw}`, folderId: "10" }],
+                hasMore: false,
+                nextOffset: 1,
+            };
+        };
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+        // Set downloaded flags after runtime startup so host item sync cannot overwrite them
+        const cards = [...document.querySelectorAll(".movie-list .item")];
+        for (const card of cards) {
+            const code = card.querySelector(".video-title strong")?.textContent?.trim();
+            if (code === "VIS-102" || code === "OFF-103") {
+                card.setAttribute("data-jhs-flags", JSON.stringify({ downloaded: true }));
+            }
+        }
+        // Enqueue all 3 cards into the global scheduler simultaneously
+        const scope = controller.lifecycleScope;
+        for (const card of cards) controller.listQueue.add(card);
+        void controller.drainListQueue(scope);
+    });
+
+    // Visible downloaded card (VIS-102) ran first and tripped RATE_LIMITED; remaining queued cards did not fire or show error badges
+    await expect(page.locator('.item .jhs-115-badge--error')).toHaveCount(1);
+    expect(await page.evaluate(() => window.__order)).toEqual(["VIS-102"]);
+    await expect(page.locator(".toastify.jhs-toast--error")).toHaveCount(0);
+    const infoToast = page.locator(".toastify.jhs-toast--info");
+    await expect(infoToast).toHaveCount(1);
+    const resumeBtn = infoToast.getByRole("button", { name: "恢复检查" });
+    await expect(resumeBtn).toBeVisible();
+
+    await page.evaluate(() => { window.__rateLimit = false; });
+    await resumeBtn.click();
+
+    await expect(page.locator('.item[data-jhs115-state="matched"]')).toHaveCount(3);
+    // After resume, failed VIS-102 retries first (visible+down), then VIS-101 (visible) ahead of OFF-103 (offscreen+down)
+    expect(await page.evaluate(() => window.__order)).toEqual(["VIS-102", "VIS-102", "VIS-101", "OFF-103"]);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+});
+
+test("115 list rename preserves card metadata, validates input/Enter, skips 2nd listDirectory, syncs sibling cards, and guards batch conflicts", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "comprehensive desktop E2E rename pipeline check");
+    const pageErrors = [];
+    const consoleErrors = [];
+    page.on("pageerror", error => pageErrors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) consoleErrors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    await page.goto("https://javdb.com/");
+    await page.evaluate(() => {
+        document.querySelector(".pagination-next")?.remove();
+        const firstCard = document.querySelector(".movie-list .item");
+        firstCard.innerHTML = '<a href="/v/abc123" title="Card Title"><div class="video-title"><strong>ABC-123</strong> Card Title</div></a><div class="tags"><a href="/actors/a1">ActorOne</a></div>';
+        const twinCard = document.createElement("div");
+        twinCard.className = "item";
+        twinCard.innerHTML = '<a href="/v/abc123-twin" title="Card Title"><div class="video-title"><strong>ABC-123</strong> Card Title</div></a>';
+        document.querySelector(".movie-list").append(twinCard);
+    });
+    await injectUserscriptRuntime(page, {
+        realFeedback: true,
+        beforeUserscriptInjection: host => host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) }),
+        settingOverrides: {
+            enable115Match: false,
+            oneOneFiveRenameTemplate: "${code} ${title} ${actors}${suffix}",
+            autoPage: "no",
+            enableLoadReview: "no",
+            enableLoadRelated: "no",
+            enableLoadPreviewVideo: "no",
+            defaultQuickFilterTab: "all",
+        },
+    });
+    await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
+    await page.waitForFunction(() => Boolean(window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin")));
+
+    await page.evaluate(async () => {
+        window.__listDirCalls = 0;
+        window.__renameCalls = [];
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const offline = controller.getRuntimeService("offline");
+        offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offline.searchFilePage = async () => ({
+            items: [
+                { name: "ABC-123 raw.mp4", fileId: "v1", videoId: "pc1", folderId: "10", size: 3 * 1024 ** 3 },
+                { name: "ABC-123 alt.mp4", fileId: "v2", videoId: "pc2", folderId: "10", size: 2 * 1024 ** 3 },
+                { name: "ABC-123 extra.mp4", fileId: "v3", videoId: "pc3", folderId: "10", size: 1024 ** 3 },
+            ],
+            hasMore: false,
+            nextOffset: 3,
+        });
+        offline.listDirectory = async () => {
+            window.__listDirCalls += 1;
+            return {
+                items: [
+                    { fileId: "v1", name: "ABC-123 raw.mp4", isFolder: false },
+                    { fileId: "s1", name: "ABC-123 raw.srt", isFolder: false },
+                ],
+                hasMore: false,
+            };
+        };
+        offline.renameFile = async (_p, fileId, name) => {
+            window.__renameCalls.push({ fileId, name });
+            if (fileId === "s1") throw new Error("subtitle locked");
+            return { success: true };
+        };
+        await controller.getRuntimeService("settings").set("enable115Match", true);
+    });
+
+    const badges = page.locator(".jhs-card-match-slot .jhs-115-badge");
+    await expect(badges).toHaveCount(2);
+    await badges.first().click();
+
+    const chooser = page.getByRole("dialog", { name: "ABC-123 的 115 匹配 (3)" });
+    await expect(chooser).toBeVisible();
+
+    // Open single rename -> retains list card title & actor, validates illegal chars & submits on Enter without 2nd listDirectory
+    await chooser.locator(".jhs-115-chooser__rename").first().click();
+    const singleDlg = page.getByRole("dialog", { name: "重命名 115 文件" });
+    const input = singleDlg.locator("input");
+    await expect(input).toHaveValue("ABC-123 Card Title ActorOne.mp4");
+    await input.fill("invalid/name.mp4");
+    await input.press("Enter");
+    await expect(singleDlg.getByRole("alert")).toBeVisible();
+    await expect(input).toBeFocused();
+    expect(await page.evaluate(() => window.__renameCalls)).toEqual([]);
+
+    await input.fill("ABC-123 Card Title ActorOne.mp4");
+    await input.press("Enter");
+    await expect(singleDlg).toHaveCount(0);
+    await expect(page.locator(".toastify.jhs-toast--error")).toContainText("同名字幕/封面改名失败");
+    expect(await page.evaluate(() => window.__listDirCalls)).toBe(1);
+    expect(await page.evaluate(() => window.__renameCalls)).toEqual([
+        { fileId: "v1", name: "ABC-123 Card Title ActorOne.mp4" },
+        { fileId: "s1", name: "ABC-123 Card Title ActorOne.srt" },
+    ]);
+    // Twin list card badge tooltip updates synchronously
+    await expect(badges.nth(1)).toHaveAttribute("title", /ABC-123 Card Title ActorOne\.mp4/);
+
+    // Batch rename detects duplicate target filenames among v2 & v3 and requires unchecking duplicate before submit
+    await chooser.getByRole("button", { name: "批量重命名" }).click();
+    const preview = page.getByRole("dialog", { name: "ABC-123 115 重命名预览" });
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("存在重名冲突");
+    const submitBtn = preview.getByRole("button", { name: "确认重命名所选文件" });
+    await expect(submitBtn).toBeDisabled();
+    await preview.getByRole("checkbox").nth(1).uncheck();
+    await expect(submitBtn).toBeEnabled();
+    await preview.locator(".layui-layer-close").click();
+    await expect(preview).toHaveCount(0);
+
+    // FC2 "无标题" placeholder is filtered out
+    const fc2Meta = await page.evaluate(() => {
+        const controller = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const fc2 = document.createElement("div");
+        fc2.className = "jhs-fc2-workspace";
+        fc2.innerHTML = '<div class="jhs-fc2-title"><strong class="current-title">无标题</strong></div><span class="jhs-fc2-actor">Fc2Star</span><button class="t"></button>';
+        return controller.getRenameOptions(fc2.querySelector(".t"));
+    });
+    expect(fc2Meta).toEqual({
+        template: "${code} ${title} ${actors}${suffix}",
+        title: "",
+        actors: "Fc2Star",
+    });
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

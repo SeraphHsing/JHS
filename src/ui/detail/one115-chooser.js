@@ -179,6 +179,12 @@ export const ONE115_CHOOSER_STYLES = `
     padding-top: var(--jhs-space-2);
     border-top: 1px solid var(--jhs-border);
 }
+.jhs-115-chooser-rename__error {
+    margin: 0;
+    color: var(--jhs-danger-text);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
 @media (max-width: 767px), (pointer: coarse) {
     .jhs-115-detail-bar {
         flex-direction: column;
@@ -548,6 +554,7 @@ export function create115DeleteConfirmView({ document, match, siblings, onCancel
  * @param {{document: Document, match: Record<string, any>, suggestedName: string, siblings: {all: any[]}, onCancel: () => void, onConfirm: (nextName: string) => void}} options
  */
 export function create115SingleRenameView({ document, match, suggestedName, siblings, onCancel, onConfirm }) {
+    const INVALID_CHARS = /[/\\:*?"<>|\x00-\x1f]/;
     const root = document.createElement("div");
     root.className = "jhs-115-chooser-rename jhs-form-dialog jhs-ui";
 
@@ -563,12 +570,54 @@ export function create115SingleRenameView({ document, match, suggestedName, sibl
     field.append(label, input);
     root.append(field);
 
+    const errorEl = document.createElement("p");
+    errorEl.className = "jhs-115-chooser-rename__error";
+    errorEl.setAttribute("role", "alert");
+    errorEl.hidden = true;
+    root.append(errorEl);
+
     if (siblings.all.length > 0) {
         const hint = document.createElement("p");
         hint.className = "jhs-115-chooser-confirm__hint";
         hint.textContent = `改名后将同步更新 ${siblings.all.length} 个同名字幕/封面：${siblings.all.map(item => String(item.name || "")).join("、")}`;
         root.append(hint);
     }
+
+    const setError = (/** @type {string} */ text) => {
+        errorEl.textContent = text;
+        errorEl.hidden = !text;
+    };
+
+    const submit = () => {
+        const nextName = input.value.trim();
+        if (!match?.accountId) {
+            setError("请重新匹配以确认账号");
+            input.focus();
+            return;
+        }
+        if (!nextName) {
+            setError("文件名不能为空");
+            input.focus();
+            return;
+        }
+        if (INVALID_CHARS.test(nextName)) {
+            setError('文件名不能包含 / \\ : * ? " < > | 等非法字符');
+            input.focus();
+            return;
+        }
+        setError("");
+        onConfirm(nextName);
+    };
+
+    input.addEventListener("input", () => {
+        if (!errorEl.hidden) setError("");
+    });
+    input.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        submit();
+    });
 
     const footer = document.createElement("div");
     footer.className = "jhs-115-chooser-confirm__footer";
@@ -582,9 +631,9 @@ export function create115SingleRenameView({ document, match, suggestedName, sibl
     confirmBtn.type = "button";
     confirmBtn.className = "jhs-btn jhs-btn--primary";
     confirmBtn.textContent = "确认改名";
-    confirmBtn.addEventListener("click", () => onConfirm(input.value.trim()));
+    confirmBtn.addEventListener("click", submit);
 
     footer.append(cancelBtn, confirmBtn);
     root.append(footer);
-    return { root, input, cancelBtn, confirmBtn };
+    return { root, input, errorEl, cancelBtn, confirmBtn };
 }

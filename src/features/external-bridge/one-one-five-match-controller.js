@@ -17,12 +17,12 @@ import {
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 
 import { escapeHtml } from "../../core/constants.js";
-import { readListItem } from "../../core/list-item-reader.js";
-import { mapLimit, parseBooleanSetting } from "../../core/feature-helpers.js";
+import { readCardNames, readListItem } from "../../core/list-item-reader.js";
+import { parseBooleanSetting } from "../../core/feature-helpers.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { normalizeCarNum } from "../../core/movie-identity.js";
 import { extract115BadgeMeta } from "../../core/one-one-five-file-identity.js";
-import { format115Size, normalize115Keyword, preview115Rename } from "./one-one-five-utils.js";
+import { format115Size, normalize115Keyword, preview115Rename, rank115Candidates } from "./one-one-five-utils.js";
 
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
 const FILTER_LABELS = Object.freeze({
@@ -32,6 +32,26 @@ const FILTER_LABELS = Object.freeze({
     unknown: "待查/失败",
 });
 const FILTER_BATCH_SIZE = 24;
+const DEFAULT_CONCURRENCY = 6;
+const FLUSH_DEBOUNCE_MS = 30;
+const SCROLL_WAKE_DEBOUNCE_MS = 100;
+
+/** @param {unknown} value */
+function cleanMovieTitle(value) {
+    const text = String(value ?? "").trim();
+    return !text || text === "无标题" ? "" : text;
+}
+
+/** @param {any} summary @param {boolean} hasSub */
+function buildSummaryTooltip(summary, hasSub) {
+    /** @type {string[]} */
+    const lines = [];
+    if (Number(summary?.count) > 1) lines.push(`共 ${summary.count} 个候选（点击加载详情）`);
+    const allTags = [...(Array.isArray(summary?.tags) ? summary.tags : []), ...(hasSub ? ["字幕"] : [])];
+    if (allTags.length) lines.push(`标签：${allTags.join(" / ")}`);
+    lines.push("点击加载详情 · 右键打开 115 匹配管理窗");
+    return lines.join("\n");
+}
 
 /** @param {Element} card */
 function isCardDomDownloaded(card) {
@@ -86,7 +106,7 @@ export class OneOneFiveMatchController {
         this.scope = options.scope;
         this.diagnostics = options.diagnostics;
         this.matchGeneration = 0;
-        this.concurrency = 4;
+        this.concurrency = DEFAULT_CONCURRENCY;
         this.cacheMinutes = 60;
         this.lifecycleScope = null;
         this.releaseMatchScope = null;
@@ -94,14 +114,24 @@ export class OneOneFiveMatchController {
         this.unsubscribeItems = null;
         this.flushTimer = null;
         this.flushTimerCleanup = null;
+        this.scrollWakeTimer = null;
+        this.scrollWakeCleanup = null;
         this.pendingCards = new Set();
-        /** @type {Map<Element, {carNum: string, status: string, result: any, started: boolean}>} */ this.listCards = new Map();
+        this.listQueue = new Set();
+        this.inFlightCards = new Set();
+        /** @type {Map<Element, boolean>} */ this.pendingSlotUpdates = new Map();
+        /** @type {number | null} */ this.domFlushHandle = null;
+        this.domFlushIsRaf = false;
+        /** @type {Set<() => void>} */ this.queueWaiters = new Set();
+        /** @type {Map<string, Promise<void>>} */ this.uploadedSubtitleInflight = new Map();
+        /** @type {Map<Element, {carNum: string, status: string, result: any, started: boolean, mode?: string, summaryOnly?: boolean, summary?: any, allRetried?: boolean}>} */ this.listCards = new Map();
         /** @type {Map<Element, any>} */ this.detailSurfaces = new Map();
         this.filter = "all";
         /** @type {HTMLElement | null} */ this.filterStatus = null;
         this.queryingFilter = false;
         /** @type {Set<string>} */ this.uploadedSubtitleCarNums = new Set();
         this.uploadedSubtitleLoadedAccount = "";
+        this.sessionSummaryAccountId = "";
         /** @type {any} */ this.offlineTasksState = null;
         /** @type {Set<string>} */ this.downloadedCarNums = new Set();
         this.downloadedLoaded = false;
@@ -109,6 +139,9 @@ export class OneOneFiveMatchController {
         /** @type {LifecycleScope | null} */ this.chooserScope = null;
         /** @type {Set<string>} */ this.activeFileRenames = new Set();
         this.recheckingAuth = false;
+        this.transientNoticeShown = false;
+        this.transientNoticeShownUntil = 0;
+        /** @type {any} */ this.transientNoticeToast = null;
         this.disposed = false;
         this.managedByFeature = true;
         this.runtimeStatus = "managed-feature";
@@ -131,6 +164,10 @@ export class OneOneFiveMatchController {
             const names = event.detail?.names;
             if (names?.some((/** @type {string} */ name) => ["enable115Match", "oneOneFiveConcurrency", "oneOneFiveCacheMinutes"].includes(name))) {
                 void this.configureMatching().catch((error) => this.report("115 匹配设置更新失败", error));
+                return;
+            }
+            if (names?.includes("oneOneFiveSearchScope")) {
+                void this.handleSearchScopeChanged().catch((error) => this.report("115 搜索范围更新失败", error));
             }
         });
         if (this.events?.on) {
@@ -249,14 +286,28 @@ export class OneOneFiveMatchController {
         const resolvedAccount = String(accountId || this.match.accountId || "").trim();
         if (!resolvedAccount && typeof this.subtitleUpload?.currentAccount !== "function") return;
         if (resolvedAccount && this.uploadedSubtitleLoadedAccount === resolvedAccount) return;
-        try {
-            const next = await this.match.readUploadedSubtitleCarNums?.(this.subtitleUpload, { accountId: resolvedAccount, scope });
-            if (scope.disposed || !(next instanceof Set)) return;
-            this.uploadedSubtitleCarNums = next;
-            if (resolvedAccount) this.uploadedSubtitleLoadedAccount = resolvedAccount;
-        } catch (error) {
-            if (!scope.disposed) this.report("读取字幕上传记录失败", error);
+        const inflightKey = resolvedAccount || "__default__";
+        let inflight = this.uploadedSubtitleInflight.get(inflightKey);
+        if (!inflight) {
+            const sharedScope = this.lifecycleScope ?? this.scope;
+            inflight = (async () => {
+                try {
+                    const next = await this.match.readUploadedSubtitleCarNums?.(this.subtitleUpload, { accountId: resolvedAccount, scope: sharedScope });
+                    if (this.disposed || this.scope.disposed || !sharedScope || sharedScope.disposed || !(next instanceof Set)) return;
+                    this.uploadedSubtitleCarNums = next;
+                    if (resolvedAccount) this.uploadedSubtitleLoadedAccount = resolvedAccount;
+                } catch (error) {
+                    if (!this.disposed && !this.scope.disposed) this.report("读取字幕上传记录失败", error);
+                } finally {
+                    if (this.uploadedSubtitleInflight.get(inflightKey) === inflight) {
+                        this.uploadedSubtitleInflight.delete(inflightKey);
+                    }
+                }
+            })();
+            this.uploadedSubtitleInflight.set(inflightKey, inflight);
         }
+        await inflight;
+        if (scope.disposed) return;
     }
 
     /** In-place re-render matched list cards and detail surfaces whose carNum or folderId has updated subtitle state.
@@ -289,6 +340,13 @@ export class OneOneFiveMatchController {
 
         for (const [element, entry] of this.listCards) {
             if (!element.isConnected || entry.status !== "matched") continue;
+            if (entry.summaryOnly && entry.summary) {
+                const normalizedCar = normalizeCarNum(entry.carNum);
+                if (!hasExplicitFilter || (normalizedCar && targetCarNums.has(normalizedCar))) {
+                    this.renderCardSlot(element, scope, entry);
+                }
+                continue;
+            }
             const matches = entry.result?.matches || [];
             if (!matches.length) continue;
             const hasSubDom = Boolean(element.querySelector(".jhs-card-match-slot .jhs-115-badge__sub"));
@@ -348,28 +406,140 @@ export class OneOneFiveMatchController {
         container.append(recheckBtn);
     }
 
+    /** @param {LifecycleScope} [scope] */
+    notifyTransientPausedIfNeeded(scope = this.lifecycleScope ?? undefined) {
+        const circuit = this.match.getTransientCircuitState?.();
+        if (!circuit?.paused) return;
+        this.syncFilterAuthStatus();
+        const pausedUntil = Number(circuit.pausedUntil) || 0;
+        if (this.transientNoticeShown && (!pausedUntil || this.transientNoticeShownUntil === pausedUntil)) return;
+        this.transientNoticeShown = true;
+        this.transientNoticeShownUntil = pausedUntil;
+        const toast = this.notifications.info("115 请求受限或响应异常，已暂停自动匹配 30 秒", { duration: 10_000, close: true });
+        this.transientNoticeToast = toast ?? null;
+        const container = toast?.toastElement?.querySelector?.(".jhs-toast__content") ?? toast?.toastElement;
+        if (!container) return;
+        const resumeBtn = this.document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+        resumeBtn.textContent = "恢复检查";
+        resumeBtn.addEventListener("click", () => {
+            if (scope && this.isCurrent(scope)) {
+                void this.resumeAfterTransientPause(resumeBtn).catch((error) => this.report("115 恢复检查失败", error));
+            } else {
+                toast?.closeShow?.();
+                void this.resumeAfterTransientPause(resumeBtn).catch((error) => this.report("115 恢复检查失败", error));
+            }
+        });
+        container.append(resumeBtn);
+    }
+
     syncFilterAuthStatus() {
         const statusEl = this.filterStatus;
         if (!statusEl) return;
-        if (!this.match.isAuthPaused?.()) {
-            delete statusEl.dataset.jhsAuthPaused;
-            if (!this.queryingFilter) statusEl.replaceChildren();
+        if (this.match.isAuthPaused?.()) {
+            delete statusEl.dataset.jhsTransientPaused;
+            if (statusEl.dataset.jhsAuthPaused === "true") return;
+            statusEl.dataset.jhsAuthPaused = "true";
+            const scope = this.lifecycleScope;
+            const text = this.document.createTextNode("115 未登录已暂停 ");
+            const recheckBtn = this.document.createElement("button");
+            recheckBtn.type = "button";
+            recheckBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+            recheckBtn.textContent = "重新检测";
+            recheckBtn.addEventListener("click", () => {
+                if (scope && this.isCurrent(scope)) {
+                    void this.recheckAfterAuthPause(recheckBtn).catch((error) => this.report("115 登录态重检失败", error));
+                }
+            });
+            statusEl.replaceChildren(text, recheckBtn);
             return;
         }
-        if (statusEl.dataset.jhsAuthPaused === "true") return;
-        statusEl.dataset.jhsAuthPaused = "true";
+        delete statusEl.dataset.jhsAuthPaused;
+        if (this.match.isTransientPaused?.()) {
+            if (statusEl.dataset.jhsTransientPaused === "true") return;
+            statusEl.dataset.jhsTransientPaused = "true";
+            const scope = this.lifecycleScope;
+            const text = this.document.createTextNode("115 请求受限已冷却 ");
+            const resumeBtn = this.document.createElement("button");
+            resumeBtn.type = "button";
+            resumeBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+            resumeBtn.textContent = "恢复检查";
+            resumeBtn.addEventListener("click", () => {
+                if (scope && this.isCurrent(scope)) {
+                    void this.resumeAfterTransientPause(resumeBtn).catch((error) => this.report("115 恢复检查失败", error));
+                }
+            });
+            statusEl.replaceChildren(text, resumeBtn);
+            return;
+        }
+        delete statusEl.dataset.jhsTransientPaused;
+        if (!this.queryingFilter) statusEl.replaceChildren();
+    }
+
+    /** @param {HTMLElement} [trigger] */
+    async resumeAfterTransientPause(trigger) {
         const scope = this.lifecycleScope;
-        const text = this.document.createTextNode("115 未登录已暂停 ");
-        const recheckBtn = this.document.createElement("button");
-        recheckBtn.type = "button";
-        recheckBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
-        recheckBtn.textContent = "重新检测";
-        recheckBtn.addEventListener("click", () => {
-            if (scope && this.isCurrent(scope)) {
-                void this.recheckAfterAuthPause(recheckBtn).catch((error) => this.report("115 登录态重检失败", error));
+        if (!scope || !this.isCurrent(scope)) return;
+        const release = trigger?.isConnected ? acquireButtonBusy(trigger) : null;
+        if (trigger?.isConnected && !release) return;
+        try {
+            this.match.resetTransientCircuit?.();
+            this.transientNoticeShown = false;
+            this.transientNoticeShownUntil = 0;
+            this.transientNoticeToast?.closeShow?.();
+            this.transientNoticeToast = null;
+            this.syncFilterAuthStatus();
+            if (this.route === "detail") {
+                await this.mountDetailMatching(scope, null, undefined, true);
+                for (const ctx of [...this.detailSurfaces.values()]) {
+                    if (ctx.surface && ctx.owner && !ctx.owner.disposed && this.isCurrent(scope)) {
+                        await this.mountDetailMatching(scope, null, ctx.surface, true);
+                    }
+                }
+                return;
             }
-        });
-        statusEl.replaceChildren(text, recheckBtn);
+            for (const [element, entry] of this.listCards) {
+                if (!element.isConnected || entry.summaryOnly || this.inFlightCards.has(element)) continue;
+                if (!entry.started || entry.status === "unknown" || entry.status === "failed") {
+                    entry.started = false;
+                    entry.status = "unknown";
+                    entry.result = null;
+                    element.removeAttribute("data-jhs115-state");
+                    this.listQueue.add(element);
+                }
+            }
+            this.drainListQueue(scope);
+            if (["matched", "unmatched"].includes(this.filter)) {
+                void this.runFilterQueries(scope);
+            }
+        } finally {
+            release?.();
+        }
+    }
+
+    async handleSearchScopeChanged() {
+        const scope = this.lifecycleScope;
+        if (!scope || !this.isCurrent(scope) || this.route !== "list") return;
+        if (this.readSearchScope() !== "all") return;
+        if (this.match.isAuthPaused?.() || this.match.isTransientPaused?.()) return;
+        let queued = 0;
+        for (const [element, entry] of this.listCards) {
+            if (!element.isConnected || this.inFlightCards.has(element)) continue;
+            if (entry.mode === "video" && entry.status !== "matched" && !entry.allRetried) {
+                entry.allRetried = true;
+                entry.started = false;
+                entry.summaryOnly = false;
+                entry.summary = null;
+                entry.mode = undefined;
+                entry.status = "unknown";
+                entry.result = null;
+                element.removeAttribute("data-jhs115-state");
+                this.listQueue.add(element);
+                queued += 1;
+            }
+        }
+        if (queued > 0) this.drainListQueue(scope);
     }
 
     /** @param {HTMLElement} [trigger] */
@@ -400,15 +570,18 @@ export class OneOneFiveMatchController {
                 if (!this.isCurrent(scope) || this.match.isAuthPaused?.()) return;
                 this.syncFilterAuthStatus();
                 if (restCards.length > 0) {
-                    const prioritized = this.match.prioritizeDownloadedCards?.(restCards, {
-                        getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
-                        downloadedCarNums: this.downloadedCarNums,
-                        isDomDownloaded: isCardDomDownloaded,
-                    }) ?? restCards;
-                    await mapLimit(prioritized, this.concurrency, (card) => {
-                        if (!this.isCurrent(scope) || this.match.isAuthPaused?.()) return undefined;
-                        return this.matchCard(card, scope);
-                    });
+                    for (const card of restCards) {
+                        const entry = this.listCards.get(card);
+                        if (entry) {
+                            entry.started = false;
+                            entry.status = "unknown";
+                            entry.result = null;
+                        }
+                        card.removeAttribute("data-jhs115-state");
+                        this.listQueue.add(card);
+                    }
+                    this.drainListQueue(scope);
+                    await this.waitForCardsSettled(new Set(restCards), scope);
                 }
             } else {
                 try {
@@ -460,13 +633,31 @@ export class OneOneFiveMatchController {
         this.flushTimerCleanup?.();
         this.flushTimerCleanup = null;
         this.flushTimer = null;
+        this.scrollWakeCleanup?.();
+        this.scrollWakeCleanup = null;
+        this.scrollWakeTimer = null;
+        if (this.domFlushHandle !== null && this.domFlushIsRaf) {
+            this.window.cancelAnimationFrame?.(this.domFlushHandle);
+        }
+        this.domFlushHandle = null;
+        this.domFlushIsRaf = false;
+        this.pendingSlotUpdates.clear();
         this.pendingCards.clear();
+        this.listQueue.clear();
+        this.inFlightCards.clear();
+        this.notifyQueueWaiters();
+        this.uploadedSubtitleInflight.clear();
         this.listCards.clear();
         this.detailSurfaces.clear();
         this.filter = "all";
         this.filterStatus = null;
         this.queryingFilter = false;
         this.recheckingAuth = false;
+        this.sessionSummaryAccountId = "";
+        this.transientNoticeShown = false;
+        this.transientNoticeShownUntil = 0;
+        this.transientNoticeToast?.closeShow?.();
+        this.transientNoticeToast = null;
         this.observer?.disconnect();
         this.observer = null;
         dismissActiveTooltip(this.document);
@@ -535,7 +726,14 @@ export class OneOneFiveMatchController {
         summary.append(block);
         try {
             const cacheMinutes = this.readCacheMinutes();
-            const result = await this.match.matchMovie(movie, { scope: owner, ttlMs: cacheMinutes * 60_000, continuation, force });
+            const safeContinuation = continuation?.mode === "video" ? null : continuation;
+            const result = await this.match.matchMovie(movie, {
+                scope: owner,
+                ttlMs: cacheMinutes * 60_000,
+                continuation: safeContinuation,
+                force,
+                videoOnly: false,
+            });
             if (!current()) return;
             await this.refreshUploadedSubtitles(owner);
             if (!current()) return;
@@ -543,15 +741,29 @@ export class OneOneFiveMatchController {
         } catch (error) {
             if (!current()) return;
             this.syncDetailSubtitleButtons(false, surface);
-            if (isAuthCircuitError(error)) this.notifyAuthPausedIfNeeded();
-            block.replaceChildren(label, this.document.createTextNode("匹配失败，请登录后重试 "));
-            const login = this.document.createElement("a");
-            login.className = "jhs-btn jhs-btn--ghost";
-            login.href = this.offline.getIntegrationHomeUrl("one115");
-            login.target = "_blank";
-            login.rel = "noopener noreferrer";
-            login.textContent = "去登录";
-            block.append(login, this.createRetryButton(() => this.mountDetailMatching(scope, null, surface, true)));
+            const authRequired = isAuthCircuitError(error);
+            if (authRequired) this.notifyAuthPausedIfNeeded();
+            else if (this.match.isTransientPaused?.() || /** @type {any} */ (error)?.transientPaused) {
+                this.notifyTransientPausedIfNeeded(scope);
+            }
+            if (authRequired) {
+                block.replaceChildren(label, this.document.createTextNode("匹配失败，请登录后重试 "));
+                const login = this.document.createElement("a");
+                login.className = "jhs-btn jhs-btn--ghost";
+                login.href = this.offline.getIntegrationHomeUrl("one115");
+                login.target = "_blank";
+                login.rel = "noopener noreferrer";
+                login.textContent = "去登录";
+                block.append(login, this.createRetryButton(() => this.mountDetailMatching(scope, null, surface, true)));
+            } else {
+                const msg = (this.match.isTransientPaused?.() || /** @type {any} */ (error)?.transientPaused)
+                    ? "匹配暂时受限，请稍后重试 "
+                    : "匹配失败，请重试 ";
+                block.replaceChildren(label, this.document.createTextNode(msg), this.createRetryButton(() => {
+                    this.match.resetTransientCircuit?.();
+                    return this.mountDetailMatching(scope, null, surface, true);
+                }));
+            }
             this.report("115 匹配失败", error);
         } finally {
             if (restoreFocus && current() && this.document.activeElement === this.document.body) {
@@ -644,6 +856,7 @@ export class OneOneFiveMatchController {
         manageBtn.type = "button";
         manageBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm jhs-115-manage-all";
         manageBtn.textContent = `管理全部 (${matches.length})`;
+        const movieMeta = this.collectMovieMeta(surface?.summary ?? block);
         const openChooser = () => {
             if (!current()) return;
             this.openChooserDialog({
@@ -651,6 +864,8 @@ export class OneOneFiveMatchController {
                 matches,
                 trigger: manageBtn,
                 parent: owner,
+                movieMeta,
+                sourceSurfaceKey: surfaceKey,
                 onSyncMatches: (nextMatches) => {
                     if (!current()) return;
                     this.renderDetailBlock({ block, label, result: { ...result, matches: nextMatches }, carNum, scope, owner, surface });
@@ -698,15 +913,16 @@ export class OneOneFiveMatchController {
     }
 
     /** Open UI-03 "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete.
-     * @param {{carNum: string, matches: any[], trigger: HTMLElement, parent: LifecycleScope, onSyncMatches?: (nextMatches: any[]) => void}} options
+     * @param {{carNum: string, matches: any[], trigger: HTMLElement, parent: LifecycleScope, movieMeta?: {title: string, actors: string}, sourceCard?: Element, sourceSurfaceKey?: Element, onSyncMatches?: (nextMatches: any[]) => void}} options
      */
-    openChooserDialog({ carNum, matches, trigger, parent, onSyncMatches }) {
+    openChooserDialog({ carNum, matches, trigger, parent, movieMeta, sourceCard, sourceSurfaceKey, onSyncMatches }) {
         if (this.chooserScope || parent.disposed || !this.isCurrent(this.lifecycleScope)) return;
         const chooserScope = this.chooserScope = new LifecycleScope("115-chooser");
         chooserScope.addCleanup(() => { this.chooserScope = null; });
         const release = parent.addCleanup(() => chooserScope.dispose());
         chooserScope.addCleanup(release);
         chooserScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
+        const resolvedMovieMeta = movieMeta ?? this.collectMovieMeta(sourceCard || trigger);
 
         let currentMatches = [...matches];
         let dialogId = /** @type {number | null} */ (null);
@@ -744,18 +960,26 @@ export class OneOneFiveMatchController {
             },
             onLoadPaths: (folderIds) => this.match.resolveFolderPaths(folderIds, { scope: chooserScope }),
             onBatchRename: (listMatches, btn) => {
-                this.openRenamePreview(listMatches, carNum, btn, chooserScope, () => {
-                    currentMatches = [...listMatches];
+                this.openRenamePreview(listMatches, carNum, btn, chooserScope, (renamedByFileId) => {
+                    currentMatches = currentMatches.map((item) => {
+                        const nextName = renamedByFileId?.get?.(String(item.fileId ?? ""));
+                        return nextName ? { ...item, name: nextName } : item;
+                    });
                     view.updateMatches(currentMatches);
                     onSyncMatches?.(currentMatches);
-                });
+                    if (renamedByFileId?.size) {
+                        for (const [fileId, nextName] of renamedByFileId) {
+                            this.syncViewsForFileChange({ fileId, carNum, nextName, excludeCard: sourceCard, excludeSurfaceKey: sourceSurfaceKey });
+                        }
+                    }
+                }, resolvedMovieMeta);
             },
             onRematch: async (btn) => {
                 const busy = acquireButtonBusy(btn);
                 if (!busy) return;
                 view.setStatus("正在强制重新匹配 115 文件…");
                 try {
-                    const next = await this.match.matchMovie({ carNum }, { scope: chooserScope, ttlMs: this.readCacheMinutes() * 60_000, force: true });
+                    const next = await this.match.matchMovie({ carNum }, { scope: chooserScope, ttlMs: this.readCacheMinutes() * 60_000, force: true, videoOnly: false });
                     if (chooserScope.disposed) return;
                     currentMatches = [...next.matches];
                     onSyncMatches?.(currentMatches);
@@ -768,7 +992,8 @@ export class OneOneFiveMatchController {
                     view.updateMatches(currentMatches);
                 } catch (error) {
                     if (!chooserScope.disposed) {
-                        view.setStatus("重新匹配失败，请检查 115 登录状态后重试");
+                        const authRequired = isAuthCircuitError(error);
+                        view.setStatus(authRequired ? "重新匹配失败，请检查 115 登录状态后重试" : "重新匹配失败，请稍后重试");
                         this.report("115 选择器重新匹配失败", error);
                     }
                 } finally {
@@ -782,12 +1007,19 @@ export class OneOneFiveMatchController {
                     row,
                     trigger: btn,
                     chooserScope,
-                    onRenamed: (nextName, siblingCount) => {
+                    movieMeta: resolvedMovieMeta,
+                    onRenamed: (nextName, siblingCount, failedSiblings = []) => {
+                        const targetId = String(targetMatch.fileId ?? "");
+                        currentMatches = currentMatches.map((item) => String(item.fileId ?? "") === targetId ? { ...item, name: nextName } : item);
                         targetMatch.name = nextName;
                         view.updateMatches(currentMatches);
                         onSyncMatches?.(currentMatches);
-                        this.updateMatchedName(targetMatch, nextName);
-                        this.notifications.ok(siblingCount ? `已重命名，并同步改名 ${siblingCount} 个同名字幕/封面` : "已重命名");
+                        this.updateMatchedName(targetMatch, nextName, { carNum, excludeCard: sourceCard, excludeSurfaceKey: sourceSurfaceKey });
+                        if (failedSiblings.length > 0) {
+                            this.notifications.error(`主文件已重命名为 ${nextName}，但 ${failedSiblings.length} 个同名字幕/封面改名失败`);
+                        } else {
+                            this.notifications.ok(siblingCount ? `已重命名，并同步改名 ${siblingCount} 个同名字幕/封面` : "已重命名");
+                        }
                     },
                 });
             },
@@ -799,8 +1031,10 @@ export class OneOneFiveMatchController {
                     trigger: btn,
                     chooserScope,
                     onDeleted: (deletedSiblingsCount) => {
-                        currentMatches = currentMatches.filter(item => item.fileId !== targetMatch.fileId);
+                        const targetId = String(targetMatch.fileId ?? "");
+                        currentMatches = currentMatches.filter(item => String(item.fileId ?? "") !== targetId);
                         onSyncMatches?.(currentMatches);
+                        this.syncViewsForFileChange({ fileId: targetId, carNum, remove: true, excludeCard: sourceCard, excludeSurfaceKey: sourceSurfaceKey });
                         this.notifications.ok(deletedSiblingsCount ? `已移入回收站（含 ${deletedSiblingsCount} 个同名字幕/封面）` : "已移入回收站");
                         if (!currentMatches.length) {
                             closeChooser();
@@ -834,15 +1068,17 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, onRenamed: (nextName: string, siblingCount: number) => void}} options */
-    async runChooserSingleRename({ carNum, match, row, trigger, chooserScope, onRenamed }) {
+    /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, movieMeta?: {title: string, actors: string}, onRenamed: (nextName: string, siblingCount: number, failedSiblings?: any[]) => void}} options */
+    async runChooserSingleRename({ carNum, match, row, trigger, chooserScope, movieMeta, onRenamed }) {
         if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
         const releaseBusy = acquireButtonBusy(trigger);
         if (!releaseBusy) return;
         /** @type {{subtitles?: any[], covers?: any[], all: any[]}} */
         let siblings = { subtitles: [], covers: [], all: [] };
+        let siblingsLoaded = false;
         try {
             siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+            siblingsLoaded = true;
             if (!chooserScope.disposed && (siblings.subtitles?.length ?? 0) > 0) {
                 this.match.recordCarSubtitleState?.(match?.accountId || this.match.accountId || "", carNum, true);
                 this.refreshMatchedSubtitleViews({
@@ -859,7 +1095,7 @@ export class OneOneFiveMatchController {
         }
         if (chooserScope.disposed) return;
 
-        const suggestedName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger));
+        const suggestedName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger, movieMeta));
         const subScope = new LifecycleScope("115-chooser-rename");
         const releaseParent = chooserScope.addCleanup(() => subScope.dispose());
         subScope.addCleanup(releaseParent);
@@ -890,8 +1126,13 @@ export class OneOneFiveMatchController {
                 this.activeFileRenames.add(match.fileId);
                 this.setChooserRowBusy(row, true);
                 try {
-                    const result = await this.match.renameMatchWithSiblings(match, nextName, { scope: chooserScope });
-                    if (!chooserScope.disposed) onRenamed(result.nextName, result.renamedSiblings.length);
+                    const result = await this.match.renameMatchWithSiblings(match, nextName, {
+                        scope: chooserScope,
+                        ...(siblingsLoaded ? { siblings: siblings.all } : {}),
+                    });
+                    if (!chooserScope.disposed) {
+                        onRenamed(result.nextName, result.renamedSiblings.length, result.failedSiblings || []);
+                    }
                 } catch (error) {
                     if (!chooserScope.disposed) {
                         this.report("115 重命名失败", error);
@@ -1086,6 +1327,76 @@ export class OneOneFiveMatchController {
     }
 
     /** @param {LifecycleScope} scope */
+    async resolveSessionSummaryAccount(scope) {
+        const direct = String(this.match.accountId || "").trim();
+        if (direct) return direct;
+        if (typeof this.match.readSessionBadgeSummary !== "function") return "";
+        const storeState = this.match.readSessionStoreState?.();
+        const accountIds = storeState?.accounts ? Object.keys(storeState.accounts) : [];
+        if (!accountIds.length || typeof this.match.resolveReadOnlyAccount !== "function") return "";
+        try {
+            const resolved = await this.match.resolveReadOnlyAccount({ scope, recordTransient: true });
+            return String(resolved?.accountId || this.match.accountId || "").trim();
+        } catch (error) {
+            if (isAuthCircuitError(error)) {
+                this.notifyAuthPausedIfNeeded();
+                this.syncFilterAuthStatus();
+            } else if (this.match.isTransientPaused?.()) {
+                this.notifyTransientPausedIfNeeded(scope);
+                this.syncFilterAuthStatus();
+            }
+            return "";
+        }
+    }
+
+    /** @param {LifecycleScope} scope */
+    watchFilterHost(scope) {
+        const findHost = () => {
+            if (this.document.documentElement.classList.contains("jhs-fab-mounted")) {
+                return this.document.querySelector(".jhs-mobile-filter-menu")
+                    || this.document.querySelector(".jhs-quick-filter__menu")
+                    || this.document.querySelector("#jhs-quick-filter");
+            }
+            return this.document.querySelector(".jhs-quick-filter__menu")
+                || this.document.querySelector("#jhs-quick-filter")
+                || this.document.querySelector(".jhs-quick-filter");
+        };
+        const isOwnUiMutation = (/** @type {MutationRecord[]} */ records) => records.some(record =>
+            [...record.addedNodes, ...record.removedNodes].some(node =>
+                node.nodeType === 1 && !/** @type {Element} */ (node).matches(".jhs-115-filter,.jhs-card-match-slot,.jhs-115-badge,[data-jhs-115-slot-item],[data-jhs-115-sub-badge]")));
+
+        const attachNarrowObserver = (/** @type {Element} */ host) => {
+            const target = host.closest("#jhs-quick-filter,.jhs-quick-filter,.jhs-mobile-filter-menu") || host;
+            observeDocumentElements(scope, /** @type {HTMLElement} */ (target), () => {
+                if (this.isCurrent(scope)) this.mountFilter(scope);
+            }, isOwnUiMutation);
+        };
+
+        const existingHost = findHost();
+        if (existingHost) {
+            attachNarrowObserver(existingHost);
+            return;
+        }
+
+        const MutationObs = this.window.MutationObserver || globalThis.MutationObserver;
+        if (typeof MutationObs !== "function") return;
+        const bodyObserver = new MutationObs((records) => {
+            if (!this.isCurrent(scope)) {
+                bodyObserver.disconnect();
+                return;
+            }
+            if (!isOwnUiMutation(records)) return;
+            const host = findHost();
+            if (!host) return;
+            bodyObserver.disconnect();
+            this.mountFilter(scope);
+            attachNarrowObserver(host);
+        });
+        bodyObserver.observe(this.document.body, { childList: true, subtree: true });
+        scope.ownObserver(bodyObserver);
+    }
+
+    /** @param {LifecycleScope} scope */
     async mountListMatching(scope) {
         const root = this.host.locateListRoot?.();
         if (!root) return;
@@ -1103,12 +1414,11 @@ export class OneOneFiveMatchController {
             }
             if (this.pendingCards.size) this.scheduleFlush(scope);
         }, { rootMargin: "200px" });
-        this.registerCards([...root.querySelectorAll(".item")]);
         this.mountFilter(scope);
-        observeDocumentElements(scope, this.document.body, () => {
-            if (this.isCurrent(scope)) this.mountFilter(scope);
-        }, records => records.some(record => [...record.addedNodes, ...record.removedNodes].some(node =>
-            node.nodeType === 1 && !/** @type {Element} */ (node).matches(".jhs-115-filter,.jhs-card-match-slot,.jhs-115-badge,[data-jhs-115-slot-item],[data-jhs-115-sub-badge]"))));
+        this.watchFilterHost(scope);
+        const onWake = () => this.scheduleScrollWake(scope);
+        scope.listen(this.window, "scroll", onWake, { passive: true });
+        scope.listen(this.window, "resize", onWake, { passive: true });
         this.unsubscribeItems = this.events.on("list-items-added", (/** @type {any} */ payload) => {
             this.registerCards(payload.items || []);
             void this.runFilterQueries(scope);
@@ -1120,8 +1430,21 @@ export class OneOneFiveMatchController {
             this.flushTimerCleanup?.();
             this.flushTimerCleanup = null;
             this.flushTimer = null;
+            this.scrollWakeCleanup?.();
+            this.scrollWakeCleanup = null;
+            this.scrollWakeTimer = null;
             this.pendingCards.clear();
+            this.listQueue.clear();
         });
+        const directAccount = String(this.match.accountId || "").trim();
+        const storeAccounts = !directAccount ? Object.keys(this.match.readSessionStoreState?.()?.accounts || {}) : [];
+        if (directAccount) {
+            this.sessionSummaryAccountId = directAccount;
+        } else if (storeAccounts.length > 0) {
+            this.sessionSummaryAccountId = await this.resolveSessionSummaryAccount(scope);
+            if (!this.isCurrent(scope)) return;
+        }
+        this.registerCards([...root.querySelectorAll(".item")]);
     }
 
     /** Ensure shared fixed-height 22px slot exists directly above .video-title (never inside it).
@@ -1145,6 +1468,10 @@ export class OneOneFiveMatchController {
 
     /** @param {Element[]} cards */
     registerCards(cards) {
+        const scope = this.lifecycleScope;
+        const accountId = String(this.match.accountId || this.sessionSummaryAccountId || "").trim();
+        const searchScope = this.readSearchScope();
+        let visibilityChanged = false;
         for (const card of cards) {
             if (!(card instanceof this.window.HTMLElement)) continue;
             if (this.host.isMovieListItem?.(card) === false) continue;
@@ -1152,54 +1479,243 @@ export class OneOneFiveMatchController {
             try { carNum = String(readListItem(card, this.ui.jquery)?.carNum || ""); } catch { continue; }
             if (!carNum) continue;
             this.ensureCardSlot(card);
-            if (!this.listCards.has(card)) {
-                this.listCards.set(card, { carNum, status: "unknown", result: null, started: false });
+            let entry = this.listCards.get(card);
+            if (!entry) {
+                entry = { carNum, status: "unknown", result: null, started: false };
+                this.listCards.set(card, entry);
             }
-            this.applyFilter(card);
             const listCard = /** @type {HTMLElement} */ (card);
+            if (scope && accountId && !entry.started && typeof this.match.readSessionBadgeSummary === "function") {
+                const summary = this.match.readSessionBadgeSummary(carNum, { accountId });
+                const allowVideoSummaryUpgrade = searchScope === "all" && summary?.mode === "video" && summary?.status === "unmatched";
+                if (summary && !allowVideoSummaryUpgrade) {
+                    entry.started = true;
+                    entry.summaryOnly = true;
+                    entry.summary = summary;
+                    entry.mode = summary.mode === "video" ? "video" : "all";
+                    entry.status = summary.status === "matched" ? "matched" : "unmatched";
+                    entry.result = null;
+                    listCard.setAttribute("data-jhs115-state", "matched");
+                    listCard.dataset.jhs115Observed = "true";
+                    this.renderCardSlot(card, scope, entry);
+                    if (this.applyFilter(card, { dispatchEvent: false })) visibilityChanged = true;
+                    if (entry.status === "unmatched" && !this.offlineTasksState) {
+                        void this.localStateReady?.then(() => {
+                            if (this.isCurrent(scope) && entry.summaryOnly && entry.status === "unmatched" && card.isConnected && this.match.hasActiveOfflineTask?.(this.offlineTasksState, carNum)) {
+                                this.renderCardSlot(card, scope, entry);
+                            }
+                        });
+                    }
+                    continue;
+                }
+            }
+            if (this.applyFilter(card, { dispatchEvent: false })) visibilityChanged = true;
             if (listCard.dataset.jhs115Observed === "true" || listCard.dataset.jhs115State === "matched") continue;
             listCard.dataset.jhs115Observed = "true";
             this.observer?.observe(card);
         }
+        if (visibilityChanged) this.dispatchVisibilityChanged();
+    }
+
+    /** @param {Element} element */
+    isElementInViewport(element) {
+        if (!element?.isConnected || typeof element.getBoundingClientRect !== "function") return false;
+        if (element.hasAttribute?.("data-jhs-115-filtered")) return false;
+        const rect = element.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.bottom === 0 && rect.left === 0 && rect.right === 0) {
+            return true;
+        }
+        const viewHeight = this.window.innerHeight || this.document.documentElement?.clientHeight || 0;
+        const viewWidth = this.window.innerWidth || this.document.documentElement?.clientWidth || 0;
+        if (viewHeight <= 0 || viewWidth <= 0) return true;
+        return rect.bottom > 0 && rect.top < viewHeight && rect.right > 0 && rect.left < viewWidth;
+    }
+
+    /** @param {Element} card */
+    isCardDownloaded(card) {
+        const carNum = normalizeCarNum(this.listCards.get(card)?.carNum);
+        return Boolean((carNum && this.downloadedCarNums.has(carNum)) || isCardDomDownloaded(card));
+    }
+
+    /** @param {readonly Element[]} cards */
+    prioritizeCards(cards) {
+        /** @type {Element[]} */ const visibleDown = [];
+        /** @type {Element[]} */ const visibleNormal = [];
+        /** @type {Element[]} */ const offscreenDown = [];
+        /** @type {Element[]} */ const offscreenNormal = [];
+        for (const card of cards) {
+            if (!card.isConnected) continue;
+            const inView = this.isElementInViewport(card);
+            const isDown = this.isCardDownloaded(card);
+            if (inView) (isDown ? visibleDown : visibleNormal).push(card);
+            else (isDown ? offscreenDown : offscreenNormal).push(card);
+        }
+        return [...visibleDown, ...visibleNormal, ...offscreenDown, ...offscreenNormal];
+    }
+
+    pickNextQueuedCard() {
+        /** @type {Element | null} */
+        let bestCard = null;
+        let bestRank = 5;
+        for (const card of [...this.listQueue]) {
+            if (!card.isConnected) {
+                this.listQueue.delete(card);
+                continue;
+            }
+            if (this.inFlightCards.has(card)) continue;
+            const inView = this.isElementInViewport(card);
+            const isDown = this.isCardDownloaded(card);
+            const rank = inView ? (isDown ? 1 : 2) : (isDown ? 3 : 4);
+            if (rank < bestRank) {
+                bestRank = rank;
+                bestCard = card;
+                if (rank === 1) break;
+            }
+        }
+        return bestCard;
+    }
+
+    notifyQueueWaiters() {
+        for (const wake of [...this.queueWaiters]) wake();
+    }
+
+    /** @param {Set<Element>} targetCards @param {LifecycleScope} scope */
+    waitForCardsSettled(targetCards, scope) {
+        const isSettled = () => {
+            if (!this.isCurrent(scope)) return true;
+            if (this.match.isAuthPaused?.() || this.match.isTransientPaused?.()) return true;
+            for (const card of targetCards) {
+                if (this.listQueue.has(card) || this.inFlightCards.has(card)) return false;
+            }
+            return true;
+        };
+        if (isSettled()) return Promise.resolve();
+        return new Promise(/** @param {(value?: void) => void} resolve */ (resolve) => {
+            const check = () => {
+                if (!isSettled()) return;
+                this.queueWaiters.delete(check);
+                resolve();
+            };
+            this.queueWaiters.add(check);
+        });
+    }
+
+    /** @param {LifecycleScope} scope */
+    scheduleScrollWake(scope) {
+        if (this.scrollWakeTimer || !this.isCurrent(scope)) return;
+        this.scrollWakeTimer = setTimeout(() => {
+            this.scrollWakeTimer = null;
+            this.scrollWakeCleanup?.();
+            this.scrollWakeCleanup = null;
+            if (!this.isCurrent(scope)) return;
+            if (this.match.isAuthPaused?.() || this.match.isTransientPaused?.()) return;
+            for (const [card, entry] of this.listCards) {
+                if (!card.isConnected || entry.started || entry.summaryOnly || this.inFlightCards.has(card) || this.listQueue.has(card)) continue;
+                if (this.isElementInViewport(card)) {
+                    this.observer?.unobserve?.(card);
+                    this.listQueue.add(card);
+                }
+            }
+            if (this.listQueue.size > 0) void this.drainListQueue(scope);
+        }, SCROLL_WAKE_DEBOUNCE_MS);
+        this.scrollWakeCleanup = scope.ownTimeout(this.scrollWakeTimer);
     }
 
     /** @param {LifecycleScope} scope */
     scheduleFlush(scope) {
         if (this.flushTimer || !this.isCurrent(scope)) return;
         this.flushTimer = setTimeout(() => {
-            void (async () => {
-                this.flushTimer = null;
-                this.flushTimerCleanup?.();
-                this.flushTimerCleanup = null;
-                const pending = [...this.pendingCards];
-                this.pendingCards.clear();
-                if (!pending.length || !this.isCurrent(scope)) return;
-                await this.localStateReady;
-                if (!this.isCurrent(scope)) return;
+            this.flushTimer = null;
+            this.flushTimerCleanup?.();
+            this.flushTimerCleanup = null;
+            const pending = [...this.pendingCards];
+            this.pendingCards.clear();
+            if (!pending.length || !this.isCurrent(scope)) return;
+            for (const card of pending) {
+                if (card.isConnected) this.listQueue.add(card);
+            }
+            void this.drainListQueue(scope).catch((error) => this.report("115 列表批量匹配失败", error));
+        }, FLUSH_DEBOUNCE_MS);
+        this.flushTimerCleanup = scope.ownTimeout(this.flushTimer);
+    }
+
+    /** @param {LifecycleScope} scope */
+    async drainListQueue(scope) {
+        if (!this.isCurrent(scope) || this.drainingQueue) return;
+        this.drainingQueue = true;
+        try {
+            await this.localStateReady;
+            while (this.isCurrent(scope) && this.inFlightCards.size < this.concurrency && this.listQueue.size > 0) {
                 if (this.match.isAuthPaused?.()) {
-                    for (const card of pending) this.markCardAuthPaused(card, scope);
+                    for (const card of [...this.listQueue]) {
+                        if (card.isConnected) this.markCardAuthPaused(card, scope);
+                    }
+                    this.listQueue.clear();
                     this.notifyAuthPausedIfNeeded();
                     this.syncFilterAuthStatus();
-                    return;
+                    this.notifyQueueWaiters();
+                    break;
                 }
-                const prioritized = this.match.prioritizeDownloadedCards?.(pending, {
-                    getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
-                    downloadedCarNums: this.downloadedCarNums,
-                    isDomDownloaded: isCardDomDownloaded,
-                }) ?? pending;
-                await mapLimit(prioritized, this.concurrency, (card) => {
-                    if (!this.isCurrent(scope)) return undefined;
-                    if (this.match.isAuthPaused?.()) {
-                        this.markCardAuthPaused(card, scope);
-                        this.notifyAuthPausedIfNeeded();
-                        this.syncFilterAuthStatus();
-                        return undefined;
-                    }
-                    return this.matchCard(card, scope);
-                });
-            })().catch((error) => this.report("115 列表批量匹配失败", error));
-        }, 50);
-        this.flushTimerCleanup = scope.ownTimeout(this.flushTimer);
+                if (this.match.isTransientPaused?.()) {
+                    this.notifyTransientPausedIfNeeded(scope);
+                    this.syncFilterAuthStatus();
+                    this.notifyQueueWaiters();
+                    break;
+                }
+                const nextCard = this.pickNextQueuedCard();
+                if (!nextCard) break;
+                this.listQueue.delete(nextCard);
+                const entry = this.listCards.get(nextCard);
+                if (!nextCard.isConnected || !entry || (entry.started && entry.status !== "unknown") || entry.summaryOnly) continue;
+                this.inFlightCards.add(nextCard);
+                void this.matchCard(nextCard, scope, false, null, undefined, { batchDom: true })
+                    .finally(() => {
+                        this.inFlightCards.delete(nextCard);
+                        this.notifyQueueWaiters();
+                        if (this.isCurrent(scope)) void this.drainListQueue(scope);
+                    });
+            }
+        } finally {
+            this.drainingQueue = false;
+        }
+    }
+
+    /** @param {Element} element @param {LifecycleScope} scope @param {boolean} [renderSlot] */
+    queueSlotUpdate(element, scope, renderSlot = true) {
+        const prev = this.pendingSlotUpdates.get(element);
+        this.pendingSlotUpdates.set(element, Boolean(prev || renderSlot));
+        if (this.domFlushHandle !== null) return;
+        const flush = () => {
+            this.domFlushHandle = null;
+            this.domFlushIsRaf = false;
+            if (!this.isCurrent(scope)) {
+                this.pendingSlotUpdates.clear();
+                return;
+            }
+            const updates = [...this.pendingSlotUpdates.entries()];
+            this.pendingSlotUpdates.clear();
+            let visibilityChanged = false;
+            for (const [card, shouldRender] of updates) {
+                if (!card.isConnected) continue;
+                const entry = this.listCards.get(card);
+                if (!entry) continue;
+                if (shouldRender) this.renderCardSlot(card, scope, entry);
+                if (this.applyFilter(card, { dispatchEvent: false })) visibilityChanged = true;
+            }
+            if (visibilityChanged) this.dispatchVisibilityChanged();
+        };
+        if (typeof this.window.requestAnimationFrame === "function") {
+            this.domFlushIsRaf = true;
+            this.domFlushHandle = this.window.requestAnimationFrame(flush);
+        } else {
+            this.domFlushIsRaf = false;
+            this.domFlushHandle = 0;
+            queueMicrotask(flush);
+        }
+    }
+
+    dispatchVisibilityChanged() {
+        this.document.dispatchEvent(new this.window.Event("jhs-card-visibility-changed"));
     }
 
     /** @param {Element} element @param {LifecycleScope} scope @param {{carNum: string, status: string, result: any, started: boolean}} [existingEntry] */
@@ -1222,8 +1738,8 @@ export class OneOneFiveMatchController {
         this.applyFilter(element);
     }
 
-    /** @param {Element} element @param {LifecycleScope} scope @param {boolean} [force] @param {any} [continuation] @param {HTMLElement} [trigger] */
-    async matchCard(element, scope, force = false, continuation = null, trigger) {
+    /** @param {Element} element @param {LifecycleScope} scope @param {boolean} [force] @param {any} [continuation] @param {HTMLElement} [trigger] @param {{batchDom?: boolean}} [options] */
+    async matchCard(element, scope, force = false, continuation = null, trigger, options = {}) {
         if (!this.isCurrent(scope)) return;
         const { carNum } = readListItem(element, this.ui.jquery);
         if (!carNum || element.getAttribute("data-jhs115-state") === "pending") return;
@@ -1239,34 +1755,73 @@ export class OneOneFiveMatchController {
             this.syncFilterAuthStatus();
             return;
         }
+        if (!force && this.match.isTransientPaused?.()) {
+            this.listQueue.add(element);
+            this.notifyTransientPausedIfNeeded(scope);
+            this.syncFilterAuthStatus();
+            return;
+        }
         entry.started = true;
         const restoreFocus = trigger === this.document.activeElement;
         const release = trigger && acquireButtonBusy(trigger);
         if (trigger && !release) return;
+        const batchDom = Boolean(options?.batchDom && !trigger);
+        const isContinue = Boolean(continuation);
+        const safeContinuation = continuation?.mode === "video" ? null : continuation;
+        const videoOnly = !isContinue && this.route === "list" && this.readSearchScope() === "list-video-detail-all";
         try {
             element.setAttribute("data-jhs115-state", "pending");
             await this.localStateReady;
-            const result = await this.match.matchMovie({ carNum }, { scope, ttlMs: this.cacheMinutes * 60_000, force, continuation });
+            const result = await this.match.matchMovie({ carNum }, {
+                scope,
+                ttlMs: this.cacheMinutes * 60_000,
+                force,
+                continuation: safeContinuation,
+                videoOnly,
+            });
             if (!this.isCurrent(scope) || !element.isConnected) return;
             await this.refreshUploadedSubtitles(scope);
             if (!this.isCurrent(scope) || !element.isConnected) return;
             entry.result = result;
+            entry.summaryOnly = false;
+            entry.summary = null;
+            entry.mode = videoOnly ? "video" : "all";
             entry.status = result.matches.length ? "matched" : result.complete ? "unmatched" : "incomplete";
             element.setAttribute("data-jhs115-state", "matched");
-            this.renderCardSlot(element, scope, entry);
-            this.applyFilter(element);
+            if (batchDom) {
+                this.queueSlotUpdate(element, scope, true);
+            } else {
+                this.renderCardSlot(element, scope, entry);
+                this.applyFilter(element);
+            }
         } catch (error) {
             if (!this.isCurrent(scope) || !element.isConnected) return;
             if (isAuthCircuitError(error)) {
                 this.markCardAuthPaused(element, scope, entry);
                 this.notifyAuthPausedIfNeeded();
                 this.syncFilterAuthStatus();
+            } else if (/** @type {any} */ (error)?.transientPaused === true) {
+                entry.started = false;
+                entry.status = "unknown";
+                entry.result = null;
+                element.removeAttribute("data-jhs115-state");
+                this.listQueue.add(element);
+                this.notifyTransientPausedIfNeeded(scope);
+                this.syncFilterAuthStatus();
             } else {
                 entry.status = "failed";
                 entry.result = null;
                 element.setAttribute("data-jhs115-state", "failed");
-                this.renderCardSlot(element, scope, entry);
-                this.applyFilter(element);
+                if (batchDom) {
+                    this.queueSlotUpdate(element, scope, true);
+                } else {
+                    this.renderCardSlot(element, scope, entry);
+                    this.applyFilter(element);
+                }
+                if (this.match.isTransientPaused?.()) {
+                    this.notifyTransientPausedIfNeeded(scope);
+                    this.syncFilterAuthStatus();
+                }
             }
             this.report("115 单卡匹配失败", error);
         } finally {
@@ -1277,8 +1832,82 @@ export class OneOneFiveMatchController {
         }
     }
 
+    /** Hydrate a sessionStorage summary-only list card on user interaction (click or contextmenu) and continue the action.
+     * @param {Element} element @param {LifecycleScope} scope @param {any} entry @param {HTMLElement} trigger @param {"click" | "contextmenu"} action
+     */
+    async handleSummaryBadgeAction(element, scope, entry, trigger, action) {
+        if (!this.isCurrent(scope) || !element.isConnected) return;
+        const releaseBusy = acquireButtonBusy(trigger);
+        if (!releaseBusy) return;
+        let nextResult = null;
+        try {
+            nextResult = await this.match.matchMovie({ carNum: entry.carNum }, {
+                scope,
+                ttlMs: this.cacheMinutes * 60_000,
+                videoOnly: false,
+            });
+            if (!this.isCurrent(scope) || !element.isConnected) return;
+            await this.refreshUploadedSubtitles(scope);
+            if (!this.isCurrent(scope) || !element.isConnected) return;
+            entry.result = nextResult;
+            entry.summaryOnly = false;
+            entry.summary = null;
+            entry.mode = "all";
+            entry.status = nextResult.matches.length ? "matched" : nextResult.complete ? "unmatched" : "incomplete";
+            element.setAttribute("data-jhs115-state", "matched");
+            this.renderCardSlot(element, scope, entry);
+            this.applyFilter(element);
+        } catch (error) {
+            if (!this.isCurrent(scope) || !element.isConnected) return;
+            if (isAuthCircuitError(error)) {
+                this.markCardAuthPaused(element, scope, entry);
+                this.notifyAuthPausedIfNeeded();
+                this.syncFilterAuthStatus();
+            } else if (/** @type {any} */ (error)?.transientPaused || this.match.isTransientPaused?.()) {
+                this.notifyTransientPausedIfNeeded(scope);
+                this.syncFilterAuthStatus();
+            } else {
+                this.notifications.error("115 匹配详情加载失败，请重试");
+            }
+            this.report("115 摘要卡按需补拉失败", error);
+            return;
+        } finally {
+            releaseBusy();
+        }
+        if (!this.isCurrent(scope) || !element.isConnected || !nextResult) return;
+        const freshMatches = nextResult.matches || [];
+        if (!freshMatches.length) {
+            this.notifications.info("115 文件列表已变化，当前暂无匹配");
+            return;
+        }
+        const freshBadge = /** @type {HTMLElement} */ (element.querySelector(".jhs-card-match-slot .jhs-115-badge") || trigger);
+        if (action === "click" && freshMatches.length === 1) {
+            const mode = this.readPlayerMode();
+            const playable = (mode === "potplayer" && !this.isMobile()) || Boolean(this.safePlayUrl(freshMatches[0]));
+            if (playable) {
+                void this.openPlayback(freshMatches[0], { mode, trigger: freshBadge });
+                return;
+            }
+        }
+        this.openChooserDialog({
+            carNum: entry.carNum,
+            matches: freshMatches,
+            trigger: freshBadge,
+            parent: scope,
+            movieMeta: this.collectMovieMeta(element),
+            sourceCard: element,
+            onSyncMatches: (synced) => {
+                if (!this.isCurrent(scope) || !element.isConnected) return;
+                entry.result = { ...(entry.result || { complete: true, continuation: null }), matches: synced };
+                entry.status = synced.length ? "matched" : "unmatched";
+                this.renderCardSlot(element, scope, entry);
+                this.applyFilter(element);
+            },
+        });
+    }
+
     /** Render Q21 / UI-04 list slot: blank when unmatched, soft offline badge when downloading, compact neutral badge when matched.
-     * @param {Element} element @param {LifecycleScope} scope @param {{carNum: string, status: string, result: any}} entry
+     * @param {Element} element @param {LifecycleScope} scope @param {{carNum: string, status: string, result: any, summaryOnly?: boolean, summary?: any}} entry
      */
     renderCardSlot(element, scope, entry) {
         const slot = this.ensureCardSlot(element);
@@ -1290,6 +1919,77 @@ export class OneOneFiveMatchController {
 
         const { carNum, status, result } = entry;
         if (status === "auth_paused") {
+            return;
+        }
+        if (entry.summaryOnly && entry.summary) {
+            const summary = entry.summary;
+            if (summary.status !== "matched") {
+                if (this.match.hasActiveOfflineTask?.(this.offlineTasksState, carNum)) {
+                    const offlineBtn = this.document.createElement("button");
+                    offlineBtn.type = "button";
+                    offlineBtn.className = "jhs-115-badge jhs-115-badge--offline";
+                    offlineBtn.setAttribute("data-jhs-115-slot-item", "true");
+                    offlineBtn.setAttribute("data-jhs-115-status", "offline");
+                    offlineBtn.textContent = `${PRODUCT_NAMES.one115} 离线中`;
+                    offlineBtn.title = "115 正在离线下载，点击重新检查";
+                    const recheck = (/** @type {MouseEvent} */ event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (this.isCurrent(scope)) void this.matchCard(element, scope, true, null, offlineBtn);
+                    };
+                    offlineBtn.addEventListener("click", recheck);
+                    offlineBtn.addEventListener("contextmenu", recheck);
+                    slot.append(offlineBtn);
+                }
+                return;
+            }
+            const normalizedCar = normalizeCarNum(carNum);
+            const hasSub = Boolean(
+                summary.hasHardSub
+                || summary.hasExtSub
+                || (normalizedCar && this.uploadedSubtitleCarNums.has(normalizedCar))
+                || this.match.hasSessionExternalSubtitle?.([], carNum),
+            );
+            const badge = this.document.createElement("button");
+            badge.type = "button";
+            badge.className = "jhs-115-badge";
+            badge.setAttribute("data-jhs-115-slot-item", "true");
+            badge.setAttribute("data-jhs-115-status", "matched");
+            badge.title = buildSummaryTooltip(summary, hasSub);
+
+            const label = this.document.createElement("span");
+            label.className = "jhs-115-badge__label";
+            label.textContent = Number(summary.count) > 1 ? `${PRODUCT_NAMES.one115} ×${summary.count}` : PRODUCT_NAMES.one115;
+            badge.append(label);
+
+            const visibleTags = (Array.isArray(summary.tags) ? summary.tags : []).slice(0, 3);
+            visibleTags.forEach((/** @type {string} */ tag, /** @type {number} */ index) => {
+                const tagEl = this.document.createElement("span");
+                tagEl.className = index > 0 ? "jhs-115-badge__tag jhs-115-badge__tag--secondary" : "jhs-115-badge__tag";
+                tagEl.setAttribute("data-jhs-115-tag", tag);
+                tagEl.textContent = tag;
+                badge.append(tagEl);
+            });
+            if (hasSub) {
+                const subEl = this.document.createElement("span");
+                subEl.className = "jhs-115-badge__sub";
+                subEl.textContent = "字幕";
+                badge.append(subEl);
+            }
+            badge.addEventListener("click", (/** @type {MouseEvent} */ event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                void this.handleSummaryBadgeAction(element, scope, entry, badge, "click");
+            });
+            badge.addEventListener("contextmenu", (/** @type {MouseEvent} */ event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                void this.handleSummaryBadgeAction(element, scope, entry, badge, "contextmenu");
+            });
+            slot.append(badge);
+            if (hadFocusInSlot && this.document.activeElement === this.document.body) {
+                badge.focus({ preventScroll: true });
+            }
             return;
         }
         if (status === "failed") {
@@ -1349,7 +2049,6 @@ export class OneOneFiveMatchController {
                 offlineBtn.addEventListener("contextmenu", recheck);
                 slot.append(offlineBtn);
             }
-            // Unmatched cards remain cleanly blank inside the fixed 22px slot.
             return;
         }
 
@@ -1388,6 +2087,8 @@ export class OneOneFiveMatchController {
                 matches,
                 trigger: badge,
                 parent: scope,
+                movieMeta: this.collectMovieMeta(element),
+                sourceCard: element,
                 onSyncMatches: (nextMatches) => {
                     if (!this.isCurrent(scope) || !element.isConnected) return;
                     entry.result = { ...(entry.result || { complete: true, continuation: null }), matches: nextMatches };
@@ -1423,17 +2124,18 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** @param {Element} element */
-    applyFilter(element) {
+    /** @param {Element} element @param {{dispatchEvent?: boolean}} [options] */
+    applyFilter(element, options = {}) {
         const entry = this.listCards.get(element);
-        if (!entry) return;
+        if (!entry) return false;
         let filtered = false;
         if (this.filter === "matched") filtered = entry.status !== "matched";
         else if (this.filter === "unmatched") filtered = entry.status !== "unmatched";
         else if (this.filter === "unknown") filtered = entry.status === "matched" || entry.status === "unmatched";
-        if (element.hasAttribute("data-jhs-115-filtered") === filtered) return;
+        if (element.hasAttribute("data-jhs-115-filtered") === filtered) return false;
         element.toggleAttribute("data-jhs-115-filtered", filtered);
-        this.document.dispatchEvent(new this.window.Event("jhs-card-visibility-changed"));
+        if (options.dispatchEvent !== false) this.dispatchVisibilityChanged();
+        return true;
     }
 
     /** @param {LifecycleScope} scope */
@@ -1468,7 +2170,11 @@ export class OneOneFiveMatchController {
             scope.listen(button, "click", () => {
                 this.filter = value;
                 buttons.querySelectorAll("button").forEach(node => node.setAttribute("aria-pressed", String(node === button)));
-                for (const card of this.listCards.keys()) this.applyFilter(card);
+                let visibilityChanged = false;
+                for (const card of this.listCards.keys()) {
+                    if (this.applyFilter(card, { dispatchEvent: false })) visibilityChanged = true;
+                }
+                if (visibilityChanged) this.dispatchVisibilityChanged();
                 void this.runFilterQueries(scope);
             });
             buttons.append(button);
@@ -1497,21 +2203,30 @@ export class OneOneFiveMatchController {
                     this.notifyAuthPausedIfNeeded();
                     break;
                 }
+                if (this.match.isTransientPaused?.()) {
+                    this.notifyTransientPausedIfNeeded(scope);
+                    break;
+                }
                 const cards = [...this.listCards.entries()].filter(([element]) => element.isConnected);
                 const pending = cards
-                    .filter(([, entry]) => !entry.started && entry.status === "unknown")
+                    .filter(([element, entry]) => !entry.started && entry.status === "unknown" && !this.inFlightCards.has(element))
                     .map(([element]) => element);
-                if (!pending.length) break;
+                if (!pending.length) {
+                    const active = cards.filter(([element]) => this.inFlightCards.has(element) || this.listQueue.has(element)).map(([element]) => element);
+                    if (!active.length) break;
+                    await this.waitForCardsSettled(new Set(active), scope);
+                    continue;
+                }
                 if (this.filterStatus) {
                     delete this.filterStatus.dataset.jhsAuthPaused;
+                    delete this.filterStatus.dataset.jhsTransientPaused;
                     this.filterStatus.textContent = `筛选 115: ${cards.length - pending.length}/${cards.length}`;
                 }
-                const prioritized = this.match.prioritizeDownloadedCards?.(pending, {
-                    getCarNum: (/** @type {Element} */ card) => this.listCards.get(card)?.carNum,
-                    downloadedCarNums: this.downloadedCarNums,
-                    isDomDownloaded: isCardDomDownloaded,
-                }) ?? pending;
-                await mapLimit(prioritized.slice(0, FILTER_BATCH_SIZE), this.concurrency, (card) => this.matchCard(card, scope));
+                const batch = this.prioritizeCards(pending).slice(0, FILTER_BATCH_SIZE);
+                const batchSet = new Set(batch);
+                for (const card of batch) this.listQueue.add(card);
+                void this.drainListQueue(scope);
+                await this.waitForCardsSettled(batchSet, scope);
             }
         } finally {
             this.queryingFilter = false;
@@ -1522,47 +2237,65 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent @param {() => void} [onComplete] */
-    openRenamePreview(matches, carNum, trigger, parent, onComplete) {
+    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent @param {(renamedByFileId?: Map<string, string>) => void} [onComplete] @param {{title: string, actors: string}} [movieMeta] */
+    openRenamePreview(matches, carNum, trigger, parent, onComplete, movieMeta) {
         if (this.renameScope || parent.disposed || !this.isCurrent(this.lifecycleScope)) return;
         const scope = this.renameScope = new LifecycleScope("115-rename-preview");
         scope.addCleanup(() => { this.renameScope = null; });
         const release = parent.addCleanup(() => scope.dispose());
         scope.addCleanup(release);
-        const options = this.getRenameOptions(trigger);
+        const options = this.getRenameOptions(trigger, movieMeta);
         const view = create115RenamePreview({ document: this.document, records: matches.map(match => ({ ...match, nextName: preview115Rename(match.name, carNum, options) })) });
         let running = false;
+        /** @type {Map<string, string>} */
+        const renamedByFileId = new Map();
         scope.listen(view.submit, "click", async () => {
-            if (running) return;
+            if (running || view.hasConflict?.()) return;
             const selected = view.entries.filter(entry => entry.checkbox.checked && !entry.checkbox.disabled);
             if (!selected.length) { view.progress.textContent = "请勾选需要重命名的文件"; return; }
             running = true;
             view.submit.disabled = true;
             for (const entry of view.entries) entry.checkbox.disabled = true;
-            let succeeded = 0, failed = 0;
+            let succeeded = 0, failed = 0, partialFailed = 0;
             try {
                 for (const entry of selected) {
                     if (scope.disposed) break;
                     const { fileId } = entry.record;
                     if (this.activeFileRenames.has(fileId)) {
                         failed++;
+                        entry.checkbox.dataset.settled = "1";
+                        entry.status.classList.add("is-danger");
                         entry.status.textContent = "该文件正在重命名，请稍后重试";
                         continue;
                     }
                     this.activeFileRenames.add(fileId);
+                    entry.status.classList.remove("is-danger", "is-warning");
                     entry.status.textContent = "处理中";
                     try {
-                        await this.match.renameMatchWithSiblings(entry.record, entry.record.nextName, { scope });
+                        const renameResult = await this.match.renameMatchWithSiblings(entry.record, entry.record.nextName, { scope });
                         if (scope.disposed) break;
-                        entry.status.textContent = "成功";
+                        const nextName = renameResult?.nextName || entry.record.nextName;
+                        const failedSiblings = renameResult?.failedSiblings || [];
                         entry.checkbox.dataset.done = "1";
+                        entry.checkbox.dataset.settled = "1";
+                        if (failedSiblings.length > 0) {
+                            partialFailed++;
+                            entry.row?.classList?.add("is-partial-error");
+                            entry.status.classList.add("is-warning");
+                            entry.status.textContent = `主文件已改名，${failedSiblings.length} 个关联字幕/封面失败`;
+                        } else {
+                            entry.status.textContent = "成功";
+                        }
                         succeeded++;
+                        renamedByFileId.set(String(fileId), nextName);
                         const original = matches.find(match => match.fileId === entry.record.fileId);
-                        if (original) original.name = entry.record.nextName;
-                        this.updateMatchedName(entry.record, entry.record.nextName);
+                        if (original) original.name = nextName;
+                        this.updateMatchedName(entry.record, nextName, { carNum });
                     } catch (error) {
                         if (scope.disposed) break;
                         failed++;
+                        entry.checkbox.dataset.settled = "1";
+                        entry.status.classList.add("is-danger");
                         const authRequired = ["AUTH_REQUIRED", "LOGIN_REQUIRED", "SUBMISSION_ACCOUNT_CHANGED"].includes(/** @type {any} */ (error)?.code);
                         entry.status.textContent = authRequired ? "登录失效，请登录 115" : "网络或服务错误，请重试";
                         this.report("115 批量重命名失败", error);
@@ -1574,10 +2307,12 @@ export class OneOneFiveMatchController {
             } finally {
                 running = false;
                 if (!scope.disposed) {
-                    view.progress.textContent = `成功 ${succeeded} · 失败 ${failed} · 未开始 ${selected.length - succeeded - failed}`;
+                    const partialSuffix = partialFailed > 0 ? `（含 ${partialFailed} 项关联失败）` : "";
+                    delete view.progress.dataset.conflictHint;
+                    view.progress.textContent = `成功 ${succeeded}${partialSuffix} · 失败 ${failed} · 未开始 ${selected.length - succeeded - failed}`;
                     for (const entry of view.entries) entry.checkbox.disabled = !entry.eligible || entry.checkbox.dataset.done === "1";
                     view.sync();
-                    if (succeeded > 0) onComplete?.();
+                    if (succeeded > 0) onComplete?.(renamedByFileId);
                 }
             }
         });
@@ -1593,14 +2328,16 @@ export class OneOneFiveMatchController {
                 area: this.ui.getResponsiveArea(["70%", "76%"]),
                 scrollbar: false,
                 ui: { body: "scroll", canShadeClose: () => !running },
+                cancel: () => (running ? false : undefined),
             });
         } catch (error) { scope.dispose(); this.report("115 重命名预览失败", error); }
     }
 
-    /** @param {any} match @param {string} nextName */
-    updateMatchedName(match, nextName) {
+    /** @param {any} match @param {string} nextName @param {{carNum?: string, excludeCard?: Element, excludeSurfaceKey?: Element}} [options] */
+    updateMatchedName(match, nextName, options = {}) {
+        const targetFileId = String(match?.fileId ?? "");
         for (const row of this.document.querySelectorAll("[data-jhs115-file-id]")) {
-            if (row.getAttribute("data-jhs115-file-id") !== match.fileId) continue;
+            if (row.getAttribute("data-jhs115-file-id") !== targetFileId) continue;
             const label = row.querySelector(".jhs-115-match-filename");
             if (!label) continue;
             if (row.classList.contains("jhs-115-chooser__row")) {
@@ -1609,35 +2346,99 @@ export class OneOneFiveMatchController {
                 label.textContent = `${nextName}（${format115Size(match.size)}）${label.matches("a") ? "" : " · 不可播放"}`;
             }
         }
+        this.syncViewsForFileChange({
+            fileId: targetFileId,
+            carNum: options.carNum || match?.carNum || "",
+            nextName,
+            excludeCard: options.excludeCard,
+            excludeSurfaceKey: options.excludeSurfaceKey,
+        });
     }
 
-    /** @param {any} match @param {string} carNum @param {LifecycleScope} scope */
-    createRenameButton(match, carNum, scope) {
+    /** @param {{fileId?: string, carNum?: string, nextName?: string, remove?: boolean, excludeCard?: Element, excludeSurfaceKey?: Element}} options */
+    syncViewsForFileChange({ fileId = "", carNum = "", nextName = "", remove = false, excludeCard, excludeSurfaceKey }) {
+        const scope = this.lifecycleScope;
+        const normalizedCar = normalizeCarNum(carNum);
+        if (scope && this.isCurrent(scope)) {
+            for (const [element, entry] of this.listCards) {
+                if (element === excludeCard || !element.isConnected || entry.summaryOnly || !entry.result?.matches?.length) continue;
+                const sameCar = normalizedCar && normalizeCarNum(entry.carNum) === normalizedCar;
+                const hasFile = fileId && entry.result.matches.some((/** @type {any} */ item) => String(item?.fileId ?? "") === fileId);
+                if (!sameCar && !hasFile) continue;
+                const nextMatches = remove
+                    ? rank115Candidates(entry.result.matches.filter((/** @type {any} */ item) => String(item?.fileId ?? "") !== fileId))
+                    : rank115Candidates(entry.result.matches.map((/** @type {any} */ item) => String(item?.fileId ?? "") === fileId ? { ...item, name: nextName } : item));
+                entry.result = { ...entry.result, matches: nextMatches };
+                entry.status = nextMatches.length ? "matched" : entry.result.complete ? "unmatched" : "incomplete";
+                this.renderCardSlot(element, scope, entry);
+                this.applyFilter(element);
+            }
+        }
+        for (const [surfaceKey, ctx] of [...this.detailSurfaces]) {
+            if (surfaceKey === excludeSurfaceKey) continue;
+            if (!ctx?.block?.isConnected || ctx.owner?.disposed || !this.isCurrent(ctx.scope)) {
+                this.detailSurfaces.delete(surfaceKey);
+                continue;
+            }
+            const matches = ctx.result?.matches || [];
+            const sameCar = normalizedCar && normalizeCarNum(ctx.carNum) === normalizedCar;
+            const hasFile = fileId && matches.some((/** @type {any} */ item) => String(item?.fileId ?? "") === fileId);
+            if (!sameCar && !hasFile) continue;
+            const nextMatches = remove
+                ? rank115Candidates(matches.filter((/** @type {any} */ item) => String(item?.fileId ?? "") !== fileId))
+                : rank115Candidates(matches.map((/** @type {any} */ item) => String(item?.fileId ?? "") === fileId ? { ...item, name: nextName } : item));
+            this.renderDetailBlock({ ...ctx, result: { ...ctx.result, matches: nextMatches } });
+        }
+    }
+
+    /** @param {any} match @param {string} carNum @param {LifecycleScope} scope @param {{title: string, actors: string}} [movieMeta] */
+    createRenameButton(match, carNum, scope, movieMeta) {
         const button = this.document.createElement("button");
         button.type = "button";
         button.className = "jhs-btn jhs-btn--ghost jhs-115-rename";
         button.textContent = "重命名";
-        button.addEventListener("click", () => this.renameWithPreview(button, match, carNum, scope));
+        button.addEventListener("click", () => this.renameWithPreview(button, match, carNum, scope, movieMeta));
         return button;
     }
 
-    /** @param {HTMLElement} trigger */
-    getRenameOptions(trigger) {
-        const template = this.settings.snapshot().oneOneFiveRenameTemplate;
-        if (!template || template === "${code}${suffix}") return {};
-        const fc2 = trigger.closest(".jhs-fc2-workspace");
-        if (fc2) return {
-            template,
-            title: fc2.querySelector(".jhs-fc2-title .current-title")?.textContent ?? "",
-            actors: [...fc2.querySelectorAll(".jhs-fc2-actor")].map(actor => actor.textContent).join(" "),
-        };
+    /** @param {Element | null | undefined} source */
+    collectMovieMeta(source) {
+        const fc2 = source?.closest?.(".jhs-fc2-workspace");
+        if (fc2) {
+            const rawTitle = fc2.querySelector(".jhs-fc2-title .current-title")?.textContent
+                ?? fc2.querySelector(".jhs-fc2-title strong")?.textContent;
+            return {
+                title: cleanMovieTitle(rawTitle),
+                actors: [...fc2.querySelectorAll(".jhs-fc2-actor")].map(actor => String(actor.textContent ?? "").trim()).filter(Boolean).join(" "),
+            };
+        }
+        const card = source?.closest?.(".item");
+        if (card) {
+            let title = "";
+            try { title = cleanMovieTitle(readListItem(card, this.ui.jquery)?.title); } catch { title = ""; }
+            return { title, actors: readCardNames(card) };
+        }
+        if (this.route === "list") return { title: "", actors: "" };
         const movie = this.host.readMovieInfo?.();
-        return { template, title: movie?.title, actors: [movie?.actress, movie?.actors].filter(Boolean).join(" ") };
+        return {
+            title: cleanMovieTitle(movie?.title),
+            actors: [movie?.actress, movie?.actors].filter(Boolean).join(" "),
+        };
     }
 
-    /** @param {HTMLElement} trigger @param {any} match @param {string} carNum @param {LifecycleScope} scope */
-    renameWithPreview(trigger, match, carNum, scope) {
-        const nextName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger));
+    /** @param {HTMLElement} trigger @param {{title?: string, actors?: string}} [movieMeta] */
+    getRenameOptions(trigger, movieMeta) {
+        const template = this.settings.snapshot().oneOneFiveRenameTemplate;
+        if (!template || template === "${code}${suffix}") return {};
+        const meta = movieMeta
+            ? { title: cleanMovieTitle(movieMeta.title), actors: String(movieMeta.actors ?? "").trim() }
+            : this.collectMovieMeta(trigger);
+        return { template, title: meta.title, actors: meta.actors };
+    }
+
+    /** @param {HTMLElement} trigger @param {any} match @param {string} carNum @param {LifecycleScope} scope @param {{title?: string, actors?: string}} [movieMeta] */
+    renameWithPreview(trigger, match, carNum, scope, movieMeta) {
+        const nextName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger, movieMeta));
         if (nextName === match.name) return void this.notifications.info("名称已规范，无需修改");
         if (scope.disposed || this.activeFileRenames.has(match.fileId)) return;
         const releaseButton = acquireButtonBusy(trigger);
@@ -1655,10 +2456,13 @@ export class OneOneFiveMatchController {
                     this.dialog.close(index);
                     if (scope.disposed || !trigger.isConnected) return;
                     await this.offline.renameFile("one115", match.fileId, nextName, { scope, expectedAccountId: match.accountId });
-                    this.match.clear();
+                    const patched = match?.accountId && match?.fileId
+                        ? this.match.patchCachedMatch?.(match.accountId, match.fileId, (/** @type {any} */ item) => ({ ...item, name: nextName }))
+                        : 0;
+                    if (!patched) this.match.invalidateMovies?.([carNum]);
                     if (!scope.disposed && trigger.isConnected) {
                         match.name = nextName;
-                        this.updateMatchedName(match, nextName);
+                        this.updateMatchedName(match, nextName, { carNum });
                         this.notifications.ok("已重命名");
                     }
                 } catch (error) {
@@ -1718,12 +2522,16 @@ export class OneOneFiveMatchController {
         return mode === "115master" || mode === "potplayer" ? mode : "official";
     }
 
+    readSearchScope() {
+        return this.settings.snapshot().oneOneFiveSearchScope === "all" ? "all" : "list-video-detail-all";
+    }
+
     isMobile() {
         return isMobileMode(this.settings.snapshot().mobileMode, this.window);
     }
 
     readConcurrency() {
-        return Math.max(1, Math.min(10, Number(this.settings.snapshot().oneOneFiveConcurrency ?? 4) || 4));
+        return Math.max(1, Math.min(10, Number(this.settings.snapshot().oneOneFiveConcurrency ?? DEFAULT_CONCURRENCY) || DEFAULT_CONCURRENCY));
     }
 
     readCacheMinutes() {

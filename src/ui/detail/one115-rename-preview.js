@@ -9,6 +9,10 @@ export const ONE115_RENAME_STYLES = `
 .jhs-115-rename-preview__text { display:grid; min-width:0; gap:var(--jhs-space-1); }
 .jhs-115-rename-preview__text strong { color:var(--jhs-text); }
 .jhs-115-rename-preview__status { color:var(--jhs-text-muted); }
+.jhs-115-rename-preview__status.is-danger { color:var(--jhs-danger-text); }
+.jhs-115-rename-preview__status.is-warning { color:var(--jhs-warning-text); }
+.jhs-115-rename-preview__row.is-conflict { background:var(--jhs-danger-tint); }
+.jhs-115-rename-preview__row.is-partial-error { background:var(--jhs-warning-tint); }
 `;
 
 /** @param {{document: Document, records: any[]}} options */
@@ -29,12 +33,13 @@ export function create115RenamePreview({ document, records }) {
         checkbox.checked = eligible;
         before.textContent = record.name;
         after.textContent = `→ ${record.nextName}`;
+        const baseStatus = !record.accountId ? "请重新匹配以确认账号" : record.name === record.nextName ? "名称已规范，无需修改" : "未开始";
         status.className = "jhs-115-rename-preview__status";
-        status.textContent = !record.accountId ? "请重新匹配以确认账号" : record.name === record.nextName ? "名称已规范，无需修改" : "未开始";
+        status.textContent = baseStatus;
         text.append(before, after, status);
         row.append(checkbox, text);
         root.append(row);
-        return { record, checkbox, status, eligible };
+        return { record, row, checkbox, status, eligible, baseStatus };
     });
     const actions = document.createElement("div");
     actions.className = "jhs-toolbar";
@@ -51,9 +56,52 @@ export function create115RenamePreview({ document, records }) {
     const progress = document.createElement("p"), submit = document.createElement("button");
     progress.setAttribute("role", "status"); progress.setAttribute("aria-live", "polite");
     submit.type = "button"; submit.className = "jhs-btn jhs-btn--primary"; submit.textContent = "确认重命名所选文件";
-    const sync = () => { submit.disabled = !entries.some(({ checkbox }) => checkbox.checked && !checkbox.disabled); };
+    let currentConflict = false;
+    const sync = () => {
+        const selected = entries.filter(({ checkbox }) => checkbox.checked && !checkbox.disabled);
+        /** @type {Map<string, number>} */
+        const nameCounts = new Map();
+        for (const { record } of selected) {
+            const key = String(record.nextName ?? "").trim().toLowerCase();
+            if (!key) continue;
+            nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+        }
+        let conflict = false;
+        for (const entry of entries) {
+            if (entry.checkbox.dataset.settled === "1") {
+                entry.row.classList.remove("is-conflict");
+                entry.row.removeAttribute("data-jhs-conflict");
+                continue;
+            }
+            const key = String(entry.record.nextName ?? "").trim().toLowerCase();
+            const isSelected = entry.checkbox.checked && !entry.checkbox.disabled;
+            const isEntryConflict = Boolean(isSelected && key && (nameCounts.get(key) || 0) >= 2);
+            entry.row.classList.toggle("is-conflict", isEntryConflict);
+            if (isEntryConflict) {
+                conflict = true;
+                entry.row.setAttribute("data-jhs-conflict", "true");
+                entry.status.classList.add("is-danger");
+                entry.status.textContent = "目标文件名与其他勾选项重名，请取消重复项";
+            } else {
+                entry.row.removeAttribute("data-jhs-conflict");
+                entry.status.classList.remove("is-danger");
+                entry.status.textContent = entry.baseStatus;
+            }
+        }
+        currentConflict = conflict;
+        if (conflict) {
+            if (!progress.textContent || progress.dataset.conflictHint === "1") {
+                progress.textContent = "存在重名冲突，请调整勾选项后再确认";
+                progress.dataset.conflictHint = "1";
+            }
+        } else if (progress.dataset.conflictHint === "1") {
+            progress.textContent = "";
+            delete progress.dataset.conflictHint;
+        }
+        submit.disabled = !selected.length || conflict;
+    };
     root.addEventListener("change", sync);
     sync();
     root.append(progress, submit);
-    return { root, entries, progress, submit, sync };
+    return { root, entries, progress, submit, sync, hasConflict: () => currentConflict };
 }

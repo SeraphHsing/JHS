@@ -7,6 +7,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalize115SearchResults } from "../src/integrations/one115/manifest.js";
 import { OneOneFiveMatchController } from "../src/features/external-bridge/one-one-five-match-controller.js";
+import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
+import { create115SingleRenameView } from "../src/ui/detail/one115-chooser.js";
+import { create115RenamePreview } from "../src/ui/detail/one115-rename-preview.js";
 import { format115Size, matches115FileName, normalize115Keyword, preview115Rename } from "../src/features/external-bridge/one-one-five-utils.js";
 
 const mixedMatches = normalize115SearchResults(JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/integrations/one115/mixed-matches.json"), "utf8")));
@@ -473,15 +476,21 @@ describe("115 Q20 A detail bar, 3 play modes, and UI-03 chooser", () => {
             { name: "ABC-123-trailer.mp4", fileId: "v2", videoId: "pc2", folderId: "20", accountId: "1", size: 500 * 1024 ** 2 },
         ];
         const h = createController({ enabled: true, route: "detail", carNum: "ABC-123", searchFiles: vi.fn(async () => files) });
+        const dirFiles10 = new Map([
+            ["v1", { fileId: "v1", name: "ABC-123 <img src=x onerror=alert(1)>.mp4", isFolder: false }],
+            ["s1", { fileId: "s1", name: "ABC-123 <img src=x onerror=alert(1)>.srt", isFolder: false }],
+            ["c1", { fileId: "c1", name: "ABC-123 <img src=x onerror=alert(1)>.jpg", isFolder: false }],
+        ]);
         h.offline.listDirectory.mockImplementation(async (_id, cid) => cid === "10" ? ({
-            items: [
-                { fileId: "v1", name: "ABC-123 <img src=x onerror=alert(1)>.mp4", isFolder: false },
-                { fileId: "s1", name: "ABC-123 <img src=x onerror=alert(1)>.srt", isFolder: false },
-                { fileId: "c1", name: "ABC-123 <img src=x onerror=alert(1)>.jpg", isFolder: false },
-            ],
+            items: [...dirFiles10.values()].map(item => ({ ...item })),
             hasMore: false,
             path: "/电影/精品",
         }) : ({ items: [], hasMore: false, path: "/预告" }));
+        h.offline.renameFile.mockImplementation(async (_provider, fileId, nextName) => {
+            const entry = dirFiles10.get(fileId);
+            if (entry) entry.name = nextName;
+            return { success: true };
+        });
 
         try {
             h.controller.start();
@@ -995,6 +1004,8 @@ describe("115 C1.16 badges, live subtitle/auth events, tooltip cleanup, and dial
             nextOffset: 1,
         }));
         const list = createController({ route: "list", enabled: true });
+        const baseListSnapshot = list.settings.snapshot;
+        list.settings.snapshot = () => ({ ...baseListSnapshot(), oneOneFiveSearchScope: "all" });
         list.offline.searchFilePage = searchFilePage;
         list.root.innerHTML = '<div class="item"><div class="video-title"><strong>ABC-123</strong></div></div>';
         const card = list.root.firstElementChild;
@@ -1434,6 +1445,717 @@ describe("115 C1.16 badges, live subtitle/auth events, tooltip cleanup, and dial
             expect(detail.controller.match.movieSubtitleCache.get("1:KEEP-111")).toBe(true);
         } finally {
             detail.scope.dispose();
+        }
+    });
+});
+
+describe("115 C1.25 viewport pool, session summary restore, transient brake, and rename pipeline", () => {
+    it("defaults concurrency to 6, passes videoOnly according to oneOneFiveSearchScope, and hot-upgrades unmatched video cards on scope change", async () => {
+        const list = createController({ route: "list", enabled: true });
+        let searchScope = "list-video-detail-all";
+        list.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveCacheMinutes: 60,
+            oneOneFivePlayerMode: "official",
+            mobileMode: "off",
+            oneOneFiveSearchScope: searchScope,
+        });
+        list.offline.searchFilePage = vi.fn(async (_p, kw, opts) => {
+            if (opts?.mediaType !== "video" && kw === "MISS-102") {
+                return { items: [{ name: "MISS-102.mp4", fileId: "f-m102", videoId: "pc-m102", folderId: "10", accountId: "1" }], subtitles: [{ name: "MISS-102.srt", fileId: "s-102", folderId: "10" }], hasMore: false, nextOffset: 1 };
+            }
+            if (kw === "HIT-101") {
+                return { items: [{ name: "HIT-101.mp4", fileId: "f-h101", videoId: "pc-h101", folderId: "10", accountId: "1" }], subtitles: [], hasMore: false, nextOffset: 1 };
+            }
+            return { items: [], subtitles: [], hasMore: false, nextOffset: 0 };
+        });
+        list.root.innerHTML = [
+            '<div class="item"><div class="video-title"><strong>HIT-101</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>MISS-102</strong></div></div>',
+        ].join("");
+        const [hitCard, missCard] = [...list.root.children];
+
+        try {
+            expect(list.controller.concurrency).toBe(6);
+            expect(list.controller.readConcurrency()).toBe(6);
+            list.controller.start();
+            await vi.waitFor(() => expect(list.controller.observer).not.toBeNull());
+            const matchMovieSpy = vi.spyOn(list.controller.match, "matchMovie");
+            await list.controller.matchCard(hitCard, list.controller.lifecycleScope);
+            await list.controller.matchCard(missCard, list.controller.lifecycleScope);
+
+            expect(matchMovieSpy).toHaveBeenNthCalledWith(1, { carNum: "HIT-101" }, expect.objectContaining({ videoOnly: true }));
+            expect(matchMovieSpy).toHaveBeenNthCalledWith(2, { carNum: "MISS-102" }, expect.objectContaining({ videoOnly: true }));
+            expect(missCard.querySelector(".jhs-115-badge")).toBeNull();
+
+            const callsBeforeSwitch = list.offline.searchFilePage.mock.calls.length;
+            searchScope = "all";
+            list.settings.dispatchEvent(new CustomEvent("settings.changed", { detail: { names: ["oneOneFiveSearchScope"] } }));
+            await vi.waitFor(() => expect(missCard.querySelector(".jhs-115-badge")).not.toBeNull());
+            expect(missCard.querySelector(".jhs-115-badge__sub")?.textContent).toBe("字幕");
+            // HIT-101 was already matched so it is not re-queried
+            expect(list.offline.searchFilePage.mock.calls.slice(callsBeforeSwitch).every(([, kw]) => kw === "MISS-102")).toBe(true);
+            // Switching again does not trigger infinite re-query
+            list.settings.dispatchEvent(new CustomEvent("settings.changed", { detail: { names: ["oneOneFiveSearchScope"] } }));
+            await new Promise((r) => setTimeout(r, 20));
+            expect(list.offline.searchFilePage).toHaveBeenCalledTimes(callsBeforeSwitch + 1);
+        } finally {
+            list.scope.dispose();
+        }
+
+        // Detail page always uses videoOnly: false even under list-video-detail-all
+        const detail = createController({ route: "detail", enabled: true, carNum: "DET-100" });
+        detail.settings.snapshot = () => ({ enable115Match: true, oneOneFiveSearchScope: "list-video-detail-all", oneOneFiveCacheMinutes: 60 });
+        detail.offline.searchFilePage = vi.fn(async () => ({ items: [{ name: "DET-100.mp4", fileId: "d1", videoId: "pd1", folderId: "10" }], hasMore: false, nextOffset: 1 }));
+        try {
+            const detailSpy = vi.spyOn(detail.controller.match, "matchMovie");
+            detail.controller.start();
+            await vi.waitFor(() => expect(detail.summary.querySelector(".jhs-115-detail-bar")).not.toBeNull());
+            expect(detailSpy).toHaveBeenCalledWith(expect.objectContaining({ carNum: "DET-100" }), expect.objectContaining({ videoOnly: false }));
+        } finally {
+            detail.scope.dispose();
+        }
+    });
+
+    it("restores first-frame badges from sessionStorage summary with zero search requests and hydrates on click", async () => {
+        let storeRaw = "";
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: () => storeRaw,
+            write: (next) => { storeRaw = next; },
+            remove: () => { storeRaw = ""; },
+        };
+        const h1 = createController({ route: "list", enabled: true });
+        h1.controller.match = new OneOneFiveMatchService(h1.offline, { sessionStore });
+        h1.offline.searchFilePage = vi.fn(async (_p, kw) => kw === "SES-001"
+            ? { items: [{ name: "SES-001-4K-C.mp4", fileId: "f-ses1", videoId: "pc-ses1", folderId: "10", size: 2 * 1024 ** 3 }], subtitles: [{ name: "SES-001.srt", fileId: "s1", folderId: "10" }], hasMore: false, nextOffset: 1 }
+            : { items: [], subtitles: [], hasMore: false, nextOffset: 0 });
+        await h1.controller.match.matchMovie({ carNum: "SES-001" }, { scope: h1.scope, videoOnly: false });
+        await h1.controller.match.matchMovie({ carNum: "SES-002" }, { scope: h1.scope, videoOnly: true });
+        h1.scope.dispose();
+        expect(storeRaw).toContain("SES-001");
+
+        // Simulate F5 reload with a fresh controller sharing the same sessionStore
+        const h2 = createController({ route: "list", enabled: true });
+        h2.controller.match = new OneOneFiveMatchService(h2.offline, { sessionStore });
+        h2.offline.searchFilePage = vi.fn(async (_p, kw) => ({
+            items: [{ name: `${kw}-4K-C.mp4`, fileId: `fresh-${kw}`, videoId: `pc-${kw}`, folderId: "10", size: 2 * 1024 ** 3 }],
+            hasMore: false,
+            nextOffset: 1,
+        }));
+        h2.root.innerHTML = [
+            '<div class="item"><div class="video-title"><strong>SES-001</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>SES-002</strong></div></div>',
+        ].join("");
+        const [card1, card2] = [...h2.root.children];
+
+        try {
+            h2.controller.start();
+            await vi.waitFor(() => expect(card1.querySelector(".jhs-card-match-slot .jhs-115-badge")).not.toBeNull());
+            expect(h2.offline.searchFilePage).not.toHaveBeenCalled();
+            expect(card1.querySelector(".jhs-115-badge__tag")?.textContent).toBe("C");
+            expect(card1.querySelector(".jhs-115-badge__sub")?.textContent).toBe("字幕");
+            expect(card2.querySelector(".jhs-115-badge")).toBeNull();
+
+            // Right-click hydrates full matches with videoOnly: false and opens chooser seamlessly
+            card1.querySelector(".jhs-115-badge").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+            expect(h2.offline.searchFilePage).toHaveBeenCalledTimes(1);
+            expect(document.querySelector(".jhs-115-chooser .jhs-115-match-filename")?.textContent).toBe("SES-001-4K-C.mp4");
+        } finally {
+            h2.scope.dispose();
+        }
+    });
+
+    it("schedules viewport cards ahead of offscreen downloaded cards, bounds total concurrency, deduplicates uploaded subtitles, and batches DOM in rAF", async () => {
+        const h = createController({ route: "list", enabled: true });
+        h.settings.snapshot = () => ({ enable115Match: true, oneOneFiveConcurrency: 2, oneOneFiveCacheMinutes: 60 });
+        const quickMenu = document.createElement("div");
+        quickMenu.className = "jhs-quick-filter__menu";
+        document.body.append(quickMenu);
+        const bodyObsSpy = vi.spyOn(window.MutationObserver.prototype, "observe");
+        h.controller.state = {
+            getCarMap: vi.fn(async () => new Map([
+                ["OFF-101", { carNum: "OFF-101", stateFlags: { downloaded: true } }],
+                ["VIS-102", { carNum: "VIS-102", stateFlags: { downloaded: true } }],
+            ])),
+        };
+        const subRecords = vi.fn(async () => [{ accountId: "1", carNum: "VIS-103", state: "success" }]);
+        h.controller.subtitleUpload = { records: subRecords };
+
+        let activeCalls = 0;
+        let maxActiveCalls = 0;
+        const callOrder = [];
+        const resolvers = new Map();
+        h.offline.searchFilePage = vi.fn((_p, kw) => {
+            callOrder.push(kw);
+            activeCalls += 1;
+            maxActiveCalls = Math.max(maxActiveCalls, activeCalls);
+            return new Promise((resolve) => {
+                resolvers.set(kw, () => {
+                    activeCalls -= 1;
+                    resolve({ items: [{ name: `${kw}.mp4`, fileId: `f-${kw}`, videoId: `pc-${kw}`, folderId: "10" }], hasMore: false, nextOffset: 1 });
+                });
+            });
+        });
+
+        h.root.innerHTML = [
+            '<div class="item"><div class="video-title"><strong>OFF-101</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>VIS-103</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>VIS-102</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>OFF-104</strong></div></div>',
+        ].join("");
+        const [offDown, visNormal, visDown, offNormal] = [...h.root.children];
+        offDown.getBoundingClientRect = () => ({ top: 2000, bottom: 2200, left: 0, right: 200, width: 200, height: 200 });
+        offNormal.getBoundingClientRect = () => ({ top: 2400, bottom: 2600, left: 0, right: 200, width: 200, height: 200 });
+        visNormal.getBoundingClientRect = () => ({ top: 100, bottom: 300, left: 0, right: 200, width: 200, height: 200 });
+        visDown.getBoundingClientRect = () => ({ top: 120, bottom: 320, left: 220, right: 420, width: 200, height: 200 });
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.controller.observer).not.toBeNull());
+            // Narrowed MO: quick-filter menu itself is observed directly instead of re-observing document.body
+            expect(bodyObsSpy).toHaveBeenCalledWith(quickMenu, expect.any(Object));
+            expect(bodyObsSpy.mock.calls.filter(([target]) => target === document.body)).toHaveLength(1);
+
+            h.controller.observer.callback([offDown, visNormal, visDown, offNormal].map(target => ({ target, isIntersecting: true })));
+            await vi.waitFor(() => expect(callOrder).toHaveLength(2));
+            // True viewport cards come before offscreen downloaded; within viewport, downloaded comes before normal
+            expect(callOrder).toEqual(["VIS-102", "VIS-103"]);
+            expect(maxActiveCalls).toBeLessThanOrEqual(2);
+
+            resolvers.get("VIS-102")();
+            resolvers.get("VIS-103")();
+            await vi.waitFor(() => expect(callOrder).toHaveLength(4));
+            expect(callOrder.slice(2)).toEqual(["OFF-101", "OFF-104"]);
+            resolvers.get("OFF-101")();
+            resolvers.get("OFF-104")();
+
+            await vi.waitFor(() => expect(offNormal.querySelector(".jhs-115-badge")).not.toBeNull());
+            // Singleflight deduplication for uploaded subtitles
+            expect(subRecords).toHaveBeenCalledTimes(1);
+            expect(visNormal.querySelector(".jhs-115-badge__sub")?.textContent).toBe("字幕");
+        } finally {
+            bodyObsSpy.mockRestore();
+            h.scope.dispose();
+            quickMenu.remove();
+        }
+    });
+
+    it("brakes remaining queued cards without avalanche error badges on transient errors and resumes via toast action", async () => {
+        const h = createController({ route: "list", enabled: true });
+        h.settings.snapshot = () => ({ enable115Match: true, oneOneFiveConcurrency: 1, oneOneFiveCacheMinutes: 60 });
+        const toastContent = document.createElement("span");
+        toastContent.className = "jhs-toast__content";
+        const toastElement = document.createElement("div");
+        toastElement.append(toastContent);
+        const toastClose = vi.fn();
+        h.notifications.info.mockImplementation(() => ({ toastElement, closeShow: toastClose }));
+
+        let trip = true;
+        h.offline.searchFilePage = vi.fn(async (_p, kw) => {
+            if (trip) throw Object.assign(new Error("429 too fast"), { code: "RATE_LIMITED" });
+            return { items: [{ name: `${kw}.mp4`, fileId: `f-${kw}`, videoId: `pc-${kw}`, folderId: "10" }], hasMore: false, nextOffset: 1 };
+        });
+
+        h.root.innerHTML = [
+            '<div class="item"><div class="video-title"><strong>BRK-1</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>BRK-2</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>BRK-3</strong></div></div>',
+        ].join("");
+        const cards = [...h.root.children];
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.controller.observer).not.toBeNull());
+            h.controller.observer.callback(cards.map(target => ({ target, isIntersecting: true })));
+
+            await vi.waitFor(() => expect(h.controller.match.isTransientPaused()).toBe(true));
+            await vi.waitFor(() => expect(cards[0].getAttribute("data-jhs115-state")).toBe("failed"));
+            // Only the failed card gets error retry; queued cards stay clean without error badges or auth prompts
+            expect(h.offline.searchFilePage).toHaveBeenCalledTimes(1);
+            expect(cards[1].querySelector(".jhs-115-badge--error")).toBeNull();
+            expect(cards[2].querySelector(".jhs-115-badge--error")).toBeNull();
+            expect(h.notifications.error).not.toHaveBeenCalled();
+            expect(h.notifications.info).toHaveBeenCalledTimes(1);
+
+            const resumeBtn = toastContent.querySelector("button");
+            expect(resumeBtn?.textContent).toBe("恢复检查");
+            trip = false;
+            resumeBtn.click();
+
+            await vi.waitFor(() => expect(cards.every(c => c.getAttribute("data-jhs115-state") === "matched")).toBe(true));
+            expect(toastClose).toHaveBeenCalledTimes(1);
+            expect(h.controller.match.isTransientPaused()).toBe(false);
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("fixes full rename pipeline: filters placeholder title, carries list/FC2 context, avoids duplicate listDirectory, guards running batch dialog, checks conflicts and single-rename validation", async () => {
+        // 1. Single rename view Enter key, empty/illegal char validation, and missing accountId check
+        const singleConfirm = vi.fn();
+        const singleCancel = vi.fn();
+        const noAccountView = create115SingleRenameView({
+            document,
+            match: { name: "ABC-123.mp4", fileId: "f1" },
+            suggestedName: "ABC-123.mp4",
+            siblings: { all: [] },
+            onCancel: singleCancel,
+            onConfirm: singleConfirm,
+        });
+        document.body.append(noAccountView.root);
+        noAccountView.confirmBtn.click();
+        expect(noAccountView.errorEl.textContent).toBe("请重新匹配以确认账号");
+        expect(singleConfirm).not.toHaveBeenCalled();
+        noAccountView.root.remove();
+
+        const validView = create115SingleRenameView({
+            document,
+            match: { name: "ABC-123.mp4", fileId: "f1", accountId: "1" },
+            suggestedName: "ABC-123.mp4",
+            siblings: { all: [] },
+            onCancel: singleCancel,
+            onConfirm: singleConfirm,
+        });
+        document.body.append(validView.root);
+        const parentKeySpy = vi.fn();
+        document.body.addEventListener("keydown", parentKeySpy);
+        validView.input.value = "bad/name.mp4";
+        validView.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        expect(parentKeySpy).not.toHaveBeenCalled();
+        expect(validView.errorEl.hidden).toBe(false);
+        expect(document.activeElement).toBe(validView.input);
+        expect(singleConfirm).not.toHaveBeenCalled();
+        validView.input.value = "   ";
+        validView.confirmBtn.click();
+        expect(validView.errorEl.textContent).toBe("文件名不能为空");
+        validView.input.value = "ABC-123-GOOD.mp4";
+        validView.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        expect(singleConfirm).toHaveBeenCalledWith("ABC-123-GOOD.mp4");
+        document.body.removeEventListener("keydown", parentKeySpy);
+        validView.root.remove();
+
+        // 2. Rename preview conflict detection
+        const preview = create115RenamePreview({
+            document,
+            records: [
+                { fileId: "1", accountId: "1", name: "a.mp4", nextName: "ABC-123.mp4" },
+                { fileId: "2", accountId: "1", name: "b.mp4", nextName: "ABC-123.mp4" },
+            ],
+        });
+        expect(preview.submit.disabled).toBe(true);
+        expect(preview.progress.textContent).toContain("存在重名冲突");
+        preview.entries[1].checkbox.checked = false;
+        preview.entries[1].checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+        expect(preview.submit.disabled).toBe(false);
+
+        // 3. FC2 placeholder "无标题" filtering and list card movieMeta retention + zero duplicate listDirectory + failedSiblings warning
+        const list = createController({ route: "list", enabled: true });
+        list.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveRenameTemplate: "${code} ${title} ${actors}${suffix}",
+            oneOneFiveCacheMinutes: 60,
+        });
+        list.offline.searchFilePage = vi.fn(async () => ({
+            items: [
+                { name: "ABC-123 raw.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 },
+                { name: "ABC-123 raw-CD2.mp4", fileId: "v2", videoId: "pc2", folderId: "10", accountId: "1", size: 1024 ** 3 },
+            ],
+            hasMore: false,
+            nextOffset: 2,
+        }));
+        list.offline.listDirectory = vi.fn(async () => ({
+            items: [
+                { fileId: "v1", name: "ABC-123 raw.mp4", isFolder: false },
+                { fileId: "s1", name: "ABC-123 raw.srt", isFolder: false },
+            ],
+            hasMore: false,
+        }));
+        list.offline.renameFile = vi.fn(async (_p, fileId) => {
+            if (fileId === "s1") throw new Error("sibling busy");
+            return { success: true };
+        });
+
+        list.root.innerHTML = [
+            '<div class="item"><a title="List Title" href="/v/abc123"><div class="video-title"><strong>ABC-123</strong> List Title</div></a><div class="tags"><a href="/actors/a1">ActorOne</a></div></div>',
+            '<div class="item"><a title="List Title" href="/v/abc123-2"><div class="video-title"><strong>ABC-123</strong> List Title</div></a></div>',
+        ].join("");
+        const [card1, card2] = [...list.root.children];
+
+        try {
+            list.controller.start();
+            await vi.waitFor(() => expect(list.controller.observer).not.toBeNull());
+            await list.controller.matchCard(card1, list.controller.lifecycleScope);
+            await list.controller.matchCard(card2, list.controller.lifecycleScope);
+
+            // Verify FC2 workspace "无标题" filtering
+            const fc2 = document.createElement("div");
+            fc2.className = "jhs-fc2-workspace";
+            fc2.innerHTML = '<div class="jhs-fc2-title"><strong class="current-title">无标题</strong></div><span class="jhs-fc2-actor">Fc2Actor</span><button class="btn"></button>';
+            expect(list.controller.getRenameOptions(fc2.querySelector(".btn"))).toEqual({
+                template: "${code} ${title} ${actors}${suffix}",
+                title: "",
+                actors: "Fc2Actor",
+            });
+
+            // Open chooser from card1 badge -> retains card1 title & actors, single rename skips 2nd listDirectory & alerts failedSiblings
+            card1.querySelector(".jhs-115-badge").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+            document.querySelector(".jhs-115-chooser__rename").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-rename")).not.toBeNull());
+            const input = document.querySelector(".jhs-115-chooser-rename input");
+            expect(input.value).toBe("ABC-123 List Title ActorOne.mp4");
+            document.querySelector(".jhs-115-chooser-rename .jhs-btn--primary").click();
+
+            await vi.waitFor(() => expect(list.notifications.error).toHaveBeenCalledWith(expect.stringContaining("同名字幕/封面改名失败")));
+            // listDirectory was only called once before the single rename dialog opened
+            expect(list.offline.listDirectory).toHaveBeenCalledTimes(1);
+            // Cross-view sync: card2 badge tooltip reflects updated filename
+            expect(card2.querySelector(".jhs-115-badge")?.title).toContain("ABC-123 List Title ActorOne.mp4");
+
+            // Batch rename preview blocks cancel() while running and uses localized cache update in renameWithPreview
+            let releaseBatch;
+            list.offline.renameFile.mockImplementationOnce(() => new Promise((r) => { releaseBatch = r; }));
+            document.querySelector(".jhs-115-chooser__toolbar button:nth-child(3)").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-rename-preview")).not.toBeNull());
+            const batchOpts = list.dialog.open.mock.calls.at(-1)[0];
+            expect(batchOpts.cancel()).toBeUndefined();
+            document.querySelector(".jhs-115-rename-preview .jhs-btn--primary").click();
+            await vi.waitFor(() => expect(typeof releaseBatch).toBe("function"));
+            expect(batchOpts.cancel()).toBe(false);
+            releaseBatch({ success: true });
+            await vi.waitFor(() => expect(batchOpts.cancel()).toBeUndefined());
+
+            // renameWithPreview does not call match.clear()
+            const clearSpy = vi.spyOn(list.controller.match, "clear");
+            const btn = document.createElement("button");
+            const row = document.createElement("div");
+            row.append(btn);
+            document.body.append(row);
+            list.offline.renameFile.mockResolvedValue({ success: true });
+            list.controller.renameWithPreview(btn, { fileId: "v2", accountId: "1", name: "ABC-123 raw.mp4" }, "ABC-123", list.controller.lifecycleScope);
+            await vi.waitFor(() => expect(list.notifications.ok).toHaveBeenCalledWith("已重命名"));
+            expect(clearSpy).not.toHaveBeenCalled();
+        } finally {
+            list.scope.dispose();
+        }
+    });
+
+    it("clamps concurrency 1-10, keeps enable115Match:false zero-request with session summary, deduplicates summary playback, and continues incomplete list cards with videoOnly:false", async () => {
+        let storeRaw = "";
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: () => storeRaw,
+            write: (next) => { storeRaw = next; },
+            remove: () => { storeRaw = ""; },
+        };
+        const h1 = createController({ route: "list", enabled: true });
+        h1.controller.match = new OneOneFiveMatchService(h1.offline, { sessionStore });
+        h1.offline.searchFilePage = vi.fn(async () => ({
+            items: [{ name: "SES-009.mp4", fileId: "f-s9", videoId: "pc-s9", folderId: "10", size: 1024 ** 3 }],
+            hasMore: false,
+            nextOffset: 1,
+        }));
+        await h1.controller.match.matchMovie({ carNum: "SES-009" }, { scope: h1.scope, videoOnly: true });
+        h1.scope.dispose();
+
+        // Disabled mode keeps zero requests, zero account resolution, and zero slots even when sessionStorage holds summaries
+        const hOff = createController({ route: "list", enabled: false });
+        hOff.controller.match = new OneOneFiveMatchService(hOff.offline, { sessionStore });
+        hOff.settings.snapshot = () => ({ enable115Match: false, oneOneFiveConcurrency: 0 });
+        expect(hOff.controller.readConcurrency()).toBe(6);
+        hOff.settings.snapshot = () => ({ enable115Match: false, oneOneFiveConcurrency: 99 });
+        expect(hOff.controller.readConcurrency()).toBe(10);
+        hOff.root.innerHTML = '<div class="item"><div class="video-title"><strong>SES-009</strong></div></div>';
+        try {
+            hOff.controller.start();
+            await new Promise((r) => setTimeout(r, 20));
+            expect(hOff.offline.getAccountIdentity).not.toHaveBeenCalled();
+            expect(hOff.offline.searchFiles).not.toHaveBeenCalled();
+            expect(hOff.root.querySelector(".jhs-card-match-slot")).toBeNull();
+        } finally {
+            hOff.scope.dispose();
+        }
+
+        // Enabled summary card: rapid double click triggers only one videoOnly:false hydration and opens playback once
+        const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+        const h2 = createController({ route: "list", enabled: true });
+        h2.controller.match = new OneOneFiveMatchService(h2.offline, { sessionStore });
+        let releaseHydrate;
+        h2.offline.searchFilePage = vi.fn((_p, kw, opts) => new Promise((resolve) => {
+            releaseHydrate = () => resolve({
+                items: [{ name: `${kw}.mp4`, fileId: "f-s9", videoId: "pc-s9", folderId: "10", size: 1024 ** 3 }],
+                hasMore: false,
+                nextOffset: 1,
+                mediaTypeSeen: opts?.mediaType || "all",
+            });
+        }));
+        h2.root.innerHTML = '<div class="item"><div class="video-title"><strong>SES-009</strong></div></div>';
+        try {
+            h2.controller.start();
+            const badge = await vi.waitFor(() => {
+                const el = h2.root.querySelector(".jhs-card-match-slot .jhs-115-badge");
+                expect(el).not.toBeNull();
+                return el;
+            });
+            badge.click();
+            badge.click();
+            await vi.waitFor(() => expect(typeof releaseHydrate).toBe("function"));
+            expect(h2.offline.searchFilePage).toHaveBeenCalledTimes(1);
+            expect(h2.offline.searchFilePage.mock.calls[0][2]?.mediaType).toBeUndefined();
+            releaseHydrate();
+            await vi.waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
+        } finally {
+            openSpy.mockRestore();
+            h2.scope.dispose();
+        }
+
+        // List card incomplete continuation drops video cursor and continues with videoOnly:false
+        const hCont = createController({ route: "list", enabled: true });
+        hCont.settings.snapshot = () => ({ enable115Match: true, oneOneFiveSearchScope: "list-video-detail-all", oneOneFiveCacheMinutes: 60 });
+        hCont.controller.match = {
+            matchMovie: vi.fn()
+                .mockResolvedValueOnce({ matches: [], complete: false, continuation: { mode: "video", offset: 100 } })
+                .mockResolvedValueOnce({ matches: [{ name: "CONT-1.mp4", fileId: "fc1", videoId: "pc1", folderId: "10" }], complete: true, continuation: null }),
+            hasActiveOfflineTask: () => false,
+            hasSessionExternalSubtitle: () => false,
+            isAuthPaused: () => false,
+            isTransientPaused: () => false,
+        };
+        hCont.root.innerHTML = '<div class="item"><div class="video-title"><strong>CONT-1</strong></div></div>';
+        try {
+            hCont.controller.start();
+            await vi.waitFor(() => expect(hCont.controller.observer).not.toBeNull());
+            await hCont.controller.matchCard(hCont.root.firstElementChild, hCont.controller.lifecycleScope);
+            const moreBtn = hCont.root.querySelector('[data-jhs-115-status="incomplete"]');
+            expect(moreBtn).not.toBeNull();
+            moreBtn.click();
+            await vi.waitFor(() => expect(hCont.root.querySelector('[data-jhs-115-status="matched"]')).not.toBeNull());
+            expect(hCont.controller.match.matchMovie).toHaveBeenNthCalledWith(2, { carNum: "CONT-1" }, expect.objectContaining({ videoOnly: false, continuation: null }));
+        } finally {
+            hCont.scope.dispose();
+        }
+    });
+
+    it("batches rAF slot updates into one visibility event, cancels pending rAF on stopMatching, narrows body MO once host mounts, and keeps subtitle refresh singleflight safe", async () => {
+        const h = createController({ route: "list", enabled: true });
+        h.settings.snapshot = () => ({ enable115Match: true, oneOneFiveConcurrency: 4, oneOneFiveCacheMinutes: 60 });
+        let releaseSubs;
+        h.controller.subtitleUpload = {
+            records: vi.fn(() => new Promise((resolve) => {
+                releaseSubs = () => resolve([{ accountId: "1", carNum: "RAF-1", state: "success" }]);
+            })),
+        };
+        const rafQueue = [];
+        const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        const cancelRafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+        const obsSpy = vi.spyOn(window.MutationObserver.prototype, "observe");
+        const discSpy = vi.spyOn(window.MutationObserver.prototype, "disconnect");
+        const visEvents = [];
+        const onVis = () => visEvents.push(1);
+        document.addEventListener("jhs-card-visibility-changed", onVis);
+
+        h.root.innerHTML = [
+            '<div class="item"><div class="video-title"><strong>RAF-1</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>RAF-2</strong></div></div>',
+        ].join("");
+        const cards = [...h.root.children];
+        const searchResolvers = [];
+        h.offline.searchFilePage = vi.fn((_p, kw) => new Promise((resolve) => {
+            searchResolvers.push(() => resolve({
+                items: [{ name: `${kw}.mp4`, fileId: `f-${kw}`, videoId: `p-${kw}`, folderId: "10" }],
+                hasMore: false,
+                nextOffset: 1,
+            }));
+        }));
+
+        let quickMenu = null;
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.controller.observer).not.toBeNull());
+            // Initially filter host does not exist -> body observer attached
+            expect(obsSpy).toHaveBeenCalledWith(document.body, expect.any(Object));
+            // Insert quick-filter menu -> body observer disconnects and re-attaches narrowed to quickMenu
+            quickMenu = document.createElement("div");
+            quickMenu.className = "jhs-quick-filter__menu";
+            document.body.append(quickMenu);
+            await vi.waitFor(() => expect(obsSpy).toHaveBeenCalledWith(quickMenu, expect.any(Object)));
+            expect(discSpy).toHaveBeenCalled();
+
+            // Singleflight uploaded subtitle refresh survives small caller scope disposal
+            const smallScope = new LifecycleScope("small");
+            const sharedScope = new LifecycleScope("shared");
+            const p1 = h.controller.refreshUploadedSubtitles(smallScope, "1");
+            const p2 = h.controller.refreshUploadedSubtitles(sharedScope, "1");
+            smallScope.dispose();
+            await vi.waitFor(() => expect(typeof releaseSubs).toBe("function"));
+            releaseSubs();
+            await Promise.all([p1, p2]);
+            expect(h.controller.subtitleUpload.records).toHaveBeenCalledTimes(1);
+            expect(h.controller.uploadedSubtitleCarNums.has("RAF-1")).toBe(true);
+            sharedScope.dispose();
+
+            // Switch to "matched" filter so both finishing cards change visibility, then flush one rAF
+            document.querySelector('[data-115-filter="matched"]').click();
+            expect(h.controller.filter).toBe("matched");
+            expect(cards.map((c) => c.hasAttribute("data-jhs-115-filtered"))).toEqual([true, true]);
+            await vi.waitFor(() => expect(searchResolvers).toHaveLength(2));
+            visEvents.length = 0;
+            rafQueue.length = 0;
+            for (const done of searchResolvers.splice(0)) done();
+            await vi.waitFor(() => expect(h.controller.pendingSlotUpdates.size).toBe(2));
+            expect(rafQueue).toHaveLength(1);
+            rafQueue.shift()(16);
+            expect(visEvents).toHaveLength(1);
+            expect(cards.every((c) => !c.hasAttribute("data-jhs-115-filtered"))).toBe(true);
+
+            // Pending rAF handle is cancelled immediately by stopMatching
+            h.controller.queueSlotUpdate(cards[0], h.controller.lifecycleScope, true);
+            expect(h.controller.domFlushHandle).not.toBeNull();
+            h.controller.stopMatching();
+            expect(cancelRafSpy).toHaveBeenCalled();
+            expect(h.controller.domFlushHandle).toBeNull();
+        } finally {
+            document.removeEventListener("jhs-card-visibility-changed", onVis);
+            rafSpy.mockRestore();
+            cancelRafSpy.mockRestore();
+            obsSpy.mockRestore();
+            discSpy.mockRestore();
+            quickMenu?.remove();
+            h.scope.dispose();
+        }
+    });
+
+    it("trips transient pause on 2 consecutive PARSE_ERRORs without auth warning, keeps NETWORK_ERROR red retry, and resumes via filter status button when toastElement is missing", async () => {
+        const h = createController({ route: "list", enabled: true });
+        h.settings.snapshot = () => ({ enable115Match: true, oneOneFiveConcurrency: 1, oneOneFiveCacheMinutes: 60 });
+        // Simulate upstream notifications.info returning undefined (missing toastElement)
+        h.notifications.info.mockReturnValue(undefined);
+
+        let mode = "parse";
+        h.offline.searchFilePage = vi.fn(async (_p, kw) => {
+            if (mode === "parse") throw Object.assign(new Error("invalid json"), { code: "PARSE_ERROR" });
+            if (mode === "net") throw Object.assign(new Error("timeout"), { code: "NETWORK_ERROR" });
+            return { items: [{ name: `${kw}.mp4`, fileId: `f-${kw}`, videoId: `p-${kw}`, folderId: "10" }], hasMore: false, nextOffset: 1 };
+        });
+
+        h.root.innerHTML = [
+            '<div class="item"><div class="video-title"><strong>PRS-1</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>PRS-2</strong></div></div>',
+            '<div class="item"><div class="video-title"><strong>PRS-3</strong></div></div>',
+        ].join("");
+        const cards = [...h.root.children];
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.controller.observer).not.toBeNull());
+            h.controller.observer.callback(cards.map((target) => ({ target, isIntersecting: true })));
+
+            await vi.waitFor(() => expect(h.controller.match.isTransientPaused()).toBe(true));
+            expect(h.offline.searchFilePage).toHaveBeenCalledTimes(2);
+            expect(cards[0].getAttribute("data-jhs115-state")).toBe("failed");
+            expect(cards[1].getAttribute("data-jhs115-state")).toBe("failed");
+            expect(cards[2].querySelector(".jhs-115-badge--error")).toBeNull();
+            expect(h.notifications.error).not.toHaveBeenCalled();
+
+            const statusBtn = document.querySelector(".jhs-115-filter__status button");
+            expect(statusBtn?.textContent).toBe("恢复检查");
+            mode = "ok";
+            statusBtn.click();
+            await vi.waitFor(() => expect(cards.every((c) => c.getAttribute("data-jhs115-state") === "matched")).toBe(true));
+            expect(h.controller.match.isTransientPaused()).toBe(false);
+
+            // Ordinary NETWORK_ERROR still shows red retry badge without tripping transient pause
+            const netCard = document.createElement("div");
+            netCard.className = "item";
+            netCard.innerHTML = '<div class="video-title"><strong>NET-1</strong></div>';
+            h.root.append(netCard);
+            mode = "net";
+            await h.controller.matchCard(netCard, h.controller.lifecycleScope);
+            expect(netCard.querySelector(".jhs-115-badge--error")?.textContent).toBe("失败·重试");
+            expect(h.controller.match.isTransientPaused()).toBe(false);
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("syncs batch rename partial failure, canShadeClose guard, currentMatches, twin card slots, and sessionStorage summary", async () => {
+        let storeRaw = "";
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: () => storeRaw,
+            write: (next) => { storeRaw = next; },
+            remove: () => { storeRaw = ""; },
+        };
+        const h = createController({ route: "list", enabled: true });
+        h.controller.match = new OneOneFiveMatchService(h.offline, { sessionStore });
+        h.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveRenameTemplate: "${code} ${title}${suffix}",
+            oneOneFiveCacheMinutes: 60,
+        });
+        h.offline.searchFilePage = vi.fn(async () => ({
+            items: [
+                { name: "BAT-100 raw.mp4", fileId: "b1", videoId: "pb1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 },
+                { name: "BAT-100 alt-CD2.mp4", fileId: "b2", videoId: "pb2", folderId: "10", accountId: "1", size: 1024 ** 3 },
+            ],
+            hasMore: false,
+            nextOffset: 2,
+        }));
+        h.offline.listDirectory = vi.fn(async () => ({
+            items: [
+                { fileId: "b1", name: "BAT-100 raw.mp4", isFolder: false },
+                { fileId: "bs1", name: "BAT-100 raw.srt", isFolder: false },
+            ],
+            hasMore: false,
+        }));
+        let releaseRename;
+        h.offline.renameFile = vi.fn((_p, fileId) => {
+            if (fileId === "b1") return new Promise((r) => { releaseRename = () => r({ success: true }); });
+            if (fileId === "bs1") return Promise.reject(new Error("sub locked"));
+            return Promise.resolve({ success: true });
+        });
+        h.root.innerHTML = [
+            '<div class="item"><a title="New Title" href="/v/bat1"><div class="video-title"><strong>BAT-100</strong> New Title</div></a></div>',
+            '<div class="item"><a title="New Title" href="/v/bat2"><div class="video-title"><strong>BAT-100</strong> New Title</div></a></div>',
+        ].join("");
+        const [card1, card2] = [...h.root.children];
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.controller.observer).not.toBeNull());
+            await h.controller.matchCard(card1, h.controller.lifecycleScope);
+            await h.controller.matchCard(card2, h.controller.lifecycleScope);
+
+            card1.querySelector(".jhs-115-badge").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+            document.querySelector(".jhs-115-chooser__toolbar button:nth-child(3)").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-rename-preview")).not.toBeNull());
+            const batchOpts = h.dialog.open.mock.calls.at(-1)[0];
+            expect(batchOpts.ui.canShadeClose()).toBe(true);
+
+            document.querySelector(".jhs-115-rename-preview .jhs-btn--primary").click();
+            await vi.waitFor(() => expect(typeof releaseRename).toBe("function"));
+            expect(batchOpts.ui.canShadeClose()).toBe(false);
+            releaseRename();
+
+            const previewRoot = document.querySelector(".jhs-115-rename-preview");
+            await vi.waitFor(() => expect(previewRoot.textContent).toContain("关联字幕/封面失败"));
+            expect(batchOpts.ui.canShadeClose()).toBe(true);
+            expect(previewRoot.querySelector(".jhs-115-rename-preview__row.is-partial-error")).not.toBeNull();
+            expect([...document.querySelectorAll(".jhs-115-chooser .jhs-115-match-filename")].map((n) => n.textContent)).toEqual([
+                "BAT-100 New Title.mp4",
+                "BAT-100 New Title-CD2.mp4",
+            ]);
+            expect(card1.querySelector(".jhs-115-badge")?.title).toContain("BAT-100 New Title.mp4");
+            expect(card2.querySelector(".jhs-115-badge")?.title).toContain("BAT-100 New Title.mp4");
+            expect(h.controller.match.readSessionBadgeSummary("BAT-100", { accountId: "1" })?.status).toBe("matched");
+        } finally {
+            h.scope.dispose();
         }
     });
 });
