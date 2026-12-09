@@ -76,6 +76,39 @@ const LEADING_BARE_DOMAIN_PATTERN = new RegExp(
 );
 const EXPLICIT_IDENTITY_IN_SEGMENT = /(?<![A-Z0-9])(?:FC2[\s_-]*(?:PPV[\s_-]*)?\d+|[A-Z]{2,8}[\s_-]+\d{2,7}|\d{3}[A-Z]{2,8}[\s_-]+\d{2,6}|\d{6}[\s_-]+\d{2,4}|[A-Z][A-Z0-9]*[._\s-]+\d{4}[._\s-]+\d{1,2}[._\s-]+\d{1,2})(?![A-Z0-9])/i;
 const COMPACT_ATTACHED_SUFFIX = "(?:(?:FHD|UHD|HD)(?:UC|CU|CHS|CHT|CH|C|U)?|(?:UC|CU|CHS|CHT|CH|C|U)(?:FHD|UHD|HD)?)";
+const RENAME_TAG_PATTERN = new RegExp(
+    [
+        "(?:^|[-_.\\s\\[【(（]|(?<=[\\u4e00-\\u9fff]))",
+        "(",
+        [
+            "(?:4K|8K)(?:(?:30|60|120)(?:FPS)?)?",
+            "2160P(?:(?:30|60|120)(?:FPS)?)?",
+            "3840[X×*]2160",
+            "UHD",
+            "H\\.?265",
+            "HEVC",
+            "LTX",
+            "UC",
+            "CU",
+            "CHS",
+            "CHT",
+            "CN",
+            "CH",
+            "U",
+            "C",
+        ].join("|"),
+        ")",
+        "(?=$|[-_.\\s\\]】)）]|[\\u4e00-\\u9fff])",
+        "|(",
+        "无码流出|無碼流出|内嵌字幕|硬字幕|中字|中文|简中|繁中|双语|破解|无码|無碼|流出",
+        ")",
+    ].join(""),
+    "gi",
+);
+const GENERIC_RENAME_CODE_PATTERN = new RegExp(
+    `(?<![A-Z0-9])(?:FC2[\\s_-]*(?:PPV[\\s_-]*)?\\d+|(?:\\d{1,4}[A-Z]{2,8}|[A-Z]{2,8}|[A-Z]\\d{1,2}[\\s_-]+)\\d{2,7}|[A-Z][\\s_-]+\\d{2,7})(?:(${COMPACT_ATTACHED_SUFFIX}))?(?![A-Z0-9])`,
+    "i",
+);
 const KNOWN_SITE_WATERMARK_TOKENS = new Set(["SIS001", "THZ", "T66Y", "98T", "1024"]);
 const COMPACT_IDENTITY_SEGMENT = new RegExp(
     `^(?:FC2(?:PPV)?\\d+|(?:\\d{1,4})?[A-Z]{2,8}\\d{2,7}|[A-Z]\\d{4,7})(?:${COMPACT_ATTACHED_SUFFIX})?$`,
@@ -234,13 +267,8 @@ function hasConflictingIdentity(evidence, fc2Num) {
 
 export function normalize115Keyword(/** @type {unknown} */ carNum) { const normalized = normalizeCarNum(carNum); return normalized ? fc2Number(normalized) || normalized : null; }
 
-/** Build ordered, deduplicated 115 search keywords from complete form to safe tail fallback.
- * @param {unknown} carNum
- * @returns {string[]}
- */
-export function build115SearchVariants(carNum) {
-    const target = normalizeCarNum(carNum);
-    if (!target) return [];
+/** @param {string} target @param {number} minTailDigits @returns {string[]} */
+function collectSearchVariants(target, minTailDigits) {
     /** @type {string[]} */
     const variants = [target];
     const compact = target.replace(/[-_]/g, "");
@@ -262,10 +290,32 @@ export function build115SearchVariants(carNum) {
     }
 
     const tail = target.match(/(?:-|^)(\d+)$/)?.[1]?.replace(/^0+(?=\d)/, "");
-    // Require >= 4 digits for bare numeric fallback so 1-3 digit tails do not flood search results.
-    if (tail && tail.length >= 4) variants.push(tail);
+    // Require minTailDigits for bare numeric fallback so short tails do not flood search results.
+    if (tail && tail.length >= minTailDigits) variants.push(tail);
 
     return [...new Set(variants.filter(Boolean))];
+}
+
+/** Build ordered, deduplicated 115 search keywords from complete form to safe tail fallback.
+ * @param {unknown} carNum
+ * @returns {string[]}
+ */
+export function build115SearchVariants(carNum) {
+    const target = normalizeCarNum(carNum);
+    if (!target) return [];
+    return collectSearchVariants(target, 4);
+}
+
+/** Build converged 115 match keywords: single bare number for >=6-digit FC2 and >=6-digit tail threshold.
+ * @param {unknown} carNum
+ * @returns {string[]}
+ */
+export function build115MatchKeywords(carNum) {
+    const target = normalizeCarNum(carNum);
+    if (!target) return [];
+    const fc2 = fc2Number(target);
+    if (fc2) return fc2.length >= 6 ? [fc2] : [...new Set([`FC2-${fc2}`, `FC2-PPV-${fc2}`, fc2])];
+    return collectSearchVariants(target, 6);
 }
 
 /** Compare complete identities locally; a cloud search result alone is not matching evidence.
@@ -480,15 +530,101 @@ export function extract115BadgeMeta(matches, options = {}) {
         hasHardSubtitle: found.has("C"),
     };
 }
+/** @param {string} stem @param {string | null} target */
+function locateRenameCodeSpan(stem, target) {
+    /** @type {RegExp | null} */
+    let matchRegex = null;
+    if (target) {
+        const western = parseWesternRelease(target);
+        const uncensored = western ? null : parseUncensored6Digit(target);
+        const number = western || uncensored ? null : fc2Number(target);
+        if (western) {
+            const sep = "[._\\s-]+";
+            matchRegex = new RegExp(`(?<![A-Z0-9])${escapeRegex(western.label)}${sep}(?:${western.year}|${western.shortYear})${sep}0?${Number(western.month)}${sep}0?${Number(western.day)}(?![A-Z0-9])`, "i");
+        } else if (uncensored) {
+            const allowedAliases = uncensored.source ? ONE115_UNCENSORED_SOURCE_ALIASES[uncensored.source] ?? [uncensored.source] : [...KNOWN_UNCENSORED_SOURCES];
+            const aliasPattern = allowedAliases.map(escapeRegex).join("|");
+            matchRegex = new RegExp(`(?<![A-Z0-9])(?:(?:${aliasPattern})[\\s_-]+)?${uncensored.date}[\\s_-]*${uncensored.num}(?:[\\s_-]+(?:${aliasPattern}))?(?![A-Z0-9])`, "i");
+        } else if (number) {
+            const explicitFc2 = new RegExp(`(?<![A-Z0-9])FC2[\\s_-]*(?:PPV[\\s_-]*)?${number}(?:(${COMPACT_ATTACHED_SUFFIX}))?(?![A-Z0-9])`, "i");
+            const explicitMatch = stem.match(explicitFc2);
+            if (explicitMatch) {
+                return { start: explicitMatch.index ?? 0, end: (explicitMatch.index ?? 0) + explicitMatch[0].length, compactSuffix: explicitMatch[1] || "" };
+            }
+            matchRegex = new RegExp(`(?<![A-Z0-9])${number}(?:(${COMPACT_ATTACHED_SUFFIX}))?(?![A-Z0-9])`, "i");
+        } else {
+            const candidates = [target, ...resolveMgsEquivalents(target)];
+            matchRegex = new RegExp(`(?<![A-Z0-9])(?:${candidates.map(buildStandardPattern).join("|")})(?:(${COMPACT_ATTACHED_SUFFIX}))?(?![A-Z0-9])`, "i");
+        }
+    }
+    const matched = (matchRegex ? stem.match(matchRegex) : null) || stem.match(GENERIC_RENAME_CODE_PATTERN);
+    if (!matched) return null;
+    return { start: matched.index ?? 0, end: (matched.index ?? 0) + matched[0].length, compactSuffix: matched[1] || "" };
+}
+
+/** @param {string} stem @param {{start: number, end: number, compactSuffix: string} | null} codeSpan */
+function extractRenameDisc(stem, codeSpan) {
+    let restStem = stem;
+    if (codeSpan) {
+        const before = stem.slice(0, codeSpan.start);
+        const tail = stem.slice(codeSpan.end);
+        const immediate = tail.match(/^[-_.\s]+((?:(?:CD|DISC|PART)[-_\s]*)?\d{1,2})(?=$|[-_.\s\[【(（])/i);
+        if (immediate) {
+            return {
+                discSuffix: `-${immediate[1].toUpperCase().replace(/[_\s]+/g, "-")}`,
+                restStem: `${before} ${tail.slice(immediate[0].length)}`,
+            };
+        }
+        restStem = `${before} ${tail}`;
+    }
+    const explicit = restStem.match(/(?:^|[-_.\s\[【(（])((?:CD|DISC|PART)[-_\s]*\d{1,2})(?=$|[-_.\s\]】)）])/i);
+    if (!explicit) return { discSuffix: "", restStem };
+    const idx = explicit.index ?? 0;
+    return {
+        discSuffix: `-${explicit[1].toUpperCase().replace(/[_\s]+/g, "-")}`,
+        restStem: `${restStem.slice(0, idx)} ${restStem.slice(idx + explicit[0].length)}`,
+    };
+}
+
+/** @param {string} token */
+function normalizeRenameTag(token) {
+    const normalized = token.toUpperCase().replace(/\./g, "").replace(/[×*]/g, "X");
+    if (normalized === "CU") return "UC";
+    if (normalized === "CH") return "C";
+    return normalized;
+}
+
+/** @param {string} compactSuffix @param {string} restStem */
+function extractRenameTags(compactSuffix, restStem) {
+    /** @type {string[]} */
+    const tags = [];
+    if (compactSuffix) {
+        const upper = compactSuffix.toUpperCase();
+        if (/UHD/.test(upper)) tags.push("UHD");
+        const remainder = upper.replace(/FHD|UHD|HD/g, "");
+        const sub = remainder.match(/UC|CU|CHS|CHT|CH|U|C/)?.[0];
+        if (sub) tags.push(normalizeRenameTag(sub));
+    }
+    RENAME_TAG_PATTERN.lastIndex = 0;
+    for (const match of restStem.matchAll(RENAME_TAG_PATTERN)) {
+        const raw = match[1] || match[2];
+        if (!raw) continue;
+        tags.push(match[1] ? normalizeRenameTag(raw) : raw);
+    }
+    return [...new Set(tags)];
+}
+
 /** @param {string} fileName @param {string} carNum @param {{uppercase?: boolean, keepTitle?: boolean, keepSuffix?: boolean, maxLength?: number, template?: string, title?: string, actors?: string}} [options] */
 export function preview115Rename(fileName, carNum, options = {}) {
-    const extension = fileName.match(/\.[^.]+$/)?.[0] || "", tags = fileName.match(/-(?:U|UC|C|4K|8K|H265|HEVC|CN|CHS|CHT)\b/gi) || [];
+    const rawName = String(fileName ?? "");
+    const extension = rawName.match(/\.[^.]+$/)?.[0] || "";
+    const rawStem = rawName.slice(0, rawName.length - extension.length).normalize("NFKC").replace(/[‐‑‒–—―﹘﹣－]/g, "-");
+    const stem = strip115WatermarkNoise(rawStem);
     const code = options.uppercase === false ? carNum : carNum.toUpperCase();
-    const originalCode = fileName.match(/(?:^|[^a-z0-9])([a-z]{2,8})[-_\s]*(\d{2,7})(?![a-z0-9])/i);
-    const tail = originalCode ? fileName.slice((originalCode.index || 0) + originalCode[0].length).replace(extension, "") : "";
-    const disc = tail.match(/^[-_\s]+((?:(?:CD|DISC|PART)[-_\s]*)?\d{1,2})(?=$|[-_\s])/i)?.[1];
-    const discSuffix = disc ? `-${disc.toUpperCase().replace(/[_\s]+/g, "-")}` : "";
-    const tagSuffix = options.keepSuffix === false ? "" : [...new Set(tags.map(tag => tag.toUpperCase()))].join("");
+    const codeSpan = locateRenameCodeSpan(stem, normalizeCarNum(carNum));
+    const { discSuffix, restStem } = extractRenameDisc(stem, codeSpan);
+    const tags = options.keepSuffix === false ? [] : extractRenameTags(codeSpan?.compactSuffix || "", restStem);
+    const tagSuffix = tags.map(tag => `-${tag}`).join("");
     const maxLength = options.maxLength || 180;
     const template = options.template?.trim();
     if (template && template !== "${code}${suffix}") {
@@ -498,6 +634,6 @@ export function preview115Rename(fileName, carNum, options = {}) {
             .replace(illegal, "").trim().slice(0, maxLength).replace(/[. ]+$/, "");
         if (base) return `${base}${extension.replace(illegal, "")}`;
     }
-    const titleSuffix = options.keepTitle ? ` ${fileName.replace(extension, "").replace(/^.*?\s+/, "")}` : "";
+    const titleSuffix = options.keepTitle ? ` ${rawName.slice(0, rawName.length - extension.length).replace(/^.*?\s+/, "")}` : "";
     return `${(code + discSuffix + titleSuffix + tagSuffix).slice(0, maxLength)}${extension}`;
 }
