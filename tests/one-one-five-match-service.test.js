@@ -1,6 +1,11 @@
+import { JSDOM } from "jsdom";
 import { describe, expect, it, vi } from "vitest";
+import { createAppContext } from "../src/app/create-app-context.js";
+import { JhsError } from "../src/core/jhs-error.js";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
-import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
+import { IndexedDbStorageAdapter } from "../src/platform/userscript/indexeddb-storage-adapter.js";
+import { StorageService } from "../src/services/storage-service.js";
+import { ONE115_BADGE_SESSION_KEY, OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
 import {
     ONE115_MGSTAGE_PREFIX_MAP,
     ONE115_SUBTITLE_EXTENSIONS,
@@ -321,34 +326,34 @@ describe("115 shared matching", () => {
         expect(result.matches[0].accountId).toBe("1");
     });
 
-    it("falls through all variants up to numeric tail when only small (< 180 MB) or trailer files exist", async () => {
+    it("falls through all variants up to >=6-digit numeric tail when only small (< 180 MB) or trailer files exist", async () => {
         const { service, offline } = setup(async (_id, keyword) => {
-            if (keyword === "MIVR-1234") return page([file("MIVR-1234.mp4", "small", { size: 179 * 1024 * 1024 })]);
-            if (keyword === "MIVR1234") return page([]);
-            return page([file("MIVR-1234.mp4", "main", { size: 180 * 1024 * 1024 })]);
+            if (keyword === "MIVR-123456") return page([file("MIVR-123456.mp4", "small", { size: 179 * 1024 * 1024 })]);
+            if (keyword === "MIVR123456") return page([]);
+            return page([file("MIVR-123456.mp4", "main", { size: 180 * 1024 * 1024 })]);
         });
-        const result = await service.matchMovie({ carNum: "MIVR-1234" });
-        expect(offline.searchFilePage.mock.calls.map(call => call[1])).toEqual(["MIVR-1234", "MIVR1234", "1234"]);
+        const result = await service.matchMovie({ carNum: "MIVR-123456" });
+        expect(offline.searchFilePage.mock.calls.map(call => call[1])).toEqual(["MIVR-123456", "MIVR123456", "123456"]);
         expect(result.matches.map(item => [item.fileId, item.lowPriorityReason])).toEqual([
             ["main", ""],
             ["small", "小体积"],
         ]);
     });
 
-    it("caps one pass at ten pages and resumes from the cursor with existing matches", async () => {
-        const { service, offline } = setup(async (_id, keyword, options) => page([file("ABC123.mp4", String(options.offset), { size: 1024 ** 3 })], options.offset < 1000, options.offset + 100));
+    it("caps one pass per keyword at 2 pages and resumes from the cursor with existing matches", async () => {
+        const { service, offline } = setup(async (_id, _keyword, options) => page([file("ABC123.mp4", String(options.offset), { size: 1024 ** 3 })], options.offset < 200, options.offset + 100));
         const first = await service.matchMovie({ carNum: "ABC-123" });
         expect(first.complete).toBe(false);
-        expect(first.matches).toHaveLength(10);
-        expect(first.continuation.offset).toBe(1000);
-        expect(offline.searchFilePage).toHaveBeenCalledTimes(10);
+        expect(first.matches).toHaveLength(2);
+        expect(first.continuation.offset).toBe(200);
+        expect(offline.searchFilePage).toHaveBeenCalledTimes(2);
         const next = await service.matchMovie({ carNum: "ABC-123" }, { continuation: first.continuation });
         expect(next.complete).toBe(true);
-        expect(next.matches).toHaveLength(11);
+        expect(next.matches).toHaveLength(3);
         expect(next.continuation).toBeNull();
     });
 
-    it("reuses read-only accountId for 15s across distinct movies and bypasses on force or TTL expiry", async () => {
+    it("reuses read-only accountId for 180s across distinct movies with 1 cold-start lookup and bypasses on force or TTL expiry", async () => {
         vi.useFakeTimers();
         try {
             vi.setSystemTime(new Date("2026-12-07T00:00:00Z"));
@@ -356,31 +361,45 @@ describe("115 shared matching", () => {
             const first = await service.matchMovie({ carNum: "ABC-123" });
             first.matches[0].name = "changed by caller";
             expect((await service.matchMovie({ carNum: "ABC-123" })).matches[0].name).toBe("ABC-123.mp4");
-            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2);
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1);
             expect(offline.searchFilePage).toHaveBeenCalledTimes(1);
 
             await service.matchMovie({ carNum: "DEF-456" });
-            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2);
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1);
             expect(offline.searchFilePage).toHaveBeenCalledTimes(2);
 
             offline.getAccountIdentity.mockResolvedValue({ accountId: "2" });
             await service.matchMovie({ carNum: "ABC-123" }, { force: true });
-            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(4);
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2);
             expect(offline.searchFilePage).toHaveBeenCalledTimes(3);
 
+            vi.advanceTimersByTime(179_000);
+            await service.matchMovie({ carNum: "GHI-789" });
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2);
+
             offline.getAccountIdentity.mockResolvedValue({ accountId: "3" });
-            vi.advanceTimersByTime(15_000);
+            vi.advanceTimersByTime(1_000);
             await service.matchMovie({ carNum: "ABC-123" });
-            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(6);
-            expect(offline.searchFilePage).toHaveBeenCalledTimes(4);
+            expect(offline.getAccountIdentity).toHaveBeenCalledTimes(3);
+            expect(offline.searchFilePage).toHaveBeenCalledTimes(5);
         } finally {
             vi.useRealTimers();
         }
     });
 
     it("rejects a changed account before publishing or continuing results", async () => {
-        const { service, offline } = setup(async () => page([file("ABC-123.mp4")]));
-        offline.getAccountIdentity.mockResolvedValueOnce({ accountId: "1" }).mockResolvedValueOnce({ accountId: "2" });
+        let now = 1_000;
+        const offline = {
+            getAccountIdentity: vi.fn()
+                .mockResolvedValueOnce({ accountId: "1" })
+                .mockResolvedValueOnce({ accountId: "2" })
+                .mockResolvedValue({ accountId: "1" }),
+            searchFilePage: vi.fn(async () => {
+                now += 5_000;
+                return page([file("ABC-123.mp4")]);
+            }),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now, accountTtlMs: 1_000 });
         await expect(service.matchMovie({ carNum: "ABC-123" })).rejects.toThrow("账号已切换");
         expect(service.cache.size).toBe(0);
         await expect(service.matchMovie({ carNum: "ABC-123" }, { continuation: { accountId: "other", carNum: "ABC-123", stage: 0, offset: 100, matches: [] } })).rejects.toThrow("账号或影片已变化");
@@ -477,11 +496,11 @@ describe("115 shared matching", () => {
         const target = { fileId: "v1", folderId: "folder", accountId: "1", name: "old-123-raw.mp4" };
 
         const renamed = await service.renameMatchWithSiblings(target, "OLD-123.mp4");
-        expect(offline.getAccountIdentity).toHaveBeenCalledTimes(3); // 2 from initial match + 1 live check before rename
+        expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2); // 1 from initial match + 1 live check before rename
         expect(offline.renameFile).toHaveBeenCalledTimes(3);
-        expect(offline.renameFile).toHaveBeenNthCalledWith(1, "one115", "v1", "OLD-123.mp4", expect.objectContaining({ expectedAccountId: "1" }));
-        expect(offline.renameFile).toHaveBeenNthCalledWith(2, "one115", "s1", "OLD-123.chs.srt", expect.objectContaining({ expectedAccountId: "1" }));
-        expect(offline.renameFile).toHaveBeenNthCalledWith(3, "one115", "c1", "OLD-123.jpg", expect.objectContaining({ expectedAccountId: "1" }));
+        expect(offline.renameFile).toHaveBeenNthCalledWith(1, "one115", "v1", "OLD-123.mp4", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(offline.renameFile).toHaveBeenNthCalledWith(2, "one115", "s1", "OLD-123.chs.srt", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(offline.renameFile).toHaveBeenNthCalledWith(3, "one115", "c1", "OLD-123.jpg", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
         expect(renamed.renamedSiblings).toHaveLength(2);
         expect((await service.matchMovie({ carNum: "OLD-123" })).matches[0].name).toBe("OLD-123.mp4");
 
@@ -500,14 +519,47 @@ describe("115 shared matching", () => {
         expect(offline.deleteFiles).toHaveBeenCalledTimes(1);
     });
 
-    it("never writes login-bound 115 match cache or mutations to IndexedDB or WebStorage", async () => {
+    it("never writes login-bound 115 match cache or mutations to IndexedDB or localStorage and stores only whitelisted summaries in sessionStore", async () => {
         const openSpy = vi.fn(() => { throw new Error("unexpected indexedDB access"); });
+        const localGetSpy = vi.fn(() => { throw new Error("unexpected localStorage access"); });
+        const localSetSpy = vi.fn(() => { throw new Error("unexpected localStorage access"); });
         vi.stubGlobal("indexedDB", { open: openSpy });
+        vi.stubGlobal("localStorage", { getItem: localGetSpy, setItem: localSetSpy, removeItem: localSetSpy });
+        let savedRaw = null;
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: vi.fn(() => savedRaw),
+            write: vi.fn((val) => { savedRaw = val; }),
+            remove: vi.fn(() => { savedRaw = null; }),
+        };
         try {
-            const { service } = setup(async () => page([file("ABC-123.mp4", "v1", { size: 1024 ** 3 })]));
+            const offline = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+                searchFilePage: vi.fn(async () => page([
+                    file("ABC-123-C-4K.mp4", "secret-file-id", {
+                        videoId: "secret-video-id",
+                        pickCode: "secret-pick-code",
+                        folderId: "secret-folder-id",
+                        size: 1024 ** 3,
+                        path: "/secret/path/ABC-123-C-4K.mp4",
+                        directUrl: "https://cdn.115.com/secret-token",
+                    }),
+                ])),
+            };
+            const service = new OneOneFiveMatchService(offline, { sessionStore });
             await service.matchMovie({ carNum: "ABC-123" });
             expect(openSpy).not.toHaveBeenCalled();
+            expect(localGetSpy).not.toHaveBeenCalled();
+            expect(localSetSpy).not.toHaveBeenCalled();
             expect(service.cache.size).toBe(1);
+            expect(savedRaw).toBeTypeOf("string");
+            for (const forbidden of ["secret-file-id", "secret-video-id", "secret-pick-code", "secret-folder-id", "ABC-123-C-4K.mp4", "/secret/path", "secret-token", "fileId", "videoId", "pickCode", "folderId"]) {
+                expect(savedRaw).not.toContain(forbidden);
+            }
+            const parsed = JSON.parse(savedRaw);
+            expect(Object.keys(parsed.accounts["1"]["ABC-123"]).sort()).toEqual([
+                "complete", "count", "exp", "hasExtSub", "hasHardSub", "mode", "status", "tags",
+            ]);
         } finally {
             vi.unstubAllGlobals();
         }
@@ -579,12 +631,12 @@ describe("115 shared matching", () => {
 
             const cleared = service.invalidateMovies(["abc-123"], { unmatchedOnly: true });
             expect(cleared).toBe(1);
-            expect(service.cache.has("1:ABC-123")).toBe(false);
-            expect(service.cache.has("1:DEF-456")).toBe(true);
+            expect(service.cache.has("1:all:ABC-123")).toBe(false);
+            expect(service.cache.has("1:all:DEF-456")).toBe(true);
 
             // Calling invalidateMovies with unmatchedOnly: true leaves matched entries intact
             expect(service.invalidateMovies(["DEF-456"], { unmatchedOnly: true })).toBe(0);
-            expect(service.cache.has("1:DEF-456")).toBe(true);
+            expect(service.cache.has("1:all:DEF-456")).toBe(true);
 
             offline.searchFilePage.mockResolvedValueOnce(page([file("ABC-123.mp4", "v1", { size: 1024 ** 3 })]));
             const refreshed = await service.matchMovie({ carNum: "ABC-123" });
@@ -678,8 +730,8 @@ describe("115 shared matching", () => {
         expect(service.cache.size).toBe(2);
 
         expect(service.invalidateMovies(["aaa-111"])).toBe(1);
-        expect(service.cache.has("1:AAA-111")).toBe(false);
-        expect(service.cache.has("1:BBB-222")).toBe(true);
+        expect(service.cache.has("1:all:AAA-111")).toBe(false);
+        expect(service.cache.has("1:all:BBB-222")).toBe(true);
     });
 
     it("deduplicates concurrent matchMovie identity lookups, isolates consumer abort, and keeps tripAuthCircuit idempotent", async () => {
@@ -706,7 +758,7 @@ describe("115 shared matching", () => {
         authService.tripAuthCircuit({ force: true });
         expect(authService.getAuthCircuitState().noticePending).toBe(true);
 
-        // 2. 4 concurrent matchMovie calls succeeding share 1 pre-check + 1 post-check (total 2), then 0 within 15s TTL
+        // 2. 4 concurrent matchMovie calls share 1 cold-start getAccountIdentity lookup, then 0 within 180s TTL
         let resolveIdentity;
         const okOffline = {
             getAccountIdentity: vi.fn(() => new Promise((resolve) => { resolveIdentity = resolve; })),
@@ -716,13 +768,11 @@ describe("115 shared matching", () => {
         const concurrentOk = Promise.all(["AAA-101", "BBB-102", "CCC-103", "DDD-104"].map(carNum => okService.matchMovie({ carNum })));
         await vi.waitFor(() => expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(1));
         resolveIdentity({ accountId: "1" });
-        await vi.waitFor(() => expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(2));
-        resolveIdentity({ accountId: "1" });
         const okResults = await concurrentOk;
         expect(okResults).toHaveLength(4);
-        expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(2);
+        expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(1);
         await okService.matchMovie({ carNum: "EEE-105" });
-        expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(2);
+        expect(okOffline.getAccountIdentity).toHaveBeenCalledTimes(1);
 
         // 3. Disposing the first consumer scope aborts only that consumer, not shared peers; disposing all aborts underlying request
         const capturedSignals = [];
@@ -744,16 +794,15 @@ describe("115 shared matching", () => {
         await expect(p1).rejects.toMatchObject({ code: "ABORTED" });
         expect(capturedSignals[0]?.aborted).toBe(false);
         releaseShared({ accountId: "1" });
-        await vi.waitFor(() => expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(2));
-        releaseShared({ accountId: "1" });
         await expect(p2).resolves.toMatchObject({ complete: true });
+        expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(1);
 
         const s3 = new LifecycleScope("card-3");
         const p3 = abortService.matchMovie({ carNum: "FFF-103" }, { scope: s3, force: true });
-        await vi.waitFor(() => expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(3));
+        await vi.waitFor(() => expect(abortOffline.getAccountIdentity).toHaveBeenCalledTimes(2));
         s3.dispose();
         await expect(p3).rejects.toBeInstanceOf(Error);
-        expect(capturedSignals[2]?.aborted).toBe(true);
+        expect(capturedSignals[1]?.aborted).toBe(true);
     });
 
     it("propagates transient identity and search errors through matchMovie without tripping the 10-minute auth circuit", async () => {
@@ -820,7 +869,7 @@ describe("115 shared matching", () => {
         }
     });
 
-    it("falls back to mediaType=video after 2 consecutive non-video full pages or 10 exhausted pages without a main feature", async () => {
+    it("falls back to mediaType=video after 1 consecutive non-video miss page or 2 exhausted pages without a main feature", async () => {
         const crowded = setup(async (_id, keyword, opts) => {
             if (opts.mediaType === "video") {
                 return {
@@ -842,8 +891,8 @@ describe("115 shared matching", () => {
         const crowdedResult = await crowded.service.matchMovie({ carNum: "CROWD-101" });
         expect(crowdedResult.complete).toBe(true);
         expect(crowdedResult.matches.map(item => item.fileId)).toEqual(["v-crowd"]);
-        expect(crowded.offline.searchFilePage).toHaveBeenCalledTimes(3);
-        expect(crowded.offline.searchFilePage.mock.calls[2][2]).toMatchObject({ offset: 0, mediaType: "video" });
+        expect(crowded.offline.searchFilePage).toHaveBeenCalledTimes(2);
+        expect(crowded.offline.searchFilePage.mock.calls[1][2]).toMatchObject({ offset: 0, mediaType: "video" });
 
         const exhausted = setup(async (_id, _keyword, opts) => {
             if (opts.mediaType === "video") {
@@ -866,8 +915,8 @@ describe("115 shared matching", () => {
         const exhaustedResult = await exhausted.service.matchMovie({ carNum: "EXHAUST-202" });
         expect(exhaustedResult.complete).toBe(true);
         expect(exhaustedResult.matches[0].fileId).toBe("v-exhaust");
-        expect(exhausted.offline.searchFilePage).toHaveBeenCalledTimes(11);
-        expect(exhausted.offline.searchFilePage.mock.calls[10][2]).toMatchObject({ offset: 0, mediaType: "video" });
+        expect(exhausted.offline.searchFilePage).toHaveBeenCalledTimes(3);
+        expect(exhausted.offline.searchFilePage.mock.calls[2][2]).toMatchObject({ offset: 0, mediaType: "video" });
     });
 
     it("reports getKnownAuthState tri-state and deduplicates/recovers probeAccountStatus without tripping on transient errors", async () => {
@@ -944,7 +993,7 @@ describe("115 shared matching", () => {
         expect(service.hasSessionExternalSubtitle([{ accountId: "1" }], "CAR-0007")).toBe(false);
     });
 
-    it("caps mediaType=video fallback at 3 pages, stops early on main feature, and avoids redundant video calls on normal hits", async () => {
+    it("caps mediaType=video fallback at 1 page, stops early on main feature, and avoids redundant video calls on normal hits", async () => {
         const normal = setup(async () => ({
             items: [file("NORM-101.mp4", "v1", { size: 2 * 1024 ** 3 })],
             subtitles: [],
@@ -972,12 +1021,10 @@ describe("115 shared matching", () => {
         expect(alreadyMatched.offline.searchFilePage).toHaveBeenCalledTimes(2);
         expect(alreadyMatched.offline.searchFilePage.mock.calls.every(([, , o]) => o.mediaType === undefined)).toBe(true);
 
-        let videoPageCalls = 0;
         const capped = setup(async (_id, _kw, opts) => {
             if (opts.mediaType === "video") {
-                videoPageCalls += 1;
                 return {
-                    items: videoPageCalls === 2 ? [file("CAP-101.mp4", "v-cap", { size: 2 * 1024 ** 3 })] : [],
+                    items: [file("CAP-101.mp4", "v-cap", { size: 2 * 1024 ** 3 })],
                     subtitles: [],
                     hasMore: true,
                     nextOffset: opts.offset + 100,
@@ -989,19 +1036,19 @@ describe("115 shared matching", () => {
         const cappedResult = await capped.service.matchMovie({ carNum: "CAP-101" });
         expect(cappedResult.complete).toBe(true);
         expect(cappedResult.matches.map(item => item.fileId)).toEqual(["v-cap"]);
-        // 2 non-video pages + 2 video fallback pages (stopped early before 3rd page)
-        expect(capped.offline.searchFilePage).toHaveBeenCalledTimes(4);
+        // 1 non-video miss page + 1 video fallback page
+        expect(capped.offline.searchFilePage).toHaveBeenCalledTimes(2);
 
-        const exhausted3 = setup(async (_id, _kw, opts) => {
+        const exhausted1 = setup(async (_id, _kw, opts) => {
             if (opts.mediaType === "video") {
                 return { items: [], subtitles: [], hasMore: true, nextOffset: opts.offset + 100, scanned: 100 };
             }
             return { items: [], subtitles: [], hasMore: true, nextOffset: opts.offset + 100, scanned: 100 };
         });
-        await exhausted3.service.matchMovie({ carNum: "CAP-202" });
-        // 2 non-video pages + 3 video fallback pages for stage 0, then 2 non-video + 3 video for stage 1 ("CAP202")
-        const videoCalls = exhausted3.offline.searchFilePage.mock.calls.filter(([, , o]) => o.mediaType === "video");
-        expect(videoCalls).toHaveLength(6);
+        await exhausted1.service.matchMovie({ carNum: "CAP-202" });
+        // 1 non-video miss page + 1 video fallback page for stage 0, then 1 non-video + 1 video for stage 1 ("CAP202")
+        const videoCalls = exhausted1.offline.searchFilePage.mock.calls.filter(([, , o]) => o.mediaType === "video");
+        expect(videoCalls).toHaveLength(2);
     });
 
     it("clears cached verification state when matchMovie trips the auth circuit so probeAccountStatus/getKnownAuthState do not report stale authenticated", async () => {
@@ -1089,11 +1136,12 @@ describe("115 shared matching", () => {
         };
         const service = new OneOneFiveMatchService(offline, { clock: () => now });
 
-        // 1. M1 completes initial identity lookup (refreshed=true) and search, then blocks on verifyRefreshedAccount (accountVerifyPending)
+        // 1. M1 completes initial identity lookup (refreshed=true) and search across TTL expiry, then blocks on verifyRefreshedAccount (accountVerifyPending)
         const m1 = service.matchMovie({ carNum: "RACE-101" });
         await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1));
         idQueue[0].resolve({ accountId: "1" });
         await vi.waitFor(() => expect(offline.searchFilePage).toHaveBeenCalledTimes(1));
+        now += 180_000;
         resolveSearch(page([file("RACE-101.mp4", "v1", { size: 1024 ** 3 })]));
         await vi.waitFor(() => expect(offline.getAccountIdentity).toHaveBeenCalledTimes(2));
 
@@ -1161,8 +1209,8 @@ describe("115 shared matching", () => {
         await service.matchMovie({ carNum: "DEF-456" });
         expect(service.cache.size).toBe(2);
         expect(service.invalidateMovies(["ABC-123"])).toBe(1);
-        expect(service.cache.has("999:ABC-123")).toBe(false);
-        expect(service.cache.has("999:DEF-456")).toBe(true);
+        expect(service.cache.has("999:all:ABC-123")).toBe(false);
+        expect(service.cache.has("999:all:DEF-456")).toBe(true);
         expect(service.getKnownAuthState()).toEqual({ status: "authenticated", accountId: "999", verifiedAt: now });
 
         service.clear();
@@ -1197,7 +1245,7 @@ describe("115 shared matching", () => {
         expect(videoFallbackCalled).toBe(true);
         expect(res.complete).toBe(true);
         expect(res.matches.map(item => item.fileId)).toEqual(["v-main"]);
-        expect(offline.searchFilePage).toHaveBeenCalledTimes(3);
+        expect(offline.searchFilePage).toHaveBeenCalledTimes(2);
     });
 
     it("lazily inspects at most 2 matched folders only when direct search yields zero matches, mapping pickCode and caching subtitles in memory only", async () => {
@@ -1362,5 +1410,604 @@ describe("115 shared matching", () => {
         } finally {
             vi.unstubAllGlobals();
         }
+    });
+
+    it("supports videoOnly mode with mediaType=video, 2-page cap, no fallback/folder inspection, and one-way all->video cache reuse", async () => {
+        const searchFilePage = vi.fn(async (_id, _kw, opts) => ({
+            items: opts.mediaType === "video" && opts.offset === 100
+                ? [file("VID-101.mp4", "v-vid", { size: 2 * 1024 ** 3 })]
+                : [file("VID-101-trailer.mp4", `tr-${opts.offset}`, { size: 50 * 1024 * 1024 })],
+            subtitles: [{ folderId: "sub-dir", fileId: "s1", name: "VID-101.srt", isSubtitle: true }],
+            folders: [{ folderId: "f-vid", name: "VID-101", isFolder: true }],
+            hasMore: opts.offset === 0,
+            nextOffset: opts.offset + 100,
+            scanned: 100,
+        }));
+        const listDirectory = vi.fn();
+        const service = new OneOneFiveMatchService({
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            searchFilePage,
+            listDirectory,
+        });
+
+        // 1. videoOnly: true queries mediaType="video" up to 2 pages per keyword, skipping listDirectory and subtitles
+        const vidRes = await service.matchMovie({ carNum: "VID-101" }, { videoOnly: true });
+        expect(vidRes.complete).toBe(true);
+        expect(vidRes.matches[0].fileId).toBe("v-vid");
+        expect(searchFilePage).toHaveBeenCalledTimes(2);
+        expect(searchFilePage.mock.calls.every(([, , opts]) => opts.mediaType === "video")).toBe(true);
+        expect(listDirectory).not.toHaveBeenCalled();
+        expect(service.hasSessionExternalSubtitle(vidRes.matches, "VID-101")).toBe(false);
+
+        // 2. videoOnly: false MUST NOT reuse video cache and runs full search (bringing subtitles)
+        searchFilePage.mockClear();
+        searchFilePage.mockResolvedValueOnce({
+            items: [file("VID-101-C.mp4", "v-all", { size: 2 * 1024 ** 3 })],
+            subtitles: [{ folderId: "sub-dir", fileId: "s1", name: "VID-101.srt", isSubtitle: true }],
+            folders: [],
+            hasMore: false,
+            nextOffset: 1,
+            scanned: 1,
+        });
+        const allRes = await service.matchMovie({ carNum: "VID-101" }, { videoOnly: false });
+        expect(searchFilePage).toHaveBeenCalledTimes(1);
+        expect(searchFilePage.mock.calls[0][2]?.mediaType).toBeUndefined();
+        expect(allRes.matches[0].fileId).toBe("v-all");
+        expect(service.hasSessionExternalSubtitle(allRes.matches, "VID-101")).toBe(true);
+
+        // 3. videoOnly: true now reuses unexpired "all" cache with zero API calls
+        searchFilePage.mockClear();
+        const reused = await service.matchMovie({ carNum: "VID-101" }, { videoOnly: true });
+        expect(searchFilePage).not.toHaveBeenCalled();
+        expect(reused.matches[0].fileId).toBe("v-all");
+
+        // 4. invalidateMovies clears both video and all cache entries for the same movie
+        expect(service.invalidateMovies(["VID-101"])).toBe(2);
+        expect(service.cache.size).toBe(0);
+
+        // 5. videoOnly: true with 0 matches still skips listDirectory lazy folder fallback
+        const noMatchListDir = vi.fn();
+        const noMatchService = new OneOneFiveMatchService({
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            searchFilePage: vi.fn(async () => ({
+                items: [],
+                subtitles: [],
+                folders: [{ folderId: "f-only", name: "VID-202", isFolder: true }],
+                hasMore: false,
+                nextOffset: 0,
+                scanned: 1,
+            })),
+            listDirectory: noMatchListDir,
+        });
+        const emptyVid = await noMatchService.matchMovie({ carNum: "VID-202" }, { videoOnly: true });
+        expect(emptyVid.matches).toEqual([]);
+        expect(noMatchListDir).not.toHaveBeenCalled();
+    });
+
+    it("deduplicates concurrent in-flight matchMovie calls per (accountId, mode, carNum) and isolates partial consumer aborts", async () => {
+        let resolveSearch;
+        const capturedSignals = [];
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            searchFilePage: vi.fn((_id, _kw, opts) => {
+                capturedSignals.push(opts?.scope?.signal);
+                return new Promise((resolve) => { resolveSearch = resolve; });
+            }),
+        };
+        const service = new OneOneFiveMatchService(offline);
+
+        // 1. Concurrent non-forced calls for same carNum & mode share one search; partial abort doesn't abort peer
+        const s1 = new LifecycleScope("card-1");
+        const s2 = new LifecycleScope("card-2");
+        const p1 = service.matchMovie({ carNum: "SFL-101" }, { scope: s1, videoOnly: true });
+        const p2 = service.matchMovie({ carNum: "SFL-101" }, { scope: s2, videoOnly: true });
+        await vi.waitFor(() => expect(offline.searchFilePage).toHaveBeenCalledTimes(1));
+        s1.dispose();
+        await expect(p1).rejects.toMatchObject({ code: "ABORTED" });
+        expect(capturedSignals[0]?.aborted).toBe(false);
+        resolveSearch(page([file("SFL-101.mp4", "v1", { size: 2 * 1024 ** 3 })]));
+        const r2 = await p2;
+        expect(r2.matches[0].fileId).toBe("v1");
+        expect(offline.searchFilePage).toHaveBeenCalledTimes(1);
+
+        // 2. Concurrent calls share result via structuredClone (caller mutation doesn't leak) and different mode does not coalesce
+        let resolveShared;
+        offline.searchFilePage.mockImplementation((_id, _kw, opts) => {
+            capturedSignals.push(opts?.scope?.signal);
+            return new Promise((resolve) => { resolveShared = resolve; });
+        });
+        const a1 = service.matchMovie({ carNum: "SFL-202" });
+        const a2 = service.matchMovie({ carNum: "SFL-202" });
+        await vi.waitFor(() => expect(offline.searchFilePage).toHaveBeenCalledTimes(2));
+        resolveShared(page([file("SFL-202.mp4", "v2", { size: 2 * 1024 ** 3 })]));
+        const [res1, res2] = await Promise.all([a1, a2]);
+        res1.matches[0].name = "mutated";
+        expect(res2.matches[0].name).toBe("SFL-202.mp4");
+
+        // 3. Disposing ALL consumers aborts underlying search signal; force: true bypasses and rebuilds cleanly
+        const s3 = new LifecycleScope("card-3");
+        const s4 = new LifecycleScope("card-4");
+        const q1 = service.matchMovie({ carNum: "SFL-303" }, { scope: s3 });
+        const q2 = service.matchMovie({ carNum: "SFL-303" }, { scope: s4 });
+        await vi.waitFor(() => expect(offline.searchFilePage).toHaveBeenCalledTimes(3));
+        s3.dispose();
+        expect(capturedSignals.at(-1)?.aborted).toBe(false);
+        s4.dispose();
+        await expect(q1).rejects.toMatchObject({ code: "ABORTED" });
+        await expect(q2).rejects.toMatchObject({ code: "ABORTED" });
+        expect(capturedSignals.at(-1)?.aborted).toBe(true);
+
+        offline.searchFilePage.mockResolvedValueOnce(page([file("SFL-202-NEW.mp4", "v2-new", { size: 2 * 1024 ** 3 })]));
+        const forced = await service.matchMovie({ carNum: "SFL-202" }, { force: true });
+        expect(forced.matches[0].fileId).toBe("v2-new");
+    });
+
+    it("persists sanitized per-tab sessionStorage summaries with origin/accountId isolation, 300-entry FIFO, and mutation sync", async () => {
+        let now = new Date("2026-12-09T00:00:00Z").getTime();
+        let storeRaw = null;
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: () => storeRaw,
+            write: (val) => { storeRaw = val; },
+            remove: () => { storeRaw = null; },
+        };
+        expect(ONE115_BADGE_SESSION_KEY).toBe("jhs_115_badge_session_v1");
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "100" })),
+            searchFilePage: vi.fn(async (_id, kw) => ({
+                items: [file(`${kw}-4K-C.mp4`, `fid-${kw}`, { videoId: `vid-${kw}`, pickCode: `pc-${kw}`, folderId: "dir-1", size: 2 * 1024 ** 3 })],
+                subtitles: [],
+                hasMore: false,
+                nextOffset: 1,
+                scanned: 1,
+            })),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now, sessionStore });
+
+        // 1. Writes sanitized summary capped at 3_600_000 ms TTL even if ttlMs is 24h
+        await service.matchMovie({ carNum: "SES-101" }, { ttlMs: 86_400_000 });
+        const summary = service.readSessionBadgeSummary("ses-101");
+        expect(summary).toEqual({
+            exp: now + 3_600_000,
+            status: "matched",
+            count: 1,
+            tags: ["C", "4K"],
+            hasHardSub: true,
+            hasExtSub: false,
+            complete: true,
+            mode: "all",
+        });
+
+        // 2. Simulates F5 page reload: fresh service instance reads summary after 1 resolveReadOnlyAccount without calling searchFilePage
+        const reloaded = new OneOneFiveMatchService(offline, { clock: () => now, sessionStore });
+        const { accountId } = await reloaded.resolveReadOnlyAccount();
+        expect(accountId).toBe("100");
+        expect(reloaded.readSessionBadgeSummary("SES-101")).toEqual(summary);
+        expect(offline.searchFilePage).toHaveBeenCalledTimes(1);
+
+        // 3. Different origin / corrupted JSON / expired entries degrade safely to null
+        const wrongOriginService = new OneOneFiveMatchService(offline, {
+            clock: () => now,
+            sessionStore: { origin: "https://evil.example", read: () => storeRaw, write: vi.fn() },
+        });
+        expect(wrongOriginService.readSessionBadgeSummary("SES-101", { accountId: "100" })).toBeNull();
+        const corruptService = new OneOneFiveMatchService(offline, {
+            clock: () => now,
+            sessionStore: { origin: "https://javdb.com", read: () => "{corrupt-json", write: vi.fn() },
+        });
+        expect(corruptService.readSessionBadgeSummary("SES-101", { accountId: "100" })).toBeNull();
+
+        // 4. Syncs recordCarSubtitleState, patchCachedMatch (rename/delete), invalidateMovies, and clear
+        service.recordCarSubtitleState("100", "SES-101", true);
+        expect(service.readSessionBadgeSummary("SES-101")?.hasExtSub).toBe(true);
+        service.patchCachedMatch("100", "fid-SES-101", (item) => ({ ...item, name: "SES-101.mp4" }));
+        expect(service.readSessionBadgeSummary("SES-101")).toMatchObject({ tags: [], hasHardSub: false, hasExtSub: true, count: 1 });
+        service.patchCachedMatch("100", "fid-SES-101", null);
+        expect(service.readSessionBadgeSummary("SES-101")).toMatchObject({ status: "unmatched", count: 0 });
+        service.invalidateMovies(["SES-101"], { unmatchedOnly: true });
+        expect(service.readSessionBadgeSummary("SES-101")).toBeNull();
+
+        // 5. Enforces 300-entry FIFO cap per account and clears on service.clear()
+        for (let i = 1; i <= 305; i++) {
+            service.writeSessionBadgeSummary("100", `FIFO-${String(i).padStart(4, "0")}`, { matches: [], complete: true, continuation: null }, "video", 60_000);
+        }
+        expect(service.readSessionBadgeSummary("FIFO-0001")).toBeNull();
+        expect(service.readSessionBadgeSummary("FIFO-0005")).toBeNull();
+        expect(service.readSessionBadgeSummary("FIFO-0006")).toMatchObject({ status: "unmatched", mode: "video" });
+        expect(service.readSessionBadgeSummary("FIFO-0305")).toMatchObject({ status: "unmatched", mode: "video" });
+        service.clear();
+        expect(service.readSessionBadgeSummary("FIFO-0305", { accountId: "100" })).toBeNull();
+    });
+
+    it("trips 30s transientCircuit on RATE_LIMITED/CIRCUIT_OPEN or 2 consecutive PARSE_ERRORs without touching authCircuit", async () => {
+        let now = new Date("2026-12-09T00:00:00Z").getTime();
+        const parseErr1 = new JhsError("PARSE_ERROR", "bad json 1", { source: "one115" });
+        const parseErr2 = new JhsError("PARSE_ERROR", "bad json 2", { source: "one115" });
+        const rateErr = Object.assign(new Error("911 rate limit"), { code: "RATE_LIMITED" });
+
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            searchFilePage: vi.fn()
+                .mockRejectedValueOnce(parseErr1)
+                .mockResolvedValueOnce(page([]))
+                .mockResolvedValueOnce(page([]))
+                .mockRejectedValueOnce(parseErr1)
+                .mockRejectedValueOnce(parseErr2)
+                .mockResolvedValueOnce(page([file("REC-101.mp4", "v1", { size: 2 * 1024 ** 3 })]))
+                .mockRejectedValueOnce(rateErr),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now });
+
+        // 1. Single PARSE_ERROR increments consecutiveParseErrors to 1 without pausing; unmatched normal completion resets it to 0
+        await expect(service.matchMovie({ carNum: "TRN-001" })).rejects.toBe(parseErr1);
+        expect(service.isTransientPaused()).toBe(false);
+        expect(service.isAuthPaused()).toBe(false);
+        expect(service.getTransientCircuitState()).toMatchObject({ paused: false, consecutiveParseErrors: 1 });
+
+        await expect(service.matchMovie({ carNum: "TRN-002" })).resolves.toMatchObject({ matches: [], complete: true });
+        expect(service.getTransientCircuitState().consecutiveParseErrors).toBe(0);
+
+        // 2. Concurrent singleflight failure counts as 1 PARSE_ERROR, not 3; 2nd PARSE_ERROR trips 30s cooldown
+        const sharedParseFail = Promise.allSettled([
+            service.matchMovie({ carNum: "TRN-003" }),
+            service.matchMovie({ carNum: "TRN-003" }),
+            service.matchMovie({ carNum: "TRN-003" }),
+        ]);
+        const settled = await sharedParseFail;
+        expect(settled.every(item => item.status === "rejected" && item.reason === parseErr1)).toBe(true);
+        expect(service.getTransientCircuitState().consecutiveParseErrors).toBe(1);
+        expect(service.isTransientPaused()).toBe(false);
+
+        await expect(service.matchMovie({ carNum: "TRN-004" })).rejects.toBe(parseErr2);
+        expect(service.isTransientPaused()).toBe(true);
+        expect(service.isAuthPaused()).toBe(false);
+        expect(service.getTransientCircuitState()).toMatchObject({ paused: true, pausedUntil: now + 30_000, reason: "bad json 2" });
+
+        // 3. During cooldown, non-forced auto matchMovie fails fast with JhsError({ transientPaused: true }); force: true lifts cooldown
+        await expect(service.matchMovie({ carNum: "TRN-005" })).rejects.toMatchObject({
+            name: "JhsError",
+            code: "CIRCUIT_OPEN",
+            transientPaused: true,
+            pausedUntil: now + 30_000,
+            reason: "bad json 2",
+        });
+        expect(offline.searchFilePage).toHaveBeenCalledTimes(5);
+
+        const recovered = await service.matchMovie({ carNum: "REC-101" }, { force: true });
+        expect(recovered.matches[0].fileId).toBe("v1");
+        expect(service.isTransientPaused()).toBe(false);
+        expect(service.getTransientCircuitState().consecutiveParseErrors).toBe(0);
+
+        // 4. RATE_LIMITED (even without retryable) immediately trips 30s cooldown; expires after 30s or resetTransientCircuit()
+        await expect(service.matchMovie({ carNum: "TRN-006" })).rejects.toBe(rateErr);
+        expect(service.isTransientPaused()).toBe(true);
+        expect(service.isAuthPaused()).toBe(false);
+        now += 30_000;
+        expect(service.isTransientPaused()).toBe(false);
+
+        const circuitOpenErr = new JhsError("CIRCUIT_OPEN", "upstream circuit open", { source: "one115" });
+        offline.searchFilePage.mockRejectedValueOnce(circuitOpenErr);
+        await expect(service.matchMovie({ carNum: "TRN-007" })).rejects.toBe(circuitOpenErr);
+        expect(service.isTransientPaused()).toBe(true);
+        service.resetTransientCircuit();
+        expect(service.isTransientPaused()).toBe(false);
+    });
+
+    it("reuses pre-fetched options.siblings and passes skipAccountCheck: true during renameMatchWithSiblings", async () => {
+        const listDirectory = vi.fn();
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            listDirectory,
+            renameFile: vi.fn(async () => ({ success: true })),
+        };
+        const service = new OneOneFiveMatchService(offline);
+        const match = { fileId: "v1", folderId: "folder", accountId: "1", name: "old-name.mp4" };
+        const preFetchedSiblings = [
+            { fileId: "s1", name: "old-name.chs.srt", ext: "srt", langSuffix: ".chs", kind: "subtitle" },
+            { fileId: "c1", name: "old-name.jpg", ext: "jpg", langSuffix: "", kind: "cover" },
+        ];
+        const res = await service.renameMatchWithSiblings(match, "ABC-123.mp4", { siblings: preFetchedSiblings });
+        expect(listDirectory).not.toHaveBeenCalled();
+        expect(offline.getAccountIdentity).toHaveBeenCalledTimes(1);
+        expect(offline.renameFile).toHaveBeenCalledTimes(3);
+        expect(offline.renameFile).toHaveBeenNthCalledWith(1, "one115", "v1", "ABC-123.mp4", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(offline.renameFile).toHaveBeenNthCalledWith(2, "one115", "s1", "ABC-123.chs.srt", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(offline.renameFile).toHaveBeenNthCalledWith(3, "one115", "c1", "ABC-123.jpg", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(res.renamedSiblings).toHaveLength(2);
+    });
+
+    it("isolates in-flight pendingMatches across movieGenerations invalidation, distinct modes, and mismatched continuation mode", async () => {
+        let storeRaw = null;
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: () => storeRaw,
+            write: (val) => { storeRaw = val; },
+            remove: () => { storeRaw = null; },
+        };
+        const pendingSearches = [];
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            searchFilePage: vi.fn((_id, kw, opts) => new Promise((resolve) => {
+                pendingSearches.push({ kw, mediaType: opts?.mediaType, resolve });
+            })),
+        };
+        const service = new OneOneFiveMatchService(offline, { sessionStore });
+
+        // 1. In-flight matchMovie invalidated mid-flight via invalidateMovies must NOT write stale cache/sessionStore,
+        //    while subsequent matchMovie starts a fresh search and unrelated movies stay unaffected.
+        const staleGenPromise = service.matchMovie({ carNum: "GEN-101" });
+        const unrelatedPromise = service.matchMovie({ carNum: "GEN-202" });
+        await vi.waitFor(() => expect(pendingSearches).toHaveLength(2));
+
+        expect(service.invalidateMovies(["GEN-101"])).toBe(0);
+        const freshGenPromise = service.matchMovie({ carNum: "GEN-101" });
+        await vi.waitFor(() => expect(pendingSearches).toHaveLength(3));
+
+        pendingSearches[0].resolve(page([file("GEN-101-OLD.mp4", "v-old", { size: 2 * 1024 ** 3 })]));
+        const staleRes = await staleGenPromise;
+        expect(staleRes.matches[0].fileId).toBe("v-old");
+        expect(service.cache.has("1:all:GEN-101")).toBe(false);
+        expect(service.readSessionBadgeSummary("GEN-101")).toBeNull();
+
+        pendingSearches[2].resolve(page([file("GEN-101-4K.mp4", "v-new", { size: 2 * 1024 ** 3 })]));
+        const freshRes = await freshGenPromise;
+        expect(freshRes.matches[0].fileId).toBe("v-new");
+        expect(service.cache.get("1:all:GEN-101")?.result.matches[0].fileId).toBe("v-new");
+        expect(service.readSessionBadgeSummary("GEN-101")).toMatchObject({ status: "matched", tags: ["4K"] });
+
+        pendingSearches[1].resolve(page([file("GEN-202.mp4", "v-202", { size: 2 * 1024 ** 3 })]));
+        await expect(unrelatedPromise).resolves.toMatchObject({ complete: true });
+        expect(service.cache.has("1:all:GEN-202")).toBe(true);
+        expect(service.readSessionBadgeSummary("GEN-202")).toMatchObject({ status: "matched", count: 1 });
+
+        // 2. Concurrent videoOnly: true and videoOnly: false for same carNum must NOT coalesce in pendingMatches
+        pendingSearches.length = 0;
+        const vidConcurrent = service.matchMovie({ carNum: "MODE-101" }, { videoOnly: true });
+        const allConcurrent = service.matchMovie({ carNum: "MODE-101" }, { videoOnly: false });
+        await vi.waitFor(() => expect(pendingSearches).toHaveLength(2));
+        expect(pendingSearches.map(item => item.mediaType)).toEqual(["video", undefined]);
+        pendingSearches[0].resolve(page([file("MODE-101.mp4", "m-vid", { size: 2 * 1024 ** 3 })]));
+        pendingSearches[1].resolve(page([file("MODE-101-C.mp4", "m-all", { size: 2 * 1024 ** 3 })]));
+        await Promise.all([vidConcurrent, allConcurrent]);
+
+        // 3. Passing a video-mode continuation to videoOnly: false rejects cleanly
+        offline.searchFilePage.mockImplementation(async (_id, _kw, opts) => page(
+            [file("CONT-101.mp4", `id-${opts.offset}`, { size: 2 * 1024 ** 3 })],
+            true,
+            opts.offset + 100,
+        ));
+        const partial = await service.matchMovie({ carNum: "CONT-101" }, { videoOnly: true });
+        expect(partial.complete).toBe(false);
+        expect(partial.continuation?.mode).toBe("video");
+        await expect(service.matchMovie({ carNum: "CONT-101" }, { videoOnly: false, continuation: partial.continuation })).rejects.toThrow("115 账号或影片已变化");
+    });
+
+    it("synchronizes and cleans sessionStorage summaries across renameMatchWithSiblings, deleteMatchWithSiblings, full invalidateMovies, accountId isolation, expiry, and storage errors", async () => {
+        let now = new Date("2026-12-09T01:00:00Z").getTime();
+        let storeRaw = null;
+        const sessionStore = {
+            origin: "https://javdb.com",
+            read: () => storeRaw,
+            write: (val) => { storeRaw = val; },
+            remove: () => { storeRaw = null; },
+        };
+        const offline = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "100" })),
+            searchFilePage: vi.fn(async (_id, kw) => page([file(`${kw}-4K-C.mp4`, `fid-${kw}`, { folderId: `dir-${kw}`, size: 2 * 1024 ** 3 })])),
+            listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+            renameFile: vi.fn(async () => ({ success: true })),
+            deleteFiles: vi.fn(async () => ({ success: true })),
+        };
+        const service = new OneOneFiveMatchService(offline, { clock: () => now, sessionStore });
+
+        // 1. AccountId isolation & exact exp boundary
+        await service.matchMovie({ carNum: "ISO-101" }, { ttlMs: 10_000 });
+        expect(service.readSessionBadgeSummary("ISO-101", { accountId: "100" })).toMatchObject({ status: "matched", exp: now + 10_000 });
+        expect(service.readSessionBadgeSummary("ISO-101", { accountId: "200" })).toBeNull();
+        now += 10_000;
+        expect(service.readSessionBadgeSummary("ISO-101", { accountId: "100" })).toBeNull();
+
+        // 2. Sanitizes invalid fields, prototype keys, and strips unauthorized metadata from raw JSON
+        storeRaw = JSON.stringify({
+            schema: 1,
+            origin: "https://javdb.com",
+            accounts: {
+                "100": {
+                    "BAD-1": { exp: now + 60_000, status: "bogus", count: 1, mode: "all" },
+                    "BAD-2": { exp: now + 60_000, status: "matched", count: -1, mode: "all" },
+                    "BAD-3": { exp: now + 60_000, status: "matched", count: 1, mode: "invalid" },
+                    "CLEAN-1": {
+                        exp: now + 60_000,
+                        status: "matched",
+                        count: 1,
+                        tags: ["4K", "", 123, "A".repeat(17), "C"],
+                        hasHardSub: 1,
+                        hasExtSub: 0,
+                        complete: true,
+                        mode: "all",
+                        fileId: "leak-fid",
+                        pickCode: "leak-pc",
+                        url: "https://leak.example",
+                    },
+                },
+                "__proto__": { "ISO-999": { exp: now + 60_000, status: "matched", count: 1, mode: "all" } },
+            },
+        });
+        expect(service.readSessionBadgeSummary("BAD-1", { accountId: "100" })).toBeNull();
+        expect(service.readSessionBadgeSummary("BAD-2", { accountId: "100" })).toBeNull();
+        expect(service.readSessionBadgeSummary("BAD-3", { accountId: "100" })).toBeNull();
+        expect(service.readSessionBadgeSummary("CLEAN-1", { accountId: "100" })).toEqual({
+            exp: now + 60_000,
+            status: "matched",
+            count: 1,
+            tags: ["4K", "C"],
+            hasHardSub: true,
+            hasExtSub: false,
+            complete: true,
+            mode: "all",
+        });
+
+        // 3. Full invalidateMovies removes matched summary; recordCarSubtitleState does not fabricate missing summary
+        await service.matchMovie({ carNum: "INV-101" });
+        expect(service.readSessionBadgeSummary("INV-101")).toMatchObject({ status: "matched" });
+        expect(service.invalidateMovies(["INV-101"], { unmatchedOnly: true })).toBe(0);
+        expect(service.readSessionBadgeSummary("INV-101")).toMatchObject({ status: "matched" });
+        expect(service.invalidateMovies(["INV-101"])).toBe(1);
+        expect(service.readSessionBadgeSummary("INV-101")).toBeNull();
+        service.recordCarSubtitleState("100", "NO-ENTRY-101", true);
+        expect(service.readSessionBadgeSummary("NO-ENTRY-101")).toBeNull();
+
+        // 4. End-to-end renameMatchWithSiblings & deleteMatchWithSiblings sync sessionStore (cached & uncached-with-carNum)
+        const matched = await service.matchMovie({ carNum: "ACT-101" });
+        expect(service.readSessionBadgeSummary("ACT-101")).toMatchObject({ tags: ["C", "4K"], hasHardSub: true, count: 1 });
+        await service.renameMatchWithSiblings(matched.matches[0], "ACT-101.mp4", { siblings: [] });
+        expect(service.readSessionBadgeSummary("ACT-101")).toMatchObject({ tags: [], hasHardSub: false, count: 1 });
+        await service.deleteMatchWithSiblings(matched.matches[0]);
+        expect(service.readSessionBadgeSummary("ACT-101")).toMatchObject({ status: "unmatched", count: 0 });
+
+        // Uncached post-reload fallback using match.carNum cleans stale sessionStore summary
+        const uncached1 = await service.matchMovie({ carNum: "ACT-202" });
+        const uncached2 = await service.matchMovie({ carNum: "ACT-303" });
+        service.cache.clear();
+        await service.renameMatchWithSiblings({ ...uncached1.matches[0], carNum: "ACT-202" }, "ACT-202.mp4", { siblings: [] });
+        expect(service.readSessionBadgeSummary("ACT-202")).toBeNull();
+        await service.deleteMatchWithSiblings({ ...uncached2.matches[0], carNum: "ACT-303" });
+        expect(service.readSessionBadgeSummary("ACT-303")).toBeNull();
+
+        // 5. Storage error degradation in OneOneFiveMatchService and createAppContext's one115SessionStore adapter
+        const throwingService = new OneOneFiveMatchService({
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            searchFilePage: vi.fn(async () => page([file("ERR-101.mp4", "v1", { size: 2 * 1024 ** 3 })])),
+        }, {
+            sessionStore: {
+                origin: "https://javdb.com",
+                read: () => { throw new Error("SecurityError"); },
+                write: () => { throw new Error("QuotaExceededError"); },
+                remove: () => { throw new Error("SecurityError"); },
+            },
+        });
+        await expect(throwingService.matchMovie({ carNum: "ERR-101" })).resolves.toMatchObject({ complete: true });
+        expect(throwingService.readSessionBadgeSummary("ERR-101")).toBeNull();
+        expect(() => throwingService.clear()).not.toThrow();
+
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/v/abc" });
+        const prev = {
+            window: globalThis.window,
+            document: globalThis.document,
+            localStorage: globalThis.localStorage,
+        };
+        let appContext;
+        try {
+            Object.defineProperty(dom.window, "sessionStorage", {
+                configurable: true,
+                value: {
+                    getItem: vi.fn(() => { throw new Error("SecurityError"); }),
+                    setItem: vi.fn(() => { throw new Error("QuotaExceededError"); }),
+                    removeItem: vi.fn(() => { throw new Error("SecurityError"); }),
+                },
+            });
+            dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+            globalThis.window = dom.window;
+            globalThis.document = dom.window.document;
+            globalThis.localStorage = dom.window.localStorage;
+            const values = new Map([["setting", {}]]);
+            const forage = {
+                getItem: async (k) => values.get(k),
+                setItem: async (k, v) => values.set(k, v),
+                removeItem: async (k) => values.delete(k),
+                keys: async () => [...values.keys()],
+            };
+            const storage = new StorageService(new IndexedDbStorageAdapter(forage, dom.window.localStorage, (_k, fb) => fb, vi.fn()));
+            appContext = createAppContext({ gmRequest: vi.fn(), storage, localStorage: dom.window.localStorage, layer: {} });
+            const store = appContext.services.one115Match.sessionStore;
+            expect(store?.origin).toBe("https://javdb.com");
+            expect(() => store?.read()).not.toThrow();
+            expect(store?.read()).toBeNull();
+            expect(() => store?.write("{}")).not.toThrow();
+            expect(() => store?.remove?.()).not.toThrow();
+            expect(dom.window.sessionStorage.getItem).toHaveBeenCalledWith(ONE115_BADGE_SESSION_KEY);
+            expect(dom.window.sessionStorage.setItem).toHaveBeenCalledWith(ONE115_BADGE_SESSION_KEY, "{}");
+            expect(dom.window.sessionStorage.removeItem).toHaveBeenCalledWith(ONE115_BADGE_SESSION_KEY);
+        } finally {
+            appContext?.rootScope.dispose();
+            globalThis.window = prev.window;
+            globalThis.document = prev.document;
+            globalThis.localStorage = prev.localStorage;
+        }
+    });
+
+    it("handles cold-start transientCircuit trips, abort/auth immunity, forced failure persistence, and raw siblings in renameMatchWithSiblings", async () => {
+        let now = new Date("2026-12-09T02:00:00Z").getTime();
+        const parseErr = new JhsError("PARSE_ERROR", "bad payload", { source: "one115" });
+        const rateErr = Object.assign(new Error("911"), { code: "RATE_LIMITED" });
+        const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
+        const authErr = Object.assign(new Error("need login"), { code: "AUTH_REQUIRED" });
+
+        // 1. Cold-start getAccountIdentity RATE_LIMITED trips 30s transient cooldown without tripping authCircuit
+        const coldOffline = {
+            getAccountIdentity: vi.fn()
+                .mockRejectedValueOnce(rateErr)
+                .mockResolvedValue({ accountId: "1" }),
+            searchFilePage: vi.fn(async () => page([])),
+        };
+        const coldService = new OneOneFiveMatchService(coldOffline, { clock: () => now });
+        await expect(coldService.matchMovie({ carNum: "CLD-101" })).rejects.toBe(rateErr);
+        expect(coldService.isTransientPaused()).toBe(true);
+        expect(coldService.isAuthPaused()).toBe(false);
+        await expect(coldService.matchMovie({ carNum: "CLD-102" })).rejects.toMatchObject({ code: "CIRCUIT_OPEN", transientPaused: true });
+
+        // 2. Abort and AUTH_REQUIRED never increment consecutiveParseErrors; forced PARSE_ERROR keeps transient cooldown
+        coldService.resetTransientCircuit();
+        coldOffline.searchFilePage
+            .mockRejectedValueOnce(parseErr)
+            .mockRejectedValueOnce(abortErr)
+            .mockRejectedValueOnce(authErr)
+            .mockRejectedValueOnce(parseErr)
+            .mockRejectedValueOnce(parseErr)
+            .mockResolvedValueOnce(page([]));
+
+        await expect(coldService.matchMovie({ carNum: "CLD-201" })).rejects.toBe(parseErr);
+        expect(coldService.getTransientCircuitState().consecutiveParseErrors).toBe(1);
+        await expect(coldService.matchMovie({ carNum: "CLD-202" })).rejects.toBe(abortErr);
+        expect(coldService.getTransientCircuitState().consecutiveParseErrors).toBe(1);
+        await expect(coldService.matchMovie({ carNum: "CLD-203" })).rejects.toBe(authErr);
+        expect(coldService.isAuthPaused()).toBe(true);
+        expect(coldService.getTransientCircuitState().consecutiveParseErrors).toBe(1);
+
+        coldService.resetAuthCircuit();
+        await expect(coldService.matchMovie({ carNum: "CLD-204" })).rejects.toBe(parseErr);
+        expect(coldService.isTransientPaused()).toBe(true);
+        const firstPausedUntil = coldService.getTransientCircuitState().pausedUntil;
+
+        now += 5_000;
+        await expect(coldService.matchMovie({ carNum: "CLD-205" }, { force: true })).rejects.toBe(parseErr);
+        expect(coldService.isTransientPaused()).toBe(true);
+        expect(coldService.getTransientCircuitState().pausedUntil).toBe(now + 30_000);
+        expect(coldService.getTransientCircuitState().pausedUntil).toBeGreaterThan(firstPausedUntil);
+
+        await expect(coldService.matchMovie({ carNum: "CLD-206" }, { force: true })).resolves.toMatchObject({ complete: true });
+        expect(coldService.isTransientPaused()).toBe(false);
+        expect(coldService.getTransientCircuitState().consecutiveParseErrors).toBe(0);
+
+        // 3. renameMatchWithSiblings with raw unparsed options.siblings filters same-stem siblings and skips listDirectory
+        const listDirectory = vi.fn();
+        const renameFile = vi.fn(async () => ({ success: true }));
+        const rawSiblingService = new OneOneFiveMatchService({
+            getAccountIdentity: vi.fn(async () => ({ accountId: "1" })),
+            listDirectory,
+            renameFile,
+        });
+        const match = { fileId: "v-raw", folderId: "f-raw", accountId: "1", name: "old-stem.mp4" };
+        const rawEntries = [
+            { fileId: "dir-1", name: "old-stem", isFolder: true },
+            { fileId: "s-raw", name: "old-stem.cht.ass", isFolder: false },
+            { fileId: "other-sub", name: "other-movie.srt", isFolder: false },
+        ];
+        const renamed = await rawSiblingService.renameMatchWithSiblings(match, "NEW-101.mp4", { siblings: rawEntries });
+        expect(listDirectory).not.toHaveBeenCalled();
+        expect(renameFile).toHaveBeenCalledTimes(2);
+        expect(renameFile).toHaveBeenNthCalledWith(1, "one115", "v-raw", "NEW-101.mp4", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(renameFile).toHaveBeenNthCalledWith(2, "one115", "s-raw", "NEW-101.cht.ass", expect.objectContaining({ expectedAccountId: "1", skipAccountCheck: true }));
+        expect(renamed.renamedSiblings).toHaveLength(1);
     });
 });

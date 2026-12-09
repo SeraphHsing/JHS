@@ -19,7 +19,7 @@ import { ExternalUrlPolicy } from "../services/external-url-policy.js";
 import { HttpService } from "../services/http-service.js";
 import { MagnetService } from "../services/magnet-service.js";
 import { MovieIdentityService } from "../services/movie-identity-service.js";
-import { OneOneFiveMatchService } from "../services/one-one-five-match-service.js";
+import { ONE115_BADGE_SESSION_KEY, OneOneFiveMatchService } from "../services/one-one-five-match-service.js";
 import { OfflineService } from "../services/offline-service.js";
 import { OfflineSubmissionReceiptService } from "../services/offline-submission-receipt-service.js";
 import { MediaLibraryService } from "../services/media-library-service.js";
@@ -207,7 +207,19 @@ export function createAppContext(runtime) {
     rootScope.addCleanup(() => javdbWant.dispose());
     const offline = new OfflineService(integrations);
     const offlineTasks = new OfflineTaskQueryService({ offline, storage, settings, token: () => pan123Credential.getStoredToken() });
-    const one115Match = new OneOneFiveMatchService(offline);
+    const one115SessionStore = typeof window !== "undefined" ? {
+        origin: window.location?.origin || "",
+        read: () => {
+            try { return window.sessionStorage?.getItem(ONE115_BADGE_SESSION_KEY) ?? null; } catch { return null; }
+        },
+        write: (/** @type {string} */ value) => {
+            try { window.sessionStorage?.setItem(ONE115_BADGE_SESSION_KEY, value); } catch {}
+        },
+        remove: () => {
+            try { window.sessionStorage?.removeItem(ONE115_BADGE_SESSION_KEY); } catch {}
+        },
+    } : null;
+    const one115Match = new OneOneFiveMatchService(offline, one115SessionStore ? { sessionStore: one115SessionStore } : undefined);
     const subtitleUpload = new SubtitleUploadService({ offline, storage, matching: one115Match, events: runtime.eventBus });
     const offlineSubmissionReceipts = platform.receipts ?? new OfflineSubmissionReceiptService(runtime.localStorage);
     const busImageLayout = new BusImageLayoutService();
