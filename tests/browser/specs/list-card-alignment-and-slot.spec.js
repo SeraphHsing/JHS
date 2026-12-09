@@ -63,6 +63,28 @@ function spread(values) {
 }
 
 /**
+ * Hold both requestIdleCallback and skipBackgroundQuietWait feature-idle setTimeout(fn, 0)
+ * callbacks until stubOfflineAndFlushIdle releases them after first-frame assertions.
+ */
+async function installHeldIdleGate(hostPage) {
+    await hostPage.evaluate(() => {
+        window.__heldIdleCallbacks = [];
+        window.requestIdleCallback = (cb) => {
+            window.__heldIdleCallbacks.push(cb);
+            return window.__heldIdleCallbacks.length;
+        };
+        const nativeSetTimeout = window.setTimeout.bind(window);
+        window.setTimeout = (fn, delay, ...args) => {
+            if (typeof fn === "function" && Number(delay) === 0 && Function.prototype.toString.call(fn).includes("feature-idle")) {
+                window.__heldIdleCallbacks.push(fn);
+                return window.__heldIdleCallbacks.length;
+            }
+            return nativeSetTimeout(fn, delay, ...args);
+        };
+    });
+}
+
+/**
  * Stub the shared offline service BEFORE releasing held idle callbacks inside one atomic evaluate,
  * preventing OneOneFiveMatchController's 50ms flushTimer from racing ahead of CDP stub injection.
  */
@@ -314,15 +336,7 @@ test("JavDB first-frame pre-reserve stays zero-jump through slot mount, badge re
     // Gate idle work so we observe the exact first-ready frame BEFORE OneOneFiveMatchPlugin activates
     await injectUserscriptRuntime(page, {
         hostStyles: true,
-        beforeUserscriptInjection: async (hostPage) => {
-            await hostPage.evaluate(() => {
-                window.__heldIdleCallbacks = [];
-                window.requestIdleCallback = (cb) => {
-                    window.__heldIdleCallbacks.push(cb);
-                    return window.__heldIdleCallbacks.length;
-                };
-            });
-        },
+        beforeUserscriptInjection: installHeldIdleGate,
         settingOverrides: {
             enable115Match: true,
             enableClog: "no",
@@ -526,15 +540,7 @@ test("JavBus first-frame pre-reserve stays zero-jump before and after 115 slot m
 
     await injectUserscriptRuntime(page, {
         hostStyles: true,
-        beforeUserscriptInjection: async (hostPage) => {
-            await hostPage.evaluate(() => {
-                window.__heldIdleCallbacks = [];
-                window.requestIdleCallback = (cb) => {
-                    window.__heldIdleCallbacks.push(cb);
-                    return window.__heldIdleCallbacks.length;
-                };
-            });
-        },
+        beforeUserscriptInjection: installHeldIdleGate,
         settingOverrides: {
             enable115Match: true,
             enableClog: "no",
@@ -684,15 +690,7 @@ test("JavDB first-frame pre-reserve stays zero-jump with enableVerticalModel=yes
 
     await injectUserscriptRuntime(page, {
         hostStyles: true,
-        beforeUserscriptInjection: async (hostPage) => {
-            await hostPage.evaluate(() => {
-                window.__heldIdleCallbacks = [];
-                window.requestIdleCallback = (cb) => {
-                    window.__heldIdleCallbacks.push(cb);
-                    return window.__heldIdleCallbacks.length;
-                };
-            });
-        },
+        beforeUserscriptInjection: installHeldIdleGate,
         settingOverrides: {
             themeMode: "dark",
             enableVerticalModel: "yes",
@@ -827,15 +825,7 @@ test("JavBus multi-card masonry aligns across enableVerticalModel=no and enable1
 
     await injectUserscriptRuntime(page, {
         hostStyles: true,
-        beforeUserscriptInjection: async (hostPage) => {
-            await hostPage.evaluate(() => {
-                window.__heldIdleCallbacks = [];
-                window.requestIdleCallback = (cb) => {
-                    window.__heldIdleCallbacks.push(cb);
-                    return window.__heldIdleCallbacks.length;
-                };
-            });
-        },
+        beforeUserscriptInjection: installHeldIdleGate,
         settingOverrides: {
             themeMode: "dark",
             enableVerticalModel: "no",
