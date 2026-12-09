@@ -298,14 +298,16 @@ export class FeatureRuntime {
         this.idleFeaturesScheduled = true;
         const features = this.pendingIdleFeatures.splice(0);
         for (const manifest of features) {
+            const skipQuietWait = (/** @type {any} */ (manifest)).skipBackgroundQuietWait === true;
             const activate = async () => {
                 // System controls mount promptly; only optional automatic work waits for quiet.
-                if (manifest.kind !== "system" && this.backgroundWork) await this.backgroundWork.waitForTurn();
+                if (!skipQuietWait && manifest.kind !== "system" && this.backgroundWork) await this.backgroundWork.waitForTurn();
                 if (!this.isEligible(manifest)) return;
                 await this.activate(manifest.id);
             };
             const run = () => { void activate().catch(error => this.diagnostics?.recordError?.({ source: "feature-idle", featureId: manifest.id, message: error instanceof Error ? error.message : String(error) })); };
-            if (typeof globalThis.requestIdleCallback === "function") globalThis.requestIdleCallback(run, { timeout: 1500 });
+            if (skipQuietWait) setTimeout(run, 0);
+            else if (typeof globalThis.requestIdleCallback === "function") globalThis.requestIdleCallback(run, { timeout: 1500 });
             else setTimeout(run, 100);
         }
     }

@@ -5,7 +5,7 @@ import { PORT, SERVICE } from "../../contracts/tokens.js";
 import { ONE115_RENAME_STYLES } from "../../ui/detail/one115-rename-preview.js";
 import { ONE115_CHOOSER_STYLES } from "../../ui/detail/one115-chooser.js";
 
-export default defineFeature({
+export default Object.assign(defineFeature({
     id: "one-one-five", kind: "feature", disableable: true, sites: ["javdb", "javbus"], routes: ["list", "detail", "owned-detail"], startup: "idle",
     requires: [PORT.host, PORT.style, SERVICE.dialog, SERVICE.settings, SERVICE.events, SERVICE.offline, SERVICE.state, SERVICE.subtitle, SERVICE.notifications, SERVICE.domUi, SERVICE.clipboard],
     contributionRoutes: ["list", "detail", "owned-detail"],
@@ -42,4 +42,4 @@ export default defineFeature({
             return { activeContributions: [] };
         }
     },
-});
+}), { skipBackgroundQuietWait: true });

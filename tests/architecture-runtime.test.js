@@ -308,6 +308,198 @@ describe("architecture runtime contracts", () => {
         await vi.waitFor(() => expect(started).toEqual(["responsive-shell", "library-work"]));
     });
 
+    it("activates skipBackgroundQuietWait idle features via zero-delay timeout after first-ready while keeping quiet wait for ordinary idle features", async () => {
+        vi.useFakeTimers();
+        const callbacks = [], started = [];
+        const requestIdle = vi.fn((callback, options) => {
+            expect(options).toEqual({ timeout: 1500 });
+            callbacks.push(callback);
+            return callbacks.length;
+        });
+        vi.stubGlobal("requestIdleCallback", requestIdle);
+        let release;
+        const backgroundWork = { waitForTurn: vi.fn(() => new Promise(resolve => { release = resolve; })) };
+        const runtime = new FeatureRuntime({ backgroundWork, container: new DependencyContainer(), commands: new CommandRegistry(), diagnostics: new DiagnosticsService(), site: "javdb", route: "list" });
+        runtime.register(Object.assign(defineFeature({
+            id: "fast-idle", kind: "feature", disableable: true, sites: ["javdb"], routes: [], startup: "idle",
+            requires: [], contributes: [], providesCommands: [], activate: () => { started.push("fast-idle"); return {}; },
+        }), { skipBackgroundQuietWait: true }));
+        runtime.register(defineFeature({
+            id: "ordinary-idle", kind: "feature", disableable: true, sites: ["javdb"], routes: [], startup: "idle",
+            requires: [], contributes: [], providesCommands: [], activate: () => { started.push("ordinary-idle"); return {}; },
+        }));
+        try {
+            await runtime.start();
+            expect(started).toEqual([]);
+            expect(runtime.getActiveFeatureIds()).toEqual([]);
+            expect(requestIdle).not.toHaveBeenCalled();
+            expect(backgroundWork.waitForTurn).not.toHaveBeenCalled();
+
+            runtime.scheduleIdle();
+            expect(started).toEqual([]);
+            expect(requestIdle).toHaveBeenCalledOnce();
+
+            await vi.advanceTimersByTimeAsync(0);
+            expect(started).toEqual(["fast-idle"]);
+            expect(backgroundWork.waitForTurn).not.toHaveBeenCalled();
+
+            callbacks.forEach(callback => callback());
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(backgroundWork.waitForTurn).toHaveBeenCalledOnce();
+            expect(started).toEqual(["fast-idle"]);
+        } finally {
+            release?.();
+            vi.useRealTimers();
+            vi.unstubAllGlobals();
+        }
+        await vi.waitFor(() => expect(started).toEqual(["fast-idle", "ordinary-idle"]));
+    });
+
+    it("fast-schedules one-one-five after first-ready without extra work when its contribution is disabled", async () => {
+        vi.useFakeTimers();
+        const oneOneFive = featureManifests.find((item) => item.id === "one-one-five");
+        expect(oneOneFive).toMatchObject({ id: "one-one-five", startup: "idle", skipBackgroundQuietWait: true });
+
+        const styleRegister = vi.fn(() => () => {});
+        const settingsSnapshot = vi.fn(() => ({ enable115Match: false }));
+        const offlineApi = { match: vi.fn(), api: {}, tasks: {} };
+        const backgroundWork = { waitForTurn: vi.fn(() => new Promise(() => {})) };
+        const diagnostics = new DiagnosticsService();
+        const container = new DependencyContainer()
+            .register(PORT.host, { document })
+            .register(PORT.style, { register: styleRegister })
+            .register(SERVICE.dialog, {})
+            .register(SERVICE.settings, { snapshot: settingsSnapshot })
+            .register(SERVICE.events, { on: vi.fn(() => () => {}) })
+            .register(SERVICE.offline, offlineApi)
+            .register(SERVICE.state, {})
+            .register(SERVICE.subtitle, {})
+            .register(SERVICE.notifications, {})
+            .register(SERVICE.domUi, {})
+            .register(SERVICE.clipboard, {});
+        const runtime = new FeatureRuntime({
+            backgroundWork, container, commands: new CommandRegistry(), diagnostics,
+            disabled: ["external-bridge.115-match"], site: "javdb", route: "list",
+        });
+        runtime.register(oneOneFive);
+
+        try {
+            await runtime.start();
+            expect(runtime.getActiveFeatureIds()).toEqual([]);
+            expect(backgroundWork.waitForTurn).not.toHaveBeenCalled();
+
+            runtime.scheduleIdle();
+            expect(runtime.getActiveFeatureIds()).toEqual([]);
+
+            await vi.advanceTimersByTimeAsync(0);
+            await vi.waitFor(() => expect(runtime.getActiveFeatureIds()).toEqual(["one-one-five"]));
+            expect(backgroundWork.waitForTurn).not.toHaveBeenCalled();
+            expect(styleRegister).not.toHaveBeenCalled();
+            expect(settingsSnapshot).not.toHaveBeenCalled();
+            expect(offlineApi.match).not.toHaveBeenCalled();
+            expect(diagnostics.exportSnapshot().activeContributions).toEqual([]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("keeps skipBackgroundQuietWait isolated to one-one-five and preserves 100ms fallback for ordinary idle features", async () => {
+        const idleManifests = featureManifests.filter((item) => item.startup === "idle");
+        expect(idleManifests.filter((item) => item.skipBackgroundQuietWait === true).map((item) => item.id)).toEqual(["one-one-five"]);
+
+        vi.useFakeTimers();
+        vi.stubGlobal("requestIdleCallback", undefined);
+        let release;
+        const backgroundWork = { waitForTurn: vi.fn(() => new Promise((resolve) => { release = resolve; })) };
+        const started = [];
+        const runtime = new FeatureRuntime({
+            backgroundWork, container: new DependencyContainer(), commands: new CommandRegistry(),
+            diagnostics: new DiagnosticsService(), site: "javdb", route: "list",
+        });
+        runtime.register(Object.assign(defineFeature({
+            id: "fast-idle", kind: "feature", disableable: true, sites: ["javdb"], routes: [], startup: "idle",
+            requires: [], contributes: [], providesCommands: [], activate: () => { started.push("fast-idle"); return {}; },
+        }), { skipBackgroundQuietWait: true }));
+        runtime.register(defineFeature({
+            id: "ordinary-idle", kind: "feature", disableable: true, sites: ["javdb"], routes: [], startup: "idle",
+            requires: [], contributes: [], providesCommands: [], activate: () => { started.push("ordinary-idle"); return {}; },
+        }));
+
+        try {
+            await runtime.start();
+            runtime.scheduleIdle();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(started).toEqual(["fast-idle"]);
+            expect(backgroundWork.waitForTurn).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(99);
+            expect(backgroundWork.waitForTurn).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(1);
+            expect(backgroundWork.waitForTurn).toHaveBeenCalledOnce();
+            expect(started).toEqual(["fast-idle"]);
+        } finally {
+            release?.();
+            vi.useRealTimers();
+            vi.unstubAllGlobals();
+        }
+        await vi.waitFor(() => expect(started).toEqual(["fast-idle", "ordinary-idle"]));
+    });
+
+    it("exits safely and deduplicates fast-idle activation across reconcileConfiguration and scope disposal before timer fires", async () => {
+        vi.useFakeTimers();
+        const diagnosticsA = new DiagnosticsService();
+        const activateA = vi.fn(() => ({}));
+        const runtimeA = new FeatureRuntime({
+            container: new DependencyContainer(), commands: new CommandRegistry(), diagnostics: diagnosticsA, site: "javdb", route: "list",
+        });
+        runtimeA.register(Object.assign(defineFeature({
+            id: "fast-idle", kind: "feature", disableable: true, sites: ["javdb"], routes: [], startup: "idle",
+            requires: [], contributes: ["fast-idle.sub"], providesCommands: [], activate: activateA,
+        }), { skipBackgroundQuietWait: true }));
+
+        const diagnosticsB = new DiagnosticsService();
+        const cleanupB = vi.fn();
+        const activateB = vi.fn((_deps, { scope }) => {
+            scope.addCleanup(cleanupB);
+            return {};
+        });
+        const runtimeB = new FeatureRuntime({
+            container: new DependencyContainer(), commands: new CommandRegistry(), diagnostics: diagnosticsB, site: "javdb", route: "list",
+        });
+        runtimeB.register(Object.assign(defineFeature({
+            id: "fast-idle", kind: "feature", disableable: true, sites: ["javdb"], routes: [], startup: "idle",
+            requires: [], contributes: ["fast-idle.sub"], providesCommands: [], activate: activateB,
+        }), { skipBackgroundQuietWait: true }));
+
+        try {
+            await runtimeA.start();
+            runtimeA.scheduleIdle();
+            runtimeA.scheduleIdle();
+            await runtimeA.reconcileConfiguration({ disabledPlugins: '["fast-idle"]' });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(activateA).not.toHaveBeenCalled();
+            expect(runtimeA.getActiveFeatureIds()).toEqual([]);
+            expect(diagnosticsA.exportSnapshot().errors).toEqual([]);
+
+            await runtimeB.start();
+            runtimeB.scheduleIdle();
+            await runtimeB.reconcileConfiguration({ disabledPlugins: '["fast-idle.sub"]' });
+            expect(activateB).toHaveBeenCalledOnce();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(activateB).toHaveBeenCalledOnce();
+            expect(runtimeB.getActiveFeatureIds()).toEqual(["fast-idle"]);
+            expect(diagnosticsB.exportSnapshot().errors).toEqual([]);
+
+            await runtimeB.reconcileConfiguration({ disabledPlugins: '["fast-idle"]' });
+            expect(cleanupB).toHaveBeenCalledOnce();
+            expect(runtimeB.getActiveFeatureIds()).toEqual([]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("disposes successful eager Features when a system Feature fails", async () => {
         const runtime = new FeatureRuntime({ container: new DependencyContainer(), commands: new CommandRegistry(), diagnostics: new DiagnosticsService(), site: "javdb", route: "detail" });
         let releaseFirst;
