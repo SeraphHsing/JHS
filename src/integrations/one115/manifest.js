@@ -2,6 +2,7 @@
 
 import { defineIntegration } from "../../contracts/manifests.js";
 import { SERVICE } from "../../contracts/tokens.js";
+import { consumeUntilAbort } from "../../core/async-settlement.js";
 import { ONE115_SUBTITLE_EXTENSIONS, ONE115_VIDEO_EXTENSIONS } from "../../core/one-one-five-file-identity.js";
 import { JhsError } from "../../core/jhs-error.js";
 import { request115DirectUrl } from "./direct-url.js";
@@ -14,6 +15,13 @@ const ONE115_REQUEST_HEADERS = Object.freeze({
     Referer: "https://115.com/",
 });
 const AUTH_ERROR_NUMBERS = new Set([99, 990001, 990002]);
+const RATE_LIMIT_ERROR_NUMBER = 911;
+const RATE_LIMIT_TEXT_PATTERN = /频繁|rate\s*limit|too\s*many\s*requests|风控|行为验证|安全验证/i;
+const AUTH_HTML_SCRIPT_PATTERN = /<script\b[^>]*>[\s\S]*?\blocation\b[\s\S]*?(?:passport\.115\.com|login|登录|goto)[\s\S]*?<\/script>/i;
+const AUTH_HTML_PAGE_PATTERN = /(?:<title[^>]*>[^<]*(?:登录|login)|passport\.115\.com|请先登录|请登录|need[\s_-]?login|<form\b[^>]*(?:login|signin|passport|auth)|action\s*=\s*["'][^"']*(?:login|signin|passport|auth)|<input\b[^>]*type\s*=\s*["']password["']|<(?:html|body)\b[^>]*>\s*(?:login|登录)\s*<\/)/i;
+const CAPTCHA_HTML_PATTERN = /<script\b[^>]*>[\s\S]*?captcha[\s\S]*?<\/script>|captchaapi\.115\.com/i;
+const DEFAULT_SEARCH_MIN_INTERVAL_MS = 80;
+const SEARCH_TIMEOUT_MS = 15_000;
 const VIDEO_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_VIDEO_EXTENSIONS.join("|")})$`, "i");
 const SUBTITLE_EXTENSION_PATTERN = new RegExp(`\\.(?:${ONE115_SUBTITLE_EXTENSIONS.join("|")})$`, "i");
 const DELETE_BATCH_SIZE = 60;
@@ -26,37 +34,106 @@ const CAPABILITIES = Object.freeze([
     "offline.submit", "offline.list",
 ]);
 
-/** @param {unknown} value */
-function parsePayload(value) {
+/** @param {any} response @param {string} rawText */
+function buildParseErrorDetails(response, rawText) {
+    const statusNum = response?.status == null ? NaN : Number(response.status);
+    const status = Number.isFinite(statusNum) ? statusNum : null;
+    const headers = response?.responseHeaders;
+    let contentType = "";
+    if (typeof headers === "string") {
+        contentType = headers.match(/(?:^|[\r\n])content-type:\s*([^;\r\n]+)/i)?.[1]?.trim() || "";
+    } else if (headers && typeof headers === "object") {
+        const rawCt = headers["content-type"] ?? headers["Content-Type"] ?? "";
+        contentType = String(rawCt).split(";")[0].trim();
+    }
+    const snippet = rawText
+        .replace(/\?[^"'<>\s#]+/g, "?[REDACTED]")
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+        .replace(/"?(token|access_token|refresh_token|sid|seid|cid|uid|key|secret|sign|auth|password|passwd|pwd|session(?:id)?)"?\s*([:=])\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;,&"'<>}\]]+)/gi, "$1$2[REDACTED]")
+        .replace(/"?(cookie|set-cookie|authorization)"?\s*([:=])\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^;\r\n"'<>]+)/gi, "$1$2[REDACTED]")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120);
+    return { status, contentType, bodyLength: rawText.length, snippet };
+}
+
+/** @param {string} text */
+function isRateLimitBody(text) {
+    return CAPTCHA_HTML_PATTERN.test(text) || RATE_LIMIT_TEXT_PATTERN.test(text);
+}
+
+/** @param {any} payload @param {string} [fallback] */
+function extractErrorMessage(payload, fallback = "") {
+    return String(payload?.error_msg || payload?.error || payload?.msg || fallback);
+}
+
+/** @param {any} payload */
+function isErrorPayload(payload) {
+    const errNo = Number(payload?.errNo ?? payload?.errno);
+    return payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(errNo) || errNo === RATE_LIMIT_ERROR_NUMBER;
+}
+
+/** @param {unknown} value @param {any} [response] */
+function parsePayload(value, response = null) {
     if (typeof value !== "string") return value;
+    if (!value.trim()) {
+        throw new JhsError("PARSE_ERROR", "115 返回异常响应", {
+            source: "one115",
+            details: buildParseErrorDetails(response, value),
+        });
+    }
     try { return JSON.parse(value); }
-    catch (cause) { throw new JhsError("PARSE_ERROR", "115 返回异常响应", { source: "one115", cause }); }
+    catch (cause) {
+        if (AUTH_HTML_SCRIPT_PATTERN.test(value)) {
+            throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
+        }
+        if (isRateLimitBody(value)) {
+            throw new JhsError("RATE_LIMITED", "115 请求触发频控或风控验证，请稍后重试", { source: "one115", retryable: true });
+        }
+        if (AUTH_HTML_PAGE_PATTERN.test(value)) {
+            throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
+        }
+        throw new JhsError("PARSE_ERROR", "115 返回异常响应", {
+            source: "one115",
+            cause,
+            details: buildParseErrorDetails(response, value),
+        });
+    }
 }
 
 /** @param {string} message @param {any} [payload] */
 export function classify115OfflineError(message, payload = null) {
     const errNo = Number(payload?.errNo ?? payload?.errno);
     if (AUTH_ERROR_NUMBERS.has(errNo)) return "AUTH_REQUIRED";
+    if (errNo === RATE_LIMIT_ERROR_NUMBER) return "RATE_LIMITED";
     const text = String(message ?? "").toLowerCase();
     if (/未登录|请登录|登录|login|sign|授权|过期|token|cookie|uid|身份|auth|expire|needlogin|need login|\b99000[12]\b/i.test(text)) return "AUTH_REQUIRED";
+    if (RATE_LIMIT_TEXT_PATTERN.test(text)) return "RATE_LIMITED";
     if (/已存在|重复|exists|duplicate|already|same|conflict|exist/i.test(text)) return "TASK_EXISTS";
     return "OPERATION_FAILED";
 }
 
 /** @param {any} response */
 function isAuthRedirectOrHtml(response) {
+    if (hasAuthRedirectUrlOrStatus(response)) return true;
+    const raw = typeof response?.responseText === "string" ? response.responseText
+        : typeof response?.data === "string" ? response.data : "";
+    if (!raw || isRateLimitBody(raw)) return false;
+    return AUTH_HTML_SCRIPT_PATTERN.test(raw) || AUTH_HTML_PAGE_PATTERN.test(raw);
+}
+
+/** @param {any} response */
+function hasAuthRedirectUrlOrStatus(response) {
     const status = Number(response?.status);
     if (status === 401 || status === 403) return true;
     const finalUrl = typeof response?.finalUrl === "string" ? response.finalUrl : "";
-    if (finalUrl) {
-        try {
-            const parsed = new URL(finalUrl);
-            if (parsed.hostname === "passport.115.com" || parsed.searchParams.has("goto")) return true;
-        } catch { /* ignore invalid finalUrl */ }
+    if (!finalUrl) return false;
+    try {
+        const parsed = new URL(finalUrl);
+        return parsed.hostname === "passport.115.com" || parsed.searchParams.has("goto");
+    } catch {
+        return false;
     }
-    const raw = typeof response?.responseText === "string" ? response.responseText
-        : typeof response?.data === "string" ? response.data : "";
-    return Boolean(raw && /(?:<!doctype\s+html|<html\b|<title[^>]*>[^<]*登录|passport\.115\.com)/i.test(raw));
 }
 
 /** @param {any} payload @param {readonly [string, string][]} paths */
@@ -79,10 +156,39 @@ function parse115ResponseOrThrow(response) {
     if (status === 429) {
         throw new JhsError("RATE_LIMITED", "HTTP 429", { source: "one115", retryable: true, details: { status } });
     }
+    if (hasAuthRedirectUrlOrStatus(response)) {
+        throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
+    }
+    if (typeof response?.data === "string") {
+        return /** @type {any} */ (parsePayload(response.data, response));
+    }
+    if (response?.data == null) {
+        const rawText = typeof response?.responseText === "string" ? response.responseText : "";
+        return /** @type {any} */ (parsePayload(rawText, response));
+    }
     if (isAuthRedirectOrHtml(response)) {
         throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
     }
-    return /** @type {any} */ (parsePayload(response?.data));
+    return /** @type {any} */ (response.data);
+}
+
+/** @param {number} delayMs @param {AbortSignal | undefined} signal */
+function waitWithAbort(delayMs, signal) {
+    if (signal?.aborted) {
+        return Promise.reject(new JhsError("ABORTED", "请求已取消", { source: "one115", cause: signal.reason }));
+    }
+    if (delayMs <= 0) return Promise.resolve();
+    return new Promise((/** @type {(value?: void) => void} */ resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(new JhsError("ABORTED", "请求已取消", { source: "one115", cause: signal?.reason }));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+        }, delayMs);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
 }
 
 /** Split a 115 search response payload into normalized video, external subtitle, and folder entries in a single pass.
@@ -162,8 +268,8 @@ function normalizePositiveIds(fileIds, errorMessage) {
 
 /** @param {any} payload @param {string} fallbackMessage */
 function assertConfirmedMutation(payload, fallbackMessage) {
-    if (!payload || payload.state === false || payload.state === 0) {
-        const message = String(payload?.error_msg || payload?.error || payload?.msg || fallbackMessage);
+    if (!payload || isErrorPayload(payload)) {
+        const message = extractErrorMessage(payload, fallbackMessage);
         throw new JhsError(classify115OfflineError(message, payload), message, { source: "one115" });
     }
     if (payload.state !== true && payload.state !== 1 && payload.errno !== 0) {
@@ -184,8 +290,48 @@ function parseFolderSegments(path) {
     return segments;
 }
 
-/** @param {{request: (options: Record<string, any>, scope?: any) => Promise<any>}} http */
-export function createOne115Adapter(http) {
+/** @param {{request: (options: Record<string, any>, scope?: any) => Promise<any>}} http @param {{searchMinIntervalMs?: number}} [adapterOptions] */
+export function createOne115Adapter(http, adapterOptions = {}) {
+    const rawSearchMinInterval = adapterOptions?.searchMinIntervalMs;
+    const searchMinIntervalMs = rawSearchMinInterval == null
+        ? DEFAULT_SEARCH_MIN_INTERVAL_MS
+        : Math.max(0, Number(rawSearchMinInterval) || 0);
+    let lastSearchDispatchAt = 0;
+    let searchGate = Promise.resolve();
+
+    /** @param {any} scope */
+    const acquireSearchSlot = async (scope) => {
+        const signal = scope?.signal;
+        if (signal?.aborted) {
+            throw new JhsError("ABORTED", "请求已取消", { source: "one115", cause: signal.reason });
+        }
+        scope?.assertActive?.();
+        if (searchMinIntervalMs <= 0) return;
+        const previous = searchGate;
+        /** @type {() => void} */
+        let release = () => {};
+        searchGate = new Promise((resolve) => { release = resolve; });
+        try {
+            if (signal) {
+                await consumeUntilAbort(previous, signal, () => new JhsError("ABORTED", "请求已取消", { source: "one115", cause: signal.reason }));
+            } else {
+                await previous;
+            }
+            while (lastSearchDispatchAt > 0) {
+                const remaining = searchMinIntervalMs - (Date.now() - lastSearchDispatchAt);
+                if (remaining <= 0) break;
+                await waitWithAbort(remaining, signal);
+            }
+            if (signal?.aborted) {
+                throw new JhsError("ABORTED", "请求已取消", { source: "one115", cause: signal.reason });
+            }
+            scope?.assertActive?.();
+            lastSearchDispatchAt = Date.now();
+        } finally {
+            release();
+        }
+    };
+
     /** @param {string} url @param {Record<string, any>} [options] */
     const request = (url, options = {}) => http.request({
         providerId: "one115",
@@ -197,7 +343,8 @@ export function createOne115Adapter(http) {
         responseType: options.responseType || "json",
         requestOptions: { anonymous: false, ...options.requestOptions },
         urlPolicy: URL_POLICY,
-        ...(options.method === "POST" ? { retryCount: 0 } : {}),
+        ...(options.timeout != null ? { timeout: options.timeout } : {}),
+        ...(options.retryCount != null ? { retryCount: options.retryCount } : options.method === "POST" ? { retryCount: 0 } : {}),
         onDispatch: options.onDispatch,
     }, options.scope);
 
@@ -215,11 +362,15 @@ export function createOne115Adapter(http) {
         const url = new URL("https://webapi.115.com/files/getid");
         url.searchParams.set("path", path);
         const response = await request(url.href, { capability: "folder.resolve", scope: options.scope });
-        const payload = /** @type {any} */ (parsePayload(response?.data));
-        if (payload?.state === false || payload?.state === 0) {
-            const message = String(payload?.error_msg || payload?.error || payload?.msg || "");
-            if (classify115OfflineError(message, payload) === "AUTH_REQUIRED") {
+        const payload = parse115ResponseOrThrow(response);
+        if (isErrorPayload(payload)) {
+            const message = extractErrorMessage(payload);
+            const code = classify115OfflineError(message, payload);
+            if (code === "AUTH_REQUIRED") {
                 throw new JhsError("AUTH_REQUIRED", message || "请先登录 115", { source: "one115" });
+            }
+            if (code === "RATE_LIMITED") {
+                throw new JhsError("RATE_LIMITED", message || "115 请求触发频控或风控验证，请稍后重试", { source: "one115", retryable: true });
             }
         }
         const id = String(payload?.id ?? payload?.cid ?? payload?.file_id ?? payload?.data?.id ?? "").trim();
@@ -233,8 +384,15 @@ export function createOne115Adapter(http) {
         async listTasks(options = {}) {
             const page = options.page ?? 1;
             const response = await request(`https://lixian.115.com/lixian/?ct=lixian&ac=task_lists&page=${page}`, { method: "POST", capability: "offline.list", scope: options.scope });
-            const payload = /** @type {any} */ (parsePayload(response.data));
-            if (!payload?.state) throw new JhsError("AUTH_REQUIRED", String(payload?.error_msg || "请先登录 115"), { source: "one115" });
+            const payload = parse115ResponseOrThrow(response);
+            if (!payload?.state || isErrorPayload(payload)) {
+                const message = extractErrorMessage(payload, "请先登录 115");
+                const code = classify115OfflineError(message, payload);
+                if (code === "RATE_LIMITED") {
+                    throw new JhsError("RATE_LIMITED", message, { source: "one115", retryable: true });
+                }
+                throw new JhsError("AUTH_REQUIRED", message, { source: "one115" });
+            }
             if (!Array.isArray(payload.tasks)) throw new JhsError("INVALID_RESPONSE", "115 任务列表无效", { source: "one115" });
             const labels = new Map([[0, "等待"], [1, "下载中"], [2, "完成"], [-1, "失败"]]);
             return {
@@ -301,6 +459,11 @@ export function createOne115Adapter(http) {
                 try {
                     response = await request(step.url(), { capability: "account.status", scope: options.scope });
                     const payload = parse115ResponseOrThrow(response);
+                    const message = extractErrorMessage(payload);
+                    if (Number(payload?.errNo ?? payload?.errno) === RATE_LIMIT_ERROR_NUMBER
+                        || ((!payload?.state || payload?.state === false || payload?.state === 0) && classify115OfflineError(message, payload) === "RATE_LIMITED")) {
+                        throw new JhsError("RATE_LIMITED", message || "115 请求触发频控或风控验证，请稍后重试", { source: "one115", retryable: true });
+                    }
                     if (payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(Number(payload?.errNo ?? payload?.errno))) {
                         continue;
                     }
@@ -325,18 +488,28 @@ export function createOne115Adapter(http) {
             url.searchParams.set("offset", String(offset));
             url.searchParams.set("limit", String(limit));
             if (options.mediaType === "video") url.searchParams.set("type", "4");
-            const response = await request(url.href, { capability: "file.search", scope: options.scope });
+            await acquireSearchSlot(options.scope);
+            const response = await request(url.href, {
+                capability: "file.search",
+                scope: options.scope,
+                timeout: SEARCH_TIMEOUT_MS,
+                retryCount: 0,
+            });
             const payload = parse115ResponseOrThrow(response);
-            if (payload?.state === false || payload?.state === 0 || AUTH_ERROR_NUMBERS.has(Number(payload?.errNo ?? payload?.errno))) {
-                throw new JhsError(classify115OfflineError(payload?.error || payload?.error_msg || payload?.msg || "", payload), "115 文件查询失败", { source: "one115" });
+            if (isErrorPayload(payload)) {
+                const message = extractErrorMessage(payload, "115 文件查询失败");
+                throw new JhsError(classify115OfflineError(message, payload), message, { source: "one115" });
             }
             const { videos: items, subtitles, folders } = normalize115SearchEntries(payload);
             if (payload.data.length > limit) throw new JhsError("INVALID_RESPONSE", "115 返回条目超过请求分页上限", { source: "one115" });
             const count = payload.count == null ? null : Number(payload.count);
             const total = count !== null && Number.isSafeInteger(count) && count >= 0 ? count : null;
             const nextOffset = offset + payload.data.length;
-            const hasMore = total === null ? payload.data.length === limit : nextOffset < total;
-            if (hasMore && !payload.data.length) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
+            let hasMore = total === null ? payload.data.length === limit : nextOffset < total;
+            if (hasMore && !payload.data.length) {
+                if (offset === 0) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
+                hasMore = false;
+            }
             return Object.freeze({ items, subtitles, folders, total, nextOffset, hasMore, scanned: payload.data.length });
         },
         /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
@@ -355,8 +528,11 @@ export function createOne115Adapter(http) {
             url.searchParams.set("limit", String(limit));
             url.searchParams.set("type", "0");
             const response = await request(url.href, { capability: "folder.search", scope: options.scope });
-            const payload = /** @type {any} */ (parsePayload(response.data));
-            if (payload?.state === false || payload?.state === 0) throw new JhsError(classify115OfflineError(payload.error || payload.error_msg || ""), "115 目录搜索失败", { source: "one115" });
+            const payload = parse115ResponseOrThrow(response);
+            if (isErrorPayload(payload)) {
+                const message = extractErrorMessage(payload, "115 目录搜索失败");
+                throw new JhsError(classify115OfflineError(message, payload), message, { source: "one115" });
+            }
             if (!payload || !Array.isArray(payload.data)) throw new JhsError("INVALID_RESPONSE", "115 目录搜索响应无效", { source: "one115" });
             if (payload.data.length > limit) throw new JhsError("INVALID_RESPONSE", "115 返回条目超过请求分页上限", { source: "one115" });
             const items = Object.freeze(payload.data
@@ -371,8 +547,11 @@ export function createOne115Adapter(http) {
             const count = payload.count == null ? null : Number(payload.count);
             const total = count !== null && Number.isSafeInteger(count) && count >= 0 ? count : null;
             const nextOffset = offset + payload.data.length;
-            const hasMore = total === null ? payload.data.length === limit : nextOffset < total;
-            if (hasMore && !payload.data.length) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
+            let hasMore = total === null ? payload.data.length === limit : nextOffset < total;
+            if (hasMore && !payload.data.length) {
+                if (offset === 0) throw new JhsError("INVALID_RESPONSE", "115 分页未推进", { source: "one115" });
+                hasMore = false;
+            }
             return Object.freeze({ items, total, nextOffset, hasMore, scanned: payload.data.length });
         },
         /** @param {string} resource @param {{scope?: any, folderId?: string, expectedAccountId?: string, onMutationDispatch?: () => void}} [options] */
@@ -380,6 +559,11 @@ export function createOne115Adapter(http) {
             if (!/^magnet:/i.test(resource) && !/^ed2k:/i.test(resource)) throw new JhsError("UNSUPPORTED", "Unsupported offline URL", { source: "one115" });
             const infoResponse = await request(`https://115.com/?ct=offline&ac=space&_=${Date.now()}`, { capability: "offline.submit", scope: options.scope });
             const info = parse115ResponseOrThrow(infoResponse);
+            const infoMessage = extractErrorMessage(info);
+            if (Number(info?.errNo ?? info?.errno) === RATE_LIMIT_ERROR_NUMBER
+                || (!info?.sign && classify115OfflineError(infoMessage, info) === "RATE_LIMITED")) {
+                throw new JhsError("RATE_LIMITED", infoMessage || "115 请求触发频控或风控验证，请稍后重试", { source: "one115", retryable: true });
+            }
             if (!info?.sign) throw new JhsError("AUTH_REQUIRED", "115 未登录或离线空间信息获取失败", { source: "one115" });
             let uid = extractNumericAccountId(info, [["", "uid"], ["data", "uid"], ["", "user_id"], ["data", "user_id"]]);
             if (!uid) {
@@ -390,24 +574,48 @@ export function createOne115Adapter(http) {
             }
             const body = new URLSearchParams({ url: resource, wp_path_id: options.folderId || "", uid, sign: info.sign, time: String(info.time || "") }).toString();
             const response = await request("https://115.com/web/lixian/?ct=lixian&ac=add_task_url", { capability: "offline.submit", scope: options.scope, method: "POST", body, responseType: "text", headers: { "Content-Type": "application/x-www-form-urlencoded" }, onDispatch: options.onMutationDispatch });
-            const payload = /** @type {any} */ (parsePayload(response.data));
-            if (!payload || payload.state === false || payload.state === 0) {
-                const message = String(payload?.error_msg || payload?.error || payload?.msg || "115 离线任务创建失败"), code = classify115OfflineError(message);
+            const payload = parse115ResponseOrThrow(response);
+            if (!payload || isErrorPayload(payload)) {
+                const message = extractErrorMessage(payload, "115 离线任务创建失败"), code = classify115OfflineError(message, payload);
                 throw new JhsError(code, message, { source: "one115", details: { state: payload?.state ?? null, ...(payload && { submissionOutcome: "rejected" }) } });
             }
             if (payload.state !== true && payload.state !== 1) throw new JhsError("INVALID_RESPONSE", "115 未返回明确的离线任务创建成功状态", { source: "one115" });
             return Object.freeze({ success: true, taskId: String(payload.task_id || payload.info_hash || "") });
         },
-        /** @param {string} fileId @param {string} newName @param {{scope?: any, expectedAccountId?: string}} [options] */
+        /** @param {string} fileId @param {string} newName @param {{scope?: any, expectedAccountId?: string, skipAccountCheck?: boolean, onMutationDispatch?: () => void, onDispatch?: () => void}} [options] */
         async renameFile(fileId, newName, options = {}) {
-            if (options.expectedAccountId && (await adapter.getAccountIdentity(options)).accountId !== options.expectedAccountId) {
+            if (typeof fileId !== "string" && typeof fileId !== "number") {
+                throw new JhsError("UNSUPPORTED", "115 重命名文件 ID 无效", { source: "one115" });
+            }
+            const [fid] = normalizePositiveIds([fileId], "115 重命名文件 ID 无效");
+            if (/^0+$/.test(fid)) throw new JhsError("UNSUPPORTED", "115 重命名文件 ID 无效", { source: "one115" });
+            const fileName = typeof newName === "string" ? newName.trim() : "";
+            if (!fileName || INVALID_SEGMENT_CHARS.test(fileName)) {
+                throw new JhsError("UNSUPPORTED", "115 重命名文件名无效", { source: "one115" });
+            }
+            if (options.expectedAccountId && options.skipAccountCheck !== true
+                && (await adapter.getAccountIdentity(options)).accountId !== String(options.expectedAccountId)) {
                 throw new JhsError("AUTH_REQUIRED", "115 账号已切换，请重新匹配后操作", { source: "one115" });
             }
-            const body = new URLSearchParams({ fid: fileId, file_name: newName }).toString();
-            const response = await request("https://webapi.115.com/files/edit", { capability: "file.rename", scope: options.scope, method: "POST", body, responseType: "json", headers: { "Content-Type": "application/x-www-form-urlencoded" } });
-            const payload = /** @type {any} */ (response.data);
-            if (!payload || payload.state === false || payload.state === 0) throw new JhsError("OPERATION_FAILED", String(payload?.error || payload?.error_msg || "115 重命名失败"), { source: "one115" });
-            if (payload.state !== true && payload.state !== 1) throw new JhsError("INVALID_RESPONSE", "115 重命名结果待确认，请刷新匹配", { source: "one115" });
+            const body = new URLSearchParams({ fid, file_name: fileName }).toString();
+            const response = await request("https://webapi.115.com/files/edit", {
+                capability: "file.rename",
+                scope: options.scope,
+                method: "POST",
+                body,
+                responseType: "json",
+                headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+                retryCount: 0,
+                onDispatch: options.onMutationDispatch ?? options.onDispatch,
+            });
+            const payload = parse115ResponseOrThrow(response);
+            if (isErrorPayload(payload)) {
+                const message = extractErrorMessage(payload, "115 重命名失败");
+                throw new JhsError(classify115OfflineError(message, payload), message, { source: "one115" });
+            }
+            if (payload?.state !== true && payload?.state !== 1 && payload?.success !== true && payload?.errno !== 0) {
+                throw new JhsError("INVALID_RESPONSE", "115 重命名结果待确认，请刷新匹配", { source: "one115" });
+            }
             return Object.freeze({ success: true });
         },
         /** Soft-delete 115 files/folders into the recycle bin in batches of 60.
@@ -432,7 +640,7 @@ export function createOne115Adapter(http) {
                     headers: { "Content-Type": "application/x-www-form-urlencoded" },
                     onDispatch: options.onMutationDispatch,
                 });
-                assertConfirmedMutation(parsePayload(response?.data), "115 删除操作未确认");
+                assertConfirmedMutation(parse115ResponseOrThrow(response), "115 删除操作未确认");
                 batches += 1;
             }
             return Object.freeze({ success: true, deleted: ids.length, batches });
@@ -471,7 +679,7 @@ export function createOne115Adapter(http) {
                 headers: { "Content-Type": "application/x-www-form-urlencoded" },
                 onDispatch: options.onMutationDispatch,
             });
-            assertConfirmedMutation(parsePayload(response?.data), "115 移动操作未确认");
+            assertConfirmedMutation(parse115ResponseOrThrow(response), "115 移动操作未确认");
             return Object.freeze({ success: true, moved: ids.length });
         },
         /** Create a single folder under parentFolderId.
@@ -494,7 +702,7 @@ export function createOne115Adapter(http) {
                 headers: { "Content-Type": "application/x-www-form-urlencoded" },
                 onDispatch: options.onMutationDispatch,
             });
-            const payload = /** @type {any} */ (parsePayload(response?.data));
+            const payload = parse115ResponseOrThrow(response);
             assertConfirmedMutation(payload, "115 新建目录未确认");
             const folderId = String(payload?.cid ?? payload?.cate_id ?? payload?.id ?? payload?.file_id ?? "").trim();
             if (!/^\d+$/.test(folderId) || folderId === "0") {

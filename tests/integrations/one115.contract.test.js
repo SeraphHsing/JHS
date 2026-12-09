@@ -74,6 +74,12 @@ it("classifies normalized 115 offline failures", () => {
     expect(classify115OfflineError("请先登录")).toBe("AUTH_REQUIRED");
     expect(classify115OfflineError("任务已存在")).toBe("TASK_EXISTS");
     expect(classify115OfflineError("任务创建失败")).toBe("OPERATION_FAILED");
+    expect(classify115OfflineError("", { errno: 911 })).toBe("RATE_LIMITED");
+    expect(classify115OfflineError("", { errNo: 911 })).toBe("RATE_LIMITED");
+    expect(classify115OfflineError("请求过于频繁")).toBe("RATE_LIMITED");
+    expect(classify115OfflineError("rate limit exceeded")).toBe("RATE_LIMITED");
+    expect(classify115OfflineError("Too Many Requests")).toBe("RATE_LIMITED");
+    expect(classify115OfflineError("触发安全验证，请完成行为验证")).toBe("RATE_LIMITED");
 });
 
 it("exposes pagination metadata using all raw entries and confirms the account identity", async () => {
@@ -462,4 +468,109 @@ it("falls back through my.115.com nav and webapi index_info for account identity
     const noUidAdapter = createOne115Adapter({ request: noUidRequest });
     await expect(noUidAdapter.submit("magnet:?xt=urn:btih:abc")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
     expect(noUidRequest.mock.calls.some(([opt]) => opt.url.includes("ac=add_task_url"))).toBe(false);
+});
+
+it("hardens searchFilePage timeout, retryCount=0, pacing throttle, abort handling, and offset>0 EOF", async () => {
+    vi.useFakeTimers();
+    try {
+        vi.setSystemTime(new Date("2026-12-09T00:00:00.000Z"));
+        const dispatchedAt = [];
+        const request = vi.fn(async (options) => {
+            dispatchedAt.push(Date.now());
+            if (options.url.includes("offset=50")) {
+                return { status: 200, data: { count: 100, data: [] } };
+            }
+            return { status: 200, data: { count: 1, data: [{ fid: "1", n: "ABC-1.mp4" }] } };
+        });
+        const adapter = createOne115Adapter({ request });
+
+        await expect(adapter.searchFilePage("ABC-1")).resolves.toMatchObject({ items: [{ fileId: "1" }], hasMore: false });
+        expect(request.mock.calls[0][0]).toMatchObject({ timeout: 15_000, retryCount: 0 });
+
+        const secondPromise = adapter.searchFilePage("ABC-1", { offset: 50, limit: 50 });
+        await vi.advanceTimersByTimeAsync(79);
+        expect(request).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(secondPromise).resolves.toEqual({
+            items: [],
+            subtitles: [],
+            folders: [],
+            total: 100,
+            nextOffset: 50,
+            hasMore: false,
+            scanned: 0,
+        });
+        expect(dispatchedAt[1] - dispatchedAt[0]).toBeGreaterThanOrEqual(80);
+
+        // Middle queued search aborted while waiting does not block subsequent searches and keeps pacing
+        const middleController = new AbortController();
+        const secondBatch = adapter.searchFilePage("ABC-2");
+        const abortedMiddle = adapter.searchFilePage("ABC-3", { scope: { signal: middleController.signal } });
+        const fourthBatch = adapter.searchFilePage("ABC-4");
+        middleController.abort();
+        await expect(abortedMiddle).rejects.toMatchObject({ code: "ABORTED" });
+        await vi.advanceTimersByTimeAsync(80);
+        await expect(secondBatch).resolves.toMatchObject({ items: [{ fileId: "1" }] });
+        await vi.advanceTimersByTimeAsync(80);
+        await expect(fourthBatch).resolves.toMatchObject({ items: [{ fileId: "1" }] });
+        expect(dispatchedAt[3] - dispatchedAt[2]).toBeGreaterThanOrEqual(80);
+        expect(request).toHaveBeenCalledTimes(4);
+
+        const unthrottledRequest = vi.fn(async () => ({ status: 200, data: { count: 0, data: [] } }));
+        const unthrottled = createOne115Adapter({ request: unthrottledRequest }, { searchMinIntervalMs: 0 });
+        await Promise.all([
+            unthrottled.searchFilePage("A"),
+            unthrottled.searchFilePage("B"),
+        ]);
+        expect(unthrottledRequest).toHaveBeenCalledTimes(2);
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+it("hardens renameFile headers, retryCount, dispatch hook, skipAccountCheck, and success variants", async () => {
+    const onMutationDispatch = vi.fn();
+    const onDispatchFallback = vi.fn();
+    const request = vi.fn()
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify({ state: true, errno: 0 }) })
+        .mockResolvedValueOnce({ status: 200, data: { errno: 0 } })
+        .mockResolvedValueOnce({ status: 200, data: { success: true } })
+        .mockResolvedValueOnce({ status: 200, data: { state: 1 } });
+    const adapter = createOne115Adapter({ request });
+
+    await expect(adapter.renameFile("12", "  ABC-12.mp4  ", {
+        expectedAccountId: "9",
+        skipAccountCheck: true,
+        onMutationDispatch,
+    })).resolves.toEqual({ success: true });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toMatchObject({
+        method: "POST",
+        retryCount: 0,
+        onDispatch: onMutationDispatch,
+        headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+    });
+    expect(new URLSearchParams(request.mock.calls[0][0].body).get("fid")).toBe("12");
+    expect(new URLSearchParams(request.mock.calls[0][0].body).get("file_name")).toBe("ABC-12.mp4");
+
+    await expect(adapter.renameFile(13, "ABC-13.mp4", { onDispatch: onDispatchFallback })).resolves.toEqual({ success: true });
+    expect(request.mock.calls[1][0].onDispatch).toBe(onDispatchFallback);
+    await expect(adapter.renameFile("14", "ABC-14.mp4")).resolves.toEqual({ success: true });
+    await expect(adapter.renameFile("15", "ABC-15.mp4")).resolves.toEqual({ success: true });
+});
+
+it("converges searchFolders offset>0 empty page safely to hasMore=false", async () => {
+    const adapter = createOne115Adapter({
+        request: vi.fn(async () => ({
+            status: 200,
+            data: { count: 100, data: [] },
+        })),
+    });
+    await expect(adapter.searchFolders("目录", { offset: 50, limit: 50 })).resolves.toEqual({
+        items: [],
+        total: 100,
+        nextOffset: 50,
+        hasMore: false,
+        scanned: 0,
+    });
 });

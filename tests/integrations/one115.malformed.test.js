@@ -281,3 +281,207 @@ it("classifies 115 auth error codes/redirects as AUTH_REQUIRED and never turns t
     await expect(searchAuthAdapter.searchFilePage("ABC-123", { limit: 1 })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
     await expect(searchAuthAdapter.searchFilePage("ABC-123", { offset: 0, limit: 10 })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
 });
+
+it("classifies <400 anomalous 115 payloads and attaches sanitized PARSE_ERROR details", async () => {
+    const adapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, data: '<script>window.location.href="https://passport.115.com/?goto=https://115.com"</script>' })
+            .mockResolvedValueOnce({ status: 200, data: '<script>location.replace("/login?goto=1")</script>' })
+            .mockResolvedValueOnce({ status: 200, data: '<script>initCaptcha("https://captchaapi.115.com/v1")</script>' })
+            .mockResolvedValueOnce({ status: 200, data: "<!doctype html><html><title>安全验证</title><script>captcha()</script></html>" })
+            .mockResolvedValueOnce({ status: 200, data: "操作太频繁，触发风控" })
+            .mockResolvedValueOnce({ status: 200, responseHeaders: "Content-Type: text/plain; charset=utf-8", data: "   \n\t " })
+            .mockResolvedValueOnce({ status: 0, data: null, responseText: "" })
+            .mockResolvedValueOnce({
+                status: 200,
+                responseHeaders: "content-type: application/json; charset=utf-8",
+                data: '{"state":true,"url":"https://115.com/api?uid=12345&token=secret_tok_999","cookie":"UID=999; SEID=xyz_secret_123","broken":',
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                responseHeaders: "content-type: text/html; charset=utf-8",
+                data: "<div>plain unexpected error token=abc123456</div>",
+            }),
+    }, { searchMinIntervalMs: 0 });
+
+    await expect(adapter.searchFilePage("A")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(adapter.searchFilePage("B")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(adapter.searchFilePage("C")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    await expect(adapter.searchFilePage("D")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    await expect(adapter.searchFilePage("E")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+
+    await expect(adapter.searchFilePage("F")).rejects.toMatchObject({
+        code: "PARSE_ERROR",
+        message: "115 返回异常响应",
+        details: { status: 200, contentType: "text/plain", bodyLength: 6, snippet: "" },
+    });
+    await expect(adapter.searchFilePage("G")).rejects.toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 0, contentType: "", bodyLength: 0, snippet: "" },
+    });
+
+    const truncatedErr = await adapter.searchFilePage("H").catch(e => e);
+    expect(truncatedErr).toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "application/json" },
+    });
+    expect(truncatedErr.details.bodyLength).toBeGreaterThan(50);
+    expect(truncatedErr.details.snippet.length).toBeLessThanOrEqual(120);
+    expect(truncatedErr.details.snippet).not.toMatch(/secret_tok_999|xyz_secret_123|uid=12345/);
+
+    const plainErr = await adapter.searchFilePage("I").catch(e => e);
+    expect(plainErr).toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "text/html" },
+    });
+    expect(plainErr.details.snippet).not.toContain("abc123456");
+
+    // Ensure searchFolders, lookupFolderIdByPath, listTasks, and submit share safe response parsing,
+    // and searchFilePage retains payload error_msg / msg and errno 911 classification.
+    const sharedAdapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errno: 911, msg: "查询过于频繁" } })
+            .mockResolvedValueOnce({ status: 200, data: '<script>location.href="https://passport.115.com/"</script>' })
+            .mockResolvedValueOnce({ status: 200, data: "<!doctype html><html><title>安全验证</title></html>" })
+            .mockResolvedValueOnce({ status: 200, data: "broken-text" })
+            .mockResolvedValueOnce({ status: 200, data: { sign: "s", uid: 1 } })
+            .mockResolvedValueOnce({ status: 200, data: "too many requests" }),
+    }, { searchMinIntervalMs: 0 });
+
+    await expect(sharedAdapter.searchFilePage("Q")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "查询过于频繁" });
+    await expect(sharedAdapter.searchFolders("目录")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(sharedAdapter.ensureFolderPath("/云下载")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    await expect(sharedAdapter.listTasks()).rejects.toMatchObject({ code: "PARSE_ERROR" });
+    await expect(sharedAdapter.submit("magnet:?xt=urn:btih:abc")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+});
+
+it("validates renameFile inputs and handles server error variants safely", async () => {
+    const request = vi.fn();
+    const adapter = createOne115Adapter({ request });
+
+    for (const [fid, name] of [["", "a.mp4"], ["0", "a.mp4"], ["abc", "a.mp4"], ["1", "   "], ["1", "bad/name.mp4"], ["1", 'a"b.mp4']]) {
+        await expect(adapter.renameFile(fid, name)).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    }
+    expect(request).not.toHaveBeenCalled();
+
+    const responseAdapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, data: '<script>location.href="https://passport.115.com/?goto=1"</script>' })
+            .mockResolvedValueOnce({ status: 429, data: {} })
+            .mockResolvedValueOnce({ status: 503, data: {} })
+            .mockResolvedValueOnce({ status: 200, data: "{truncated" })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errNo: 990001 } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errno: 911, msg: "重命名频繁" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, msg: "目标已存在同名文件" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, msg: "文件名长度超限" } })
+            .mockResolvedValueOnce({ status: 200, data: {} }),
+    });
+
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "PARSE_ERROR" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "重命名频繁" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "TASK_EXISTS", message: "目标已存在同名文件" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "OPERATION_FAILED", message: "文件名长度超限" });
+    await expect(responseAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    // { state: false, errno: 0 } must never be treated as success, and error_msg/error priority + object headers redaction
+    const edgeAdapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errno: 0, msg: "重命名失败" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, error_msg: "优先错误", error: "次级错误", msg: "兜底错误" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, error: "次级错误", msg: "兜底错误" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: true, errno: 911, error_msg: "触发风控限制" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: true, errNo: 990001 } })
+            .mockResolvedValueOnce({
+                status: 200,
+                responseHeaders: { "Content-Type": "text/plain; charset=utf-8" },
+                data: undefined,
+                responseText: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; Set-Cookie: sid=s123; secret="top_secret_val"; sign="sig_val',
+            }),
+    });
+
+    await expect(edgeAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "OPERATION_FAILED", message: "重命名失败" });
+    await expect(edgeAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "OPERATION_FAILED", message: "优先错误" });
+    await expect(edgeAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "OPERATION_FAILED", message: "次级错误" });
+    await expect(edgeAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "触发风控限制" });
+    await expect(edgeAdapter.renameFile("1", "a.mp4")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+
+    const redactedFallbackErr = await edgeAdapter.renameFile("1", "a.mp4").catch(e => e);
+    expect(redactedFallbackErr).toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "text/plain" },
+    });
+    expect(redactedFallbackErr.details.snippet.length).toBeLessThanOrEqual(120);
+    expect(redactedFallbackErr.details.snippet).not.toMatch(/eyJhbGciOiJIUzI1NiJ9|s123|top_secret_val|sig_val/);
+});
+
+it("classifies generic HTML server error pages as PARSE_ERROR while preserving real login HTML as AUTH_REQUIRED", async () => {
+    const adapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({
+                status: 200,
+                responseHeaders: "Content-Type: text/html; charset=utf-8",
+                data: "<!doctype html><html><head><title>502 Bad Gateway</title></head><body><h1>Error</h1></body></html>",
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                responseHeaders: "Content-Type: text/html; charset=utf-8",
+                data: "<html><body><h1>500 Internal Server Error</h1><p>upstream unavailable</p></body></html>",
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                data: '<form action="/login" method="post"><input type="password" name="pwd"></form>',
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                data: "<!doctype html><html><body><div>请先登录 115</div></body></html>",
+            }),
+    }, { searchMinIntervalMs: 0 });
+
+    await expect(adapter.searchFilePage("502")).rejects.toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "text/html" },
+    });
+    await expect(adapter.searchFilePage("500")).rejects.toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "text/html" },
+    });
+    await expect(adapter.searchFilePage("form-login")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(adapter.searchFilePage("text-login")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+});
+
+it("propagates RATE_LIMITED on errno 911 or rate-limit text across identity, folder, task, submit, and searchFolders", async () => {
+    const identity911 = createOne115Adapter({
+        request: vi.fn(async () => ({ status: 200, data: { state: false, errno: 911, msg: "操作频繁" } })),
+    });
+    await expect(identity911.getAccountIdentity()).rejects.toMatchObject({ code: "RATE_LIMITED", message: "操作频繁" });
+    await expect(identity911.checkAccount()).rejects.toMatchObject({ code: "RATE_LIMITED" });
+
+    const identityTextRateLimit = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, data: { sign: "only-sign" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, error_msg: "请求过于频繁，触发风控" } }),
+    });
+    await expect(identityTextRateLimit.getAccountIdentity()).rejects.toMatchObject({ code: "RATE_LIMITED" });
+
+    const entryAdapter = createOne115Adapter({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errno: 911, msg: "目录查询频繁" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errNo: 911, msg: "任务列表频繁" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errno: 911, msg: "离线空间频控" } })
+            .mockResolvedValueOnce({ status: 200, data: { sign: "s", uid: 1 } })
+            .mockResolvedValueOnce({ status: 200, data: { errno: 911, msg: "提交频繁" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, errno: 911, msg: "目录搜索频繁" } })
+            .mockResolvedValueOnce({ status: 200, data: { state: false, error_msg: "关键词包含非法参数" } }),
+    });
+
+    await expect(entryAdapter.ensureFolderPath("/云下载/演员A")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "目录查询频繁" });
+    await expect(entryAdapter.listTasks()).rejects.toMatchObject({ code: "RATE_LIMITED", message: "任务列表频繁" });
+    await expect(entryAdapter.submit("magnet:?xt=urn:btih:abc")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "离线空间频控" });
+    await expect(entryAdapter.submit("magnet:?xt=urn:btih:abc")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "提交频繁" });
+    await expect(entryAdapter.searchFolders("目录")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "目录搜索频繁" });
+    await expect(entryAdapter.searchFolders("目录")).rejects.toMatchObject({ code: "OPERATION_FAILED", message: "关键词包含非法参数" });
+});
