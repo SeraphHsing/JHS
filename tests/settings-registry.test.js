@@ -65,16 +65,41 @@ describe("SettingsRegistry canonical descriptors", () => {
         expect(cloud.map((descriptor) => descriptor.key)).toEqual([
             "enableSubtitle115Upload", "enable123Offline", "enable115Offline", "oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "offlineProviderMode", "enable115Match",
             "enable115LoginRedirect", "oneOneFiveConcurrency", "oneOneFiveCacheMinutes",
-            "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix",
+            "oneOneFiveSearchScope", "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix",
         ]);
         const normalizers = registry.normalizers();
+        const searchScopeDescriptor = registry.get("oneOneFiveSearchScope");
+        expect(searchScopeDescriptor).toMatchObject({
+            key: "oneOneFiveSearchScope",
+            section: "cloud",
+            surfaces: ["full"],
+            effect: "live",
+            type: "select",
+            label: "115 搜索范围",
+            defaultValue: "list-video-detail-all",
+        });
+        expect(searchScopeDescriptor.options).toEqual([
+            { value: "list-video-detail-all", label: "列表仅搜视频（极速，详情全量）" },
+            { value: "all", label: "列表和详情都全量搜" },
+        ]);
+        expect(registry.get("oneOneFiveConcurrency").defaultValue).toBe(6);
+        expect(normalizers.oneOneFiveConcurrency("invalid")).toBe(6);
+        expect(normalizers.oneOneFiveConcurrency(undefined)).toBe(6);
+        expect(normalizers.oneOneFiveConcurrency(Number.NaN)).toBe(6);
+        expect(normalizers.oneOneFiveConcurrency(0)).toBe(1);
         expect(normalizers.oneOneFiveConcurrency(99)).toBe(10);
         expect(normalizers.oneOneFiveConcurrency(-5)).toBe(1);
         expect(normalizers.oneOneFiveCacheMinutes("4.8")).toBe(5);
         expect(normalizers.offlineProviderMode("invalid")).toBe("ask");
+        expect(registry.get("oneOneFiveSearchScope").defaultValue).toBe("list-video-detail-all");
         expect(registry.get("oneOneFivePlayerMode").defaultValue).toBe("official");
         expect(registry.get("oneOneFiveSubtitleDefaultDir").defaultValue).toBe("");
         expect(registry.get("oneOneFiveSubtitleLangSuffix").defaultValue).toBe("");
+        expect(normalizers.oneOneFiveSearchScope("invalid")).toBe("list-video-detail-all");
+        expect(normalizers.oneOneFiveSearchScope("")).toBe("list-video-detail-all");
+        expect(normalizers.oneOneFiveSearchScope(null)).toBe("list-video-detail-all");
+        expect(normalizers.oneOneFiveSearchScope(undefined)).toBe("list-video-detail-all");
+        expect(normalizers.oneOneFiveSearchScope("all")).toBe("all");
         expect(normalizers.oneOneFivePlayerMode("invalid")).toBe("official");
         expect(normalizers.oneOneFivePlayerMode("115master")).toBe("115master");
         expect(normalizers.oneOneFiveSubtitleDefaultDir(" /字幕/中字 ")).toBe("/字幕/中字");
@@ -82,6 +107,12 @@ describe("SettingsRegistry canonical descriptors", () => {
         expect(normalizers.oneOneFiveSubtitleLangSuffix(".unknown")).toBe("");
         expect(registry.validateSync("oneOneFiveOfflineFolderId", "")).toBe(true);
         expect(() => registry.validateSync("oneOneFiveOfflineFolderId", "12/34")).toThrow("115 离线目录 ID");
+        for (const scope of ["list-video-detail-all", "all"]) {
+            expect(registry.validateSync("oneOneFiveSearchScope", scope)).toBe(true);
+        }
+        for (const badScope of ["video-only", "", null, undefined, 123]) {
+            expect(() => registry.validateSync("oneOneFiveSearchScope", badScope)).toThrow("oneOneFiveSearchScope");
+        }
         for (const mode of ["official", "115master", "potplayer"]) {
             expect(registry.validateSync("oneOneFivePlayerMode", mode)).toBe(true);
         }

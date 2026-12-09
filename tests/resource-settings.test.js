@@ -36,7 +36,7 @@ describe("resource settings service", () => {
     it("built-in sources have no delete capability in their model", () => { expect(BUILT_IN_MAGNET_SOURCES.every(source => !("delete" in source))).toBe(true); });
     it.each([ "ask", "123", "115" ])("persists cloud switches and provider mode %s", async providerMode => {
         const { instance, values } = await load();
-        await instance.saveCloudSettings({ enable123Offline: false, enable115Offline: false, enable115Match: false, enable115LoginRedirect: false, providerMode, concurrency: 4, cacheMinutes: 60 });
+        await instance.saveCloudSettings({ enable123Offline: false, enable115Offline: false, enable115Match: false, enable115LoginRedirect: false, providerMode, concurrency: 6, cacheMinutes: 60 });
         expect(values.get("enable123Offline")).toBe(false);
         expect(values.get("enable115Offline")).toBe(false);
         expect(values.get("offlineProviderMode")).toBe(providerMode);
@@ -81,11 +81,13 @@ it("leaves built-in sources in place and deletes custom ones only after confirma
 });
 
 describe("resource settings granular writes", () => {
-    it("reads old cloud settings with empty defaults and preserves optional 115 values on a legacy save", async () => {
+    it("reads old cloud settings with default concurrency 6 and preserves optional 115 values on a legacy save", async () => {
         const { instance, values } = await load();
         expect(instance.getCloudSettings()).toMatchObject({
+            concurrency: 6,
             oneOneFiveOfflineFolderId: "",
             oneOneFiveRenameTemplate: "",
+            oneOneFiveSearchScope: "list-video-detail-all",
             oneOneFivePlayerMode: "official",
             oneOneFiveSubtitleDefaultDir: "",
             oneOneFiveSubtitleLangSuffix: "",
@@ -94,9 +96,17 @@ describe("resource settings granular writes", () => {
         await expect(instance.saveCloudSetting("oneOneFiveSubtitleDefaultDir", "../secret")).rejects.toThrow("115 字幕默认目录");
         await expect(instance.saveCloudSetting("oneOneFiveSubtitleDefaultDir", "bad\u0000dir")).rejects.toThrow("115 字幕默认目录");
         await expect(instance.saveCloudSetting("oneOneFiveSubtitleDefaultDir", `/${"a".repeat(240)}`)).rejects.toThrow("240");
+        await expect(instance.saveCloudSetting("oneOneFiveSearchScope", "invalid-scope")).resolves.toBe("list-video-detail-all");
+        await expect(instance.saveCloudSetting("oneOneFiveSearchScope", "")).resolves.toBe("list-video-detail-all");
+        await expect(instance.saveCloudSetting("oneOneFiveSearchScope", null)).resolves.toBe("list-video-detail-all");
+        await expect(instance.saveCloudSetting("oneOneFiveSearchScope", undefined)).resolves.toBe("list-video-detail-all");
+        await expect(instance.saveCloudSetting("oneOneFiveConcurrency", "invalid")).resolves.toBe(6);
+        await expect(instance.saveCloudSetting("oneOneFiveConcurrency", 0)).resolves.toBe(1);
+        await expect(instance.saveCloudSetting("oneOneFiveConcurrency", 99)).resolves.toBe(10);
         await instance.saveCloudSettings({
             oneOneFiveOfflineFolderId: " 0012 ",
             oneOneFiveRenameTemplate: " ${code}-${title} ",
+            oneOneFiveSearchScope: "all",
             oneOneFivePlayerMode: "potplayer",
             oneOneFiveSubtitleDefaultDir: " 字幕/中字 ",
             oneOneFiveSubtitleLangSuffix: ".CHS",
@@ -104,6 +114,7 @@ describe("resource settings granular writes", () => {
         await instance.saveCloudSettings({ enable115Offline: true });
         expect(values.get("oneOneFiveOfflineFolderId")).toBe("0012");
         expect(values.get("oneOneFiveRenameTemplate")).toBe("${code}-${title}");
+        expect(values.get("oneOneFiveSearchScope")).toBe("all");
         expect(values.get("oneOneFivePlayerMode")).toBe("potplayer");
         expect(values.get("oneOneFiveSubtitleDefaultDir")).toBe("字幕/中字");
         expect(values.get("oneOneFiveSubtitleLangSuffix")).toBe(".chs");
@@ -120,9 +131,9 @@ describe("resource settings granular writes", () => {
     });
 
     it("cloud single-key write only touches the requested key", async () => {
-        const { instance, storage } = await load({ enable115Match: "false", oneOneFiveConcurrency: 4 });
+        const { instance, storage } = await load({ enable115Match: "false", oneOneFiveConcurrency: 6 });
         await instance.saveCloudSetting("enable115Match", true);
-        expect(storage.set).toHaveBeenCalledExactlyOnceWith("setting", { enable115Match: true, oneOneFiveConcurrency: 4 });
+        expect(storage.set).toHaveBeenCalledExactlyOnceWith("setting", { enable115Match: true, oneOneFiveConcurrency: 6 });
     });
 
     it("parses legacy boolean strings without Boolean('false')", async () => {
@@ -146,7 +157,7 @@ describe("resource settings granular writes", () => {
 });
 
 describe("115 cloud layout, sync validation and subdialog draft shell", () => {
-    it("renders 13 cloud rows, attaches aria-describedby validation feedback and hides empty subdialog host", async () => {
+    it("renders 14 cloud rows, attaches aria-describedby validation feedback and hides empty subdialog host", async () => {
         const { settings, instance } = await load();
         const registry = new SettingsRegistry();
         registerDefaultSettings(registry);
@@ -170,8 +181,19 @@ describe("115 cloud layout, sync validation and subdialog draft shell", () => {
                 checkOneOneFiveLogin: vi.fn(),
             };
             renderCloudSettings(owner, root, instance.getCloudSettings());
-            expect(root.find("#cloud-settings-catalog .jhs-setting-row")).toHaveLength(13);
-            expect(root.find('[data-jhs-cloud-group="115"] .jhs-setting-row')).toHaveLength(11);
+            expect(root.find("#cloud-settings-catalog .jhs-setting-row")).toHaveLength(14);
+            expect(root.find('[data-jhs-cloud-group="115"] .jhs-setting-row')).toHaveLength(12);
+            expect(root.find("#oneOneFiveConcurrency").val()).toBe("6");
+            const searchScopeRow = root.find('[data-jhs-setting="oneOneFiveSearchScope"]');
+            expect(searchScopeRow.attr("data-jhs-setting-effect")).toBe("live");
+            expect(searchScopeRow.find(".jhs-setting-row__label").text()).toBe("115 搜索范围");
+            expect(root.find("#oneOneFiveSearchScope option").toArray().map(node => ({ value: node.value, label: node.textContent }))).toEqual([
+                { value: "list-video-detail-all", label: "列表仅搜视频（极速，详情全量）" },
+                { value: "all", label: "列表和详情都全量搜" },
+            ]);
+            expect(root.find("#oneOneFiveSearchScope").val()).toBe("list-video-detail-all");
+            root.find("#oneOneFiveSearchScope").val("all").trigger("change");
+            expect(session.snapshot().oneOneFiveSearchScope).toBe("all");
             expect(root.find('[data-jhs-cloud-group="115"] .jhs-cloud-115-grid')).toHaveLength(1);
             expect(root.find('[data-jhs-115-subdialogs]').prop("hidden")).toBe(true);
 

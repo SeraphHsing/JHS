@@ -639,7 +639,28 @@ test("cloud settings use the canonical catalog and persist normalized numeric va
     await expect(page.locator(".layui-layer #cloud-settings-catalog")).toBeVisible();
   };
   await openCloud();
-  await expect(page.locator(".layui-layer #cloud-settings-catalog .jhs-setting-row")).toHaveCount(13);
+  await expect(page.locator(".layui-layer #cloud-settings-catalog .jhs-setting-row")).toHaveCount(14);
+  await expect(page.locator(".layui-layer #oneOneFiveConcurrency")).toHaveValue("6");
+  const searchScopeRow = page.locator('.layui-layer [data-jhs-setting="oneOneFiveSearchScope"]');
+  await expect(searchScopeRow).toHaveAttribute("data-jhs-setting-effect", "live");
+  await expect(searchScopeRow.locator(".jhs-setting-row__label")).toHaveText("115 搜索范围");
+  await expect(page.locator(".layui-layer #oneOneFiveSearchScope option")).toHaveText([
+    "列表仅搜视频（极速，详情全量）",
+    "列表和详情都全量搜",
+  ]);
+  await expect(page.locator(".layui-layer #oneOneFiveSearchScope")).toHaveValue("list-video-detail-all");
+  const searchScopeTrigger = searchScopeRow.locator(".jhs-select-trigger");
+  const searchScopeMenuId = await searchScopeTrigger.getAttribute("aria-controls");
+  await searchScopeTrigger.click();
+  await page.locator(`#${searchScopeMenuId} .jhs-select-option[data-value="all"]`).click();
+  await expect(page.locator(".layui-layer #oneOneFiveSearchScope")).toHaveValue("all");
+  await page.evaluate(() => {
+    const settings = window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings");
+    window.__cloudLiveEvents = [];
+    settings.addEventListener("settings.changed", (event) => {
+      window.__cloudLiveEvents.push(event.detail?.names || []);
+    });
+  });
   await page.locator(".layui-layer #oneOneFivePlayerMode").selectOption("115master", { force: true });
   await page.locator(".layui-layer #oneOneFiveSubtitleDefaultDir").fill("/字幕/默认");
   await page.locator(".layui-layer #oneOneFiveSubtitleDefaultDir").press("Tab");
@@ -654,14 +675,17 @@ test("cloud settings use the canonical catalog and persist normalized numeric va
   await page.locator(".layui-layer #saveBtn").click();
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveConcurrency)).toBe(10);
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveCacheMinutes)).toBe(5);
+  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveSearchScope)).toBe("all");
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFivePlayerMode)).toBe("115master");
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveSubtitleDefaultDir)).toBe("/字幕/默认");
   await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveSubtitleLangSuffix)).toBe(".chs");
+  await expect.poll(() => page.evaluate(() => window.__cloudLiveEvents?.flat() || [])).toContain("oneOneFiveSearchScope");
   await page.evaluate(() => window.layer.closeAll());
   await expect(page.locator(".layui-layer")).toHaveCount(0);
   await openCloud();
   await expect(page.locator(".layui-layer #oneOneFiveConcurrency")).toHaveValue("10");
   await expect(page.locator(".layui-layer #oneOneFiveCacheMinutes")).toHaveValue("5");
+  await expect(page.locator(".layui-layer #oneOneFiveSearchScope")).toHaveValue("all");
   await expect(page.locator(".layui-layer #oneOneFivePlayerMode")).toHaveValue("115master");
   await expect(page.locator(".layui-layer #oneOneFiveSubtitleDefaultDir")).toHaveValue("/字幕/默认");
   await expect(page.locator(".layui-layer #oneOneFiveSubtitleLangSuffix")).toHaveValue(".chs");

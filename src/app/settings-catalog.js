@@ -14,7 +14,7 @@ import { parseBooleanSetting } from "../core/feature-helpers.js";
 import { MANUAL_SETTINGS } from "../contracts/manual-settings.js";
 import { stringList, booleanMap, resourceValidators } from "./settings-sync-validation.js";
 import { DEFAULT_TRANSLATION_PROMPT, normalizeTranslationPrompt } from "../core/translation-model.js";
-import { ONE115_PLAYER_MODES, SUBTITLE_LANG_SUFFIXES, normalizeCloudSetting } from "../services/resource-settings-service.js";
+import { ONE115_PLAYER_MODES, ONE115_SEARCH_SCOPE_MODES, SUBTITLE_LANG_SUFFIXES, normalizeCloudSetting } from "../services/resource-settings-service.js";
 
 /** @param {import("./settings-registry.js").SettingsRegistry} registry */
 export function registerDefaultSettings(registry) {
@@ -191,13 +191,20 @@ export function registerDefaultSettings(registry) {
     });
     registry.register({
         key: "oneOneFiveConcurrency", owner: "OfflineFeature", label: "匹配并发数", description: "范围 1–10",
-        type: "number", defaultValue: 4, effect: "live", surfaces: ["full"], section: "cloud",
-        min: 1, max: 10, step: 1, normalize: (/** @type {unknown} */ value) => normalizeInteger(value, 4, 1, 10),
+        type: "number", defaultValue: 6, effect: "live", surfaces: ["full"], section: "cloud",
+        min: 1, max: 10, step: 1, normalize: (/** @type {unknown} */ value) => normalizeInteger(value, 6, 1, 10),
     });
     registry.register({
         key: "oneOneFiveCacheMinutes", owner: "OfflineFeature", label: "匹配缓存（分钟）", description: "范围 1–1440 分钟",
         type: "number", defaultValue: 60, effect: "live", surfaces: ["full"], section: "cloud",
         min: 1, max: 1440, step: 1, normalize: (/** @type {unknown} */ value) => normalizeInteger(value, 60, 1, 1440),
+    });
+    registry.register({
+        key: "oneOneFiveSearchScope", owner: "OfflineFeature", label: "115 搜索范围",
+        type: "select", defaultValue: "list-video-detail-all", effect: "live", surfaces: ["full"], section: "cloud",
+        options: Object.freeze([{ value: "list-video-detail-all", label: "列表仅搜视频（极速，详情全量）" }, { value: "all", label: "列表和详情都全量搜" }]),
+        normalize: (/** @type {unknown} */ value) => ONE115_SEARCH_SCOPE_MODES.includes(String(value)) ? String(value) : "list-video-detail-all",
+        validateSync: (/** @type {unknown} */ value) => typeof value === "string" && ONE115_SEARCH_SCOPE_MODES.includes(value),
     });
     registry.register({
         key: "oneOneFivePlayerMode", owner: "OfflineFeature", label: "115 播放器", description: "匹配影片的默认播放方式",

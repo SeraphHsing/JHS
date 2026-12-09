@@ -5,6 +5,7 @@ import { normalizeSubtitleLangSuffix, SUBTITLE_LANG_SUFFIXES } from "../core/sub
 import { MAGNET_SOURCE_IDS, validateCustomMagnetSource, validateHttpsBaseUrl } from "./magnet-source-registry.js";
 
 export const ONE115_PLAYER_MODES = Object.freeze(["official", "115master", "potplayer"]);
+export const ONE115_SEARCH_SCOPE_MODES = Object.freeze(["list-video-detail-all", "all"]);
 export const ONE115_SUBTITLE_DIR_MAX_LENGTH = 240;
 const INVALID_115_DIR_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INVALID_115_DIR_NAME_CHARS = /[\\:*?"<>|]/;
@@ -67,7 +68,7 @@ export function normalizeOneOneFiveSubtitleDefaultDir(value) {
 export function normalizeCloudSetting(key, value) {
     if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect"].includes(key)) return parseBooleanSetting(value, false);
     if (key === "offlineProviderMode") return ["ask", "123", "115"].includes(String(value)) ? String(value) : "ask";
-    if (key === "oneOneFiveConcurrency") return parseFiniteNumberSetting(value, 4, { min: 1, max: 10 });
+    if (key === "oneOneFiveConcurrency") return parseFiniteNumberSetting(value, 6, { min: 1, max: 10 });
     if (key === "oneOneFiveCacheMinutes") return parseFiniteNumberSetting(value, 60, { min: 1, max: 1440 });
     if (key === "oneOneFiveOfflineFolderId") {
         const folderId = typeof value === "string" ? value.trim() : "";
@@ -75,6 +76,7 @@ export function normalizeCloudSetting(key, value) {
         return folderId;
     }
     if (key === "oneOneFiveRenameTemplate") return typeof value === "string" ? value.trim() : "";
+    if (key === "oneOneFiveSearchScope") return ONE115_SEARCH_SCOPE_MODES.includes(String(value)) ? String(value) : "list-video-detail-all";
     if (key === "oneOneFivePlayerMode") return ONE115_PLAYER_MODES.includes(String(value)) ? String(value) : "official";
     if (key === "oneOneFiveSubtitleDefaultDir") return normalizeOneOneFiveSubtitleDefaultDir(value);
     if (key === "oneOneFiveSubtitleLangSuffix") return normalizeSubtitleLangSuffix(value);
@@ -132,10 +134,11 @@ export class ResourceSettingsService {
             enable115Match: parseBooleanSetting(settings.enable115Match),
             enable115LoginRedirect: parseBooleanSetting(settings.enable115LoginRedirect),
             providerMode: normalizeCloudSetting("offlineProviderMode", settings.offlineProviderMode),
-            concurrency: parseFiniteNumberSetting(settings.oneOneFiveConcurrency, 4, { min: 1, max: 10 }),
+            concurrency: parseFiniteNumberSetting(settings.oneOneFiveConcurrency, 6, { min: 1, max: 10 }),
             cacheMinutes: parseFiniteNumberSetting(settings.oneOneFiveCacheMinutes, 60, { min: 1, max: 1440 }),
             oneOneFiveOfflineFolderId: normalizeCloudSetting("oneOneFiveOfflineFolderId", settings.oneOneFiveOfflineFolderId),
             oneOneFiveRenameTemplate: normalizeCloudSetting("oneOneFiveRenameTemplate", settings.oneOneFiveRenameTemplate),
+            oneOneFiveSearchScope: normalizeCloudSetting("oneOneFiveSearchScope", settings.oneOneFiveSearchScope),
             oneOneFivePlayerMode: normalizeCloudSetting("oneOneFivePlayerMode", settings.oneOneFivePlayerMode),
             oneOneFiveSubtitleDefaultDir: subtitleDefaultDir,
             oneOneFiveSubtitleLangSuffix: normalizeCloudSetting("oneOneFiveSubtitleLangSuffix", settings.oneOneFiveSubtitleLangSuffix),
@@ -148,7 +151,7 @@ export class ResourceSettingsService {
     }
     saveCloudSettings(/** @type {ResourceRecord} */ value) {
         const normalized = { enable123Offline: normalizeCloudSetting("enable123Offline", value.enable123Offline), enable115Offline: normalizeCloudSetting("enable115Offline", value.enable115Offline), enable115Match: normalizeCloudSetting("enable115Match", value.enable115Match), enable115LoginRedirect: normalizeCloudSetting("enable115LoginRedirect", value.enable115LoginRedirect), offlineProviderMode: normalizeCloudSetting("offlineProviderMode", value.providerMode || "ask"), oneOneFiveConcurrency: normalizeCloudSetting("oneOneFiveConcurrency", value.concurrency), oneOneFiveCacheMinutes: normalizeCloudSetting("oneOneFiveCacheMinutes", value.cacheMinutes) };
-        for (const key of /** @type {const} */ (["oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix"])) {
+        for (const key of /** @type {const} */ (["oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "oneOneFiveSearchScope", "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix"])) {
             if (Object.hasOwn(value, key)) Object.assign(normalized, { [key]: normalizeCloudSetting(key, value[key]) });
         }
         return this.settings.patch(normalized);

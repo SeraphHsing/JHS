@@ -10,12 +10,12 @@ export const ONE115_SUBDIALOG_STYLES = `
 .jhs-cloud-115-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--jhs-space-1) var(--jhs-space-4);
+    gap: var(--jhs-space-half) var(--jhs-space-4);
     align-items: start;
 }
 .jhs-cloud-115-grid .jhs-setting-row {
     min-height: 0;
-    padding: var(--jhs-space-1) 0;
+    padding: var(--jhs-space-half) 0;
     gap: var(--jhs-space-1) var(--jhs-space-2);
     border-bottom: 0;
 }
@@ -135,6 +135,12 @@ export const ONE115_SUBDIALOG_STYLES = `
     .jhs-cloud-115-grid,
     .jhs-115-subdialog-grid {
         grid-template-columns: minmax(0, 1fr);
+    }
+    .jhs-cloud-115-grid {
+        gap: var(--jhs-space-1);
+    }
+    .jhs-cloud-115-grid .jhs-setting-row {
+        padding: var(--jhs-space-1) 0;
     }
     .jhs-cloud-115-grid .jhs-cloud-115-row--wide {
         grid-template-columns: minmax(0, 1fr);

@@ -240,12 +240,13 @@ test("cloud settings dependency status belongs only to the 115 sibling section",
   })();
   await expect(dialog.locator("#one-one-five-state")).toBeVisible();
   await expect(dialog.locator("#check-one-one-five-login")).toBeVisible();
-  await expect(dialog.locator("#cloud-settings-catalog .jhs-setting-row")).toHaveCount(13);
+  await expect(dialog.locator("#cloud-settings-catalog .jhs-setting-row")).toHaveCount(14);
   const one115 = dialog.locator('[data-jhs-cloud-group="115"]');
-  await expect(one115.locator(".jhs-setting-row")).toHaveCount(11);
+  await expect(one115.locator(".jhs-setting-row")).toHaveCount(12);
   await expect(one115.locator("#one-one-five-state")).toHaveCount(1);
   await expect(one115.locator("#oneOneFiveOfflineFolderId")).toBeVisible();
   await expect(one115.locator("#oneOneFiveRenameTemplate")).toBeVisible();
+  await expect(one115.locator('[data-jhs-setting="oneOneFiveSearchScope"] .jhs-select-trigger')).toBeVisible();
   await expect(one115.locator('[data-jhs-setting="oneOneFivePlayerMode"] .jhs-select-trigger')).toBeVisible();
   await expect(one115.locator("#oneOneFiveSubtitleDefaultDir")).toBeVisible();
   await expect(one115.locator('[data-jhs-setting="oneOneFiveSubtitleLangSuffix"] .jhs-select-trigger')).toBeVisible();
@@ -300,13 +301,13 @@ test("cloud settings retain the draft and committed value when saving fails", as
   test.skip(testInfo.project.name !== "desktop-wide", "one deterministic project covers cloud settings rollback");
   await fulfillHostFixtures(context);
   await page.goto("https://javdb.com/", { waitUntil: "domcontentloaded" });
-  await injectUserscriptRuntime(page, { settingOverrides: { oneOneFiveConcurrency: 4 } });
+  await injectUserscriptRuntime(page);
   await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog());
   const dialog = page.locator(".layui-layer");
   await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
   await clickSettingsCategory(dialog.locator('.side-menu-item[data-panel="cloud-panel"]'));
   const input = dialog.locator("#oneOneFiveConcurrency");
-  await expect(input).toHaveValue("4");
+  await expect(input).toHaveValue("6");
   await page.evaluate(() => {
     const settings = window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings");
     settings.update = () => Promise.reject(new Error("synthetic storage failure"));
@@ -316,12 +317,12 @@ test("cloud settings retain the draft and committed value when saving fails", as
   await dialog.locator("#saveBtn").click();
   await expect(input).toHaveValue("8");
   await expect(dialog.locator("#settings-draft-status")).toContainText("未保存");
-  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveConcurrency)).toBe(4);
+  await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveConcurrency ?? 6)).toBe(6);
   await page.evaluate(() => window.layer.closeAll());
   await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog());
   await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
   await clickSettingsCategory(dialog.locator('.side-menu-item[data-panel="cloud-panel"]'));
-  await expect(dialog.locator("#oneOneFiveConcurrency")).toHaveValue("4");
+  await expect(dialog.locator("#oneOneFiveConcurrency")).toHaveValue("6");
 });
 
 test("115 cloud field validation blocks invalid subtitle dir and subdialog Esc/draft sync leaves main settings intact", async ({ context, page }, testInfo) => {
@@ -342,6 +343,7 @@ test("115 cloud field validation blocks invalid subtitle dir and subdialog Esc/d
     for (const selector of [
       "#check-one-one-five-login",
       "#oneOneFiveSubtitleDefaultDir",
+      '[data-jhs-setting="oneOneFiveSearchScope"] .jhs-select-trigger',
       '[data-jhs-setting="oneOneFivePlayerMode"] .jhs-select-trigger',
       '[data-jhs-setting="oneOneFiveSubtitleLangSuffix"] .jhs-select-trigger',
     ]) {
