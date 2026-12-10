@@ -75,6 +75,59 @@ function parseJavDbMovieActors(root, baseUrl) {
     return { actors, panel };
 }
 
+/** @param {string | null | undefined} value */
+function cleanJavDbMetadataText(value) {
+    return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Extract maker, series, and deduplicated tags from JavDB detail `.panel-block` nodes.
+ * @param {Document | Element} root
+ * @returns {{maker: string, series: string, tags: readonly string[]}}
+ */
+function parseJavDbMovieMetadata(root) {
+    let primaryMaker = "";
+    let fallbackPublisher = "";
+    let series = "";
+    /** @type {string[]} */
+    const tags = [];
+    const seenTags = new Set();
+
+    /** @param {Element} block */
+    const readValueText = (block) => {
+        const valueEl = block.querySelector(".value");
+        if (valueEl) return cleanJavDbMetadataText(valueEl.textContent);
+        const clone = /** @type {Element} */ (block.cloneNode(true));
+        clone.querySelectorAll("strong, .label").forEach((node) => node.remove());
+        return cleanJavDbMetadataText(clone.textContent).replace(/^[:：]\s*/u, "");
+    };
+
+    for (const block of root.querySelectorAll(".panel-block")) {
+        if (block.closest(".movie-list, .masonry")) continue;
+        const label = cleanJavDbMetadataText(block.querySelector("strong, .label")?.textContent).replace(/\s*[:：]\s*$/u, "");
+        if (!label) continue;
+        if (!primaryMaker && /^(?:片商|製作商|制作商)$/u.test(label)) {
+            primaryMaker = readValueText(block);
+        } else if (!fallbackPublisher && /^(?:發行商|发行商)$/u.test(label)) {
+            fallbackPublisher = readValueText(block);
+        } else if (!series && /^系列$/u.test(label)) {
+            series = readValueText(block);
+        } else if (/^(?:類別|类别|標籤|标签)$/u.test(label)) {
+            const container = block.querySelector(".value") ?? block;
+            const tagNodes = [...container.querySelectorAll("a, .tag")].filter((node) => !node.closest("strong, .label"));
+            const candidates = tagNodes.length
+                ? tagNodes.map((node) => cleanJavDbMetadataText(node.textContent))
+                : readValueText(block).split(/[,，、\n\r]+/u).map(cleanJavDbMetadataText);
+            for (const tag of candidates) {
+                if (!tag || seenTags.has(tag)) continue;
+                seenTags.add(tag);
+                tags.push(tag);
+            }
+        }
+    }
+
+    return { maker: primaryMaker || fallbackPublisher, series, tags: Object.freeze(tags) };
+}
+
 export class JavDbHostAdapter {
     getDetailReviewActionSelector() {
         return '[data-jhs-workspace-site="javdb"] .video-meta-panel .movie-panel-info > .review-buttons :is(a.button, button.button):not(.review-buttons :is(.modal, [role="dialog"]) *, .jhs-btn, [id^="jhs-"])';
@@ -256,6 +309,7 @@ export class JavDbHostAdapter {
     readMovieActors(root = this.document, baseUrl = this.location.href) {
         return parseJavDbMovieActors(root, baseUrl);
     }
+    /** Read normalized metadata for the active JavDB movie detail page. */
     readMovieInfo() {
         const ref = this.readMovieRef();
         if (!ref) return null;
@@ -263,7 +317,8 @@ export class JavDbHostAdapter {
         const dateLabel = [...this.document.querySelectorAll("strong")].find((element) => element.textContent?.includes("日期:"));
         const publishTime = dateLabel?.parentElement?.querySelector(".value")?.textContent?.trim() ?? "";
         const title = this.document.querySelector(".column-video-info h1, .video-detail h1, .video-title, h2.title")?.textContent?.trim() ?? "";
-        return Object.freeze({ ...ref, title, actress: actors.filter(actor => actor.role === "actress").map(actor => actor.name).join(" "), actors: actors.filter(actor => actor.role === "actor").map(actor => actor.name).join(" "), publishTime });
+        const { maker, series, tags } = parseJavDbMovieMetadata(this.document);
+        return Object.freeze({ ...ref, title, actress: actors.filter(actor => actor.role === "actress").map(actor => actor.name).join(" "), actors: actors.filter(actor => actor.role === "actor").map(actor => actor.name).join(" "), publishTime, maker, series, tags });
     }
     /** Resolve native result ownership equally for live and fetched documents. @param {Document | Element} [sourceRoot] */
     resolveListBoundary(sourceRoot = this.document) {

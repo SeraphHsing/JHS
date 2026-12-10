@@ -9,6 +9,94 @@ import { getMovieStateEligibility, normalizeMovieCarNum } from "../../core/movie
 const JAVBUS_LIST_PREFIXES = new Set([ "star", "genre", "maker", "actress", "series", "tag", "search", "director", "studio", "label" ]);
 const JAVBUS_ACTOR_PATH = /\/star\/([^/?#]+)/u;
 
+/** @param {string | null | undefined} value */
+function cleanJavBusMetadataText(value) {
+    return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** @param {Element} element */
+function isJavBusActorNode(element) {
+    return element.matches('[onmouseover*="star_"], a[href*="/star/"]')
+        || Boolean(element.querySelector('[onmouseover*="star_"], a[href*="/star/"]'));
+}
+
+/** Extract maker, series, and deduplicated tags from JavBus `.info p` detail blocks.
+ * @param {Document | Element} root
+ * @returns {{maker: string, series: string, tags: readonly string[]}}
+ */
+function parseJavBusMovieMetadata(root) {
+    const infoRoot = root.querySelector(".info") ?? root;
+    let primaryMaker = "";
+    let fallbackPublisher = "";
+    let series = "";
+    /** @type {string[]} */
+    const tags = [];
+    const seenTags = new Set();
+
+    /** @param {Element} paragraph @param {Element | null} header */
+    const readParagraphValue = (paragraph, header) => {
+        if (header && header !== paragraph) {
+            const clone = /** @type {Element} */ (paragraph.cloneNode(true));
+            clone.querySelectorAll(".header").forEach((node) => node.remove());
+            return cleanJavBusMetadataText(clone.textContent).replace(/^[:：]\s*/u, "");
+        }
+        const next = paragraph.nextElementSibling;
+        if (!next || next.matches(".header") || next.querySelector(".header") || isJavBusActorNode(next)) return "";
+        return cleanJavBusMetadataText(next.textContent);
+    };
+
+    /** @param {Element} container @param {boolean} stripHeader */
+    const collectTags = (container, stripHeader) => {
+        const links = [...container.querySelectorAll(".genre a, a")].filter((node) => !node.closest(".header") && !isJavBusActorNode(node) && !node.closest('[onmouseover*="star_"]'));
+        if (links.length) return links.map((node) => cleanJavBusMetadataText(node.textContent));
+        const genres = [...container.querySelectorAll(".genre")].filter((node) => !node.closest(".header") && !isJavBusActorNode(node));
+        if (genres.length) return genres.map((node) => cleanJavBusMetadataText(node.textContent));
+        if (container.matches(".genre") && !isJavBusActorNode(container)) return [cleanJavBusMetadataText(container.textContent)];
+        if (isJavBusActorNode(container)) return [];
+        const text = stripHeader ? readParagraphValue(container, container.querySelector(".header")) : cleanJavBusMetadataText(container.textContent);
+        return text ? text.split(/[,，、\n\r]+/u).map(cleanJavBusMetadataText) : [];
+    };
+
+    /** @param {readonly string[]} candidates */
+    const pushTags = (candidates) => {
+        for (const tag of candidates) {
+            if (!tag || seenTags.has(tag)) continue;
+            seenTags.add(tag);
+            tags.push(tag);
+        }
+    };
+
+    for (const paragraph of infoRoot.querySelectorAll("p")) {
+        const header = paragraph.matches(".header") ? paragraph : paragraph.querySelector(".header");
+        const label = cleanJavBusMetadataText(header?.textContent).replace(/\s*[:：]\s*$/u, "");
+        if (!label) continue;
+        if (!primaryMaker && /^(?:製作商|制作商)$/u.test(label)) {
+            primaryMaker = readParagraphValue(paragraph, header);
+        } else if (!fallbackPublisher && /^(?:發行商|发行商)$/u.test(label)) {
+            fallbackPublisher = readParagraphValue(paragraph, header);
+        } else if (!series && /^系列$/u.test(label)) {
+            series = readParagraphValue(paragraph, header);
+        } else if (/^(?:類別|类别)$/u.test(label)) {
+            const inlineTags = paragraph.matches(".header") ? [] : collectTags(paragraph, true).filter(Boolean);
+            if (inlineTags.length) {
+                pushTags(inlineTags);
+                continue;
+            }
+            let sibling = paragraph.nextElementSibling;
+            if (sibling?.matches(".genre")) {
+                while (sibling && sibling.matches(".genre") && !sibling.matches(".header") && !sibling.querySelector(".header") && !isJavBusActorNode(sibling)) {
+                    pushTags(collectTags(sibling, false));
+                    sibling = sibling.nextElementSibling;
+                }
+            } else if (sibling && !sibling.matches(".header") && !sibling.querySelector(".header") && !isJavBusActorNode(sibling)) {
+                pushTags(collectTags(sibling, false));
+            }
+        }
+    }
+
+    return { maker: primaryMaker || fallbackPublisher, series, tags: Object.freeze(tags) };
+}
+
 export class JavBusHostAdapter {
     /** @param {string} route */
     getTitleKeywordSelector(route) { return route === "detail" ? ".row.movie h3,.container > h3,.current-title" : ".video-title,.jhs-fc2-title"; }
@@ -122,6 +210,7 @@ export class JavBusHostAdapter {
         });
         return { actors, panel };
     }
+    /** Read normalized metadata for the active JavBus movie detail page. */
     readMovieInfo() {
         const ref = this.readMovieRef();
         if (!ref) return null;
@@ -129,7 +218,8 @@ export class JavBusHostAdapter {
         const release = [...this.document.querySelectorAll("span.header")].find((element) => element.textContent?.includes("發行日期:"));
         const publishTime = release?.parentElement?.textContent?.replace("發行日期:", "").trim() ?? "";
         const title = this.document.querySelector(".container > h3, .container > .row > h3")?.textContent?.trim() ?? "";
-        return Object.freeze({ ...ref, title, actress, actors: "", publishTime });
+        const { maker, series, tags } = parseJavBusMovieMetadata(this.document);
+        return Object.freeze({ ...ref, title, actress, actors: "", publishTime, maker, series, tags });
     }
     locateListRoot() { return this.document.querySelector(".masonry"); }
     locateListItems() { return [...(this.locateListRoot()?.querySelectorAll(":scope > .item, :scope > .movie-box") ?? [])]; }

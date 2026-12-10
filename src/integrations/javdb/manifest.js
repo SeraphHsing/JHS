@@ -10,6 +10,27 @@ import { createJavDbWebReview } from "./web-review.js";
 
 const API_ORIGIN = "https://jdforrepam.com";
 
+/** @param {unknown} value */
+function readDetailName(value) {
+    return typeof value === "string" ? value.trim() : "";
+}
+
+/** @param {unknown} rawTags @returns {readonly string[]} */
+function normalizeJavDbTags(rawTags) {
+    if (!Array.isArray(rawTags)) return Object.freeze([]);
+    /** @type {string[]} */
+    const tags = [];
+    const seen = new Set();
+    for (const entry of rawTags) {
+        const raw = typeof entry === "string" ? entry : readDetailName(entry?.name);
+        const name = raw.replace(/\s+/g, " ").trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        tags.push(name);
+    }
+    return Object.freeze(tags);
+}
+
 /** @param {{request: (options: Record<string, any>, scope?: any) => Promise<any>}} http @param {() => string} sign @param {Pick<import("../../platform/hosts/javdb-host-adapter.js").JavDbHostAdapter, "parseActorMoviePage" | "parseActorCollection" | "parseActorSearch"> | null} hostAdapter @param {{get:(key:string)=>Promise<string>} | null} [credential] */
 export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapter = null, credential = null) {
     /** @param {string} baseUrl */
@@ -154,6 +175,9 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
             if (!movie?.number) throw new Error(payload?.message || "JavDB detail response is invalid");
             const imageUrls = Array.isArray(movie.preview_images) ? movie.preview_images.map((/** @type {any} */ image) => String(image.large_url || "").replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com")).filter(Boolean) : [];
             const coverUrl = movie.cover_url ? String(movie.cover_url).replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com") : "";
+            const maker = readDetailName(movie.maker_name) || readDetailName(movie.maker?.name) || readDetailName(movie.maker);
+            const series = readDetailName(movie.series_name) || readDetailName(movie.series?.name) || readDetailName(movie.series);
+            const tags = normalizeJavDbTags(movie.tags);
             return Object.freeze({
                 movieId: String(movie.id || movieId), carNum: normalizeMovieCarNum(movie.number),
                 title: String(movie.title || movie.origin_title || ""),
@@ -162,6 +186,7 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
                 actors: Array.isArray(movie.actors) ? movie.actors.map((/** @type {any} */ actor) => Object.freeze({ id: String(actor.id), name: String(actor.name || ""), gender: Number(actor.gender) })) : [],
                 duration: Number(movie.duration) || null, score: Number(movie.score) || 0, releaseDate: movie.release_date || null,
                 watchedCount: Number(movie.watched_count) || 0, imageUrls: Object.freeze(imageUrls), providerId: "javdb",
+                maker, series, tags,
             });
         },
         /** @param {Record<string, unknown>} movieRef @param {{scope?: any}} [options] */
