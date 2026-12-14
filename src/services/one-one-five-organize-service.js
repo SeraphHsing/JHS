@@ -1,0 +1,2155 @@
+// @ts-check
+
+import { normalizeCarNum } from "../core/constants.js";
+import { LifecycleScope } from "../core/lifecycle-scope.js";
+import {
+    ONE115_ORGANIZE_MAX_DEPTH,
+    ONE115_ORGANIZE_MAX_FOLDERS,
+    build115TemplateFields,
+    classify115Item,
+    extractLocal115Code,
+    is115Fc2Code,
+    plan115OrganizeTree,
+    render115Template,
+    resolve115Fc2Layout,
+} from "../core/one-one-five-organize-rules.js";
+
+export const ONE115_ORGANIZE_JOBS_KEY = "jhs_one115_organize_jobs_v1";
+export const ONE115_ORGANIZE_LEADER_KEY = "jhs_one115_organize_leader_v1";
+export const ONE115_ORGANIZE_LOCK_NAME = "jhs_one115_organize_runner_v1";
+export const ONE115_ORGANIZE_SCHEMA_VERSION = 1;
+
+export const ONE115_ORGANIZE_JOB_STATUS = Object.freeze({
+    Queued: "Queued",
+    Polling: "Polling",
+    Settling: "Settling",
+    PlanReady: "PlanReady",
+    Executing: "Executing",
+    Done: "Done",
+    TimedOut: "TimedOut",
+    Blocked: "Blocked",
+    Failed: "Failed",
+});
+
+/** @type {Set<string>} */
+const TERMINAL_STATUSES = new Set([
+    ONE115_ORGANIZE_JOB_STATUS.Done,
+    ONE115_ORGANIZE_JOB_STATUS.TimedOut,
+    ONE115_ORGANIZE_JOB_STATUS.Blocked,
+    ONE115_ORGANIZE_JOB_STATUS.Failed,
+]);
+
+const DEFAULT_POLL_BACKOFF_MS = Object.freeze([2000, 3000, 5000, 8000, 12000, 15000]);
+const DEFAULT_POLL_TIMEOUT_MS = 300_000;
+const DEFAULT_SETTLE_INTERVAL_MS = 1000;
+const DEFAULT_SETTLE_TIMEOUT_MS = 15_000;
+const DEFAULT_SETTLE_STABLE_COUNT = 2;
+const DEFAULT_FOLD_POLL_ATTEMPTS = 3;
+const DEFAULT_FOLD_POLL_INTERVAL_MS = 600;
+const DEFAULT_FLATTEN_DELAY_MS = 1200;
+const DEFAULT_FLATTEN_MOVE_RETRIES = 4;
+const DEFAULT_FLATTEN_RETRY_DELAY_MS = 1800;
+const DEFAULT_FLATTEN_EMPTY_CHECK_ATTEMPTS = 6;
+const DEFAULT_FLATTEN_EMPTY_CHECK_INTERVAL_MS = 1200;
+const DEFAULT_LEADER_TTL_MS = 20_000;
+const DEFAULT_LEADER_RENEW_INTERVAL_MS = 6_000;
+const DEFAULT_LEADER_SETTLE_MS = 300;
+const MAX_DELETE_BATCH_SIZE = 60;
+const MAX_TERMINAL_JOBS = 50;
+const MAX_TOTAL_JOBS = 100;
+const MAX_BEFORE_FOLDERS = 3;
+
+/**
+ * @typedef {Object} TimerPort
+ * @property {(fn: () => void, ms: number) => any} setTimeout
+ * @property {(id: any) => void} clearTimeout
+ * @property {(fn: () => void, ms: number) => any} setInterval
+ * @property {(id: any) => void} clearInterval
+ */
+
+/**
+ * @typedef {Object} BeforeFolderSnapshot
+ * @property {string} folderId
+ * @property {string} name
+ * @property {string} code
+ * @property {string[]} childIds
+ */
+
+/**
+ * @typedef {Object} OrganizeJob
+ * @property {string} id
+ * @property {string} accountId
+ * @property {string} carNum
+ * @property {string} resourceUrl
+ * @property {string} taskId
+ * @property {string} infoHash
+ * @property {string} targetFolderId
+ * @property {string} targetFolderPath
+ * @property {string[]} beforeIds
+ * @property {BeforeFolderSnapshot[]} beforeFolderIds
+ * @property {string} status
+ * @property {string} blockReason
+ * @property {string} errorMessage
+ * @property {"folder" | "flat" | "merged" | "fc2-cd" | ""} kind
+ * @property {string} resultFolderId
+ * @property {string} resultFolderName
+ * @property {string} resultItemId
+ * @property {string} resultItemName
+ * @property {string[]} mergedNewIds
+ * @property {boolean | undefined} autoOrganize
+ * @property {boolean | undefined} flatten
+ * @property {number | undefined} minSizeMb
+ * @property {string | undefined} renameTemplate
+ * @property {string | undefined} folderTemplate
+ * @property {Record<string, any>} meta
+ * @property {boolean} verified
+ * @property {Record<string, any> | null} fc2Layout
+ * @property {Record<string, any> | null} plan
+ * @property {string} folderTargetName
+ * @property {string[]} warnings
+ * @property {number} createdAt
+ * @property {number} updatedAt
+ * @property {number | null} startedAt
+ * @property {number | null} finishedAt
+ */
+
+/**
+ * @typedef {Object} OrganizeServiceOptions
+ * @property {any} offline
+ * @property {any} storage
+ * @property {{snapshot?: () => Record<string, any>} | null} [settings]
+ * @property {(info: {carNum: string, accountId: string, jobId: string}) => void} [onMovieMutated]
+ * @property {LockManager | null} [locks]
+ * @property {string} [origin]
+ * @property {() => number} [now]
+ * @property {TimerPort} [timers]
+ * @property {{warn?: Function, error?: Function, debug?: Function}} [logger]
+ * @property {readonly number[]} [pollBackoffMs]
+ * @property {number} [pollTimeoutMs]
+ * @property {number} [settleIntervalMs]
+ * @property {number} [settleTimeoutMs]
+ * @property {number} [settleStableCount]
+ * @property {number} [foldPollAttempts]
+ * @property {number} [foldPollIntervalMs]
+ * @property {number} [flattenDelayMs]
+ * @property {number} [flattenMoveRetries]
+ * @property {number} [flattenRetryDelayMs]
+ * @property {number} [flattenEmptyCheckAttempts]
+ * @property {number} [flattenEmptyCheckIntervalMs]
+ * @property {number} [leaderTtlMs]
+ * @property {number} [leaderRenewIntervalMs]
+ * @property {number} [leaderSettleMs]
+ */
+
+/** @template T @param {T} value @returns {T} */
+function deepFreeze(value) {
+    if (!value || typeof value !== "object") return value;
+    if (Object.isFrozen(value)) return value;
+    if (Array.isArray(value)) {
+        for (const item of value) deepFreeze(item);
+        return Object.freeze(value);
+    }
+    for (const key of Object.keys(value)) {
+        deepFreeze(/** @type {Record<string, unknown>} */ (value)[key]);
+    }
+    return Object.freeze(value);
+}
+
+/** @type {Set<string>} */
+const SENSITIVE_CREDENTIAL_KEYS = new Set(["cookie", "cookies", "token", "pickcode"]);
+
+/** @template T @param {T} value @returns {T} */
+function cloneSanitizedValue(value) {
+    if (value === undefined || value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+        return /** @type {T} */ (value.map((item) => cloneSanitizedValue(item)));
+    }
+    if (value instanceof Date) {
+        return /** @type {T} */ (new Date(value.getTime()));
+    }
+    /** @type {Record<string, any>} */
+    const out = {};
+    for (const key of Object.keys(value)) {
+        if (SENSITIVE_CREDENTIAL_KEYS.has(key.toLowerCase())) continue;
+        out[key] = cloneSanitizedValue(/** @type {Record<string, any>} */ (value)[key]);
+    }
+    return /** @type {T} */ (out);
+}
+
+/** @param {Record<string, any>} item @param {any[]} [entries] @returns {Record<string, any>} */
+function buildSafeOrganizeTreeNode(item, entries) {
+    /** @type {Record<string, any>} */
+    const node = {
+        name: String(item?.name ?? ""),
+        isFolder: Boolean(item?.isFolder),
+    };
+    if (item?.size !== undefined) node.size = item.size;
+    if (item?.fileId !== undefined && item?.fileId !== "") node.fileId = String(item.fileId);
+    if (item?.folderId !== undefined && item?.folderId !== "") node.folderId = String(item.folderId);
+    if (item?.id !== undefined && item?.id !== "") node.id = String(item.id);
+    if (item?.cid !== undefined && item?.cid !== "") node.cid = String(item.cid);
+    if (item?.fid !== undefined && item?.fid !== "") node.fid = String(item.fid);
+    if (typeof item?.dirPath === "string" && item.dirPath) node.dirPath = item.dirPath;
+    if (typeof item?.path === "string" && item.path) node.path = item.path;
+    if (Array.isArray(entries)) {
+        node.entries = entries;
+    } else if (!node.isFolder) {
+        if (item?.entries !== undefined) node.entries = cloneSanitizedValue(item.entries);
+        if (item?.children !== undefined) node.children = cloneSanitizedValue(item.children);
+    }
+    return node;
+}
+
+/** @param {unknown} item @returns {string} */
+function readEntryId(item) {
+    if (!item || typeof item !== "object") return "";
+    const record = /** @type {Record<string, unknown>} */ (item);
+    if (record.isFolder) return String(record.folderId ?? record.id ?? record.cid ?? "").trim();
+    return String(record.fileId ?? record.id ?? record.fid ?? "").trim();
+}
+
+/** @param {unknown} resource @returns {string} */
+function extractInfoHash(resource) {
+    const text = String(resource ?? "").trim();
+    if (!text) return "";
+    const match = text.match(/urn:btih:([a-z0-9]{32,40})/i);
+    return match ? match[1].toLowerCase() : "";
+}
+
+/** @param {unknown} value @returns {string} */
+function normalizeCodeSafe(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    const extracted = extractLocal115Code(raw);
+    if (extracted) return extracted;
+    return normalizeCarNum(raw) || raw.toUpperCase();
+}
+
+/** @param {unknown} status @returns {boolean} */
+function isTaskDoneStatus(status) {
+    return status === "完成" || status === 2 || status === "2" || status === 11 || status === "11";
+}
+
+/** @param {unknown} status @returns {boolean} */
+function isTaskFailedStatus(status) {
+    return status === "失败" || status === -1 || status === "-1" || status === 3 || status === "3" || status === 9 || status === "9";
+}
+
+/** @param {unknown} status @returns {boolean} */
+function isTaskInProgressStatus(status) {
+    return status === "等待" || status === "下载中" || status === 0 || status === "0" || status === 1 || status === "1";
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isAbortError(error) {
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    return record?.name === "AbortError" || record?.code === "ABORTED";
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isLeadershipLostError(error) {
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    return record?.code === "LEADERSHIP_LOST";
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isAccountMismatchError(error) {
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const code = String(record?.code ?? "");
+    if (code === "PAN115_ACCOUNT_MISMATCH" || code === "SUBMISSION_ACCOUNT_CHANGED") return true;
+    if (code === "AUTH_REQUIRED" && /账号|切换/.test(String(record?.message ?? ""))) return true;
+    return false;
+}
+
+/** @param {unknown} error @returns {string} */
+function errorMessage(error) {
+    if (error instanceof Error) return error.message;
+    return String(error ?? "未知错误");
+}
+
+/** @param {number} ms @param {AbortSignal | null | undefined} signal @param {TimerPort} timers */
+function waitWithSignal(ms, signal, timers) {
+    if (signal?.aborted) {
+        return Promise.reject(Object.assign(new Error("操作已取消"), { name: "AbortError", code: "ABORTED" }));
+    }
+    const duration = Math.max(0, Number(ms) || 0);
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            timers.clearTimeout(timerId);
+            reject(Object.assign(new Error("操作已取消"), { name: "AbortError", code: "ABORTED" }));
+        };
+        const timerId = timers.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            resolve(undefined);
+        }, duration);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
+}
+
+/** @param {unknown} input @returns {BeforeFolderSnapshot[]} */
+function normalizeBeforeFolders(input) {
+    if (!Array.isArray(input)) return [];
+    /** @type {BeforeFolderSnapshot[]} */
+    const out = [];
+    for (const raw of input) {
+        if (out.length >= MAX_BEFORE_FOLDERS) break;
+        if (typeof raw === "string") {
+            const folderId = raw.trim();
+            if (folderId) out.push({ folderId, name: "", code: "", childIds: [] });
+            continue;
+        }
+        if (!raw || typeof raw !== "object") continue;
+        const record = /** @type {Record<string, any>} */ (raw);
+        const folderId = String(record.folderId ?? record.id ?? record.cid ?? "").trim();
+        if (!folderId) continue;
+        const name = String(record.name ?? "").trim();
+        const code = normalizeCodeSafe(record.code ?? name);
+        const childIds = Array.isArray(record.childIds)
+            ? [...new Set(record.childIds.map((/** @type {unknown} */ id) => String(id ?? "").trim()).filter(Boolean))]
+            : [];
+        out.push({ folderId, name, code, childIds });
+    }
+    return out;
+}
+
+/** @param {unknown} rawMeta @returns {Record<string, any>} */
+function sanitizeJobMeta(rawMeta) {
+    // Strip any accidental sensitive keys recursively from persisted metadata.
+    return rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
+        ? cloneSanitizedValue(/** @type {Record<string, any>} */ (rawMeta))
+        : {};
+}
+
+/** @param {unknown} raw @returns {OrganizeJob | null} */
+function sanitizeJob(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const record = /** @type {Record<string, any>} */ (raw);
+    const id = String(record.id ?? "").trim();
+    const accountId = String(record.accountId ?? "").trim();
+    if (!id || !accountId) return null;
+    const meta = sanitizeJobMeta(record.meta);
+    return {
+        id,
+        accountId,
+        carNum: String(record.carNum ?? "").trim(),
+        resourceUrl: String(record.resourceUrl ?? "").trim(),
+        taskId: String(record.taskId ?? "").trim(),
+        infoHash: String(record.infoHash ?? extractInfoHash(record.resourceUrl)).trim().toLowerCase(),
+        targetFolderId: String(record.targetFolderId ?? "0").trim() || "0",
+        targetFolderPath: String(record.targetFolderPath ?? "").trim(),
+        beforeIds: Array.isArray(record.beforeIds)
+            ? [...new Set(record.beforeIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
+            : [],
+        beforeFolderIds: normalizeBeforeFolders(record.beforeFolderIds),
+        status: String(record.status ?? ONE115_ORGANIZE_JOB_STATUS.Queued),
+        blockReason: String(record.blockReason ?? ""),
+        errorMessage: String(record.errorMessage ?? ""),
+        kind: /** @type {OrganizeJob["kind"]} */ (String(record.kind ?? "")),
+        resultFolderId: String(record.resultFolderId ?? ""),
+        resultFolderName: String(record.resultFolderName ?? ""),
+        resultItemId: String(record.resultItemId ?? ""),
+        resultItemName: String(record.resultItemName ?? ""),
+        mergedNewIds: Array.isArray(record.mergedNewIds)
+            ? [...new Set(record.mergedNewIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
+            : [],
+        autoOrganize: typeof record.autoOrganize === "boolean" ? record.autoOrganize : undefined,
+        flatten: typeof record.flatten === "boolean" ? record.flatten : undefined,
+        minSizeMb: typeof record.minSizeMb === "number" && Number.isFinite(record.minSizeMb) ? record.minSizeMb : undefined,
+        renameTemplate: typeof record.renameTemplate === "string" ? record.renameTemplate : undefined,
+        folderTemplate: typeof record.folderTemplate === "string" ? record.folderTemplate : undefined,
+        meta,
+        verified: record.verified !== false,
+        fc2Layout: record.fc2Layout && typeof record.fc2Layout === "object" ? cloneSanitizedValue(record.fc2Layout) : null,
+        plan: record.plan && typeof record.plan === "object" ? sanitizePlanSnapshot(record.plan) : null,
+        folderTargetName: String(record.folderTargetName ?? ""),
+        warnings: Array.isArray(record.warnings) ? record.warnings.map((/** @type {unknown} */ w) => String(w)) : [],
+        createdAt: Number(record.createdAt) || 0,
+        updatedAt: Number(record.updatedAt) || 0,
+        startedAt: typeof record.startedAt === "number" ? record.startedAt : null,
+        finishedAt: typeof record.finishedAt === "number" ? record.finishedAt : null,
+    };
+}
+
+/** @param {OrganizeJob[]} jobs @returns {OrganizeJob[]} */
+function trimJobsForStorage(jobs) {
+    /** @type {OrganizeJob[]} */
+    const active = [];
+    /** @type {OrganizeJob[]} */
+    const terminal = [];
+    for (const job of jobs) {
+        if (TERMINAL_STATUSES.has(job.status)) terminal.push(job);
+        else active.push(job);
+    }
+    terminal.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+    const keptTerminal = terminal.slice(0, MAX_TERMINAL_JOBS);
+    const combined = [...active, ...keptTerminal];
+    if (combined.length <= MAX_TOTAL_JOBS) return combined;
+    const remainingSlots = Math.max(0, MAX_TOTAL_JOBS - active.length);
+    return [...active.slice(0, MAX_TOTAL_JOBS), ...keptTerminal.slice(0, remainingSlots)];
+}
+
+/** @param {OrganizeJob} job @param {Record<string, any>} settingsSnapshot */
+function isAutoOrganizeEnabled(job, settingsSnapshot) {
+    if (typeof job.autoOrganize === "boolean") return job.autoOrganize;
+    return Boolean(settingsSnapshot?.enable115OfflineAutoOrganize);
+}
+
+/** @param {OrganizeJob} job @param {Record<string, any>} settingsSnapshot */
+function resolveJobSettings(job, settingsSnapshot) {
+    const safeSettings = settingsSnapshot && typeof settingsSnapshot === "object" ? settingsSnapshot : {};
+    const flatten = typeof job.flatten === "boolean" ? job.flatten : Boolean(safeSettings.enable115OfflineFlatten);
+    const minSizeMb = typeof job.minSizeMb === "number" && Number.isFinite(job.minSizeMb)
+        ? job.minSizeMb
+        : Number(safeSettings.oneOneFiveOfflineMinSizeMb ?? 150);
+    const renameTemplate = typeof job.renameTemplate === "string"
+        ? job.renameTemplate
+        : String(safeSettings.oneOneFiveRenameTemplate ?? "${code}${suffix}");
+    const folderTemplate = typeof job.folderTemplate === "string"
+        ? job.folderTemplate
+        : String(safeSettings.oneOneFiveOfflineFolderTemplate ?? "${code}${suffix}");
+    return { flatten, minSizeMb, renameTemplate, folderTemplate };
+}
+
+/** @param {OrganizeJob} job @param {Record<string, any>} settingsSnapshot */
+function needsAutomaticProcessing(job, settingsSnapshot) {
+    if (TERMINAL_STATUSES.has(job.status)) return false;
+    if (job.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady) {
+        return isAutoOrganizeEnabled(job, settingsSnapshot) && !job.plan?.cleanupBlocked;
+    }
+    return true;
+}
+
+/** @param {OrganizeJob} job @param {readonly Record<string, any>[]} items */
+function matchTaskInList(job, items) {
+    if (!Array.isArray(items) || !items.length) return null;
+    if (job.taskId) {
+        const byId = items.find((item) => String(item?.id ?? "").trim().toLowerCase() === job.taskId.toLowerCase());
+        if (byId) return byId;
+    }
+    if (job.infoHash) {
+        const byHash = items.find((item) => String(item?.id ?? "").trim().toLowerCase() === job.infoHash);
+        if (byHash) return byHash;
+    }
+    const targetCode = normalizeCodeSafe(job.carNum);
+    if (targetCode) {
+        const byCode = items.find((item) => {
+            const name = String(item?.name ?? "");
+            if (!name) return false;
+            const extracted = normalizeCodeSafe(name);
+            return extracted === targetCode || name.toUpperCase().includes(targetCode);
+        });
+        if (byCode) return byCode;
+    }
+    return null;
+}
+
+/** @param {unknown} items @returns {any[]} */
+function stripPlanItemsTreeRefs(items) {
+    if (!Array.isArray(items)) return [];
+    return items.map((item) => {
+        const sanitized = cloneSanitizedValue(item);
+        if (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized) && sanitized.isFolder) {
+            // Strip nested folder subtrees from flat plan items; keep non-folder entries intact for safety-rail tests.
+            delete sanitized.entries;
+            delete sanitized.children;
+        }
+        return sanitized;
+    });
+}
+
+/** @param {Record<string, any>} plan */
+function sanitizePlanSnapshot(plan) {
+    const safeFlatten = plan?.flattenPlan && typeof plan.flattenPlan === "object"
+        ? {
+            ...cloneSanitizedValue(plan.flattenPlan),
+            ...(Object.hasOwn(plan.flattenPlan, "moves") ? { moves: stripPlanItemsTreeRefs(plan.flattenPlan.moves) } : {}),
+        }
+        : cloneSanitizedValue(plan?.flattenPlan);
+    return cloneSanitizedValue({
+        kind: plan?.kind,
+        keeps: stripPlanItemsTreeRefs(plan?.keeps),
+        junk: stripPlanItemsTreeRefs(plan?.junk),
+        cleanupBlocked: Boolean(plan?.cleanupBlocked),
+        cleanupBlockReason: String(plan?.cleanupBlockReason ?? ""),
+        flattenPlan: safeFlatten,
+        stats: plan?.stats,
+        renames: stripPlanItemsTreeRefs(plan?.renames),
+    });
+}
+
+export class OneOneFiveOrganizeService {
+    /** @param {OrganizeServiceOptions} options */
+    constructor(options) {
+        if (!options || typeof options !== "object") throw new TypeError("OneOneFiveOrganizeService options are required");
+        if (!options.offline) throw new TypeError("OneOneFiveOrganizeService requires offline");
+        if (!options.storage) throw new TypeError("OneOneFiveOrganizeService requires storage");
+
+        this.offline = options.offline;
+        this.storage = options.storage;
+        this.settings = options.settings ?? null;
+        this.onMovieMutated = options.onMovieMutated ?? null;
+        this.locks = options.locks === undefined ? globalThis.navigator?.locks ?? null : options.locks;
+        this.origin = String(options.origin ?? globalThis.location?.origin ?? "");
+        this.now = options.now ?? (() => Date.now());
+        /** @type {TimerPort} */
+        this.timers = options.timers ?? {
+            setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+            clearTimeout: (id) => globalThis.clearTimeout(id),
+            setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+            clearInterval: (id) => globalThis.clearInterval(id),
+        };
+        this.logger = options.logger ?? null;
+
+        this.pollBackoffMs = options.pollBackoffMs?.length ? [...options.pollBackoffMs] : [...DEFAULT_POLL_BACKOFF_MS];
+        this.pollTimeoutMs = Number(options.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS);
+        this.settleIntervalMs = Number(options.settleIntervalMs ?? DEFAULT_SETTLE_INTERVAL_MS);
+        this.settleTimeoutMs = Number(options.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS);
+        this.settleStableCount = Math.max(2, Number(options.settleStableCount ?? DEFAULT_SETTLE_STABLE_COUNT));
+        this.foldPollAttempts = Math.max(1, Number(options.foldPollAttempts ?? DEFAULT_FOLD_POLL_ATTEMPTS));
+        this.foldPollIntervalMs = Number(options.foldPollIntervalMs ?? DEFAULT_FOLD_POLL_INTERVAL_MS);
+        this.flattenDelayMs = Number(options.flattenDelayMs ?? DEFAULT_FLATTEN_DELAY_MS);
+        this.flattenMoveRetries = Math.max(0, Number(options.flattenMoveRetries ?? DEFAULT_FLATTEN_MOVE_RETRIES));
+        this.flattenRetryDelayMs = Number(options.flattenRetryDelayMs ?? DEFAULT_FLATTEN_RETRY_DELAY_MS);
+        this.flattenEmptyCheckAttempts = Math.max(1, Number(options.flattenEmptyCheckAttempts ?? DEFAULT_FLATTEN_EMPTY_CHECK_ATTEMPTS));
+        this.flattenEmptyCheckIntervalMs = Number(options.flattenEmptyCheckIntervalMs ?? DEFAULT_FLATTEN_EMPTY_CHECK_INTERVAL_MS);
+        this.leaderTtlMs = Number(options.leaderTtlMs ?? DEFAULT_LEADER_TTL_MS);
+        this.leaderRenewIntervalMs = Number(options.leaderRenewIntervalMs ?? DEFAULT_LEADER_RENEW_INTERVAL_MS);
+        this.leaderSettleMs = Number(options.leaderSettleMs ?? DEFAULT_LEADER_SETTLE_MS);
+
+        this.ownerId = `${this.origin || "local"}:${Math.random().toString(36).slice(2)}:${this.now()}`;
+        this.disposed = false;
+        this.started = false;
+        this.schemaBlocked = false;
+        this.schemaBlockMessage = "";
+
+        /** @type {Set<() => void>} */
+        this.listeners = new Set();
+        /** @type {any[]} */
+        this.storageListenerHandles = [];
+        this.storageListenersAttached = false;
+
+        /** @type {Promise<void> | null} */
+        this.runnerPromise = null;
+        /** @type {LifecycleScope | null} */
+        this.runnerScope = null;
+        /** @type {any} */
+        this.renewTimerId = null;
+        /** @type {any} */
+        this.standbyTimerId = null;
+        /** @type {Promise<void>} */
+        this.flattenQueue = Promise.resolve();
+        /** @type {Promise<void>} */
+        this.storageWriteChain = Promise.resolve();
+    }
+
+    /** @returns {boolean} */
+    hasWebLocks() {
+        return Boolean(this.locks && typeof this.locks.request === "function");
+    }
+
+    /** @param {string} folderId @returns {string | null} */
+    getFolderUrl(folderId) {
+        const cid = String(folderId ?? "").trim();
+        if (!/^\d+$/.test(cid)) return null;
+        if (typeof this.offline?.getFolderUrl === "function") {
+            return this.offline.getFolderUrl("one115", cid);
+        }
+        return `https://115.com/?cid=${encodeURIComponent(cid)}&offset=0&mode=wangpan`;
+    }
+
+    /** @param {() => void} listener @returns {() => void} */
+    subscribe(listener) {
+        if (typeof listener !== "function") throw new TypeError("Organize listener must be a function");
+        if (this.disposed) return () => {};
+        this.listeners.add(listener);
+        this.attachStorageListeners();
+        return () => {
+            this.listeners.delete(listener);
+        };
+    }
+
+    emitChanged() {
+        for (const listener of [...this.listeners]) {
+            try {
+                listener();
+            } catch (error) {
+                this.logger?.error?.("[115-organize] subscriber error", error);
+            }
+        }
+    }
+
+    attachStorageListeners() {
+        if (this.disposed || this.storageListenersAttached) return;
+        if (typeof this.storage?.listenValue !== "function") return;
+        this.storageListenersAttached = true;
+
+        const jobsHandle = this.storage.listenValue(
+            ONE115_ORGANIZE_JOBS_KEY,
+            (/** @type {string} */ _name, /** @type {unknown} */ _oldVal, /** @type {unknown} */ _newVal, /** @type {boolean} */ remote) => {
+                if (this.disposed) return;
+                this.readEnvelope();
+                if (remote) {
+                    this.emitChanged();
+                    if (!this.schemaBlocked && this.hasAutomaticWorkPending()) {
+                        this.scheduleRunner();
+                    }
+                }
+            },
+        );
+        if (jobsHandle !== undefined) this.storageListenerHandles.push(jobsHandle);
+
+        const leaderHandle = this.storage.listenValue(
+            ONE115_ORGANIZE_LEADER_KEY,
+            (/** @type {string} */ _name, /** @type {unknown} */ _oldVal, /** @type {unknown} */ newVal, /** @type {boolean} */ remote) => {
+                if (this.disposed || !remote) return;
+                const lease = /** @type {Record<string, any> | null} */ (newVal && typeof newVal === "object" ? newVal : null);
+                const expiredOrReleased = !lease || Number(lease.expiresAt) <= this.now();
+                if (expiredOrReleased && !this.schemaBlocked && this.hasAutomaticWorkPending()) {
+                    this.clearStandbyTimer();
+                    this.scheduleRunner();
+                }
+            },
+        );
+        if (leaderHandle !== undefined) this.storageListenerHandles.push(leaderHandle);
+    }
+
+    detachStorageListeners() {
+        if (!this.storageListenersAttached) return;
+        this.storageListenersAttached = false;
+        if (typeof this.storage?.unlistenValue === "function") {
+            for (const handle of this.storageListenerHandles) {
+                this.storage.unlistenValue(handle);
+            }
+        }
+        this.storageListenerHandles = [];
+    }
+
+    /** @returns {{version: number, updatedAt: number, jobs: OrganizeJob[], blocked: boolean}} */
+    readEnvelope() {
+        const raw = this.storage.getValue(ONE115_ORGANIZE_JOBS_KEY);
+        if (raw == null) {
+            this.schemaBlocked = false;
+            this.schemaBlockMessage = "";
+            return { version: ONE115_ORGANIZE_SCHEMA_VERSION, updatedAt: 0, jobs: [], blocked: false };
+        }
+        if (typeof raw === "object" && !Array.isArray(raw)) {
+            const record = /** @type {Record<string, any>} */ (raw);
+            if (Number(record.version) > ONE115_ORGANIZE_SCHEMA_VERSION) {
+                this.schemaBlocked = true;
+                this.schemaBlockMessage = "检测到高版本离线整理队列数据，请升级脚本后再操作";
+                return { version: Number(record.version), updatedAt: Number(record.updatedAt) || 0, jobs: [], blocked: true };
+            }
+            this.schemaBlocked = false;
+            this.schemaBlockMessage = "";
+            const list = Array.isArray(record.jobs) ? record.jobs : [];
+            const jobs = list.map(sanitizeJob).filter((/** @type {OrganizeJob | null} */ item) => Boolean(item));
+            return {
+                version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                updatedAt: Number(record.updatedAt) || 0,
+                jobs: /** @type {OrganizeJob[]} */ (jobs),
+                blocked: false,
+            };
+        }
+        this.schemaBlocked = false;
+        this.schemaBlockMessage = "";
+        return { version: ONE115_ORGANIZE_SCHEMA_VERSION, updatedAt: 0, jobs: [], blocked: false };
+    }
+
+    assertNotSchemaBlocked() {
+        this.readEnvelope();
+        if (this.schemaBlocked) {
+            throw Object.assign(new Error(this.schemaBlockMessage || "检测到高版本离线整理队列数据"), {
+                code: "ORGANIZE_SCHEMA_VERSION_UNSUPPORTED",
+            });
+        }
+    }
+
+    /** @param {(jobs: OrganizeJob[]) => OrganizeJob[]} mutator @param {{scope?: LifecycleScope | null, requireLeadership?: boolean}} [options] @returns {Promise<OrganizeJob[]>} */
+    mutateJobs(mutator, options = {}) {
+        const requireLeadership = Boolean(options?.requireLeadership);
+        const scope = options?.scope ?? null;
+        const run = async () => {
+            if (this.disposed) {
+                throw Object.assign(new Error("整理服务已释放"), { name: "AbortError", code: "ABORTED" });
+            }
+            if (requireLeadership) {
+                this.assertLeadershipActive(scope);
+            }
+            const envelope = this.readEnvelope();
+            if (envelope.blocked) {
+                throw Object.assign(new Error(this.schemaBlockMessage || "检测到高版本离线整理队列数据"), {
+                    code: "ORGANIZE_SCHEMA_VERSION_UNSUPPORTED",
+                });
+            }
+            const nextJobs = trimJobsForStorage(mutator(envelope.jobs.map((job) => cloneSanitizedValue(job))))
+                .map((job) => sanitizeJob(job) ?? cloneSanitizedValue(job));
+            if (this.disposed) {
+                throw Object.assign(new Error("整理服务已释放"), { name: "AbortError", code: "ABORTED" });
+            }
+            if (requireLeadership) {
+                this.assertLeadershipActive(scope);
+            }
+            this.storage.setValue(ONE115_ORGANIZE_JOBS_KEY, {
+                version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                updatedAt: this.now(),
+                jobs: nextJobs,
+            });
+            this.emitChanged();
+            return nextJobs;
+        };
+        const queued = this.storageWriteChain.then(run, run);
+        this.storageWriteChain = queued.then(() => undefined, () => undefined);
+        return queued;
+    }
+
+    /** @param {string} jobId @param {(job: OrganizeJob) => OrganizeJob | void} updater @param {LifecycleScope | null} [scope] */
+    async updateJob(jobId, updater, scope = null) {
+        if (scope) {
+            this.assertLeadershipActive(scope);
+        }
+        /** @type {OrganizeJob | null} */
+        let updated = null;
+        await this.mutateJobs((jobs) => {
+            const index = jobs.findIndex((item) => item.id === jobId);
+            if (index < 0) return jobs;
+            const draft = cloneSanitizedValue(jobs[index]);
+            const result = updater(draft);
+            const next = result ? result : draft;
+            next.updatedAt = this.now();
+            const sanitizedNext = sanitizeJob(next) ?? cloneSanitizedValue(next);
+            jobs[index] = sanitizedNext;
+            updated = cloneSanitizedValue(sanitizedNext);
+            return jobs;
+        }, scope ? { scope, requireLeadership: true } : undefined);
+        return updated;
+    }
+
+    /** @param {{accountId?: string}} [options] @returns {readonly Readonly<OrganizeJob>[]} */
+    getJobs(options = {}) {
+        const envelope = this.readEnvelope();
+        if (envelope.blocked) return Object.freeze([]);
+        let list = envelope.jobs;
+        if (options && Object.hasOwn(options, "accountId")) {
+            const targetAccountId = String(options.accountId ?? "").trim();
+            if (!targetAccountId) return Object.freeze([]);
+            list = list.filter((job) => job.accountId === targetAccountId);
+        }
+        return deepFreeze(list.map((job) => cloneSanitizedValue(job)));
+    }
+
+    /** @param {string} jobId @returns {Readonly<OrganizeJob> | null} */
+    getJob(jobId) {
+        const id = String(jobId ?? "").trim();
+        if (!id) return null;
+        const envelope = this.readEnvelope();
+        if (envelope.blocked) return null;
+        const found = envelope.jobs.find((job) => job.id === id);
+        return found ? deepFreeze(cloneSanitizedValue(found)) : null;
+    }
+
+    /** @returns {boolean} */
+    hasAutomaticWorkPending() {
+        const envelope = this.readEnvelope();
+        if (envelope.blocked) return false;
+        const settingsSnapshot = this.settings?.snapshot?.() ?? {};
+        return envelope.jobs.some((job) => needsAutomaticProcessing(job, settingsSnapshot));
+    }
+
+    /** Start listening and resume any pending automatic jobs if applicable. */
+    start() {
+        if (this.disposed) return;
+        this.started = true;
+        this.attachStorageListeners();
+        const envelope = this.readEnvelope();
+        if (envelope.blocked) return;
+        if (this.hasAutomaticWorkPending()) {
+            if (!this.hasWebLocks()) {
+                void this.blockAllAutomaticJobsForMissingLocks().catch((error) => {
+                    this.logger?.warn?.("[115-organize] failed to mark missing-lock jobs", error);
+                });
+                return;
+            }
+            this.scheduleRunner();
+        }
+    }
+
+    async blockAllAutomaticJobsForMissingLocks() {
+        const settingsSnapshot = this.settings?.snapshot?.() ?? {};
+        await this.mutateJobs((jobs) => jobs.map((job) => {
+            if (!needsAutomaticProcessing(job, settingsSnapshot)) return job;
+            return {
+                ...job,
+                status: ONE115_ORGANIZE_JOB_STATUS.Blocked,
+                blockReason: "web-locks-unavailable",
+                errorMessage: "当前环境缺少 Web Locks，已暂停后台自动整理",
+                updatedAt: this.now(),
+                finishedAt: this.now(),
+            };
+        }));
+    }
+
+    /** @param {Record<string, any>} input @returns {Promise<Readonly<OrganizeJob>>} */
+    async enqueue(input) {
+        if (this.disposed) throw new Error("整理服务已释放");
+        this.assertNotSchemaBlocked();
+        const accountId = String(input?.accountId ?? "").trim();
+        if (!accountId) throw new TypeError("离线整理任务必须包含有效的 accountId");
+
+        this.attachStorageListeners();
+        const ts = this.now();
+        const jobId = String(input?.id ?? "").trim() || `org_${ts}_${Math.random().toString(36).slice(2, 8)}`;
+        const resourceUrl = String(input?.resourceUrl ?? input?.resource ?? "").trim();
+        const missingLocks = !this.hasWebLocks();
+
+        /** @type {OrganizeJob} */
+        const job = {
+            id: jobId,
+            accountId,
+            carNum: String(input?.carNum ?? "").trim(),
+            resourceUrl,
+            taskId: String(input?.taskId ?? "").trim(),
+            infoHash: extractInfoHash(resourceUrl),
+            targetFolderId: String(input?.targetFolderId ?? "0").trim() || "0",
+            targetFolderPath: String(input?.targetFolderPath ?? "").trim(),
+            beforeIds: Array.isArray(input?.beforeIds)
+                ? [...new Set(input.beforeIds.map((/** @type {unknown} */ id) => String(id ?? "").trim()).filter(Boolean))]
+                : [],
+            beforeFolderIds: normalizeBeforeFolders(input?.beforeFolderIds),
+            status: missingLocks ? ONE115_ORGANIZE_JOB_STATUS.Blocked : ONE115_ORGANIZE_JOB_STATUS.Queued,
+            blockReason: missingLocks ? "web-locks-unavailable" : "",
+            errorMessage: missingLocks ? "当前环境缺少 Web Locks，已暂停后台自动整理" : "",
+            kind: "",
+            resultFolderId: "",
+            resultFolderName: "",
+            resultItemId: "",
+            resultItemName: "",
+            mergedNewIds: [],
+            autoOrganize: typeof input?.autoOrganize === "boolean" ? input.autoOrganize : undefined,
+            flatten: typeof input?.flatten === "boolean" ? input.flatten : undefined,
+            minSizeMb: typeof input?.minSizeMb === "number" && Number.isFinite(input.minSizeMb) ? input.minSizeMb : undefined,
+            renameTemplate: typeof input?.renameTemplate === "string" ? input.renameTemplate : undefined,
+            folderTemplate: typeof input?.folderTemplate === "string" ? input.folderTemplate : undefined,
+            meta: sanitizeJobMeta(input?.meta),
+            verified: input?.verified !== false,
+            fc2Layout: input?.fc2Layout && typeof input.fc2Layout === "object" ? cloneSanitizedValue(input.fc2Layout) : null,
+            plan: null,
+            folderTargetName: "",
+            warnings: [],
+            createdAt: ts,
+            updatedAt: ts,
+            startedAt: null,
+            finishedAt: missingLocks ? ts : null,
+        };
+
+        await this.mutateJobs((jobs) => [job, ...jobs]);
+        if (!missingLocks) {
+            this.scheduleRunner();
+        }
+        return /** @type {Readonly<OrganizeJob>} */ (deepFreeze(cloneSanitizedValue(job)));
+    }
+
+    clearRenewTimer() {
+        if (this.renewTimerId !== null) {
+            this.timers.clearInterval(this.renewTimerId);
+            this.renewTimerId = null;
+        }
+    }
+
+    clearStandbyTimer() {
+        if (this.standbyTimerId !== null) {
+            this.timers.clearTimeout(this.standbyTimerId);
+            this.standbyTimerId = null;
+        }
+    }
+
+    /** @param {AbortSignal | null | undefined} signal @returns {Promise<boolean>} */
+    async acquireLeadership(signal) {
+        if (this.disposed || signal?.aborted) return false;
+        const current = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+        const nowTs = this.now();
+        if (current && typeof current === "object" && current.ownerId && current.ownerId !== this.ownerId && Number(current.expiresAt) > nowTs) {
+            return false;
+        }
+        const alreadyMine = Boolean(current && current.ownerId === this.ownerId && Number(current.expiresAt) > nowTs);
+        const claim = {
+            ownerId: this.ownerId,
+            origin: this.origin,
+            expiresAt: nowTs + this.leaderTtlMs,
+            updatedAt: nowTs,
+        };
+        this.storage.setValue(ONE115_ORGANIZE_LEADER_KEY, claim);
+        if (!alreadyMine && this.leaderSettleMs > 0) {
+            await waitWithSignal(this.leaderSettleMs, signal, this.timers);
+        }
+        if (this.disposed || signal?.aborted) return false;
+        const latest = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+        return Boolean(latest && latest.ownerId === this.ownerId && Number(latest.expiresAt) > this.now());
+    }
+
+    startLeaderRenewal() {
+        this.clearRenewTimer();
+        this.renewTimerId = this.timers.setInterval(() => {
+            if (this.disposed) {
+                this.clearRenewTimer();
+                return;
+            }
+            const current = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+            if (!current || current.ownerId !== this.ownerId) {
+                this.clearRenewTimer();
+                return;
+            }
+            const nowTs = this.now();
+            this.storage.setValue(ONE115_ORGANIZE_LEADER_KEY, {
+                ownerId: this.ownerId,
+                origin: this.origin,
+                expiresAt: nowTs + this.leaderTtlMs,
+                updatedAt: nowTs,
+            });
+        }, this.leaderRenewIntervalMs);
+    }
+
+    releaseLeadership() {
+        this.clearRenewTimer();
+        const current = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+        if (current && current.ownerId === this.ownerId) {
+            if (typeof this.storage.removeValue === "function") {
+                this.storage.removeValue(ONE115_ORGANIZE_LEADER_KEY);
+            } else {
+                this.storage.setValue(ONE115_ORGANIZE_LEADER_KEY, null);
+            }
+        }
+    }
+
+    scheduleStandbyWakeup() {
+        this.clearStandbyTimer();
+        if (this.disposed || this.schemaBlocked || !this.hasAutomaticWorkPending()) return;
+        const lease = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+        const waitMs = lease && Number(lease.expiresAt) > this.now()
+            ? Math.max(10, Number(lease.expiresAt) - this.now() + 20)
+            : 50;
+        this.standbyTimerId = this.timers.setTimeout(() => {
+            this.standbyTimerId = null;
+            if (!this.disposed && !this.schemaBlocked && this.hasAutomaticWorkPending()) {
+                this.scheduleRunner();
+            }
+        }, waitMs);
+    }
+
+    scheduleRunner() {
+        if (this.disposed || this.schemaBlocked || this.runnerPromise) return;
+        if (!this.hasWebLocks()) {
+            void this.blockAllAutomaticJobsForMissingLocks().catch((error) => {
+                this.logger?.warn?.("[115-organize] block missing locks failed", error);
+            });
+            return;
+        }
+        const scope = new LifecycleScope("one115-organize-runner");
+        this.runnerScope = scope;
+        const promise = this.runWithLocks(scope).finally(() => {
+            scope.dispose();
+            if (this.runnerScope === scope) this.runnerScope = null;
+            if (this.runnerPromise === promise) this.runnerPromise = null;
+            if (!this.disposed && !this.schemaBlocked && this.hasAutomaticWorkPending()) {
+                const lease = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+                if (!lease || Number(lease.expiresAt) <= this.now()) {
+                    this.scheduleRunner();
+                } else {
+                    this.scheduleStandbyWakeup();
+                }
+            }
+        });
+        this.runnerPromise = promise;
+    }
+
+    /** @template T @param {(scope: LifecycleScope) => Promise<T>} fn @returns {Promise<T>} */
+    async withExclusiveLeadership(fn) {
+        if (this.disposed) throw new Error("整理服务已释放");
+        if (!this.hasWebLocks()) {
+            throw Object.assign(new Error("当前环境缺少 Web Locks，无法安全执行整理操作"), {
+                code: "WEB_LOCKS_UNAVAILABLE",
+            });
+        }
+        const scope = new LifecycleScope("one115-organize-op");
+        try {
+            return await /** @type {LockManager} */ (this.locks).request(ONE115_ORGANIZE_LOCK_NAME, async () => {
+                if (this.disposed) throw Object.assign(new Error("操作已取消"), { name: "AbortError", code: "ABORTED" });
+                const acquired = await this.acquireLeadership(scope.signal);
+                if (!acquired) {
+                    throw Object.assign(new Error("另一个页面正在执行整理，请稍后重试"), { code: "LEADERSHIP_BUSY" });
+                }
+                this.startLeaderRenewal();
+                try {
+                    return await fn(scope);
+                } finally {
+                    this.releaseLeadership();
+                }
+            });
+        } finally {
+            scope.dispose();
+        }
+    }
+
+    /** @param {LifecycleScope} scope */
+    async runWithLocks(scope) {
+        if (this.disposed || scope.disposed || !this.hasWebLocks()) return;
+        try {
+            await /** @type {LockManager} */ (this.locks).request(ONE115_ORGANIZE_LOCK_NAME, async () => {
+                if (this.disposed || scope.disposed) return;
+                const acquired = await this.acquireLeadership(scope.signal);
+                if (!acquired) {
+                    this.scheduleStandbyWakeup();
+                    return;
+                }
+                this.startLeaderRenewal();
+                try {
+                    await this.processPendingJobs(scope);
+                } finally {
+                    this.releaseLeadership();
+                }
+            });
+        } catch (error) {
+            if (!isAbortError(error)) {
+                this.logger?.error?.("[115-organize] runner failed", error);
+            }
+        }
+    }
+
+    /** @param {LifecycleScope | null | undefined} scope */
+    assertLeadershipActive(scope) {
+        if (this.disposed) throw Object.assign(new Error("整理服务已释放"), { name: "AbortError", code: "ABORTED" });
+        scope?.assertActive?.();
+        const lease = /** @type {Record<string, any> | null} */ (this.storage.getValue(ONE115_ORGANIZE_LEADER_KEY));
+        if (!lease || lease.ownerId !== this.ownerId || Number(lease.expiresAt) <= this.now()) {
+            throw Object.assign(new Error("当前标签页已失去整理领导权"), { code: "LEADERSHIP_LOST" });
+        }
+    }
+
+    /** @param {OrganizeJob} job @param {LifecycleScope} scope */
+    async assertSafeToWrite(job, scope) {
+        this.assertLeadershipActive(scope);
+        await this.assertExpectedAccount(job.accountId, scope);
+    }
+
+    /** @param {string} expectedAccountId @param {LifecycleScope} scope */
+    async assertExpectedAccount(expectedAccountId, scope) {
+        if (!expectedAccountId || typeof this.offline?.getAccountIdentity !== "function") return;
+        const identity = await this.offline.getAccountIdentity("one115", { scope });
+        const liveAccountId = String(identity?.accountId ?? "").trim();
+        if (liveAccountId !== expectedAccountId) {
+            throw Object.assign(new Error("115 账号已切换，已安全暂停整理"), { code: "PAN115_ACCOUNT_MISMATCH" });
+        }
+    }
+
+    /** @param {LifecycleScope} scope */
+    async getLiveAccountId(scope) {
+        if (typeof this.offline?.getAccountIdentity !== "function") return "";
+        try {
+            const identity = await this.offline.getAccountIdentity("one115", { scope });
+            return String(identity?.accountId ?? "").trim();
+        } catch (error) {
+            if (isAbortError(error)) throw error;
+            return "";
+        }
+    }
+
+    /** @param {LifecycleScope} scope */
+    async processPendingJobs(scope) {
+        try {
+            while (!this.disposed && !scope.disposed) {
+                this.assertLeadershipActive(scope);
+                const envelope = this.readEnvelope();
+                if (envelope.blocked) return;
+                const settingsSnapshot = this.settings?.snapshot?.() ?? {};
+                const liveAccountId = await this.getLiveAccountId(scope);
+                this.assertLeadershipActive(scope);
+
+                const candidates = envelope.jobs.filter((job) => needsAutomaticProcessing(job, settingsSnapshot));
+                if (!candidates.length) return;
+
+                const matchingJob = liveAccountId
+                    ? candidates.find((job) => job.accountId === liveAccountId)
+                    : candidates[0];
+
+                if (!matchingJob) {
+                    // Only interrupt in-flight jobs of another account; leave untouched Queued jobs of another account alone.
+                    const inFlightForeign = candidates.find((job) => job.status !== ONE115_ORGANIZE_JOB_STATUS.Queued);
+                    if (inFlightForeign) {
+                        await this.markAccountMismatch(inFlightForeign.id, scope);
+                        continue;
+                    }
+                    return;
+                }
+
+                await this.runJobLifecycle(matchingJob.id, scope);
+            }
+        } catch (error) {
+            if (isLeadershipLostError(error)) return;
+            throw error;
+        }
+    }
+
+    /** @param {string} jobId @param {LifecycleScope | null} [scope] */
+    async markAccountMismatch(jobId, scope = null) {
+        await this.updateJob(jobId, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+            draft.blockReason = "account-mismatch";
+            draft.errorMessage = "115 账号已切换，已安全暂停整理";
+            draft.finishedAt = this.now();
+        }, scope);
+    }
+
+    /** @param {string} jobId @param {LifecycleScope} scope */
+    async runJobLifecycle(jobId, scope) {
+        try {
+            this.assertLeadershipActive(scope);
+            let job = this.getJob(jobId);
+            if (!job) return;
+            const settingsSnapshot = this.settings?.snapshot?.() ?? {};
+            if (!needsAutomaticProcessing(job, settingsSnapshot)) return;
+
+            if (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling) {
+                const polled = await this.runPollingStage(job, scope);
+                if (!polled) return;
+                job = this.getJob(jobId);
+                if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            if (!job.kind) {
+                const resolved = await this.resolveResultTarget(job, scope);
+                if (!resolved) return;
+                job = this.getJob(jobId);
+                if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            if (job.status === ONE115_ORGANIZE_JOB_STATUS.Settling) {
+                await this.runSettlingStage(job, scope);
+                job = this.getJob(jobId);
+                if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            if (!job.plan || job.status === ONE115_ORGANIZE_JOB_STATUS.Settling) {
+                await this.buildAndSavePlan(job, scope);
+                job = this.getJob(jobId);
+                if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            const latestSettings = this.settings?.snapshot?.() ?? {};
+            if (
+                (job.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady && isAutoOrganizeEnabled(job, latestSettings) && !job.plan?.cleanupBlocked)
+                || job.status === ONE115_ORGANIZE_JOB_STATUS.Executing
+            ) {
+                await this.runExecutionStage(job, scope);
+            }
+        } catch (error) {
+            if (isAbortError(error)) return;
+            if (isLeadershipLostError(error)) throw error;
+            if (isAccountMismatchError(error)) {
+                await this.markAccountMismatch(jobId, scope);
+                return;
+            }
+            await this.updateJob(jobId, (draft) => {
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Failed;
+                draft.errorMessage = errorMessage(error);
+                draft.finishedAt = this.now();
+            }, scope);
+        }
+    }
+
+    /** @param {Readonly<OrganizeJob>} initialJob @param {LifecycleScope} scope @returns {Promise<boolean>} */
+    async runPollingStage(initialJob, scope) {
+        const startAt = initialJob.startedAt ?? this.now();
+        await this.updateJob(initialJob.id, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Polling;
+            draft.startedAt ??= startAt;
+        }, scope);
+
+        const beforeIdSet = new Set(initialJob.beforeIds);
+        let attempt = 0;
+
+        while (!this.disposed && !scope.disposed) {
+            this.assertLeadershipActive(scope);
+            await this.assertExpectedAccount(initialJob.accountId, scope);
+            this.assertLeadershipActive(scope);
+            const taskList = await this.offline.listTasks("one115", { page: 1, scope });
+            const matchedTask = matchTaskInList(initialJob, taskList?.items ?? []);
+
+            if (matchedTask) {
+                if (isTaskFailedStatus(matchedTask.status)) {
+                    await this.updateJob(initialJob.id, (draft) => {
+                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Failed;
+                        draft.errorMessage = "115 离线任务下载失败";
+                        draft.finishedAt = this.now();
+                    }, scope);
+                    return false;
+                }
+                if (isTaskDoneStatus(matchedTask.status)) {
+                    return true;
+                }
+            }
+
+            const taskStillRunning = Boolean(matchedTask && isTaskInProgressStatus(matchedTask.status));
+            if (!taskStillRunning) {
+                this.assertLeadershipActive(scope);
+                const dir = await this.listAllDirectory(initialJob.targetFolderId, scope);
+                const hasNewItem = dir.items.some((item) => {
+                    const id = readEntryId(item);
+                    return Boolean(id) && !beforeIdSet.has(id);
+                });
+                if (hasNewItem) {
+                    return true;
+                }
+            }
+
+            if (this.now() - startAt >= this.pollTimeoutMs) {
+                await this.updateJob(initialJob.id, (draft) => {
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.TimedOut;
+                    draft.errorMessage = "任务已添加，稍后去网盘查看";
+                    draft.finishedAt = this.now();
+                }, scope);
+                return false;
+            }
+
+            const delay = this.pollBackoffMs[Math.min(attempt, this.pollBackoffMs.length - 1)] ?? 2000;
+            attempt += 1;
+            await waitWithSignal(delay, scope.signal, this.timers);
+        }
+        return false;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @returns {Promise<boolean>} */
+    async resolveResultTarget(job, scope) {
+        this.assertLeadershipActive(scope);
+        await this.assertExpectedAccount(job.accountId, scope);
+        this.assertLeadershipActive(scope);
+        const targetDir = await this.listAllDirectory(job.targetFolderId, scope);
+        const beforeIdSet = new Set(job.beforeIds);
+        const newItems = targetDir.items.filter((item) => {
+            const id = readEntryId(item);
+            return Boolean(id) && !beforeIdSet.has(id);
+        });
+        const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+        const resolvedSettings = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+
+        if (newItems.length === 1) {
+            const single = newItems[0];
+            const singleId = readEntryId(single);
+            if (single.isFolder) {
+                await this.updateJob(job.id, (draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = singleId;
+                    draft.resultFolderName = String(single.name ?? "");
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                }, scope);
+                return true;
+            }
+
+            let foldFallbackWarning = "";
+            // Single flat file: fold into a newly created folder if flatten=false & verified & folderTemplate set.
+            if (!resolvedSettings.flatten && job.verified !== false && String(resolvedSettings.folderTemplate || "").trim()) {
+                const folded = await this.tryFoldFlatResult(job, single, targetDir.path, resolvedSettings.folderTemplate, scope);
+                if (folded?.status === "folded") {
+                    await this.updateJob(job.id, (draft) => {
+                        draft.kind = "folder";
+                        draft.resultFolderId = folded.folderId;
+                        draft.resultFolderName = folded.folderName;
+                        draft.resultItemId = singleId;
+                        draft.resultItemName = String(single.name ?? "");
+                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                    }, scope);
+                    return true;
+                }
+                if (folded?.status === "unconfirmed") {
+                    await this.updateJob(job.id, (draft) => {
+                        draft.kind = "folder";
+                        draft.resultFolderId = folded.folderId;
+                        draft.resultFolderName = folded.folderName;
+                        draft.resultItemId = singleId;
+                        draft.resultItemName = String(single.name ?? "");
+                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+                        draft.blockReason = "fold-unconfirmed";
+                        draft.errorMessage = "单文件已移入新目录但暂未确认落地，请稍后重新扫描确认";
+                        draft.finishedAt = this.now();
+                        if (folded.warning && !draft.warnings.includes(folded.warning)) {
+                            draft.warnings.push(folded.warning);
+                        }
+                    }, scope);
+                    return false;
+                }
+                if (folded?.status === "fallback_flat" && folded.warning) {
+                    foldFallbackWarning = folded.warning;
+                }
+            }
+
+            await this.updateJob(job.id, (draft) => {
+                draft.kind = "flat";
+                draft.resultItemId = singleId;
+                draft.resultItemName = String(single.name ?? "");
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                if (foldFallbackWarning && !draft.warnings.includes(foldFallbackWarning)) {
+                    draft.warnings.push(foldFallbackWarning);
+                }
+            }, scope);
+            return true;
+        }
+
+        if (newItems.length > 1) {
+            const matchedFolders = newItems.filter((item) => {
+                if (!item.isFolder) return false;
+                if (!expectedCode) return false;
+                return normalizeCodeSafe(item.name) === expectedCode;
+            });
+            if (matchedFolders.length === 1) {
+                const folder = matchedFolders[0];
+                await this.updateJob(job.id, (draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = readEntryId(folder);
+                    draft.resultFolderName = String(folder.name ?? "");
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                }, scope);
+                return true;
+            }
+            await this.updateJob(job.id, (draft) => {
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+                draft.blockReason = "ambiguous";
+                draft.errorMessage = "目标目录出现多项新增结果，已安全跳过整理";
+                draft.finishedAt = this.now();
+            }, scope);
+            return false;
+        }
+
+        // newItems.length === 0: inspect up to 3 beforeFolderIds for unique merged mode.
+        const candidateFolders = job.beforeFolderIds.filter((entry) => {
+            if (!expectedCode || !entry.code) return true;
+            return entry.code === expectedCode;
+        });
+        /** @type {Array<{snapshot: BeforeFolderSnapshot, name: string, addedIds: string[]}>} */
+        const matchedMerged = [];
+        for (const snap of candidateFolders) {
+            if (!Array.isArray(snap.childIds)) continue;
+            this.assertLeadershipActive(scope);
+            const baselineSet = new Set(snap.childIds);
+            const subDir = await this.listAllDirectory(snap.folderId, scope);
+            const added = subDir.items.map(readEntryId).filter((id) => Boolean(id) && !baselineSet.has(id));
+            if (added.length > 0) {
+                matchedMerged.push({
+                    snapshot: snap,
+                    name: snap.name || subDir.path.split("/").filter(Boolean).pop() || "",
+                    addedIds: added,
+                });
+            }
+        }
+        if (matchedMerged.length === 1) {
+            const hit = matchedMerged[0];
+            await this.updateJob(job.id, (draft) => {
+                draft.kind = "merged";
+                draft.resultFolderId = hit.snapshot.folderId;
+                draft.resultFolderName = hit.name;
+                draft.mergedNewIds = hit.addedIds;
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+            }, scope);
+            return true;
+        }
+
+        await this.updateJob(job.id, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+            draft.blockReason = matchedMerged.length > 1 ? "ambiguous" : "result-not-found";
+            draft.errorMessage = matchedMerged.length > 1
+                ? "多个同番号目录均发生变更，已安全跳过整理"
+                : "未在目标目录定位到唯一离线结果，已安全跳过";
+            draft.finishedAt = this.now();
+        }, scope);
+        return false;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {Record<string, any>} fileItem @param {string} targetDirPath @param {string} folderTemplate @param {LifecycleScope} scope */
+    async tryFoldFlatResult(job, fileItem, targetDirPath, folderTemplate, scope) {
+        const fileId = readEntryId(fileItem);
+        const fileName = String(fileItem.name ?? "").trim();
+        if (!fileId || !fileName) return null;
+
+        const fields = build115TemplateFields(fileName, { ...job.meta, code: job.carNum || job.meta?.code }, { verified: job.verified });
+        const folderName = render115Template(folderTemplate, fields, { verified: job.verified });
+        if (!folderName) return null;
+
+        await this.assertSafeToWrite(job, scope);
+        let createdFolderId = "";
+        const basePath = (job.targetFolderPath || targetDirPath || (job.targetFolderId === "0" ? "" : "")).replace(/\/+$/, "");
+        if (basePath || job.targetFolderId === "0") {
+            const fullPath = `${basePath}/${folderName}`;
+            const ensured = await this.offline.ensureFolderPath("one115", fullPath, {
+                create: true,
+                expectedAccountId: job.accountId,
+                scope,
+            });
+            createdFolderId = String(ensured?.folderId ?? "").trim();
+        } else if (typeof this.offline.createFolder === "function") {
+            const created = await this.offline.createFolder("one115", folderName, job.targetFolderId, {
+                expectedAccountId: job.accountId,
+                scope,
+            });
+            createdFolderId = String(created?.folderId ?? "").trim();
+        } else if (typeof this.offline.ensureFolderPath === "function") {
+            const ensured = await this.offline.ensureFolderPath("one115", `/${folderName}`, {
+                create: true,
+                expectedAccountId: job.accountId,
+                scope,
+            });
+            createdFolderId = String(ensured?.folderId ?? "").trim();
+        }
+        if (!createdFolderId || createdFolderId === "0") return null;
+
+        await this.assertSafeToWrite(job, scope);
+        await this.offline.moveItems("one115", [fileId], createdFolderId, {
+            expectedAccountId: job.accountId,
+            conflictPolicy: "keep_both",
+            scope,
+        });
+
+        for (let attempt = 0; attempt < this.foldPollAttempts; attempt++) {
+            await waitWithSignal(this.foldPollIntervalMs, scope.signal, this.timers);
+            this.assertLeadershipActive(scope);
+            const landed = await this.listAllDirectory(createdFolderId, scope);
+            const confirmed = landed.items.some((item) => !item.isFolder && (readEntryId(item) === fileId || item.name === fileName));
+            if (confirmed) {
+                return { status: "folded", folderId: createdFolderId, folderName };
+            }
+        }
+
+        // moveItems succeeded, but landing in createdFolderId was not observed within poll attempts.
+        // Re-check source folder so we never falsely treat an already-moved file as still flat at source.
+        this.assertLeadershipActive(scope);
+        const sourceCheck = await this.listAllDirectory(job.targetFolderId, scope);
+        const stillInSource = sourceCheck.items.some((item) => !item.isFolder && readEntryId(item) === fileId);
+        if (stillInSource) {
+            const warning = "单文件折入新目录后未确认落地且仍在原目录，已回退原路径继续处理";
+            this.logger?.warn?.("[115-organize] fold move unconfirmed, item remains at source", {
+                jobId: job.id,
+                fileId,
+                createdFolderId,
+            });
+            return { status: "fallback_flat", folderId: createdFolderId, folderName, warning };
+        }
+        const warning = "单文件已移入新目录但轮询未确认落地，已安全暂停以防误判原路径";
+        this.logger?.warn?.("[115-organize] fold move left source but landing unconfirmed after polling", {
+            jobId: job.id,
+            fileId,
+            createdFolderId,
+        });
+        return { status: "unconfirmed", folderId: createdFolderId, folderName, warning };
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async runSettlingStage(job, scope) {
+        const settleStart = this.now();
+        let lastSignature = "";
+        let stableCount = 0;
+
+        while (!this.disposed && !scope.disposed) {
+            this.assertLeadershipActive(scope);
+            await this.assertExpectedAccount(job.accountId, scope);
+            this.assertLeadershipActive(scope);
+            const signature = await this.computeTargetSignature(job, scope);
+            if (signature === lastSignature) {
+                stableCount += 1;
+            } else {
+                lastSignature = signature;
+                stableCount = 1;
+            }
+            if (stableCount >= this.settleStableCount) {
+                return;
+            }
+            if (this.now() - settleStart >= this.settleTimeoutMs) {
+                await this.updateJob(job.id, (draft) => {
+                    if (!draft.warnings.includes("文件大小稳定等待超时，已按当前目录快照继续")) {
+                        draft.warnings.push("文件大小稳定等待超时，已按当前目录快照继续");
+                    }
+                }, scope);
+                return;
+            }
+            await waitWithSignal(this.settleIntervalMs, scope.signal, this.timers);
+        }
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @returns {Promise<string>} */
+    async computeTargetSignature(job, scope) {
+        if (job.kind === "flat") {
+            const dir = await this.listAllDirectory(job.targetFolderId, scope);
+            const item = dir.items.find((entry) => readEntryId(entry) === job.resultItemId);
+            return item ? `1:${Number(item.size) || 0}` : "0:0";
+        }
+        const dir = await this.listAllDirectory(job.resultFolderId, scope);
+        let items = dir.items;
+        if (job.kind === "merged" && job.mergedNewIds.length) {
+            const allow = new Set(job.mergedNewIds);
+            items = items.filter((entry) => allow.has(readEntryId(entry)));
+        }
+        const totalBytes = items.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
+        return `${items.length}:${totalBytes}`;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @param {{preserveTerminalOnCleanupBlocked?: boolean}} [options] */
+    async buildAndSavePlan(job, scope, options = {}) {
+        this.assertLeadershipActive(scope);
+        const tree = await this.buildOrganizeTree(job, scope);
+        const resolved = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+        const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || job.resultFolderName || "");
+
+        const plan = plan115OrganizeTree(tree, {
+            minSizeMb: resolved.minSizeMb,
+            maxDepth: ONE115_ORGANIZE_MAX_DEPTH,
+            maxFolders: ONE115_ORGANIZE_MAX_FOLDERS,
+            flatten: resolved.flatten,
+            expectedCode,
+            kind: job.kind || "folder",
+            renameTemplate: resolved.renameTemplate,
+            folderTemplate: resolved.folderTemplate,
+            meta: job.meta,
+            verified: job.verified,
+            fc2Layout: job.fc2Layout,
+        });
+
+        const folderTargetName = this.computeFolderTargetName(job, plan, resolved, expectedCode);
+        const serializedPlan = sanitizePlanSnapshot(plan);
+        const preserveTerminal = Boolean(
+            options?.preserveTerminalOnCleanupBlocked
+            && plan.cleanupBlocked
+            && TERMINAL_STATUSES.has(job.status)
+        );
+
+        await this.updateJob(job.id, (draft) => {
+            draft.plan = serializedPlan;
+            draft.folderTargetName = folderTargetName;
+            if (!preserveTerminal) {
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.PlanReady;
+            }
+        }, scope);
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {Record<string, any>} plan @param {{flatten: boolean, folderTemplate: string}} resolved @param {string} expectedCode */
+    computeFolderTargetName(job, plan, resolved, expectedCode) {
+        if (job.kind !== "folder" || plan.flattenPlan?.enabled || job.verified === false) return "";
+        const template = String(resolved.folderTemplate ?? "").trim();
+        if (!template) return "";
+
+        const keptVideos = (plan.keeps || []).filter((/** @type {any} */ item) => !item.isFolder && item.category === "video");
+        const otherKeepCount = (plan.keeps || []).length - keptVideos.length;
+        const fc2Layout = is115Fc2Code(expectedCode)
+            ? resolve115Fc2Layout(expectedCode, keptVideos.length, otherKeepCount, {
+                flatten: resolved.flatten,
+                verified: job.verified,
+            })
+            : null;
+
+        let target = "";
+        if (fc2Layout && fc2Layout.mode === "folder" && fc2Layout.folderName.endsWith("-CD")) {
+            target = fc2Layout.folderName;
+        } else {
+            const fields = build115TemplateFields(
+                job.resultFolderName || expectedCode,
+                { ...job.meta, code: expectedCode },
+                { verified: job.verified },
+            );
+            target = render115Template(template, fields, { verified: job.verified });
+            if (!target && fc2Layout?.folderName) target = fc2Layout.folderName;
+        }
+        return target && target !== job.resultFolderName ? target : "";
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async buildOrganizeTree(job, scope) {
+        if (job.kind === "flat") {
+            const dir = await this.listAllDirectory(job.targetFolderId, scope);
+            const targetItem = dir.items.find((entry) => readEntryId(entry) === job.resultItemId);
+            return {
+                folderId: job.targetFolderId,
+                name: "",
+                kind: "flat",
+                entries: targetItem ? [buildSafeOrganizeTreeNode(targetItem)] : [],
+            };
+        }
+
+        const allowRootIds = job.kind === "merged" ? new Set(job.mergedNewIds) : null;
+        let scannedFolders = 0;
+
+        /** @param {string} folderId @param {string} folderName @param {number} depth @param {boolean} isRoot */
+        const scanNode = async (folderId, folderName, depth, isRoot) => {
+            this.assertLeadershipActive(scope);
+            const dir = await this.listAllDirectory(folderId, scope);
+            const rawEntries = isRoot && allowRootIds
+                ? dir.items.filter((entry) => allowRootIds.has(readEntryId(entry)))
+                : dir.items;
+
+            /** @type {any[]} */
+            const entries = [];
+            for (const item of rawEntries) {
+                if (!item.isFolder) {
+                    entries.push(buildSafeOrganizeTreeNode(item));
+                    continue;
+                }
+                const subId = readEntryId(item);
+                const subName = String(item.name ?? "").trim();
+                const childDepth = depth + 1;
+                if (childDepth > ONE115_ORGANIZE_MAX_DEPTH || scannedFolders >= ONE115_ORGANIZE_MAX_FOLDERS) {
+                    entries.push(buildSafeOrganizeTreeNode(item, []));
+                    continue;
+                }
+                if (classify115Item({ name: subName, isFolder: true }).keep === false) {
+                    // Skip API requests for known junk folders; planner folds them without inspecting children.
+                    entries.push(buildSafeOrganizeTreeNode(item, []));
+                    continue;
+                }
+                scannedFolders += 1;
+                const childTree = await scanNode(subId, subName, childDepth, false);
+                entries.push(buildSafeOrganizeTreeNode(item, childTree.entries));
+            }
+            return {
+                folderId,
+                name: folderName,
+                kind: job.kind || "folder",
+                entries,
+            };
+        };
+
+        return scanNode(job.resultFolderId, job.resultFolderName, 0, true);
+    }
+
+    /** @param {string} folderId @param {LifecycleScope} scope */
+    async listAllDirectory(folderId, scope) {
+        /** @type {any[]} */
+        const allItems = [];
+        let offset = 0;
+        let dirPath = "";
+        let total = 0;
+        for (let page = 0; page < 50; page++) {
+            scope?.assertActive?.();
+            const res = await this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope });
+            if (!dirPath && typeof res?.path === "string" && res.path) {
+                dirPath = res.path;
+            } else if (!dirPath && Array.isArray(res?.breadcrumbs) && res.breadcrumbs.length) {
+                dirPath = `/${res.breadcrumbs.map((/** @type {any} */ b) => String(b?.name ?? "").trim()).filter(Boolean).join("/")}`;
+            }
+            const items = Array.isArray(res?.items) ? res.items : [];
+            allItems.push(...items);
+            if (typeof res?.total === "number") total = res.total;
+            if (!res?.hasMore || !items.length || (typeof res.nextOffset === "number" && res.nextOffset <= offset)) break;
+            offset = typeof res.nextOffset === "number" ? res.nextOffset : offset + items.length;
+        }
+        return { items: allItems, path: dirPath, total: total || allItems.length };
+    }
+
+    /** @param {Readonly<OrganizeJob>} initialJob @param {LifecycleScope} scope */
+    async runExecutionStage(initialJob, scope) {
+        this.assertLeadershipActive(scope);
+        await this.updateJob(initialJob.id, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Executing;
+        }, scope);
+
+        let current = this.getJob(initialJob.id);
+        if (!current || !current.plan) return;
+
+        if (!current.plan.cleanupBlocked && Array.isArray(current.plan.junk) && current.plan.junk.length > 0) {
+            await this.executeCleanup(current, scope);
+        }
+
+        current = this.getJob(initialJob.id);
+        if (!current || TERMINAL_STATUSES.has(current.status)) return;
+
+        await this.executeRename(current, scope);
+
+        current = this.getJob(initialJob.id);
+        if (!current || TERMINAL_STATUSES.has(current.status)) return;
+
+        if (current.plan?.flattenPlan?.enabled && !current.plan?.cleanupBlocked) {
+            await this.enqueueFlatten(current, scope);
+        }
+
+        current = this.getJob(initialJob.id);
+        if (!current || TERMINAL_STATUSES.has(current.status)) return;
+
+        await this.updateJob(current.id, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Done;
+            draft.finishedAt = this.now();
+        }, scope);
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async executeCleanup(job, scope) {
+        const plan = job.plan;
+        if (!plan) return;
+        if (plan.cleanupBlocked) {
+            throw new Error("清理安全锁已触发：清理将清空全部文件，已阻断删除");
+        }
+        const junkItems = Array.isArray(plan.junk) ? plan.junk : [];
+        // Never traverse item.entries or item.children; operate strictly on flat plan items.
+        const junkIds = [...new Set(junkItems.map((/** @type {any} */ item) => readEntryId(item)).filter(Boolean))];
+        if (!junkIds.length) return;
+
+        /** @type {Set<string>} */
+        const deletedIds = new Set();
+        /** @type {string[]} */
+        const failedIds = [];
+
+        for (let offset = 0; offset < junkIds.length; offset += MAX_DELETE_BATCH_SIZE) {
+            const batch = junkIds.slice(offset, offset + MAX_DELETE_BATCH_SIZE);
+            await this.assertSafeToWrite(job, scope);
+            try {
+                await this.offline.deleteFiles("one115", batch, { expectedAccountId: job.accountId, scope });
+                for (const id of batch) deletedIds.add(id);
+            } catch (error) {
+                if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) {
+                    throw error;
+                }
+                for (const singleId of batch) {
+                    await this.assertSafeToWrite(job, scope);
+                    try {
+                        await this.offline.deleteFiles("one115", [singleId], { expectedAccountId: job.accountId, scope });
+                        deletedIds.add(singleId);
+                    } catch (singleError) {
+                        if (isAbortError(singleError) || isLeadershipLostError(singleError) || isAccountMismatchError(singleError)) {
+                            throw singleError;
+                        }
+                        failedIds.push(singleId);
+                    }
+                }
+            }
+        }
+
+        if (deletedIds.size > 0) {
+            this.notifyMovieMutated(job);
+        }
+
+        await this.updateJob(job.id, (draft) => {
+            if (draft.plan && Array.isArray(draft.plan.junk)) {
+                draft.plan.junk = draft.plan.junk.filter((/** @type {any} */ item) => !deletedIds.has(readEntryId(item)));
+                if (draft.plan.stats) draft.plan.stats.junkCount = draft.plan.junk.length;
+            }
+            if (failedIds.length) {
+                draft.warnings.push(`部分垃圾项删除失败（${failedIds.length} 项）`);
+            }
+        }, scope);
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async executeRename(job, scope) {
+        const plan = job.plan;
+        if (!plan) return;
+        const renames = Array.isArray(plan.renames) ? plan.renames : [];
+        let mutated = false;
+        let fileRenameFailures = 0;
+        /** @type {Set<string>} */
+        const renamedIds = new Set();
+
+        for (const item of renames) {
+            if (!item || item.isFolder || item.rename !== true || item.skipped) continue;
+            const fileId = readEntryId(item);
+            const targetName = String(item.targetName ?? "").trim();
+            if (!fileId || !targetName || targetName === item.originalName) continue;
+            await this.assertSafeToWrite(job, scope);
+            try {
+                await this.offline.renameFile("one115", fileId, targetName, { expectedAccountId: job.accountId, scope });
+                mutated = true;
+                renamedIds.add(fileId);
+            } catch (error) {
+                if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) {
+                    throw error;
+                }
+                fileRenameFailures += 1;
+                await this.updateJob(job.id, (draft) => {
+                    draft.warnings.push(`文件改名失败：${item.originalName || fileId} (${errorMessage(error)})`);
+                }, scope);
+            }
+        }
+
+        if (renamedIds.size > 0) {
+            await this.updateJob(job.id, (draft) => {
+                if (draft.plan && Array.isArray(draft.plan.renames)) {
+                    draft.plan.renames = draft.plan.renames.map((/** @type {any} */ entry) => {
+                        const id = readEntryId(entry);
+                        if (!renamedIds.has(id)) return entry;
+                        return { ...entry, originalName: entry.targetName, rename: false };
+                    });
+                }
+            }, scope);
+        }
+
+        // Only rename the outer result folder after all kept files have been renamed with 0 failures.
+        const latest = this.getJob(job.id) || job;
+        const needsOuterFolderRename = Boolean(
+            latest.kind === "folder"
+            && !latest.plan?.flattenPlan?.enabled
+            && latest.folderTargetName
+            && latest.resultFolderId
+            && latest.folderTargetName !== latest.resultFolderName
+        );
+        if (needsOuterFolderRename && fileRenameFailures > 0) {
+            const warnText = `部分留存文件改名失败（${fileRenameFailures} 项），已跳过结果目录改名`;
+            this.logger?.warn?.("[115-organize] skip outer folder rename due to file rename failures", {
+                jobId: latest.id,
+                fileRenameFailures,
+            });
+            await this.updateJob(latest.id, (draft) => {
+                draft.warnings.push(warnText);
+            }, scope);
+        } else if (needsOuterFolderRename) {
+            await this.assertSafeToWrite(latest, scope);
+            try {
+                await this.offline.renameFile("one115", latest.resultFolderId, latest.folderTargetName, {
+                    expectedAccountId: latest.accountId,
+                    scope,
+                });
+                mutated = true;
+                await this.updateJob(latest.id, (draft) => {
+                    draft.resultFolderName = draft.folderTargetName;
+                    draft.folderTargetName = "";
+                }, scope);
+            } catch (error) {
+                if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) {
+                    throw error;
+                }
+                await this.updateJob(latest.id, (draft) => {
+                    draft.warnings.push(`结果目录改名失败：${errorMessage(error)}`);
+                }, scope);
+            }
+        }
+
+        if (mutated) {
+            this.notifyMovieMutated(latest);
+        }
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    enqueueFlatten(job, scope) {
+        const next = this.flattenQueue.then(() => this.executeFlatten(job, scope));
+        this.flattenQueue = next.then(() => undefined, () => undefined);
+        return next;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async executeFlatten(job, scope) {
+        const flattenPlan = job.plan?.flattenPlan;
+        if (!flattenPlan?.enabled || job.plan?.cleanupBlocked) return;
+
+        if (this.flattenDelayMs > 0) {
+            await waitWithSignal(this.flattenDelayMs, scope.signal, this.timers);
+        }
+
+        const moves = Array.isArray(flattenPlan.moves) ? flattenPlan.moves : [];
+        const fileIds = [...new Set(moves.filter((/** @type {any} */ m) => !m?.isFolder).map((/** @type {any} */ m) => readEntryId(m)).filter(Boolean))];
+        const folderIds = [...new Set(moves.filter((/** @type {any} */ m) => Boolean(m?.isFolder)).map((/** @type {any} */ m) => readEntryId(m)).filter(Boolean))];
+
+        let anyMoved = false;
+        let moveFailed = false;
+
+        if (fileIds.length) {
+            const ok = await this.moveWithRetries(job, fileIds, "keep_both", scope);
+            if (ok) anyMoved = true;
+            else moveFailed = true;
+        }
+        if (folderIds.length && !moveFailed) {
+            const ok = await this.moveWithRetries(job, folderIds, "merge", scope);
+            if (ok) anyMoved = true;
+            else moveFailed = true;
+        }
+
+        if (anyMoved) {
+            this.notifyMovieMutated(job);
+        }
+
+        if (moveFailed) {
+            await this.updateJob(job.id, (draft) => {
+                draft.warnings.push("并入离线目录移动失败，已保留原结果目录");
+            }, scope);
+            return;
+        }
+
+        if (flattenPlan.removeSourceFolder && job.resultFolderId) {
+            let confirmedEmpty = false;
+            for (let attempt = 0; attempt < this.flattenEmptyCheckAttempts; attempt++) {
+                this.assertLeadershipActive(scope);
+                const dir = await this.listAllDirectory(job.resultFolderId, scope);
+                if (dir.items.length === 0) {
+                    confirmedEmpty = true;
+                    break;
+                }
+                if (attempt < this.flattenEmptyCheckAttempts - 1) {
+                    await waitWithSignal(this.flattenEmptyCheckIntervalMs, scope.signal, this.timers);
+                }
+            }
+            if (!confirmedEmpty) {
+                await this.updateJob(job.id, (draft) => {
+                    draft.warnings.push("原结果目录仍有残留项，已安全跳过删夹");
+                }, scope);
+                return;
+            }
+            await this.assertSafeToWrite(job, scope);
+            await this.offline.deleteFiles("one115", [job.resultFolderId], {
+                expectedAccountId: job.accountId,
+                scope,
+            });
+            this.notifyMovieMutated(job);
+        }
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {string[]} ids @param {string} conflictPolicy @param {LifecycleScope} scope @returns {Promise<boolean>} */
+    async moveWithRetries(job, ids, conflictPolicy, scope) {
+        const totalAttempts = 1 + this.flattenMoveRetries;
+        for (let attempt = 0; attempt < totalAttempts; attempt++) {
+            await this.assertSafeToWrite(job, scope);
+            try {
+                await this.offline.moveItems("one115", ids, job.targetFolderId, {
+                    expectedAccountId: job.accountId,
+                    conflictPolicy,
+                    scope,
+                });
+                return true;
+            } catch (error) {
+                if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) {
+                    throw error;
+                }
+                if (attempt < totalAttempts - 1) {
+                    await waitWithSignal(this.flattenRetryDelayMs, scope.signal, this.timers);
+                }
+            }
+        }
+        return false;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job */
+    notifyMovieMutated(job) {
+        try {
+            this.onMovieMutated?.({
+                carNum: job.carNum,
+                accountId: job.accountId,
+                jobId: job.id,
+            });
+        } catch (error) {
+            this.logger?.warn?.("[115-organize] onMovieMutated callback failed", error);
+        }
+    }
+
+    /** @param {Readonly<OrganizeJob> | null | undefined} job */
+    assertManualOperationAllowed(job) {
+        if (!job) return;
+        if (job.status === ONE115_ORGANIZE_JOB_STATUS.Executing) {
+            throw Object.assign(new Error("任务正在执行中，无法并发操作"), {
+                code: "ORGANIZE_JOB_EXECUTING",
+            });
+        }
+        if (
+            job.status === ONE115_ORGANIZE_JOB_STATUS.Queued
+            || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling
+            || job.status === ONE115_ORGANIZE_JOB_STATUS.Settling
+        ) {
+            throw Object.assign(new Error(`任务正在准备中（${job.status}），无法并发操作`), {
+                code: "ORGANIZE_JOB_IN_PROGRESS",
+            });
+        }
+    }
+
+    /** @param {string} jobId @returns {Promise<Readonly<OrganizeJob> | null>} */
+    async rescanJob(jobId) {
+        this.assertNotSchemaBlocked();
+        this.assertManualOperationAllowed(this.getJob(jobId));
+        return this.withExclusiveLeadership(async (scope) => this.rescanJobWithoutLock(jobId, scope));
+    }
+
+    /** @param {string} jobId @param {LifecycleScope} scope @param {{preserveTerminalOnCleanupBlocked?: boolean}} [options] @returns {Promise<Readonly<OrganizeJob> | null>} */
+    async rescanJobWithoutLock(jobId, scope, options = {}) {
+        const job = this.getJob(jobId);
+        if (!job) return null;
+        this.assertManualOperationAllowed(job);
+        try {
+            this.assertLeadershipActive(scope);
+            await this.assertExpectedAccount(job.accountId, scope);
+            if (!job.kind) {
+                const resolved = await this.resolveResultTarget(job, scope);
+                if (!resolved) return this.getJob(jobId);
+            }
+            const refreshed = this.getJob(jobId);
+            if (!refreshed) return null;
+            await this.buildAndSavePlan(refreshed, scope, options);
+            return this.getJob(jobId);
+        } catch (error) {
+            if (isAccountMismatchError(error)) {
+                await this.markAccountMismatch(jobId, scope);
+            }
+            throw error;
+        }
+    }
+
+    /** @param {string} jobId @returns {Promise<Readonly<OrganizeJob> | null>} */
+    async runCleanup(jobId) {
+        this.assertNotSchemaBlocked();
+        const preCheck = this.getJob(jobId);
+        this.assertManualOperationAllowed(preCheck);
+        if (preCheck?.plan?.cleanupBlocked) {
+            throw new Error("清理安全锁已触发：清理将清空全部文件，已阻断删除");
+        }
+        return this.withExclusiveLeadership(async (scope) => {
+            const initial = this.getJob(jobId);
+            if (!initial) return null;
+            this.assertManualOperationAllowed(initial);
+            if (initial.plan?.cleanupBlocked) {
+                throw new Error("清理安全锁已触发：清理将清空全部文件，已阻断删除");
+            }
+            try {
+                await this.rescanJobWithoutLock(jobId, scope, { preserveTerminalOnCleanupBlocked: true });
+                const latest = this.getJob(jobId);
+                if (!latest || !latest.plan) return latest;
+                if (latest.plan.cleanupBlocked) {
+                    throw new Error("清理安全锁已触发：清理将清空全部文件，已阻断删除");
+                }
+                await this.executeCleanup(latest, scope);
+                const after = this.getJob(jobId);
+                if (after && !TERMINAL_STATUSES.has(after.status)) {
+                    const hasPendingRenames = (after.plan?.renames || []).some((/** @type {any} */ item) => item.rename === true && !item.skipped);
+                    const hasPendingFolderRename = Boolean(after.folderTargetName);
+                    const hasFlatten = Boolean(after.plan?.flattenPlan?.enabled);
+                    if (!hasPendingRenames && !hasPendingFolderRename && !hasFlatten && !(after.plan?.junk?.length)) {
+                        await this.updateJob(after.id, (draft) => {
+                            draft.status = ONE115_ORGANIZE_JOB_STATUS.Done;
+                            draft.finishedAt = this.now();
+                        }, scope);
+                    }
+                }
+                return this.getJob(jobId);
+            } catch (error) {
+                if (isAccountMismatchError(error)) {
+                    await this.markAccountMismatch(jobId, scope);
+                }
+                throw error;
+            }
+        });
+    }
+
+    /** @param {string} jobId @returns {Promise<Readonly<OrganizeJob> | null>} */
+    async runRename(jobId) {
+        this.assertNotSchemaBlocked();
+        this.assertManualOperationAllowed(this.getJob(jobId));
+        return this.withExclusiveLeadership(async (scope) => {
+            const initial = this.getJob(jobId);
+            if (!initial) return null;
+            this.assertManualOperationAllowed(initial);
+            try {
+                await this.rescanJobWithoutLock(jobId, scope);
+                let latest = this.getJob(jobId);
+                if (!latest || !latest.plan) return latest;
+                await this.executeRename(latest, scope);
+                latest = this.getJob(jobId);
+                if (latest && latest.plan?.flattenPlan?.enabled && !latest.plan?.cleanupBlocked) {
+                    await this.enqueueFlatten(latest, scope);
+                }
+                const after = this.getJob(jobId);
+                if (after && !TERMINAL_STATUSES.has(after.status) && !(after.plan?.junk?.length)) {
+                    await this.updateJob(after.id, (draft) => {
+                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Done;
+                        draft.finishedAt = this.now();
+                    }, scope);
+                }
+                return this.getJob(jobId);
+            } catch (error) {
+                if (isAccountMismatchError(error)) {
+                    await this.markAccountMismatch(jobId, scope);
+                }
+                throw error;
+            }
+        });
+    }
+
+    /** @param {string} jobId @param {string} fileId @param {string} newName @returns {Promise<Readonly<OrganizeJob> | null>} */
+    async runSingleRename(jobId, fileId, newName) {
+        this.assertNotSchemaBlocked();
+        const fid = String(fileId ?? "").trim();
+        const targetName = String(newName ?? "").trim();
+        if (!fid || !targetName) throw new TypeError("单行改名参数无效");
+        this.assertManualOperationAllowed(this.getJob(jobId));
+
+        return this.withExclusiveLeadership(async (scope) => {
+            const job = this.getJob(jobId);
+            if (!job) return null;
+            this.assertManualOperationAllowed(job);
+            try {
+                await this.assertSafeToWrite(job, scope);
+                await this.offline.renameFile("one115", fid, targetName, {
+                    expectedAccountId: job.accountId,
+                    scope,
+                });
+                this.notifyMovieMutated(job);
+                await this.updateJob(job.id, (draft) => {
+                    if (draft.resultFolderId === fid) {
+                        draft.resultFolderName = targetName;
+                        if (draft.folderTargetName === targetName) draft.folderTargetName = "";
+                    }
+                    if (draft.resultItemId === fid) {
+                        draft.resultItemName = targetName;
+                    }
+                    if (draft.plan && Array.isArray(draft.plan.renames)) {
+                        draft.plan.renames = draft.plan.renames.map((/** @type {any} */ entry) => (
+                            readEntryId(entry) === fid
+                                ? { ...entry, originalName: targetName, targetName, rename: false }
+                                : entry
+                        ));
+                    }
+                }, scope);
+                return this.getJob(jobId);
+            } catch (error) {
+                if (isAccountMismatchError(error)) {
+                    await this.markAccountMismatch(jobId, scope);
+                }
+                throw error;
+            }
+        });
+    }
+
+    /** @param {string} jobId @returns {Promise<Readonly<OrganizeJob> | null>} */
+    async retryJob(jobId) {
+        this.assertNotSchemaBlocked();
+        const missingLocks = !this.hasWebLocks();
+        const updated = await this.updateJob(jobId, (draft) => {
+            if (missingLocks) {
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+                draft.blockReason = "web-locks-unavailable";
+                draft.errorMessage = "当前环境缺少 Web Locks，已暂停后台自动整理";
+                draft.finishedAt = this.now();
+                return;
+            }
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Queued;
+            draft.blockReason = "";
+            draft.errorMessage = "";
+            draft.finishedAt = null;
+        });
+        if (updated && !missingLocks) {
+            this.scheduleRunner();
+        }
+        return updated ? deepFreeze(updated) : null;
+    }
+
+    /** @param {string} jobId @returns {Promise<boolean>} */
+    async dismissJob(jobId) {
+        this.assertNotSchemaBlocked();
+        let removed = false;
+        await this.mutateJobs((jobs) => {
+            const next = jobs.filter((job) => job.id !== jobId);
+            removed = next.length !== jobs.length;
+            return next;
+        });
+        return removed;
+    }
+
+    dispose() {
+        if (this.disposed) return;
+        this.disposed = true;
+        this.clearRenewTimer();
+        this.clearStandbyTimer();
+        this.runnerScope?.dispose();
+        this.runnerScope = null;
+        this.detachStorageListeners();
+        this.releaseLeadership();
+        this.listeners.clear();
+    }
+}
