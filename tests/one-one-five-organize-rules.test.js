@@ -1,14 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+    ONE115_ARTWORK_KEYWORDS,
+    ONE115_IMAGE_EXTENSIONS,
+    ONE115_JUNK_EXTENSIONS,
+    ONE115_JUNK_FILE_KEYWORDS,
+    ONE115_JUNK_FOLDER_KEYWORDS,
     ONE115_MGSTAGE_PREFIX_MAP,
+    ONE115_ORGANIZE_MAX_DEPTH,
+    ONE115_ORGANIZE_MAX_FOLDERS,
     ONE115_SUBTITLE_EXTENSIONS,
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
     SUFFIX_ORDER,
     build115TemplateFields,
+    classify115Item,
     dedupe115TargetNames,
     detect115SuffixTags,
     extractLocal115Code,
+    get115OrganizeReasonLabel,
+    plan115OrganizeTree,
     render115DirPath,
     render115Template,
     resolve115Fc2FolderName,
@@ -402,5 +412,677 @@ describe("regression tests for round-3 review findings (P1-1, P1-2, P1-3)", () =
         expect(detect115SuffixTags("SSIS-402-1-中文.mp4", "SSIS-402")).toEqual(["C", "cd1"]);
         expect(detect115SuffixTags("SSIS-402-1-中文字幕.mp4", "SSIS-402")).toEqual(["C", "cd1"]);
         expect(detect115SuffixTags("SSIS-402-1-破解.mp4", "SSIS-402")).toEqual(["破解", "cd1"]);
+    });
+});
+
+describe("C2.2 organize cleanup constants and classify115Item 6-level priority", () => {
+    it("exports frozen cleanup constants with exact counts and values", () => {
+        expect(ONE115_ORGANIZE_MAX_DEPTH).toBe(4);
+        expect(ONE115_ORGANIZE_MAX_FOLDERS).toBe(40);
+        expect(ONE115_IMAGE_EXTENSIONS).toEqual(["jpg", "jpeg"]);
+        expect(Object.isFrozen(ONE115_IMAGE_EXTENSIONS)).toBe(true);
+        expect(ONE115_ARTWORK_KEYWORDS).toHaveLength(19);
+        expect(ONE115_JUNK_FILE_KEYWORDS).toHaveLength(20);
+        expect(ONE115_JUNK_FOLDER_KEYWORDS).toEqual(["#論壇文宣", "#宣傳文本", "#文宣"]);
+        expect(ONE115_JUNK_EXTENSIONS).toHaveLength(50);
+        expect(Object.isFrozen(ONE115_ARTWORK_KEYWORDS)).toBe(true);
+        expect(Object.isFrozen(ONE115_JUNK_FILE_KEYWORDS)).toBe(true);
+        expect(Object.isFrozen(ONE115_JUNK_FOLDER_KEYWORDS)).toBe(true);
+        expect(Object.isFrozen(ONE115_JUNK_EXTENSIONS)).toBe(true);
+        expect(get115OrganizeReasonLabel("keep-subtitled-small-video")).toBeTruthy();
+    });
+
+    it("1) permanently preserves all external subtitle extensions even with ad-like words", () => {
+        for (const ext of ONE115_SUBTITLE_EXTENSIONS) {
+            const res = classify115Item({ name: `SSIS-402.${ext}`, size: 120 });
+            expect(res.keep).toBe(true);
+            expect(res.reason).toBe("subtitle");
+            expect(res.category).toBe("subtitle");
+            expect(Object.isFrozen(res)).toBe(true);
+        }
+        const noisySub = classify115Item({ name: "最新地址-SSIS-402.srt", size: 64 });
+        expect(noisySub).toMatchObject({ keep: true, reason: "subtitle", category: "subtitle" });
+    });
+
+    it("2) matches all 20 junk file keywords with space-AND and quoted exact phrase semantics above videos/images/sub-protection", () => {
+        const keywordSamples = [
+            "最新地址.txt",
+            "最新网址发布.html",
+            "论坛地址集合.url",
+            "永久地址收藏.htm",
+            "地址发布页.nfo",
+            "扫码_马上_安装.mp4",
+            "请扫码下载App.png",
+            "免費_掃碼_領取.jpg",
+            "澳门皇室赌场欢迎您.mp4",
+            "皇冠娱乐赌场注册.avi",
+            "免费18禁手游下载.apk",
+            "免费黄游手游合集.exe",
+            "在线影城入口.url",
+            "秀场美女小视频.mp4",
+            "裸秀女主播免费看.mp4",
+            "第一会所官方宣传片.mp4",
+            "sis 影视联盟出品.mp4",
+            "最 新 位 址 獲 取.txt",
+            "社 區 最 新 情 報.nfo",
+            "聚 合 全 網 H 直 播.html",
+        ];
+        expect(keywordSamples).toHaveLength(20);
+        for (const name of keywordSamples) {
+            const result = classify115Item({ name, size: 1024 * 1024 });
+            expect(result).toMatchObject({ keep: false, reason: "ad-keyword" });
+        }
+
+        // Partial words for space-AND or broken spacing for quoted exact phrase must NOT trigger ad-keyword
+        expect(classify115Item({ name: "请扫码查看SSIS-402.mp4", size: 300 * 1024 * 1024 })).toMatchObject({
+            keep: true,
+            reason: "keep",
+        });
+        expect(classify115Item({ name: "最新位址獲取-SSIS-402.mp4", size: 300 * 1024 * 1024 })).toMatchObject({
+            keep: true,
+            reason: "keep",
+        });
+
+        // Ad-keyword beats hard subtitles and sibling subtitle protection for small videos
+        const adSmallVideo = classify115Item(
+            { name: "SIS 影视联盟 SSIS-402-C.mp4", size: 10 * 1024 * 1024 },
+            { minSizeMb: 150, hasHardSub: true, siblingSubtitles: ["SSIS-402.srt"] },
+        );
+        expect(adSmallVideo).toMatchObject({ keep: false, reason: "ad-keyword" });
+    });
+
+    it("3) classifies jpg/jpeg into ad-image, image-code (stripping code first), artwork (word-bounded), and image-no-code", () => {
+        // Code containing 1024 or QR must be stripped before checking ad markers
+        expect(classify115Item({ name: "ABP-1024.jpg" })).toMatchObject({
+            keep: true,
+            reason: "image-code",
+            code: "ABP-1024",
+        });
+        expect(classify115Item({ name: "QR-001.jpeg" })).toMatchObject({
+            keep: true,
+            reason: "image-code",
+            code: "QR-001",
+        });
+        expect(classify115Item({ name: "1024.com@SSIS-402.jpg" })).toMatchObject({
+            keep: true,
+            reason: "image-code",
+            code: "SSIS-402",
+        });
+        expect(classify115Item({ name: "010123-1024-1pon.jpg" })).toMatchObject({
+            keep: true,
+            reason: "image-code",
+            code: "010123_1024-1Pondo",
+        });
+        expect(classify115Item({ name: "FC2-PPV-1024567.jpg" })).toMatchObject({
+            keep: true,
+            reason: "image-code",
+            code: "FC2-PPV-1024567",
+        });
+
+        // Ad images with 1024 / 2048 / qr outside code
+        expect(classify115Item({ name: "SSIS-402_1024.jpg" })).toMatchObject({ keep: false, reason: "ad-image" });
+        expect(classify115Item({ name: "promo_2048.jpeg" })).toMatchObject({ keep: false, reason: "ad-image" });
+        expect(classify115Item({ name: "qrcode_bonus.jpg" })).toMatchObject({ keep: false, reason: "ad-image" });
+        expect(classify115Item({ name: "SSIS-402-QR.jpg" })).toMatchObject({ keep: false, reason: "ad-image" });
+
+        // Artwork keywords (19 words) + word boundary check
+        for (const token of ONE115_ARTWORK_KEYWORDS) {
+            expect(classify115Item({ name: `${token}-01.jpg` })).toMatchObject({
+                keep: true,
+                reason: "artwork",
+            });
+        }
+        expect(classify115Item({ name: "discover-nature.jpg" })).toMatchObject({
+            keep: false,
+            reason: "image-no-code",
+        });
+        expect(classify115Item({ name: "square-photo.jpg" })).toMatchObject({
+            keep: false,
+            reason: "image-no-code",
+        });
+        expect(classify115Item({ name: "random_junk_pic.jpeg" })).toMatchObject({
+            keep: false,
+            reason: "image-no-code",
+        });
+    });
+
+    it("4) rejects all non-video junk extensions as not-video", () => {
+        for (const ext of ONE115_JUNK_EXTENSIONS) {
+            expect(classify115Item({ name: `SSIS-402.${ext}` })).toMatchObject({
+                keep: false,
+                reason: "not-video",
+            });
+        }
+    });
+
+    it("5) enforces small-video subtitle protection (sibling code/stem & hard-sub) without false-protecting unrelated codes", () => {
+        const mb = 1024 * 1024;
+        // Small video with matching-code sibling subtitle (after watermark stripping) -> protected
+        expect(classify115Item(
+            { name: "SSIS-402.mp4", size: 50 * mb },
+            { minSizeMb: 150, siblingSubtitles: ["4k.me@SSIS-402.chs.srt"] },
+        )).toMatchObject({ keep: true, reason: "keep-subtitled-small-video", code: "SSIS-402" });
+
+        // Small video without code, matching stem sibling subtitle -> protected
+        expect(classify115Item(
+            { name: "特典访谈.mp4", size: 30 * mb },
+            { minSizeMb: 150, siblingSubtitles: ["特典访谈.ASS"] },
+        )).toMatchObject({ keep: true, reason: "keep-subtitled-small-video" });
+
+        // Small video with hard-sub tag (-C / -UC / 中字) or explicit hasHardSub -> protected
+        expect(classify115Item({ name: "SSIS-402-UC.mp4", size: 40 * mb }, { minSizeMb: 150 }))
+            .toMatchObject({ keep: true, reason: "keep-subtitled-small-video" });
+        expect(classify115Item({ name: "SSIS-402-中字.mp4", size: 40 * mb }, { minSizeMb: 150 }))
+            .toMatchObject({ keep: true, reason: "keep-subtitled-small-video" });
+        expect(classify115Item({ name: "bonus-clip.mp4", size: 20 * mb }, { minSizeMb: 150, hasHardSub: true }))
+            .toMatchObject({ keep: true, reason: "keep-subtitled-small-video" });
+
+        // Small video with NO subtitle and NO matching sibling -> too-small
+        expect(classify115Item({ name: "SSIS-402-1-中文标题.mp4", size: 40 * mb }, { minSizeMb: 150 }))
+            .toMatchObject({ keep: false, reason: "too-small" });
+        // Unrelated sibling subtitle in same folder must NOT protect
+        expect(classify115Item(
+            { name: "SSIS-402.mp4", size: 40 * mb },
+            { minSizeMb: 150, siblingSubtitles: ["ABC-123.srt"], expectedCode: "ABC-123" },
+        )).toMatchObject({ keep: false, reason: "too-small" });
+        expect(classify115Item(
+            { name: "bonus.mp4", size: 40 * mb },
+            { minSizeMb: 150, siblingSubtitles: ["ABC-123.srt"], expectedCode: "ABC-123" },
+        )).toMatchObject({ keep: false, reason: "too-small" });
+
+        // Large video, minSizeMb=0, or size=0 -> keep / no-code
+        expect(classify115Item({ name: "SSIS-402.mp4", size: 150 * mb }, { minSizeMb: 150 }))
+            .toMatchObject({ keep: true, reason: "keep", code: "SSIS-402" });
+        expect(classify115Item({ name: "unknown-video.mp4", size: 150 * mb }, { minSizeMb: 150 }))
+            .toMatchObject({ keep: true, reason: "no-code" });
+        expect(classify115Item({ name: "SSIS-402.mp4", size: 10 * mb }, { minSizeMb: 0 }))
+            .toMatchObject({ keep: true, reason: "keep" });
+        expect(classify115Item({ name: "SSIS-402.mp4", size: 0 }, { minSizeMb: 150 }))
+            .toMatchObject({ keep: true, reason: "keep" });
+    });
+
+    it("6) conservatively preserves unknown or extensionless files", () => {
+        expect(classify115Item({ name: "custom-data.mystery" })).toMatchObject({
+            keep: true,
+            reason: "unknown",
+            category: "unknown",
+        });
+        expect(classify115Item({ name: "README_NO_EXT" })).toMatchObject({
+            keep: true,
+            reason: "unknown",
+            category: "unknown",
+        });
+    });
+
+    it("ignores extensionless entries in siblingSubtitles when protecting small videos", () => {
+        const mb = 1024 * 1024;
+        expect(classify115Item(
+            { name: "SSIS-402.mp4", size: 40 * mb },
+            { minSizeMb: 150, siblingSubtitles: ["SSIS-402"] },
+        )).toMatchObject({
+            keep: false,
+            reason: "too-small",
+            code: "SSIS-402",
+        });
+    });
+});
+
+describe("C2.2 plan115OrganizeTree recursive planning, folding, safety lock, and flattenPlan", () => {
+    const MB = 1024 * 1024;
+
+    it("enforces maxDepth=4 by scanning depth 4 files while conservatively preserving depth > 4 subfolders", () => {
+        const tree = {
+            id: "root",
+            name: "SSIS-402",
+            entries: [
+                { id: "v1", name: "SSIS-402.mp4", size: 500 * MB },
+                {
+                    id: "d1",
+                    name: "level1",
+                    isFolder: true,
+                    entries: [
+                        {
+                            id: "d2",
+                            name: "level2",
+                            isFolder: true,
+                            entries: [
+                                {
+                                    id: "d3",
+                                    name: "level3",
+                                    isFolder: true,
+                                    entries: [
+                                        {
+                                            id: "d4",
+                                            name: "level4",
+                                            isFolder: true,
+                                            entries: [
+                                                { id: "j4", name: "readme.txt", size: 100 },
+                                                {
+                                                    id: "d5",
+                                                    name: "level5-unscanned",
+                                                    isFolder: true,
+                                                    entries: [
+                                                        { id: "j5", name: "should-not-scan.txt", size: 100 },
+                                                    ],
+                                                },
+                                            ],
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        const plan = plan115OrganizeTree(tree, { minSizeMb: 150 });
+        expect(Object.isFrozen(plan)).toBe(true);
+        expect(Object.isFrozen(plan.stats)).toBe(true);
+        expect(plan.stats.scannedFolders).toBe(4);
+        expect(plan.stats.maxDepthVisited).toBe(4);
+        expect(plan.stats.truncated).toBe(true);
+        expect(plan.stats.maxDepthReached).toBe(true);
+        expect(plan.stats.maxFoldersReached).toBe(false);
+        expect(plan.stats.totalFiles).toBe(2);
+        // level4 junk file is collected, level5 subfolder is preserved without expanding, and level1..4 are NOT folded
+        expect(plan.junk.map((item) => item.name)).toEqual(["readme.txt"]);
+        expect(plan.keeps.map((item) => item.name)).toEqual(["SSIS-402.mp4", "level5-unscanned"]);
+        expect(plan.keeps.find((item) => item.name === "level5-unscanned")).toMatchObject({
+            isFolder: true,
+            reason: "truncated-keep",
+            truncated: true,
+        });
+    });
+
+    it("enforces maxFolders=40 and conservatively preserves folders beyond the 40th", () => {
+        const folders = Array.from({ length: 42 }, (_, idx) => ({
+            id: `dir-${idx + 1}`,
+            name: `sub-${idx + 1}`,
+            isFolder: true,
+            entries: [{ id: `f-${idx + 1}`, name: `junk-${idx + 1}.txt`, size: 100 }],
+        }));
+        const tree = { id: "root", name: "Batch", entries: folders };
+
+        const plan = plan115OrganizeTree(tree);
+        expect(plan.stats.scannedFolders).toBe(40);
+        expect(plan.stats.truncated).toBe(true);
+        expect(plan.stats.maxFoldersReached).toBe(true);
+        expect(plan.stats.maxDepthReached).toBe(false);
+        expect(plan.junk).toHaveLength(40);
+        expect(plan.junk.every((item) => item.isFolder && item.reason === "junk-folder")).toBe(true);
+        expect(plan.keeps.map((item) => item.name)).toEqual(["sub-41", "sub-42"]);
+        expect(plan.cleanupBlocked).toBe(false);
+    });
+
+    it("treats all 3 ad folder keywords (with or without leading # and simplified variants) as junk-folder without scanning inside", () => {
+        const tree = {
+            id: "root",
+            name: "SSIS-402",
+            entries: [
+                { id: "main", name: "SSIS-402.mp4", size: 500 * MB },
+                {
+                    id: "jf1",
+                    name: "#論壇文宣",
+                    isFolder: true,
+                    entries: [{ id: "inside-1", name: "inside-keep.mp4", size: 500 * MB }],
+                },
+                {
+                    id: "jf2",
+                    name: "#宣傳文本",
+                    isFolder: true,
+                    entries: [{ id: "inside-2", name: "inside-2.txt", size: 10 }],
+                },
+                {
+                    id: "jf3",
+                    name: "文宣",
+                    isFolder: true,
+                    entries: [],
+                },
+                {
+                    id: "jf4",
+                    name: "论坛文宣",
+                    isFolder: true,
+                    entries: [],
+                },
+            ],
+        };
+
+        const plan = plan115OrganizeTree(tree, { minSizeMb: 150 });
+        expect(plan.stats.totalFiles).toBe(1);
+        expect(plan.keeps.map((item) => item.name)).toEqual(["SSIS-402.mp4"]);
+        expect(plan.junk.map((item) => item.name)).toEqual(["#論壇文宣", "#宣傳文本", "文宣", "论坛文宣"]);
+        expect(plan.junk.every((item) => item.isFolder && item.reason === "junk-folder")).toBe(true);
+    });
+
+    it("folds non-truncated pure-junk subfolders into junk-folder without duplicating inner junk, preserves mixed/empty folders, and enforces sibling subtitle isolation per folder", () => {
+        const tree = {
+            id: "root",
+            name: "SSIS-402",
+            entries: [
+                { id: "main", name: "SSIS-402.mp4", size: 500 * MB },
+                {
+                    id: "pure-junk-dir",
+                    name: "AdsBundle",
+                    isFolder: true,
+                    entries: [
+                        { id: "j1", name: "最新地址.txt", size: 100 },
+                        {
+                            id: "nested-junk",
+                            name: "MoreAds",
+                            isFolder: true,
+                            entries: [{ id: "j2", name: "banner.png", size: 200 }],
+                        },
+                    ],
+                },
+                {
+                    id: "mixed-dir",
+                    name: "Extras",
+                    isFolder: true,
+                    entries: [
+                        { id: "small-sub", name: "SSIS-402-extra.mp4", size: 20 * MB },
+                        { id: "sub-file", name: "SSIS-402-extra.srt", size: 5 * 1024 },
+                        { id: "mixed-junk", name: "promo.url", size: 50 },
+                    ],
+                },
+                {
+                    id: "empty-dir",
+                    name: "EmptyFolder",
+                    isFolder: true,
+                    entries: [],
+                },
+            ],
+        };
+
+        const plan = plan115OrganizeTree(tree, { minSizeMb: 150 });
+        expect(plan.keeps.map((item) => item.name)).toEqual([
+            "SSIS-402.mp4",
+            "SSIS-402-extra.mp4",
+            "SSIS-402-extra.srt",
+        ]);
+        // pure-junk-dir collapses to 1 junk-folder with foldedCount=2; mixed-dir does NOT collapse and exposes promo.url; empty-dir is NOT deleted
+        expect(plan.junk).toHaveLength(2);
+        expect(plan.junk[0]).toMatchObject({
+            name: "AdsBundle",
+            isFolder: true,
+            reason: "junk-folder",
+            foldedCount: 2,
+        });
+        expect(plan.junk[1]).toMatchObject({
+            name: "promo.url",
+            isFolder: false,
+            reason: "not-video",
+        });
+    });
+
+    it("triggers cleanupBlocked safety lock when keeps is empty and junk is non-empty, blocking flattenPlan", () => {
+        const tree = {
+            id: "root",
+            name: "OnlyJunk",
+            entries: [
+                { id: "j1", name: "too-small.mp4", size: 10 * MB },
+                {
+                    id: "jdir",
+                    name: "JunkSub",
+                    isFolder: true,
+                    entries: [{ id: "j2", name: "readme.nfo", size: 100 }],
+                },
+            ],
+        };
+
+        const plan = plan115OrganizeTree(tree, { minSizeMb: 150, flatten: true });
+        expect(plan.keeps).toHaveLength(0);
+        expect(plan.junk).toHaveLength(2);
+        expect(plan.cleanupBlocked).toBe(true);
+        expect(plan.cleanupBlockReason).toBe("cleanup-would-empty-target");
+        expect(plan.flattenPlan).toEqual({
+            enabled: false,
+            reason: "cleanup-blocked",
+            moves: [],
+            removeSourceFolder: false,
+        });
+    });
+
+    it("generates flattenPlan moves (keep_both for files, merge for kept folders, excluding junk/junk-folders) and skips flat/merged/fc2-cd/disabled", () => {
+        const tree = {
+            id: "root",
+            name: "SSIS-402",
+            entries: [
+                { id: "v1", name: "SSIS-402.mp4", size: 500 * MB },
+                { id: "s1", name: "SSIS-402.srt", size: 1024 },
+                { id: "j1", name: "最新网址.url", size: 128 },
+                {
+                    id: "sub-keep",
+                    name: "SubKeep",
+                    isFolder: true,
+                    entries: [
+                        { id: "v2", name: "SSIS-402-CD2.mp4", size: 400 * MB },
+                        { id: "j2", name: "ad.txt", size: 50 },
+                    ],
+                },
+                {
+                    id: "sub-junk",
+                    name: "SubJunk",
+                    isFolder: true,
+                    entries: [{ id: "j3", name: "only-junk.txt", size: 50 }],
+                },
+                {
+                    id: "ad-folder",
+                    name: "#文宣",
+                    isFolder: true,
+                    entries: [],
+                },
+            ],
+        };
+
+        const enabledPlan = plan115OrganizeTree(tree, { minSizeMb: 150, flatten: true, kind: "folder" });
+        expect(enabledPlan.cleanupBlocked).toBe(false);
+        expect(enabledPlan.flattenPlan.enabled).toBe(true);
+        expect(enabledPlan.flattenPlan.removeSourceFolder).toBe(true);
+        expect(enabledPlan.flattenPlan.moves.map((m) => ({ name: m.name, isFolder: m.isFolder, conflictPolicy: m.conflictPolicy }))).toEqual([
+            { name: "SSIS-402.mp4", isFolder: false, conflictPolicy: "keep_both" },
+            { name: "SSIS-402.srt", isFolder: false, conflictPolicy: "keep_both" },
+            { name: "SubKeep", isFolder: true, conflictPolicy: "merge" },
+        ]);
+
+        expect(plan115OrganizeTree(tree, { flatten: false }).flattenPlan).toMatchObject({
+            enabled: false,
+            reason: "disabled",
+            moves: [],
+            removeSourceFolder: false,
+        });
+        expect(plan115OrganizeTree(tree, { flatten: true, kind: "flat" }).flattenPlan).toMatchObject({
+            enabled: false,
+            reason: "flat-target",
+            moves: [],
+            removeSourceFolder: false,
+        });
+        expect(plan115OrganizeTree(tree, { flatten: true, kind: "merged" }).flattenPlan).toMatchObject({
+            enabled: false,
+            reason: "merged-target",
+            moves: [],
+            removeSourceFolder: false,
+        });
+
+        // FC2 multi-video <FC2>-CD layout coordination prevents destructive flattening
+        const fc2MultiTree = {
+            id: "fc2-root",
+            name: "FC2-PPV-5019077-CD",
+            entries: [
+                { id: "fc2-1", name: "FC2-PPV-5019077-1.mp4", size: 400 * MB },
+                { id: "fc2-2", name: "FC2-PPV-5019077-2.mp4", size: 400 * MB },
+            ],
+        };
+        const fc2CdPlan = plan115OrganizeTree(fc2MultiTree, {
+            flatten: true,
+            expectedCode: "FC2-PPV-5019077",
+        });
+        expect(fc2CdPlan.flattenPlan).toMatchObject({
+            enabled: false,
+            reason: "fc2-cd-folder",
+            moves: [],
+            removeSourceFolder: false,
+        });
+    });
+
+    it("optionally computes deduped rename previews per directory when renameTemplate is supplied and supports children alias", () => {
+        const tree = {
+            id: "root",
+            name: "SSIS-402",
+            children: [
+                { id: "v1", name: "4k.me@SSIS-402.mp4", size: 500 * MB },
+                { id: "v2", name: "SSIS-402-4K.mp4", size: 500 * MB },
+                { id: "s-root", name: "SSIS-402.srt", size: 1024 },
+                {
+                    id: "sub",
+                    name: "Sub",
+                    isFolder: true,
+                    children: [
+                        { id: "v3", name: "SSIS-402.mp4", size: 500 * MB },
+                        { id: "small-in-sub", name: "SSIS-402-extra.mp4", size: 20 * MB },
+                    ],
+                },
+            ],
+        };
+        const withoutTemplate = plan115OrganizeTree(tree, { minSizeMb: 150 });
+        expect(withoutTemplate.renames).toEqual([]);
+        // Root subtitle does NOT cross-protect small video inside Sub/
+        expect(withoutTemplate.junk.map((item) => item.name)).toEqual(["SSIS-402-extra.mp4"]);
+
+        const withTemplate = plan115OrganizeTree(tree, {
+            minSizeMb: 150,
+            renameTemplate: "${code}",
+            meta: { code: "SSIS-402" },
+        });
+        expect(withTemplate.renames.map((item) => ({ path: item.path, targetName: item.targetName }))).toEqual([
+            { path: "4k.me@SSIS-402.mp4", targetName: "SSIS-402.01.mp4" },
+            { path: "SSIS-402-4K.mp4", targetName: "SSIS-402.02.mp4" },
+            { path: "SSIS-402.srt", targetName: "SSIS-402.srt" },
+            { path: "Sub/SSIS-402.mp4", targetName: "SSIS-402.mp4" },
+        ]);
+    });
+
+    it("skips renaming category=unknown / extensionless files in rename previews and prevents collision with existing unknown names", () => {
+        const tree = {
+            id: "root",
+            name: "SSIS-402",
+            entries: [
+                { id: "v1", name: "SSIS-402.mp4", size: 500 * MB },
+                { id: "u1", name: "README_NO_EXT", size: 1024 },
+                { id: "u2", name: "custom-data.mystery", size: 2048 },
+                { id: "u3", name: "SSIS-402", size: 1024 },
+            ],
+        };
+
+        const plan = plan115OrganizeTree(tree, {
+            minSizeMb: 150,
+            renameTemplate: "${code}${suffix}",
+            meta: { code: "SSIS-402" },
+        });
+        expect(plan.renames.map((item) => ({
+            originalName: item.originalName,
+            targetName: item.targetName,
+            rename: item.rename,
+            skipped: item.skipped,
+            reason: item.reason,
+        }))).toEqual([
+            { originalName: "README_NO_EXT", targetName: "README_NO_EXT", rename: false, skipped: true, reason: "unknown" },
+            { originalName: "custom-data.mystery", targetName: "custom-data.mystery", rename: false, skipped: true, reason: "unknown" },
+            { originalName: "SSIS-402", targetName: "SSIS-402", rename: false, skipped: true, reason: "unknown" },
+            { originalName: "SSIS-402.mp4", targetName: "SSIS-402.mp4", rename: false, skipped: false, reason: "" },
+        ]);
+    });
+
+    it("isolates files with distinct extracted codes from mismatched meta while preserving meta for matching or codeless companion files", () => {
+        const tree = {
+            id: "root",
+            name: "MixedCodes",
+            entries: [
+                { id: "v1", name: "SSIS-402.mp4", size: 500 * MB },
+                { id: "v2", name: "ABP-123.mp4", size: 500 * MB },
+                { id: "s1", name: "subtitle.srt", size: 1024 },
+                { id: "img1", name: "poster.jpg", size: 10240 },
+            ],
+        };
+
+        const plan = plan115OrganizeTree(tree, {
+            minSizeMb: 150,
+            renameTemplate: "${code}${suffix} - ${actor} - ${title}",
+            meta: {
+                code: "SSIS-402",
+                actor: "三上悠亚",
+                title: "作品A",
+            },
+        });
+        expect(plan.renames.map((item) => ({
+            originalName: item.originalName,
+            targetName: item.targetName,
+            code: item.code,
+            rename: item.rename,
+        }))).toEqual([
+            { originalName: "SSIS-402.mp4", targetName: "SSIS-402 - 三上悠亚 - 作品A.mp4", code: "SSIS-402", rename: true },
+            { originalName: "ABP-123.mp4", targetName: "ABP-123.mp4", code: "ABP-123", rename: false },
+            { originalName: "subtitle.srt", targetName: "SSIS-402-C - 三上悠亚 - 作品A.srt", code: "SSIS-402", rename: true },
+            { originalName: "poster.jpg", targetName: "SSIS-402-poster - 三上悠亚 - 作品A.jpg", code: "SSIS-402", rename: true },
+        ]);
+
+        const simplePlan = plan115OrganizeTree({
+            id: "root-simple",
+            name: "MixedSimple",
+            entries: [
+                { id: "v1", name: "SSIS-402.mp4", size: 500 * MB },
+                { id: "v2", name: "ABP-123.mp4", size: 500 * MB },
+            ],
+        }, {
+            minSizeMb: 150,
+            renameTemplate: "${code}${suffix}",
+            meta: { code: "SSIS-402", actor: "三上悠亚", title: "作品A" },
+        });
+        expect(simplePlan.renames.map((item) => ({
+            originalName: item.originalName,
+            targetName: item.targetName,
+            rename: item.rename,
+        }))).toEqual([
+            { originalName: "SSIS-402.mp4", targetName: "SSIS-402.mp4", rename: false },
+            { originalName: "ABP-123.mp4", targetName: "ABP-123.mp4", rename: false },
+        ]);
+    });
+
+    it("blocks flattenPlan with reason=unverified when options.verified === false (including FC2 folders)", () => {
+        const normalTree = {
+            id: "root",
+            name: "UnknownMovie",
+            entries: [
+                { id: "v1", name: "movie.mp4", size: 500 * MB },
+            ],
+        };
+        expect(plan115OrganizeTree(normalTree, {
+            flatten: true,
+            verified: false,
+        }).flattenPlan).toEqual({
+            enabled: false,
+            reason: "unverified",
+            moves: [],
+            removeSourceFolder: false,
+        });
+
+        const fc2MultiTree = {
+            id: "fc2-root",
+            name: "FC2-PPV-5019077-CD",
+            entries: [
+                { id: "fc2-1", name: "FC2-PPV-5019077-1.mp4", size: 400 * MB },
+                { id: "fc2-2", name: "FC2-PPV-5019077-2.mp4", size: 400 * MB },
+            ],
+        };
+        expect(plan115OrganizeTree(fc2MultiTree, {
+            flatten: true,
+            verified: false,
+            expectedCode: "FC2-PPV-5019077",
+        }).flattenPlan).toEqual({
+            enabled: false,
+            reason: "unverified",
+            moves: [],
+            removeSourceFolder: false,
+        });
     });
 });
