@@ -1,22 +1,67 @@
 // @ts-check
+import { normalizeCarNum } from "../../core/constants.js";
+import { JAVDB_WORK_KEY } from "../../core/movie-identity.js";
 import { offlineErrorLabel } from "../../core/offline-error-label.js";
 import { OFFLINE_PROVIDER_INTEGRATIONS } from "../../core/offline-submission-state.js";
+import {
+    build115TemplateFields,
+    extractLocal115Code,
+    is115Fc2Code,
+    render115DirPath,
+} from "../../core/one-one-five-organize-rules.js";
 
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 import { JhsError } from "../../core/jhs-error.js";
 
 import { parseBooleanSetting } from "../../core/feature-helpers.js";
-import { readListItem } from "../../core/list-item-reader.js";
+import { readCardNames, readListItem } from "../../core/list-item-reader.js";
 import { resolveMovieContext } from "../../core/movie-context.js";
 import { extractInfoHash } from "../../services/magnet-source-registry.js";
-import { normalizeCloudSetting } from "../../services/resource-settings-service.js";
+import {
+    ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT,
+    ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT,
+    ONE115_OFFLINE_MIN_SIZE_DEFAULT,
+    normalizeCloudSetting,
+} from "../../services/resource-settings-service.js";
 import { getDetailResourceAdapter } from "../../ui/detail/detail-resource-adapter.js";
 import { OfflineProviderRegistry } from "./offline-provider-registry.js";
 
 /** @typedef {any} JQueryHandle */
 /** @typedef {{provider: any, availability: any}} OfflineCandidate */
 /** @typedef {{binding:string, accountId?:string, token?:string}} SubmissionAccount */
-/** @typedef {{isActive?:()=>boolean, onMutationDispatch?:()=>void, onResolved?:(id:string)=>Promise<void>, account?:SubmissionAccount|null}} ProviderSubmitOptions */
+/** @typedef {{isActive?:()=>boolean, onMutationDispatch?:()=>void, onResolved?:(id:string)=>Promise<void>, account?:SubmissionAccount|null, folderId?:string, expectedAccountId?:string}} ProviderSubmitOptions */
+/** @typedef {{carNum:string, meta:Record<string, any>, accountId:string, route:string, site:string}} ActorFolderRouteContext */
+/** @typedef {(context: ActorFolderRouteContext) => Promise<string|{folderId?:string, id?:string, folderPath?:string, path?:string}|null>|string|{folderId?:string, id?:string, folderPath?:string, path?:string}|null} ActorFolderRouteResolver */
+
+const ORGANIZE_BUTTON_HINT = "左键推送并整理 / 右键直接推送";
+const DEFAULT_META_ENRICH_TIMEOUT_MS = 8000;
+const MAX_BEFORE_DIR_PAGES = 20;
+const MAX_BEFORE_SUBFOLDER_PAGES = 10;
+const MAX_BEFORE_FOLDERS = 3;
+const TEMPLATE_META_FIELDS = new Set(["title", "actor", "actors", "maker", "series", "date", "year"]);
+const FATAL_OFFLINE_ROUTING_CODES = new Set([
+    "PAN115_ACCOUNT_MISMATCH",
+    "SUBMISSION_ACCOUNT_CHANGED",
+    "SUBMISSION_ACCOUNT_UNVERIFIED",
+    "PAN115_AUTH_REQUIRED",
+    "AUTH_REQUIRED",
+    "LOGIN_REQUIRED",
+    "TOKEN_EXPIRED",
+    "TOKEN_MISSING",
+    "ABORTED",
+    "SUBMIT_CANCELLED",
+    "SERVICE_DISABLED",
+]);
+const UNVERIFIED_CODE_PLACEHOLDERS = /^(?:N\/?A|NONE|UNKNOWN|UNDEFINED|NULL|未知|暂无|无|[-?]+)$/i;
+
+/** @param {unknown} error @returns {boolean} */
+function isFatalOfflineRoutingError(error) {
+    if (error === "TOKEN_EXPIRED") return true;
+    if (!error || typeof error !== "object") return false;
+    const record = /** @type {{code?: unknown, name?: unknown}} */ (error);
+    const code = String(record.code ?? "").trim();
+    return FATAL_OFFLINE_ROUTING_CODES.has(code) || record.name === "AbortError";
+}
 
 /** @param {string} resource */
 function canonicalSubmissionResource(resource) {
@@ -29,9 +74,145 @@ function ed2kHash(resource) {
     return resource.match(/^ed2k:\/\/\|file\|[^|]+\|\d+\|([a-f\d]{32})\|/i)?.[1].toUpperCase() ?? null;
 }
 
+/** Extract a canonical 115-compatible code, excluding JavDB work keys and placeholder labels.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function normalizeOrganizeCode(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw || UNVERIFIED_CODE_PLACEHOLDERS.test(raw)) return "";
+    const normalizedCar = normalizeCarNum(raw) || raw.normalize("NFKC").toUpperCase();
+    if (JAVDB_WORK_KEY.test(normalizedCar)) return "";
+    const extracted = extractLocal115Code(raw);
+    if (!extracted || JAVDB_WORK_KEY.test(extracted.toUpperCase())) return "";
+    return extracted;
+}
+
+/** @param {unknown} value @returns {string} */
+function normalizeMetaDate(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    const match = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    if (match) return `${match[1]}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`;
+    return raw;
+}
+
+/** @param {unknown} source @returns {string[]} */
+function extractActorNames(source) {
+    if (!source) return [];
+    /** @type {string[]} */
+    const out = [];
+    const pushToken = (/** @type {unknown} */ raw) => {
+        const text = String(raw ?? "").trim();
+        if (!text) return;
+        for (const piece of text.split(/[,、;/|]+/)) {
+            const trimmed = piece.trim();
+            if (!trimmed) continue;
+            // Host adapters join multiple CJK actress names with single spaces; keep ASCII multi-word names intact.
+            if (/[^\x00-\x7f]\s+[^\x00-\x7f]/.test(trimmed)) {
+                for (const sub of trimmed.split(/\s+/)) {
+                    const clean = sub.trim();
+                    if (clean && !out.includes(clean)) out.push(clean);
+                }
+            } else if (!out.includes(trimmed)) {
+                out.push(trimmed);
+            }
+        }
+    };
+    if (Array.isArray(source)) {
+        const hasGenderTagged = source.some((item) => item && typeof item === "object" && item.gender === 0);
+        for (const item of source) {
+            if (typeof item === "string") {
+                pushToken(item);
+                continue;
+            }
+            if (item && typeof item === "object") {
+                const record = /** @type {Record<string, any>} */ (item);
+                if (hasGenderTagged && record.gender !== 0) continue;
+                if (!hasGenderTagged && record.gender === 1) continue;
+                pushToken(record.name);
+            }
+        }
+        return out;
+    }
+    if (typeof source === "string") pushToken(source);
+    return out;
+}
+
+/** @param {unknown} source @returns {string[]} */
+function normalizeMetaTags(source) {
+    if (Array.isArray(source)) {
+        return [...new Set(source.map((item) => String(item ?? "").trim()).filter(Boolean))];
+    }
+    if (typeof source === "string" && source.trim()) {
+        return [...new Set(source.split(/[,、;/|]+/).map((item) => item.trim()).filter(Boolean))];
+    }
+    return [];
+}
+
+/** @param {string[]} templates @returns {Set<string>} */
+function extractTemplateVariables(templates) {
+    /** @type {Set<string>} */
+    const vars = new Set();
+    for (const template of templates) {
+        if (!template) continue;
+        for (const match of String(template).matchAll(/\$\{(\w+)\}/g)) {
+            vars.add(match[1]);
+        }
+    }
+    return vars;
+}
+
+/** @param {Record<string, any>} snapshot */
+function hasAnyPageMetadata(snapshot) {
+    return Boolean(
+        snapshot.title
+        || snapshot.actor
+        || snapshot.date
+        || snapshot.maker
+        || snapshot.series
+        || snapshot.tags?.length
+        || snapshot.coverUrl
+    );
+}
+
+/** @param {Record<string, any>} snapshot @param {string} field */
+function isTemplateFieldMissing(snapshot, field) {
+    if (field === "actor" || field === "actors") return !snapshot.actor && (!Array.isArray(snapshot.actors) || snapshot.actors.length === 0);
+    if (field === "year") return !snapshot.year && !String(snapshot.date || "").match(/\d{4}/);
+    return !snapshot[field];
+}
+
+/** @param {unknown} item @returns {string} */
+function readDirectoryEntryId(item) {
+    if (!item || typeof item !== "object") return "";
+    const record = /** @type {Record<string, unknown>} */ (item);
+    if (record.isFolder) return String(record.folderId ?? record.id ?? record.cid ?? "").trim();
+    return String(record.fileId ?? record.id ?? record.fid ?? "").trim();
+}
+
+/** @param {unknown} pathValue @returns {string} */
+function normalizeDirLockKeyPart(pathValue) {
+    return String(pathValue ?? "").trim().replace(/^\/+|\/+$/g, "");
+}
+
+/** @template T @param {Promise<T>} promise @param {number} timeoutMs @param {(fn: () => void, ms: number) => any} setTimeoutFn @param {(id: any) => void} clearTimeoutFn @returns {Promise<T>} */
+function withTimeout(promise, timeoutMs, setTimeoutFn, clearTimeoutFn) {
+    /** @type {any} */
+    let timerId = null;
+    return Promise.race([
+        promise,
+        new Promise((_resolve, reject) => {
+            timerId = setTimeoutFn(() => reject(Object.assign(new Error("元数据补齐超时"), { code: "TIMEOUT" })), timeoutMs);
+        }),
+    ]).finally(() => {
+        if (timerId !== null) clearTimeoutFn(timerId);
+    });
+}
+
 /** Owns offline providers, detail controls, and submission state inside the External Bridge Feature. */
 export class UnifiedOfflineController {
-    /** @param {{document?:Document, window?:any, route?:string, site?:string, hostAdapter:any, offline:any, submissionReceipts?:any, submissionSession?:()=>number|null, dialog:any, state:any, settings:any, styles:any, events:any, pan123Credential:any, ui:any, notifications:any, diagnostics:any, scope:any}} options */
+    /** @param {{document?:Document, window?:any, route?:string, site?:string, hostAdapter:any, offline:any, organize?:any, movie?:any, resolveActorFolderRoute?:ActorFolderRouteResolver|null, submissionReceipts?:any, submissionSession?:()=>number|null, dialog:any, state:any, settings:any, styles:any, events:any, pan123Credential:any, ui:any, notifications:any, diagnostics:any, scope:any}} options */
     constructor(options) {
         this.document = options.document ?? globalThis.document;
         this.window = options.window ?? this.document?.defaultView ?? globalThis.window;
@@ -39,6 +220,9 @@ export class UnifiedOfflineController {
         this.site = options.site ?? options.hostAdapter?.site ?? "unknown";
         this.hostAdapter = options.hostAdapter;
         this.offline = options.offline;
+        this.organize = options.organize ?? null;
+        this.movie = options.movie ?? null;
+        this.resolveActorFolderRoute = typeof options.resolveActorFolderRoute === "function" ? options.resolveActorFolderRoute : null;
         this.submissionReceipts = options.submissionReceipts;
         this.submissionSession = options.submissionSession;
         this.dialog = options.dialog;
@@ -109,13 +293,16 @@ export class UnifiedOfflineController {
             if (typeof removeStyle === "function") this.ownCleanup(removeStyle);
             this.registerProviders();
             this.bindSubmit();
+            this.syncOfflineButtonTitles();
             if (typeof this.settings?.addEventListener === "function") {
                 this.ownCleanup(this.scope.listen(this.settings, "settings.changed", (/** @type {any} */ event) => {
-                    if (event.detail?.names?.some((/** @type {string} */ name) => ["enable123Offline", "enable115Offline"].includes(name)) && this._legacyPluginsReady) this.injectNativeButtons();
-                    if (event.detail?.names?.includes("enable115LoginRedirect") && !parseBooleanSetting(this.getSetting("enable115LoginRedirect", false), false)) this.clear115LoginLinks();
+                    const names = event.detail?.names;
+                    if (names?.some((/** @type {string} */ name) => ["enable123Offline", "enable115Offline"].includes(name)) && this._legacyPluginsReady) this.injectNativeButtons();
+                    if (names?.some((/** @type {string} */ name) => ["enable115OfflineOrganize", "enable123Offline", "enable115Offline"].includes(name))) this.syncOfflineButtonTitles();
+                    if (names?.includes("enable115LoginRedirect") && !parseBooleanSetting(this.getSetting("enable115LoginRedirect", false), false)) this.clear115LoginLinks();
                 }));
             }
-            this.ownCleanup(() => this.getJQuery()?.(this.document).off("click.jhsUnifiedOffline", ".jhs-offline-btn"));
+            this.ownCleanup(() => this.getJQuery()?.(this.document).off("click.jhsUnifiedOffline contextmenu.jhsUnifiedOffline mouseenter.jhsUnifiedOffline focusin.jhsUnifiedOffline", ".jhs-offline-btn"));
             if (this.route === "detail") {
                 this.ownCleanup(this.events?.on?.("magnet-items-updated", () => {
                     if (this._legacyPluginsReady) this.injectNativeButtons();
@@ -161,8 +348,12 @@ export class UnifiedOfflineController {
             submit: (/** @type {string} */ resource, /** @type {any} */ _info, /** @type {ProviderSubmitOptions} */ options = {}) => {
                 if (this.scope.disposed || options.isActive?.() === false) throw Object.assign(new Error("界面已关闭，未提交任务"), { code: "SUBMIT_CANCELLED" });
                 if (!parseBooleanSetting(this.getSetting("enable115Offline", false), false)) throw Object.assign(new Error("115 离线服务已关闭，未提交任务"), { code: "SERVICE_DISABLED" });
-                const folderId = normalizeCloudSetting("oneOneFiveOfflineFolderId", this.getSetting("oneOneFiveOfflineFolderId", ""));
-                return this.offline.submitWithIntegration("one115", resource, { scope: this.scope, expectedAccountId: options.account?.accountId, ...(folderId && { folderId }), onMutationDispatch: () => {
+                const resolvedFolderId = options.folderId !== undefined
+                    ? String(options.folderId || "").trim()
+                    : normalizeCloudSetting("oneOneFiveOfflineFolderId", this.getSetting("oneOneFiveOfflineFolderId", ""));
+                const effectiveFolderId = resolvedFolderId && resolvedFolderId !== "0" ? resolvedFolderId : "";
+                const expectedAccountId = options.account?.accountId || options.expectedAccountId || undefined;
+                return this.offline.submitWithIntegration("one115", resource, { scope: this.scope, expectedAccountId, ...(effectiveFolderId && { folderId: effectiveFolderId }), onMutationDispatch: () => {
                     if (!parseBooleanSetting(this.getSetting("enable115Offline", false), false)) throw new JhsError("ABORTED", "115 离线服务已关闭，未提交任务");
                     options.onMutationDispatch?.();
                 } });
@@ -206,15 +397,61 @@ export class UnifiedOfflineController {
         this._loginLinks.set(button, link);
     }
 
+    /** Check whether both 115 offline and 115 organize are enabled for title hint display. */
+    shouldShowOrganizeButtonHint() {
+        return parseBooleanSetting(this.getSetting("enable115Offline", false), false)
+            && parseBooleanSetting(this.getSetting("enable115OfflineOrganize", false), false);
+    }
+
+    /** Sync accessibility title hint on .jhs-offline-btn elements across all entry surfaces. @param {Element|Document} [root] */
+    syncOfflineButtonTitles(root = this.document) {
+        const $ = this.getJQuery();
+        if (!$ || !root) return;
+        const organizeEnabled = this.shouldShowOrganizeButtonHint();
+        const buttons = $(root).find(".jhs-offline-btn");
+        if (organizeEnabled) {
+            buttons.attr("title", ORGANIZE_BUTTON_HINT);
+        } else {
+            buttons.each((/** @type {number} */ _idx, /** @type {Element} */ element) => {
+                const btn = $(element);
+                if (btn.attr("title") === ORGANIZE_BUTTON_HINT) btn.removeAttr("title");
+            });
+        }
+    }
+
+    /** @param {any} event @param {boolean} bypassOrganize */
+    async handleOfflineButtonAction(event, bypassOrganize) {
+        const $ = this.getJQuery();
+        if (!$) return;
+        const button = $(event.currentTarget);
+        const resource = button.attr("data-resource") || button.attr("data-magnet") || button.closest(".magnet-result,.item,td").find('a[href^="magnet:"],a[href^="ed2k:"]').first().attr("href");
+        if (!resource) {
+            this.notifications.error("未找到可提交资源");
+            return;
+        }
+        await this.submitResource(event, resource, button, null, null, { bypassOrganize });
+    }
+
     bindSubmit() {
         const $ = this.getJQuery();
         if (!$) return;
-        $(this.document).off("click.jhsUnifiedOffline", ".jhs-offline-btn").on("click.jhsUnifiedOffline", ".jhs-offline-btn", async (/** @type {any} */ event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            const button = $(event.currentTarget), resource = button.attr("data-resource") || button.attr("data-magnet") || button.closest(".magnet-result,.item,td").find('a[href^="magnet:"],a[href^="ed2k:"]').first().attr("href");
-            resource ? await this.submitResource(event, resource, button) : this.notifications.error("未找到可提交资源");
-        });
+        $(this.document)
+            .off("click.jhsUnifiedOffline contextmenu.jhsUnifiedOffline mouseenter.jhsUnifiedOffline focusin.jhsUnifiedOffline", ".jhs-offline-btn")
+            .on("click.jhsUnifiedOffline", ".jhs-offline-btn", async (/** @type {any} */ event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                await this.handleOfflineButtonAction(event, false);
+            })
+            .on("contextmenu.jhsUnifiedOffline", ".jhs-offline-btn", async (/** @type {any} */ event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                await this.handleOfflineButtonAction(event, true);
+            })
+            .on("mouseenter.jhsUnifiedOffline focusin.jhsUnifiedOffline", ".jhs-offline-btn", (/** @type {any} */ event) => {
+                const target = $(event.currentTarget);
+                if (this.shouldShowOrganizeButtonHint()) target.attr("title", ORGANIZE_BUTTON_HINT);
+                else if (target.attr("title") === ORGANIZE_BUTTON_HINT) target.removeAttr("title");
+            });
     }
 
     injectNativeButtons() {
@@ -225,6 +462,7 @@ export class UnifiedOfflineController {
             this._ownedNativeButtons.clear();
             return;
         }
+        const organizeEnabled = this.shouldShowOrganizeButtonHint();
         adapter.rows().forEach((/** @type {Element} */ row) => {
             const resource = adapter.getResource(row), target = adapter.getActionTarget(row);
             if (!resource || !target?.length || $(row).closest(".magnet-container,.jhs-review-panel,.movie-detail-container").length) return;
@@ -236,6 +474,8 @@ export class UnifiedOfflineController {
                 this._ownedNativeButtons.add(button[0]);
             }
             button.attr("data-resource", resource);
+            if (organizeEnabled) button.attr("title", ORGANIZE_BUTTON_HINT);
+            else if (button.attr("title") === ORGANIZE_BUTTON_HINT) button.removeAttr("title");
             target.append(button);
         });
     }
@@ -284,14 +524,414 @@ export class UnifiedOfflineController {
     getVideoInfo(button, explicitContext = null) {
         const trigger = button?.[0] || button;
         const item = this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger));
+        const attrCarNum = trigger?.getAttribute?.("data-car-num")?.trim();
+        const attrTitle = trigger?.getAttribute?.("data-title")?.trim();
         const result = resolveMovieContext({
             explicitContext, trigger,
             listResolver: () => item ? readListItem(item) : null,
             nativeResolver: () => this.route === "detail" ? this.hostAdapter?.readMovieInfo?.() ?? this.hostAdapter?.readMovieRef?.() : null,
-            legacyResolver: () => this.hostAdapter?.readMovieInfo?.() ?? this.hostAdapter?.readMovieRef?.(),
+            legacyResolver: () => this.hostAdapter?.readMovieInfo?.() ?? this.hostAdapter?.readMovieRef?.() ?? (attrCarNum ? { carNum: attrCarNum, ...(attrTitle && { title: attrTitle }) } : null),
             logger: (message, context) => this.diagnostics?.recordError?.({ source: "offline-movie-context", featureId: "external-bridge", message, context }),
         });
         return result.context;
+    }
+
+    /** Safely normalize all 115 offline organize settings from the active snapshot. */
+    readOrganizeSettings() {
+        const safeRead = (/** @type {string} */ key, /** @type {unknown} */ fallback) => {
+            try {
+                return normalizeCloudSetting(key, this.getSetting(key, fallback));
+            } catch (error) {
+                this.recordError("offline-organize-settings", error);
+                return fallback;
+            }
+        };
+        return {
+            organizeEnabled: parseBooleanSetting(this.getSetting("enable115OfflineOrganize", false), false),
+            autoOrganize: parseBooleanSetting(this.getSetting("enable115OfflineAutoOrganize", false), false),
+            flatten: parseBooleanSetting(this.getSetting("enable115OfflineFlatten", false), false),
+            minSizeMb: /** @type {number} */ (safeRead("oneOneFiveOfflineMinSizeMb", ONE115_OFFLINE_MIN_SIZE_DEFAULT)),
+            dirTemplate: /** @type {string} */ (safeRead("oneOneFiveOfflineDirTemplate", ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT)),
+            folderTemplate: /** @type {string} */ (safeRead("oneOneFiveOfflineFolderTemplate", ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT)),
+            renameTemplate: /** @type {string} */ (safeRead("oneOneFiveRenameTemplate", "")),
+        };
+    }
+
+    /** Collect normalized page/card/DOM metadata snapshot without triggering network requests.
+     * @param {Record<string, any>} info @param {JQueryHandle} button
+     */
+    collectOrganizeMetadata(info, button) {
+        const trigger = button?.[0] || button;
+        const carNum = String(info?.carNum ?? trigger?.getAttribute?.("data-car-num") ?? "").trim();
+        const code = normalizeOrganizeCode(carNum);
+        const isFc2 = is115Fc2Code(carNum);
+
+        // Merge detail host metadata only when its carNum matches (prevents list cards stealing detail state).
+        /** @type {Record<string, any> | null} */
+        let hostDetail = null;
+        if (info?.maker == null || info?.series == null || info?.tags == null || info?.coverUrl == null) {
+            const candidate = this.hostAdapter?.readMovieInfo?.();
+            const targetIdentity = normalizeCarNum(carNum) || carNum.toUpperCase();
+            const candidateIdentity = normalizeCarNum(candidate?.carNum) || String(candidate?.carNum ?? "").trim().toUpperCase();
+            if (candidate && (!candidate.carNum || (code ? normalizeOrganizeCode(candidate.carNum) === code : Boolean(targetIdentity && candidateIdentity === targetIdentity)))) {
+                hostDetail = candidate;
+            }
+        }
+        const listItem = this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger));
+        const fc2Root = trigger?.closest?.(".jhs-fc2-workspace, .jhs-fc2-detail, .jhs-fc2-dialog, [data-jhs-fc2-root]") || null;
+
+        const title = String(
+            info?.title
+            || trigger?.getAttribute?.("data-title")
+            || hostDetail?.title
+            || ""
+        ).trim();
+
+        const rawActorSource = typeof info?.actress === "string"
+            ? (info.actress.trim() ? info.actress : (Array.isArray(info.actors) ? info.actors : ""))
+            : (info?.actress ?? info?.actor ?? info?.names ?? info?.actors);
+        let actors = extractActorNames(rawActorSource);
+        if (!actors.length && hostDetail) {
+            const hostActorSource = typeof hostDetail.actress === "string"
+                ? (hostDetail.actress.trim() ? hostDetail.actress : (Array.isArray(hostDetail.actors) ? hostDetail.actors : ""))
+                : (hostDetail.actress ?? hostDetail.actor ?? hostDetail.names ?? hostDetail.actors);
+            actors = extractActorNames(hostActorSource);
+        }
+        if (!actors.length && listItem) {
+            actors = extractActorNames(readCardNames(listItem));
+        }
+        if (!actors.length && fc2Root) {
+            actors = extractActorNames(fc2Root.querySelector('[data-jhs-role="actress-data"]')?.textContent || "");
+        }
+
+        const rawDate = info?.publishTime || info?.releaseDate || info?.date || hostDetail?.publishTime || hostDetail?.releaseDate || hostDetail?.date
+            || fc2Root?.querySelector('[data-jhs-role="publish-time"]')?.textContent || "";
+        const date = normalizeMetaDate(rawDate);
+        const yearMatch = String(info?.year ?? hostDetail?.year ?? date).match(/\d{4}/);
+        const year = yearMatch ? yearMatch[0] : "";
+        const maker = String(info?.maker ?? hostDetail?.maker ?? "").trim();
+        const series = String(info?.series ?? hostDetail?.series ?? "").trim();
+        const tags = normalizeMetaTags(info?.tags ?? hostDetail?.tags);
+        const coverUrl = String(info?.coverUrl ?? info?.cover ?? hostDetail?.coverUrl ?? hostDetail?.cover ?? "").trim();
+
+        /** @type {Record<string, any>} */
+        const snapshot = {
+            code,
+            carNum,
+            title,
+            actor: actors[0] || "",
+            actors,
+            date,
+            year,
+            maker,
+            series,
+            tags,
+            coverUrl,
+            metaSource: isFc2 ? "fc2" : "none",
+        };
+        if (!isFc2 && hasAnyPageMetadata(snapshot)) snapshot.metaSource = "page";
+        return snapshot;
+    }
+
+    /** Enrich missing template metadata fields on demand via SERVICE.movie without ever blocking submission.
+     * @param {Record<string, any>} snapshot
+     * @param {Record<string, any>} info
+     * @param {{dirTemplate:string, folderTemplate:string, renameTemplate:string}} organizeSettings
+     * @param {() => boolean} active
+     */
+    async enrichMetadataOnDemand(snapshot, info, organizeSettings, active) {
+        const carNum = snapshot.carNum;
+        if (!carNum || !snapshot.code || is115Fc2Code(snapshot.code)) return snapshot;
+        if (!this.movie || (typeof this.movie.resolve !== "function" && typeof this.movie.detail !== "function")) return snapshot;
+
+        const effectiveRenameTemplate = organizeSettings.renameTemplate || "${code}${suffix}";
+        const referencedVars = extractTemplateVariables([
+            organizeSettings.dirTemplate,
+            organizeSettings.folderTemplate,
+            effectiveRenameTemplate,
+        ]);
+        const missingFields = [...referencedVars].filter((name) => TEMPLATE_META_FIELDS.has(name) && isTemplateFieldMissing(snapshot, name));
+        if (!missingFields.length) return snapshot;
+
+        const pageHadMeta = hasAnyPageMetadata(snapshot);
+        try {
+            const setTimeoutFn = this.window.setTimeout.bind(this.window);
+            const clearTimeoutFn = this.window.clearTimeout.bind(this.window);
+            /** @type {Record<string, any> | null} */
+            let resolvedRef = info?.movieId ? { carNum, movieId: info.movieId, providerId: info.providerId || "javdb" } : null;
+            /** @type {Record<string, any> | null} */
+            let detail = null;
+
+            const enrichTask = (async () => {
+                if (!resolvedRef && typeof this.movie.resolve === "function") {
+                    resolvedRef = await this.movie.resolve({ carNum }, { scope: this.scope });
+                }
+                if (!active()) return;
+                if (typeof this.movie.detail === "function") {
+                    if (resolvedRef?.movieId || resolvedRef?.providerId || typeof this.movie.resolve !== "function") {
+                        detail = await this.movie.detail(resolvedRef || { carNum }, { scope: this.scope });
+                    }
+                }
+            })();
+
+            await withTimeout(enrichTask, DEFAULT_META_ENRICH_TIMEOUT_MS, setTimeoutFn, clearTimeoutFn);
+            if (!active()) return snapshot;
+
+            const merged = detail || resolvedRef;
+            if (!merged || typeof merged !== "object") return snapshot;
+
+            let enrichedAny = false;
+            const fillString = (/** @type {string} */ key, /** @type {unknown} */ candidate) => {
+                if (snapshot[key]) return;
+                const value = String(candidate ?? "").trim();
+                if (value) {
+                    snapshot[key] = value;
+                    enrichedAny = true;
+                }
+            };
+            fillString("title", merged.title);
+            if (!snapshot.actor && !snapshot.actors.length) {
+                const enrichedActors = extractActorNames(merged.actress ?? merged.actor ?? merged.actors);
+                if (enrichedActors.length) {
+                    snapshot.actors = enrichedActors;
+                    snapshot.actor = enrichedActors[0];
+                    enrichedAny = true;
+                }
+            }
+            if (!snapshot.date) {
+                const enrichedDate = normalizeMetaDate(merged.releaseDate ?? merged.publishTime ?? merged.date);
+                if (enrichedDate) {
+                    snapshot.date = enrichedDate;
+                    enrichedAny = true;
+                }
+            }
+            if (!snapshot.year) {
+                const yearMatch = String(merged.year ?? snapshot.date).match(/\d{4}/);
+                if (yearMatch) {
+                    snapshot.year = yearMatch[0];
+                    enrichedAny = true;
+                }
+            }
+            fillString("maker", merged.maker);
+            fillString("series", merged.series);
+            if (!snapshot.tags.length) {
+                const enrichedTags = normalizeMetaTags(merged.tags);
+                if (enrichedTags.length) {
+                    snapshot.tags = enrichedTags;
+                    enrichedAny = true;
+                }
+            }
+            fillString("coverUrl", merged.coverUrl ?? merged.cover);
+
+            if (enrichedAny) {
+                const providerName = String(merged.providerId || resolvedRef?.providerId || "javdb").trim().toLowerCase() || "javdb";
+                snapshot.metaSource = pageHadMeta ? `page+${providerName}` : providerName;
+            }
+        } catch (error) {
+            this.recordError("offline-meta-enrich", error);
+        }
+        return snapshot;
+    }
+
+    /** @param {SubmissionAccount | null} account @returns {Promise<string>} */
+    async resolve115AccountId(account) {
+        if (account?.accountId) return String(account.accountId).trim();
+        if (typeof this.offline?.getAccountIdentity !== "function") return "";
+        try {
+            const identity = await this.offline.getAccountIdentity("one115", { scope: this.scope });
+            return String(identity?.accountId ?? "").trim();
+        } catch (error) {
+            if (isFatalOfflineRoutingError(error)) throw error;
+            this.recordError("offline-organize-account", error);
+            return "";
+        }
+    }
+
+    /** @template T @param {string} lockKey @param {() => Promise<T>} action @returns {Promise<T>} */
+    async withDirectoryLock(lockKey, action) {
+        const locks = this.window.navigator?.locks;
+        if (locks?.request) {
+            return locks.request(lockKey, { mode: "exclusive" }, () => action());
+        }
+        return action();
+    }
+
+    /** Create or resolve a 115 directory path under a directory-scoped Web Lock.
+     * @param {string} dirPath @param {string} accountId @param {() => boolean} active
+     */
+    async ensureProtectedFolderPath(dirPath, accountId, active) {
+        if (typeof this.offline?.ensureFolderPath !== "function") {
+            throw new TypeError("115 服务不支持目录解析");
+        }
+        const lockKey = `jhs_one115_dir_v1:${accountId || "default"}:${normalizeDirLockKeyPart(dirPath)}`;
+        return this.withDirectoryLock(lockKey, async () => {
+            if (!active()) throw new JhsError("ABORTED", "界面已关闭，未创建目录");
+            const ensured = await this.offline.ensureFolderPath("one115", dirPath, {
+                create: true,
+                ...(accountId && { expectedAccountId: accountId }),
+                scope: this.scope,
+            });
+            const folderId = String(ensured?.folderId ?? "").trim();
+            if (!/^\d+$/.test(folderId) || folderId === "0") {
+                throw new Error(`未获取到有效的 115 目标目录 ID: ${dirPath}`);
+            }
+            const targetFolderPath = String(ensured?.path ?? "").trim() || (dirPath.startsWith("/") ? dirPath : `/${dirPath}`);
+            return { targetFolderId: folderId, targetFolderPath };
+        });
+    }
+
+    /** Resolve 115 target folder using the 4-tier priority:
+     * 1. ActorFolders explicit seam (!bypassOrganize)
+     * 2. Offline directory template (!bypassOrganize && enable115OfflineOrganize)
+     * 3. Fixed oneOneFiveOfflineFolderId
+     * 4. Default 115 root ("0")
+     * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, organizeSettings: ReturnType<UnifiedOfflineController["readOrganizeSettings"]>, bypassOrganize: boolean, options: Record<string, any>, active: () => boolean}} params
+     */
+    async resolve115TargetFolder({ info, metaSnapshot, accountId, organizeSettings, bypassOrganize, options, active }) {
+        if (!bypassOrganize) {
+            // Tier 1: ActorFolders explicit route seam (PR 4 reservation)
+            let actorRoute = null;
+            if (options.actorFolderId || options.actorFolderPath) {
+                actorRoute = { folderId: options.actorFolderId, folderPath: options.actorFolderPath };
+            } else {
+                const hook = typeof options.resolveActorFolderRoute === "function"
+                    ? options.resolveActorFolderRoute
+                    : this.resolveActorFolderRoute;
+                if (typeof hook === "function") {
+                    try {
+                        actorRoute = await hook({
+                            carNum: info.carNum,
+                            meta: metaSnapshot,
+                            accountId,
+                            route: this.route,
+                            site: this.site,
+                        });
+                    } catch (error) {
+                        if (isFatalOfflineRoutingError(error)) throw error;
+                        this.recordError("offline-actor-folder-route", error);
+                    }
+                }
+            }
+            if (!active()) return null;
+
+            if (actorRoute) {
+                const rawStr = typeof actorRoute === "string" ? actorRoute.trim() : "";
+                const explicitId = typeof actorRoute === "object"
+                    ? String(actorRoute.folderId ?? actorRoute.id ?? "").trim()
+                    : (/^\d+$/.test(rawStr) ? rawStr : "");
+                const explicitPath = typeof actorRoute === "object"
+                    ? String(actorRoute.folderPath ?? actorRoute.path ?? "").trim()
+                    : (/^\d+$/.test(rawStr) ? "" : rawStr);
+
+                if (/^\d+$/.test(explicitId) && explicitId !== "0") {
+                    return { targetFolderId: explicitId, targetFolderPath: explicitPath, submitFolderId: explicitId, tier: "actor-folder" };
+                }
+                if (explicitPath) {
+                    try {
+                        const ensured = await this.ensureProtectedFolderPath(explicitPath, accountId, active);
+                        return { ...ensured, submitFolderId: ensured.targetFolderId, tier: "actor-folder" };
+                    } catch (error) {
+                        if (!active()) return null;
+                        if (isFatalOfflineRoutingError(error)) throw error;
+                        this.recordError("offline-actor-folder-ensure", error);
+                    }
+                }
+            }
+
+            // Tier 2: Offline directory template
+            if (organizeSettings.organizeEnabled && organizeSettings.dirTemplate) {
+                const verified = Boolean(metaSnapshot?.code || normalizeOrganizeCode(info.carNum));
+                const fields = build115TemplateFields("", metaSnapshot, { verified });
+                const dirPath = render115DirPath(organizeSettings.dirTemplate, fields, { verified });
+                if (dirPath) {
+                    try {
+                        const ensured = await this.ensureProtectedFolderPath(dirPath, accountId, active);
+                        return { ...ensured, submitFolderId: ensured.targetFolderId, tier: "dir-template" };
+                    } catch (error) {
+                        if (!active()) return null;
+                        if (isFatalOfflineRoutingError(error)) throw error;
+                        this.recordError("offline-ensure-folder", error);
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Fixed oneOneFiveOfflineFolderId (compatible with 5193736)
+        const fixedFolderId = String(normalizeCloudSetting("oneOneFiveOfflineFolderId", this.getSetting("oneOneFiveOfflineFolderId", "")) ?? "").trim();
+        if (fixedFolderId && fixedFolderId !== "0") {
+            return { targetFolderId: fixedFolderId, targetFolderPath: "", submitFolderId: fixedFolderId, tier: "fixed-folder" };
+        }
+
+        // Tier 4: Default 115 root
+        return { targetFolderId: "0", targetFolderPath: "/", submitFolderId: "", tier: "root" };
+    }
+
+    /** @param {string} folderId @param {number} maxPages @param {() => boolean} active */
+    async listDirectoryPages(folderId, maxPages, active) {
+        /** @type {any[]} */
+        const items = [];
+        let offset = 0;
+        let path = "";
+        for (let page = 0; page < maxPages; page++) {
+            if (!active()) throw new JhsError("ABORTED", "界面已关闭，停止目录快照");
+            const res = await this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope: this.scope });
+            if (!path && typeof res?.path === "string" && res.path) {
+                path = res.path;
+            } else if (!path && Array.isArray(res?.breadcrumbs) && res.breadcrumbs.length) {
+                path = `/${res.breadcrumbs.map((/** @type {any} */ crumb) => String(crumb?.name ?? "").trim()).filter(Boolean).join("/")}`;
+            }
+            const pageItems = Array.isArray(res?.items) ? res.items : [];
+            items.push(...pageItems);
+            const nextOffset = typeof res?.nextOffset === "number" ? res.nextOffset : offset + pageItems.length;
+            if (!res?.hasMore || !pageItems.length || nextOffset <= offset) break;
+            offset = nextOffset;
+        }
+        return { items, path };
+    }
+
+    /** Capture pre-submission top-level item IDs and up to 3 same-code folder snapshots.
+     * Degrades cleanly to empty arrays on errors without blocking offline submission.
+     * @param {string} targetFolderId @param {string} carNum @param {() => boolean} active
+     */
+    async captureBeforeOrganizeSnapshot(targetFolderId, carNum, active) {
+        if (typeof this.offline?.listDirectory !== "function") {
+            return { beforeIds: /** @type {string[]} */ ([]), beforeFolderIds: /** @type {any[]} */ ([]), folderPath: "" };
+        }
+        try {
+            const rootDir = await this.listDirectoryPages(targetFolderId, MAX_BEFORE_DIR_PAGES, active);
+            const beforeIds = [...new Set(rootDir.items.map(readDirectoryEntryId).filter(Boolean))];
+            const expectedCode = normalizeOrganizeCode(carNum);
+            const matchingFolders = expectedCode
+                ? rootDir.items
+                    .filter((item) => item?.isFolder && Boolean(readDirectoryEntryId(item)) && normalizeOrganizeCode(item.name) === expectedCode)
+                    .slice(0, MAX_BEFORE_FOLDERS)
+                : [];
+
+            /** @type {Array<{folderId:string, name:string, code:string, childIds:string[]}>} */
+            const beforeFolderIds = [];
+            for (const folder of matchingFolders) {
+                if (!active()) break;
+                const folderId = readDirectoryEntryId(folder);
+                try {
+                    const subDir = await this.listDirectoryPages(folderId, MAX_BEFORE_SUBFOLDER_PAGES, active);
+                    const childIds = [...new Set(subDir.items.map(readDirectoryEntryId).filter(Boolean))];
+                    beforeFolderIds.push({
+                        folderId,
+                        name: String(folder.name ?? "").trim(),
+                        code: expectedCode,
+                        childIds,
+                    });
+                } catch (subError) {
+                    if (!active()) break;
+                    // Omit failed subfolder snapshot instead of passing empty childIds (prevents false merged detection).
+                    this.recordError("offline-before-folder-snapshot", subError);
+                }
+            }
+            return { beforeIds, beforeFolderIds, folderPath: rootDir.path };
+        } catch (error) {
+            this.recordError("offline-before-snapshot", error);
+            return { beforeIds: [], beforeFolderIds: [], folderPath: "" };
+        }
     }
 
     /** @param {Element|null} root */
@@ -488,7 +1128,7 @@ export class UnifiedOfflineController {
         }
     }
 
-    /** @param {unknown} event @param {string} resource @param {JQueryHandle|null} [button] @param {any} [context] @param {string|null} [retryOf] @param {{forceAvailabilityRefresh?:boolean,preferredProviderId?:string,previousOutcome?:string,chooseProvider?:boolean,expectedReceipt?:string|null}} [options] */
+    /** @param {unknown} event @param {string} resource @param {JQueryHandle|null} [button] @param {any} [context] @param {string|null} [retryOf] @param {{forceAvailabilityRefresh?:boolean,preferredProviderId?:string,previousOutcome?:string,chooseProvider?:boolean,expectedReceipt?:string|null,bypassOrganize?:boolean,actorFolderId?:string,actorFolderPath?:string,resolveActorFolderRoute?:ActorFolderRouteResolver}} [options] */
     async submitResource(event, resource, button = null, context = null, retryOf = null, options = {}) {
         const $ = this.getJQuery();
         button = button ?? $();
@@ -548,6 +1188,7 @@ export class UnifiedOfflineController {
                 if (!await selected.provider.isEnabled()) throw Object.assign(new Error("所选离线服务已关闭，未提交任务"), { code: "SERVICE_DISABLED" });
                 if (!active()) return false;
                 receiptKey = await this.getSubmissionReceiptKey(resourceKey);
+                /** @type {{key: string, raw: string|null, canonicalRaw: string|null, receipt: any} | undefined} */
                 let previous;
                 if (this.submissionReceipts) {
                     try {
@@ -576,12 +1217,92 @@ export class UnifiedOfflineController {
                     resolutionId = value;
                     if (receiptKey) await this.submissionReceipts.write(receiptKey, "pending", { ...attempt, resolutionId }, pendingReceipt);
                 };
+
+                const isOne115 = selected.provider.id === "115";
+                const bypassOrganize = Boolean(options.bypassOrganize);
+                const organizeSettings = this.readOrganizeSettings();
+                const shouldRunOrganize = isOne115 && !bypassOrganize && organizeSettings.organizeEnabled;
+                const hasActorRouteHook = Boolean(options.actorFolderId || options.actorFolderPath || options.resolveActorFolderRoute || this.resolveActorFolderRoute);
+
+                let organizeAccountId = "";
+                /** @type {Record<string, any> | null} */
+                let metaSnapshot = null;
+                /** @type {{targetFolderId:string, targetFolderPath:string, submitFolderId:string, tier:string} | null} */
+                let resolvedTarget = null;
+                /** @type {{beforeIds:string[], beforeFolderIds:any[], folderPath:string}} */
+                let beforeSnapshot = { beforeIds: [], beforeFolderIds: [], folderPath: "" };
+
+                if (isOne115) {
+                    const restorePendingReceipt = async () => {
+                        if (!receiptKey || !previous) return;
+                        try {
+                            await this.submissionReceipts.restore(receiptKey, previous.canonicalRaw);
+                        } catch (restoreError) {
+                            this.recordError("offline-submit-receipt", restoreError);
+                        }
+                    };
+                    try {
+                        if (shouldRunOrganize || (!bypassOrganize && hasActorRouteHook)) {
+                            organizeAccountId = await this.resolve115AccountId(account);
+                            if (!active()) {
+                                await restorePendingReceipt();
+                                return false;
+                            }
+                            metaSnapshot = this.collectOrganizeMetadata(info, button);
+                            if (shouldRunOrganize) {
+                                await this.enrichMetadataOnDemand(metaSnapshot, info, organizeSettings, active);
+                                if (!active()) {
+                                    await restorePendingReceipt();
+                                    return false;
+                                }
+                            }
+                        }
+                        resolvedTarget = await this.resolve115TargetFolder({
+                            info,
+                            metaSnapshot: metaSnapshot ?? { code: normalizeOrganizeCode(info.carNum), carNum: info.carNum },
+                            accountId: organizeAccountId,
+                            organizeSettings,
+                            bypassOrganize,
+                            options,
+                            active,
+                        });
+                        if (!resolvedTarget || !active()) {
+                            await restorePendingReceipt();
+                            return false;
+                        }
+                        if (shouldRunOrganize && this.organize) {
+                            beforeSnapshot = await this.captureBeforeOrganizeSnapshot(resolvedTarget.targetFolderId, info.carNum, active);
+                            if (!active()) {
+                                await restorePendingReceipt();
+                                return false;
+                            }
+                            if (!resolvedTarget.targetFolderPath && beforeSnapshot.folderPath) {
+                                resolvedTarget.targetFolderPath = beforeSnapshot.folderPath;
+                            }
+                        }
+                    } catch (preSubmitError) {
+                        await restorePendingReceipt();
+                        throw preSubmitError;
+                    }
+                }
+
+                /** @type {any} */
+                let submitResult;
                 try {
                     const providerAccount = tokenUsed === undefined ? account : { ...account, token: tokenUsed };
-                    await selected.provider.submit(resource, info, { isActive: active, account: providerAccount, onResolved, onMutationDispatch: () => {
-                        if (!active()) throw new JhsError("ABORTED", "界面已关闭，未提交任务");
-                        dispatched = true;
-                    } });
+                    const expectedAccountId = account?.accountId || organizeAccountId || undefined;
+                    const providerSubmitOptions = /** @type {ProviderSubmitOptions} */ ({
+                        isActive: active,
+                        account: providerAccount,
+                        ...(isOne115 && expectedAccountId ? { expectedAccountId } : {}),
+                        ...(isOne115 && resolvedTarget ? { folderId: resolvedTarget.submitFolderId } : {}),
+                        onResolved,
+                        onMutationDispatch: () => {
+                            if (!active()) throw new JhsError("ABORTED", "界面已关闭，未提交任务");
+                            dispatched = true;
+                        },
+                    });
+                    submitResult = await selected.provider.submit(resource, info, providerSubmitOptions);
                     submissionOutcome = "submitted";
                 } catch (error) {
                     failure = error;
@@ -615,6 +1336,39 @@ export class UnifiedOfflineController {
                     }
                 }
                 if (submissionOutcome === "failed") throw failure;
+                if (submissionOutcome === "submitted" && shouldRunOrganize && this.organize && resolvedTarget) {
+                    try {
+                        const finalAccountId = organizeAccountId || await this.resolve115AccountId(account);
+                        if (!finalAccountId) {
+                            this.recordError("offline-organize-account-missing", new Error("缺少 115 账号 ID，已跳过离线整理入队"));
+                        } else {
+                            await this.organize.enqueue({
+                                accountId: finalAccountId,
+                                carNum: info.carNum,
+                                resourceUrl: resource,
+                                taskId: String(submitResult?.taskId ?? "").trim(),
+                                targetFolderId: resolvedTarget.targetFolderId,
+                                targetFolderPath: resolvedTarget.targetFolderPath,
+                                beforeIds: beforeSnapshot.beforeIds,
+                                beforeFolderIds: beforeSnapshot.beforeFolderIds,
+                                meta: metaSnapshot ?? { metaSource: "none" },
+                                verified: Boolean(metaSnapshot?.code || normalizeOrganizeCode(info.carNum)),
+                                autoOrganize: organizeSettings.autoOrganize,
+                                flatten: organizeSettings.flatten,
+                                minSizeMb: organizeSettings.minSizeMb,
+                                renameTemplate: organizeSettings.renameTemplate,
+                                folderTemplate: organizeSettings.folderTemplate,
+                            });
+                        }
+                    } catch (enqueueError) {
+                        this.recordError("offline-organize-enqueue", enqueueError);
+                        try {
+                            if (active()) this.notifications.error?.("离线任务已创建，但加入整理队列失败");
+                        } catch (noticeError) {
+                            this.recordError("offline-organize-enqueue-notice", noticeError);
+                        }
+                    }
+                }
                 return true;
             };
             const locks = this.window.navigator?.locks;
@@ -653,7 +1407,14 @@ export class UnifiedOfflineController {
             if (!result) return;
             if (active()) {
                 button.text("已提交");
-                if (!localHistoryFailed) this.notifications.ok(submissionOutcome === "exists" ? "云端任务已存在" : `${selected.provider.name} 离线任务已创建`);
+                if (!localHistoryFailed) {
+                    const message = submissionOutcome === "exists"
+                        ? "云端任务已存在"
+                        : options.bypassOrganize && selected.provider.id === "115"
+                            ? "已右键直推 115（跳过整理）"
+                            : `${selected.provider.name} 离线任务已创建`;
+                    this.notifications.ok(message);
+                }
                 if (submissionOutcome === "exists") return;
                 this.ui.confirm({ clientX: /** @type {any} */ (event)?.clientX ?? 0, clientY: /** @type {any} */ (event)?.clientY ?? 0 }, "将此影片标记为已下载？", () => { void this.markDownloadedAndClose(info, closeContext); }, { confirmText: "标记已下载" });
             }
@@ -662,11 +1423,11 @@ export class UnifiedOfflineController {
                 this.recordError("offline-after-submit", error);
                 return;
             }
-            const errorRecord = /** @type {{code?:string,message?:string}} */ (error);
+            const errorRecord = /** @type {{code?:string,name?:string,message?:string}} */ (error);
             const code = errorRecord?.code || (error === "TOKEN_EXPIRED" ? "TOKEN_EXPIRED" : "SUBMIT_FAILED"), message = errorRecord?.message || String(error);
-            const needsAuth = ["AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"].includes(code);
-            if (code === "SUBMIT_CANCELLED" || code === "ABORTED" && submissionOutcome === "failed") return;
-            if (["SUBMISSION_ACCOUNT_CHANGED", "SUBMISSION_ACCOUNT_UNVERIFIED"].includes(code)) {
+            const needsAuth = ["PAN115_AUTH_REQUIRED", "AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"].includes(code);
+            if (code === "SUBMIT_CANCELLED" || errorRecord?.name === "AbortError" || (code === "ABORTED" && (!submissionOutcome || submissionOutcome === "failed"))) return;
+            if (["PAN115_ACCOUNT_MISMATCH", "SUBMISSION_ACCOUNT_CHANGED", "SUBMISSION_ACCOUNT_UNVERIFIED"].includes(code)) {
                 if (active()) this.notifications.info(message);
                 return;
             }

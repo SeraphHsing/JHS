@@ -8,7 +8,7 @@ export default defineFeature({
     id: "external-bridge", kind: "feature", disableable: true,
     sites: ["javdb", "javbus", "123pan", "javtrailers", "subtitlecat"], routes: [], startup: "eager",
     requires: [PORT.style, SERVICE.notifications, SERVICE.clog, SERVICE.storage, SERVICE.http, SERVICE.magnet, SERVICE.clipboard, SERVICE.domUi, SERVICE.dialog, SERVICE.offline, SERVICE.state, SERVICE.settings, SERVICE.events],
-    optionalRequires: [PORT.host],
+    optionalRequires: [PORT.host, SERVICE.movie],
     contributionAvailability: {
         "external-bridge.offline": { sites: ["javdb", "javbus"], routes: ["detail", "list", "owned-detail"] },
         "external-bridge.123pan": { sites: ["javdb", "javbus", "123pan"] },
@@ -26,7 +26,8 @@ export default defineFeature({
                 const { UnifiedOfflineController } = await import("./unified-offline-controller.js");
                 controller = new UnifiedOfflineController({
                     document, window, route: runtime.route, site: runtime.site, hostAdapter: deps[PORT.host],
-                    offline: deps[SERVICE.offline].api, submissionReceipts: deps[SERVICE.offline].receipts, dialog: deps[SERVICE.dialog], state: deps[SERVICE.state], settings: deps[SERVICE.settings],
+                    offline: deps[SERVICE.offline].api, organize: deps[SERVICE.offline]?.organize, movie: deps[SERVICE.movie],
+                    submissionReceipts: deps[SERVICE.offline].receipts, dialog: deps[SERVICE.dialog], state: deps[SERVICE.state], settings: deps[SERVICE.settings],
                     styles: deps[PORT.style], events: deps[SERVICE.events], pan123Credential: deps[SERVICE.offline].pan123Credential,
                     ui: deps[SERVICE.domUi], notifications: deps[SERVICE.notifications], diagnostics: runtime.diagnostics, scope: runtime.scope,
                 });

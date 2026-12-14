@@ -1,0 +1,814 @@
+import { webcrypto } from "node:crypto";
+import jqueryFactory from "jquery";
+import { JSDOM } from "jsdom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PORT, SERVICE } from "../src/contracts/tokens.js";
+import { LifecycleScope } from "../src/core/lifecycle-scope.js";
+import externalBridgeManifest from "../src/features/external-bridge/manifest.js";
+import { UnifiedOfflineController } from "../src/features/external-bridge/unified-offline-controller.js";
+
+const MAGNET_SSIS = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+const MAGNET_FC2 = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98";
+
+const cleanups = [];
+afterEach(() => {
+    while (cleanups.length) {
+        const fn = cleanups.pop();
+        fn();
+    }
+});
+
+function createHarness(overrides = {}) {
+    const dom = new JSDOM('<div class="detail"><button type="button" class="jhs-offline-btn">离线</button></div>', { url: "https://javdb.example/v/ssis-001" });
+    Object.defineProperty(dom.window, "crypto", { value: webcrypto });
+    dom.window.TextEncoder = TextEncoder;
+    const $ = jqueryFactory(dom.window);
+    const scope = new LifecycleScope("test:unified-offline-organize");
+
+    const settingsState = {
+        enable115Offline: true,
+        enable123Offline: false,
+        offlineProviderMode: "115",
+        enable115OfflineOrganize: true,
+        enable115OfflineAutoOrganize: false,
+        oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+        oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+        enable115OfflineFlatten: false,
+        oneOneFiveOfflineMinSizeMb: 150,
+        oneOneFiveRenameTemplate: "",
+        oneOneFiveOfflineFolderId: "5193736",
+        needClosePage: "no",
+        ...overrides.settings,
+    };
+    const settingsTarget = new dom.window.EventTarget();
+    const settings = Object.assign(settingsTarget, {
+        snapshot: () => ({ ...settingsState }),
+    });
+
+    const lockCalls = [];
+    const locks = {
+        request: vi.fn(async (name, opts, fn) => {
+            const cb = typeof opts === "function" ? opts : fn;
+            const lockOpts = typeof opts === "function" ? undefined : opts;
+            lockCalls.push({ name, opts: lockOpts });
+            return cb({});
+        }),
+    };
+    Object.defineProperty(dom.window.navigator, "locks", { value: locks, configurable: true });
+
+    const offline = {
+        getIntegrationHomeUrl: vi.fn((id) => (id === "pan123" ? "https://www.123pan.com" : "https://115.com")),
+        getAccountIdentity: vi.fn(async () => ({ accountId: "10086" })),
+        ensureFolderPath: vi.fn(async (_id, dirPath) => ({
+            folderId: "888001",
+            path: dirPath.startsWith("/") ? dirPath : `/${dirPath}`,
+            created: true,
+            exists: true,
+        })),
+        listDirectory: vi.fn(async () => ({ items: [], total: 0, hasMore: false, nextOffset: 0, path: "/云下载/三上悠亜" })),
+        submitWithIntegration: vi.fn(async () => ({ success: true, taskId: "task-115-001" })),
+        ...overrides.offline,
+    };
+
+    const organize = overrides.organize === null ? null : {
+        enqueue: vi.fn(async (input) => ({ id: "org_1", ...input })),
+        ...overrides.organize,
+    };
+
+    const movie = overrides.movie === null ? null : {
+        resolve: vi.fn(async ({ carNum }) => ({ carNum, movieId: "m-1", providerId: "javdb" })),
+        detail: vi.fn(async () => ({
+            carNum: "SSIS-001",
+            movieId: "m-1",
+            providerId: "javdb",
+            title: "SSIS-001 API 标题",
+            actors: [{ id: "a1", name: "三上悠亜", gender: 0 }],
+            releaseDate: "2024-05-01",
+            maker: "S1",
+            series: "标准系列",
+            tags: ["单体作品", "美少女"],
+            coverUrl: "https://cdn.example/cover.jpg",
+        })),
+        ...overrides.movie,
+    };
+
+    const hostAdapter = {
+        site: "javdb",
+        locateListItems: () => [],
+        readMovieInfo: vi.fn(() => ({
+            carNum: "SSIS-001",
+            title: "SSIS-001 页面标题",
+            actress: "三上悠亜",
+            actors: "",
+            publishTime: "2024-05-01",
+            maker: "S1",
+            series: "页面系列",
+            tags: ["单体作品"],
+        })),
+        ...overrides.hostAdapter,
+    };
+
+    const notifications = { ok: vi.fn(), error: vi.fn(), info: vi.fn() };
+    const diagnostics = { recordError: vi.fn() };
+    const state = {
+        appendOfflineHistory: vi.fn(async () => {}),
+        patch: vi.fn(async () => {}),
+        getState: vi.fn(async () => ({ stateFlags: { downloaded: true } })),
+    };
+
+    const controller = new UnifiedOfflineController({
+        window: dom.window,
+        document: dom.window.document,
+        route: overrides.route ?? "detail",
+        site: overrides.site ?? "javdb",
+        hostAdapter,
+        offline,
+        organize,
+        movie,
+        resolveActorFolderRoute: overrides.resolveActorFolderRoute,
+        dialog: { open: vi.fn(() => 1), close: vi.fn() },
+        state,
+        settings,
+        styles: { register: vi.fn(() => () => {}) },
+        events: { on: vi.fn(() => () => {}) },
+        pan123Credential: { getStoredToken: vi.fn(async () => "pan123-token") },
+        ui: { jquery: $, confirm: vi.fn(), closePage: vi.fn(async () => true), getOwningLayerIndex: () => null },
+        notifications,
+        diagnostics,
+        scope,
+    });
+    controller.start();
+    cleanups.push(() => {
+        scope.dispose();
+        dom.window.close();
+    });
+
+    return {
+        $,
+        button: $(".jhs-offline-btn"),
+        controller,
+        diagnostics,
+        dom,
+        hostAdapter,
+        lockCalls,
+        locks,
+        movie,
+        notifications,
+        offline,
+        organize,
+        scope,
+        settings,
+        settingsState,
+        state,
+    };
+}
+
+describe("unified offline organize wiring", () => {
+    it("resolves 4-tier target folder priority: ActorFolders > DirTemplate > FixedFolderId > Root", async () => {
+        // Tier 1: ActorFolders explicit seam overrides dir template & fixed folderId
+        const actorHook = vi.fn(async () => ({ folderPath: "专属演员/三上悠亜" }));
+        const t1 = createHarness({ resolveActorFolderRoute: actorHook });
+        t1.offline.ensureFolderPath.mockResolvedValueOnce({ folderId: "999001", path: "/专属演员/三上悠亜", created: true, exists: true });
+        await t1.controller.submitResource({}, MAGNET_SSIS, t1.button);
+        expect(actorHook).toHaveBeenCalledWith(expect.objectContaining({
+            carNum: "SSIS-001",
+            accountId: "10086",
+            route: "detail",
+            site: "javdb",
+        }));
+        expect(t1.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "专属演员/三上悠亜", expect.objectContaining({
+            create: true,
+            expectedAccountId: "10086",
+        }));
+        expect(t1.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "999001",
+        }));
+        expect(t1.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "999001",
+            targetFolderPath: "/专属演员/三上悠亜",
+        }));
+
+        // Tier 2: Dir template with cascade fallback and directory-level lock when ActorFolders returns null
+        const t2 = createHarness({
+            resolveActorFolderRoute: async () => null,
+            settings: { oneOneFiveOfflineDirTemplate: "云下载/片商/${maker}/女优/${actor}" },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "Demo", actress: "", actors: "", publishTime: "2024-01-01", maker: "S1", series: "" }),
+            },
+            movie: null,
+        });
+        await t2.controller.submitResource({}, MAGNET_SSIS, t2.button);
+        // Empty ${actor} cascades away "女优" static segment
+        expect(t2.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/片商/S1", expect.objectContaining({
+            create: true,
+            expectedAccountId: "10086",
+        }));
+        expect(t2.lockCalls.some((call) => call.name.includes("jhs_one115_dir_v1:") && call.name.includes("云下载/片商/S1"))).toBe(true);
+        expect(t2.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "888001",
+        }));
+
+        // Tier 2b: FC2 strips template variables when rendering dir path
+        const t2Fc2 = createHarness({
+            settings: { oneOneFiveOfflineDirTemplate: "云下载/${actor}" },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "FC2-PPV-1234567", title: "FC2 Demo", actress: "素人", publishTime: "2024-02-02" }),
+            },
+        });
+        await t2Fc2.controller.submitResource({}, MAGNET_FC2, t2Fc2.button);
+        expect(t2Fc2.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载", expect.any(Object));
+        expect(t2Fc2.movie.resolve).not.toHaveBeenCalled();
+
+        // Tier 3: Falls back to fixed oneOneFiveOfflineFolderId when ensureFolderPath fails
+        const t3 = createHarness({ settings: { oneOneFiveOfflineFolderId: "5193736" } });
+        t3.offline.ensureFolderPath.mockRejectedValueOnce(new Error("115 rate limited"));
+        await t3.controller.submitResource({}, MAGNET_SSIS, t3.button);
+        expect(t3.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-ensure-folder" }));
+        expect(t3.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "5193736",
+        }));
+
+        // Tier 4: Falls back to root "0" (omitting folderId on submit) when fixed folderId is also empty
+        const t4 = createHarness({ settings: { oneOneFiveOfflineFolderId: "", oneOneFiveOfflineDirTemplate: "" } });
+        await t4.controller.submitResource({}, MAGNET_SSIS, t4.button);
+        expect(t4.offline.submitWithIntegration.mock.calls[0][2]).not.toHaveProperty("folderId");
+        expect(t4.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "0",
+        }));
+
+        // Non-115 provider (pan123) is completely unaffected
+        const t123 = createHarness({
+            settings: { enable115Offline: false, enable123Offline: true, offlineProviderMode: "123", enable115OfflineOrganize: true },
+        });
+        await t123.controller.submitResource({}, MAGNET_SSIS, t123.button);
+        expect(t123.offline.ensureFolderPath).not.toHaveBeenCalled();
+        expect(t123.offline.listDirectory).not.toHaveBeenCalled();
+        expect(t123.organize.enqueue).not.toHaveBeenCalled();
+        expect(t123.offline.submitWithIntegration).toHaveBeenCalledWith("pan123", MAGNET_SSIS, expect.any(Object));
+    });
+
+    it("collects page metadata without calling movie when all template-referenced fields are present", async () => {
+        const h = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${maker}/${actor}",
+                oneOneFiveOfflineFolderTemplate: "${code} ${series}",
+                oneOneFiveRenameTemplate: "${code} ${title}",
+            },
+        });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(h.movie.resolve).not.toHaveBeenCalled();
+        expect(h.movie.detail).not.toHaveBeenCalled();
+        expect(h.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/S1/三上悠亜", expect.any(Object));
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            meta: expect.objectContaining({
+                code: "SSIS-001",
+                carNum: "SSIS-001",
+                title: "SSIS-001 页面标题",
+                actor: "三上悠亜",
+                actors: ["三上悠亜"],
+                maker: "S1",
+                series: "页面系列",
+                tags: ["单体作品"],
+                date: "2024-05-01",
+                year: "2024",
+                metaSource: "page",
+            }),
+        }));
+    });
+
+    it("enriches missing template fields on demand via movie service while preserving page fields", async () => {
+        const h = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${maker}/${series}",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code} ${title}",
+            },
+            hostAdapter: {
+                site: "javbus",
+                locateListItems: () => [],
+                readMovieInfo: () => ({
+                    carNum: "SSIS-001",
+                    title: "页面优先标题",
+                    actress: "三上悠亜",
+                    actors: "",
+                    publishTime: "2024-05-01",
+                    maker: "",
+                    series: "",
+                    tags: [],
+                }),
+            },
+        });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(h.movie.resolve).toHaveBeenCalledWith({ carNum: "SSIS-001" }, { scope: h.scope });
+        expect(h.movie.detail).toHaveBeenCalledWith({ carNum: "SSIS-001", movieId: "m-1", providerId: "javdb" }, { scope: h.scope });
+        expect(h.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/S1/标准系列", expect.any(Object));
+        const enqueued = h.organize.enqueue.mock.calls[0][0];
+        expect(enqueued.meta).toMatchObject({
+            title: "页面优先标题",
+            maker: "S1",
+            series: "标准系列",
+            coverUrl: "https://cdn.example/cover.jpg",
+            metaSource: "page+javdb",
+        });
+        expect(enqueued.meta).not.toHaveProperty("token");
+        expect(enqueued.meta).not.toHaveProperty("cookie");
+    });
+
+    it("skips movie enrichment when template only uses code/suffix or when code is FC2, and degrades on movie errors", async () => {
+        // Template doesn't reference missing metadata -> 0 movie calls
+        const noNeed = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code}${suffix}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "", actress: "", publishTime: "", maker: "", series: "" }),
+            },
+        });
+        await noNeed.controller.submitResource({}, MAGNET_SSIS, noNeed.button);
+        expect(noNeed.movie.resolve).not.toHaveBeenCalled();
+        expect(noNeed.movie.detail).not.toHaveBeenCalled();
+        expect(noNeed.organize.enqueue.mock.calls[0][0].meta.metaSource).toBe("none");
+
+        // movie service throws -> record error and still submit offline
+        const failing = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${maker}",
+                oneOneFiveOfflineFolderTemplate: "${code}",
+                oneOneFiveRenameTemplate: "",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "", actress: "", publishTime: "", maker: "", series: "" }),
+            },
+            movie: {
+                resolve: vi.fn(async () => { throw new Error("javdb lookup failed"); }),
+                detail: vi.fn(),
+            },
+        });
+        await failing.controller.submitResource({}, MAGNET_SSIS, failing.button);
+        expect(failing.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-meta-enrich" }));
+        expect(failing.offline.submitWithIntegration).toHaveBeenCalledOnce();
+        expect(failing.organize.enqueue).toHaveBeenCalledOnce();
+    });
+
+    it("captures paginated beforeIds and up to 3 same-code beforeFolderIds before submitting, and passes exact enqueue fields", async () => {
+        const h = createHarness({
+            settings: {
+                enable115OfflineAutoOrganize: true,
+                enable115OfflineFlatten: true,
+                oneOneFiveOfflineMinSizeMb: 200,
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderTemplate: "${code} [${actor}]",
+                oneOneFiveRenameTemplate: "${code}${suffix} ${title}",
+            },
+        });
+        h.offline.listDirectory.mockImplementation(async (_id, folderId, opts = {}) => {
+            if (folderId === "888001") {
+                if ((opts.offset ?? 0) === 0) {
+                    return {
+                        items: [
+                            { fileId: "f1", name: "existing.mp4", isFolder: false },
+                            { folderId: "d1", name: "SSIS-001 备份1", isFolder: true },
+                            { folderId: "d2", name: "SSIS-001 备份2", isFolder: true },
+                            { folderId: "d_other", name: "ABP-999", isFolder: true },
+                        ],
+                        hasMore: true,
+                        nextOffset: 4,
+                        total: 6,
+                        path: "/云下载/三上悠亜",
+                    };
+                }
+                return {
+                    items: [
+                        { folderId: "d3", name: "ssis001", isFolder: true },
+                        { folderId: "d4", name: "SSIS-001 超过3个", isFolder: true },
+                    ],
+                    hasMore: false,
+                    nextOffset: 6,
+                    total: 6,
+                    path: "/云下载/三上悠亜",
+                };
+            }
+            if (folderId === "d1") return { items: [{ fileId: "c1", name: "old1.mp4", isFolder: false }], hasMore: false };
+            if (folderId === "d2") throw new Error("subfolder unreadable");
+            if (folderId === "d3") return { items: [{ fileId: "c3", name: "old3.mp4", isFolder: false }], hasMore: false };
+            return { items: [], hasMore: false };
+        });
+
+        const callOrder = [];
+        h.offline.ensureFolderPath.mockImplementation(async () => {
+            callOrder.push("ensureFolderPath");
+            return { folderId: "888001", path: "/云下载/三上悠亜", created: false, exists: true };
+        });
+        const origList = h.offline.listDirectory.getMockImplementation();
+        h.offline.listDirectory.mockImplementation(async (...args) => {
+            callOrder.push(`listDirectory:${args[1]}`);
+            return origList(...args);
+        });
+        h.offline.submitWithIntegration.mockImplementation(async () => {
+            callOrder.push("submit");
+            return { success: true, taskId: "task-999" };
+        });
+        h.organize.enqueue.mockImplementation(async (input) => {
+            callOrder.push("enqueue");
+            return input;
+        });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(callOrder[0]).toBe("ensureFolderPath");
+        expect(callOrder.indexOf("listDirectory:888001")).toBeLessThan(callOrder.indexOf("submit"));
+        expect(callOrder.indexOf("submit")).toBeLessThan(callOrder.indexOf("enqueue"));
+
+        expect(h.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-before-folder-snapshot" }));
+        expect(h.organize.enqueue).toHaveBeenCalledWith({
+            accountId: "10086",
+            carNum: "SSIS-001",
+            resourceUrl: MAGNET_SSIS,
+            taskId: "task-999",
+            targetFolderId: "888001",
+            targetFolderPath: "/云下载/三上悠亜",
+            beforeIds: ["f1", "d1", "d2", "d_other", "d3", "d4"],
+            beforeFolderIds: [
+                { folderId: "d1", name: "SSIS-001 备份1", code: "SSIS-001", childIds: ["c1"] },
+                { folderId: "d3", name: "ssis001", code: "SSIS-001", childIds: ["c3"] },
+            ],
+            meta: expect.objectContaining({
+                code: "SSIS-001",
+                carNum: "SSIS-001",
+                title: "SSIS-001 页面标题",
+                actor: "三上悠亜",
+                actors: ["三上悠亜"],
+                metaSource: "page",
+            }),
+            verified: true,
+            autoOrganize: true,
+            flatten: true,
+            minSizeMb: 200,
+            renameTemplate: "${code}${suffix} ${title}",
+            folderTemplate: "${code} [${actor}]",
+        });
+    });
+
+    it("degrades gracefully when beforeIds snapshot or organize.enqueue fails without breaking offline submission", async () => {
+        const h = createHarness();
+        h.offline.listDirectory.mockRejectedValueOnce(new Error("directory list failed"));
+        h.organize.enqueue.mockRejectedValueOnce(new Error("storage full"));
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(h.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-before-snapshot" }));
+        expect(h.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-organize-enqueue" }));
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            beforeIds: [],
+            beforeFolderIds: [],
+        }));
+        expect(h.button.text()).toBe("已提交");
+        expect(h.notifications.ok).toHaveBeenCalledWith("115 离线任务已创建");
+        expect(h.notifications.error).toHaveBeenCalledWith("离线任务已创建，但加入整理队列失败");
+    });
+
+    it("supports right-click contextmenu direct push bypassing organize, updates button title hints, and cleans up on dispose", async () => {
+        const h = createHarness({
+            settings: { enable115OfflineOrganize: true, oneOneFiveOfflineFolderId: "5193736" },
+        });
+        h.button.attr("data-resource", MAGNET_SSIS);
+
+        expect(h.button.attr("title")).toBe("左键推送并整理 / 右键直接推送");
+
+        const contextEvent = new h.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 12, clientY: 34 });
+        const prevented = !h.button[0].dispatchEvent(contextEvent);
+        expect(prevented).toBe(true);
+
+        await vi.waitFor(() => expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce());
+
+        expect(h.offline.ensureFolderPath).not.toHaveBeenCalled();
+        expect(h.offline.listDirectory).not.toHaveBeenCalled();
+        expect(h.movie.resolve).not.toHaveBeenCalled();
+        expect(h.organize.enqueue).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "5193736",
+        }));
+        expect(h.notifications.ok).toHaveBeenCalledWith("已右键直推 115（跳过整理）");
+
+        // Toggling setting off removes the organize title hint
+        h.settingsState.enable115OfflineOrganize = false;
+        h.settings.dispatchEvent(new h.dom.window.CustomEvent("settings.changed", { detail: { names: ["enable115OfflineOrganize"] } }));
+        expect(h.button.attr("title")).toBeUndefined();
+
+        // Toggling setting on restores hint, and dispose unbinds contextmenu listener
+        h.settingsState.enable115OfflineOrganize = true;
+        h.settings.dispatchEvent(new h.dom.window.CustomEvent("settings.changed", { detail: { names: ["enable115OfflineOrganize"] } }));
+        expect(h.button.attr("title")).toBe("左键推送并整理 / 右键直接推送");
+
+        // Toggling enable115Offline off removes the organize title hint even when enable115OfflineOrganize remains true
+        h.settingsState.enable115Offline = false;
+        h.settings.dispatchEvent(new h.dom.window.CustomEvent("settings.changed", { detail: { names: ["enable115Offline"] } }));
+        expect(h.button.attr("title")).toBeUndefined();
+
+        h.settingsState.enable115Offline = true;
+        h.settings.dispatchEvent(new h.dom.window.CustomEvent("settings.changed", { detail: { names: ["enable115Offline"] } }));
+        expect(h.button.attr("title")).toBe("左键推送并整理 / 右键直接推送");
+
+        h.controller.dispose();
+        const postDisposeEvent = new h.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        h.button[0].dispatchEvent(postDisposeEvent);
+        expect(postDisposeEvent.defaultPrevented).toBe(false);
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+    });
+
+    it("degrades left-click to plain direct push when enable115OfflineOrganize is false", async () => {
+        const h = createHarness({
+            settings: { enable115OfflineOrganize: false, oneOneFiveOfflineFolderId: "5193736" },
+        });
+        expect(h.button.attr("title")).toBeUndefined();
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(h.offline.ensureFolderPath).not.toHaveBeenCalled();
+        expect(h.offline.listDirectory).not.toHaveBeenCalled();
+        expect(h.movie.resolve).not.toHaveBeenCalled();
+        expect(h.organize.enqueue).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "5193736",
+        }));
+        expect(h.notifications.ok).toHaveBeenCalledWith("115 离线任务已创建");
+    });
+
+    it("wires organize and optional movie service from external-bridge manifest without breaking containers lacking movie", async () => {
+        const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://javdb.example/v/ssis-001" });
+        const prevWindow = globalThis.window;
+        const prevDocument = globalThis.document;
+        globalThis.window = dom.window;
+        globalThis.document = dom.window.document;
+        const $ = jqueryFactory(dom.window);
+        const scope = new LifecycleScope("test:manifest-wiring");
+        cleanups.push(() => {
+            scope.dispose();
+            globalThis.window = prevWindow;
+            globalThis.document = prevDocument;
+            dom.window.close();
+        });
+        const organize = { enqueue: vi.fn() };
+        const movie = { resolve: vi.fn(), detail: vi.fn() };
+        const diagnostics = { recordError: vi.fn() };
+        let wiredController = null;
+
+        await externalBridgeManifest.activate({
+            [PORT.style]: { register: vi.fn(() => () => {}) },
+            [PORT.host]: { site: "javdb", locateListItems: () => [] },
+            [SERVICE.offline]: {
+                api: { getIntegrationHomeUrl: () => "https://115.com", submitWithIntegration: vi.fn() },
+                organize,
+                pan123Credential: { getStoredToken: vi.fn(async () => "") },
+            },
+            [SERVICE.movie]: movie,
+            [SERVICE.dialog]: { open: vi.fn(), close: vi.fn() },
+            [SERVICE.state]: { appendOfflineHistory: vi.fn(), patch: vi.fn() },
+            [SERVICE.settings]: { snapshot: () => ({ enable115Offline: true, enable123Offline: false }) },
+            [SERVICE.events]: { on: vi.fn(() => () => {}) },
+            [SERVICE.domUi]: { jquery: $, confirm: vi.fn(), closePage: vi.fn(), getDialogArea: () => [] },
+            [SERVICE.notifications]: { ok: vi.fn(), error: vi.fn(), info: vi.fn() },
+        }, {
+            enabledContributions: ["external-bridge.offline"],
+            scope,
+            diagnostics,
+            site: "javdb",
+            route: "detail",
+            registerCompatibilityBean: (_name, bean) => {
+                wiredController = bean;
+                return () => {};
+            },
+        });
+
+        expect(diagnostics.recordError).not.toHaveBeenCalled();
+        expect(wiredController).not.toBeNull();
+        expect(wiredController.organize).toBe(organize);
+        expect(wiredController.movie).toBe(movie);
+    });
+
+    it("handles dynamic entries across magnet hub, review panel, FC2 DOM, and metadata enrichment timeouts gracefully", async () => {
+        vi.useFakeTimers();
+        try {
+            const h = createHarness({
+                settings: {
+                    enable115OfflineOrganize: true,
+                    oneOneFiveOfflineDirTemplate: "云下载/${maker}/${actor}",
+                    oneOneFiveRenameTemplate: "${code} ${title}",
+                },
+                hostAdapter: {
+                    site: "javdb",
+                    locateListItems: () => [],
+                    readMovieInfo: () => null,
+                },
+                movie: {
+                    resolve: vi.fn(() => new Promise(() => {})), // Never resolves -> triggers timeout
+                    detail: vi.fn(),
+                },
+            });
+
+            // Mount an FC2-style container and dynamic magnet button after start()
+            const fc2Wrap = h.$(`<div class="jhs-fc2-detail">
+                <span data-jhs-role="actress-data">三上悠亜</span>
+                <span data-jhs-role="publish-time">2024/6/9</span>
+                <button type="button" class="jhs-offline-btn" data-car-num="SSIS-001" data-title="属性标题" data-resource="${MAGNET_SSIS}">离线</button>
+            </div>`).appendTo(h.dom.window.document.body);
+            const dynamicBtn = fc2Wrap.find(".jhs-offline-btn");
+
+            // Hover syncs title lazily for dynamically mounted buttons across magnet/review/FC2 panels
+            dynamicBtn.trigger("mouseenter");
+            expect(dynamicBtn.attr("title")).toBe("左键推送并整理 / 右键直接推送");
+
+            const pending = h.controller.submitResource({}, MAGNET_SSIS, dynamicBtn);
+            await vi.waitFor(() => expect(h.movie.resolve).toHaveBeenCalledOnce());
+            await vi.advanceTimersByTimeAsync(8500);
+            await pending;
+
+            expect(h.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-meta-enrich" }));
+            expect(h.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/三上悠亜", expect.any(Object));
+            expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+                carNum: "SSIS-001",
+                meta: expect.objectContaining({
+                    title: "属性标题",
+                    actor: "三上悠亜",
+                    date: "2024-06-09",
+                    year: "2024",
+                    metaSource: "page",
+                }),
+            }));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("does not fall back to Tier 3/4 when ensureFolderPath fails with account mismatch or auth error", async () => {
+        for (const errorCode of ["PAN115_ACCOUNT_MISMATCH", "SUBMISSION_ACCOUNT_CHANGED", "SUBMISSION_ACCOUNT_UNVERIFIED", "PAN115_AUTH_REQUIRED", "AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING", "ABORTED"]) {
+            const h = createHarness({
+                settings: {
+                    enable115OfflineOrganize: true,
+                    oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                    oneOneFiveOfflineFolderId: "5193736",
+                },
+            });
+            h.offline.ensureFolderPath.mockRejectedValueOnce(Object.assign(new Error(`115 error ${errorCode}`), { code: errorCode }));
+
+            await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+            expect(h.offline.submitWithIntegration).not.toHaveBeenCalled();
+            expect(h.organize.enqueue).not.toHaveBeenCalled();
+        }
+    });
+
+    it("passes verified=false to organize.enqueue when carNum is not a canonical recognized code", async () => {
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "JAVDB-2Y9E1", title: "Internal Key Only" }),
+            },
+            movie: null,
+        });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            verified: false,
+        }));
+
+        for (const unverifiedCode of ["JAVDB-12345", "UNKNOWN", "NONE"]) {
+            const extra = createHarness({
+                settings: {
+                    enable115OfflineOrganize: true,
+                    oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                    oneOneFiveOfflineFolderId: "5193736",
+                },
+                hostAdapter: {
+                    site: "javdb",
+                    locateListItems: () => [],
+                    readMovieInfo: () => ({ carNum: unverifiedCode, title: "Unverified Code", actress: "三上悠亜" }),
+                },
+                movie: null,
+            });
+
+            await extra.controller.submitResource({}, MAGNET_SSIS, extra.button);
+
+            expect(extra.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载", expect.any(Object));
+            expect(extra.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+                expectedAccountId: "10086",
+            }));
+            expect(extra.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+                verified: false,
+            }));
+        }
+    });
+
+    it("collects actress-data and publish-time from real .jhs-fc2-workspace DOM container", async () => {
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => null,
+            },
+            movie: null,
+        });
+
+        const realFc2Workspace = h.$(`<div class="jhs-fc2-workspace jhs-ui" data-jhs-car-num="SSIS-001">
+            <span class="jhs-is-hidden" data-jhs-role="actress-data">三上悠亜</span>
+            <span class="jhs-is-hidden" data-jhs-role="publish-time">2024/6/9</span>
+            <button type="button" class="jhs-offline-btn" data-car-num="SSIS-001" data-title="属性标题" data-resource="${MAGNET_SSIS}">离线</button>
+        </div>`).appendTo(h.dom.window.document.body);
+        const btn = realFc2Workspace.find(".jhs-offline-btn");
+
+        await h.controller.submitResource({}, MAGNET_SSIS, btn);
+
+        expect(h.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/三上悠亜", expect.any(Object));
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            meta: expect.objectContaining({
+                actor: "三上悠亜",
+                date: "2024-06-09",
+                year: "2024",
+            }),
+        }));
+    });
+
+    it("prevents prefix folder collisions, skips enqueue on TASK_EXISTS/failure, and guards right-click messages", async () => {
+        // 1. Prefix collision: SSIS-402 must NOT match SSIS-4020
+        const prefixHarness = createHarness({
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-402", title: "Exact Code" }),
+            },
+        });
+        prefixHarness.offline.listDirectory.mockImplementation(async (_id, folderId) => {
+            if (folderId === "888001") {
+                return {
+                    items: [
+                        { folderId: "d_exact", name: "SSIS-402 备份", isFolder: true },
+                        { folderId: "d_prefix", name: "SSIS-4020 干扰", isFolder: true },
+                    ],
+                    hasMore: false,
+                    nextOffset: 2,
+                    total: 2,
+                    path: "/云下载",
+                };
+            }
+            return { items: [{ fileId: "c1", name: "old.mp4", isFolder: false }], hasMore: false };
+        });
+        await prefixHarness.controller.submitResource({}, MAGNET_SSIS, prefixHarness.button);
+        expect(prefixHarness.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            beforeFolderIds: [{ folderId: "d_exact", name: "SSIS-402 备份", code: "SSIS-402", childIds: ["c1"] }],
+        }));
+
+        // 2. TASK_EXISTS does not call organize.enqueue
+        const existsHarness = createHarness();
+        existsHarness.offline.submitWithIntegration.mockRejectedValueOnce(Object.assign(new Error("exists"), { code: "TASK_EXISTS" }));
+        await existsHarness.controller.submitResource({}, MAGNET_SSIS, existsHarness.button);
+        expect(existsHarness.organize.enqueue).not.toHaveBeenCalled();
+
+        // 3. Right-click on pan123 or failed 115 submit must NOT show "已右键直推 115（跳过整理）"
+        // Also verify button title hint is NOT written when enable115Offline is false even if enable115OfflineOrganize is true.
+        const pan123Right = createHarness({
+            settings: { enable115Offline: false, enable123Offline: true, offlineProviderMode: "123", enable115OfflineOrganize: true },
+        });
+        expect(pan123Right.button.attr("title")).toBeUndefined();
+        pan123Right.button.trigger("mouseenter");
+        expect(pan123Right.button.attr("title")).toBeUndefined();
+        pan123Right.button.attr("data-resource", MAGNET_SSIS);
+        pan123Right.button[0].dispatchEvent(new pan123Right.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        await vi.waitFor(() => expect(pan123Right.offline.submitWithIntegration).toHaveBeenCalledOnce());
+        expect(pan123Right.notifications.ok).toHaveBeenCalledWith("123 云盘 离线任务已创建");
+        expect(pan123Right.notifications.ok).not.toHaveBeenCalledWith("已右键直推 115（跳过整理）");
+
+        const failedRight = createHarness();
+        failedRight.button.attr("data-resource", MAGNET_SSIS);
+        failedRight.offline.submitWithIntegration.mockRejectedValueOnce(new Error("submit failed"));
+        failedRight.button[0].dispatchEvent(new failedRight.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        await vi.waitFor(() => expect(failedRight.notifications.error).toHaveBeenCalled());
+        expect(failedRight.notifications.ok).not.toHaveBeenCalledWith("已右键直推 115（跳过整理）");
+    });
+});

@@ -431,4 +431,28 @@ describe("unified offline button state", () => {
         expect(history).toHaveBeenCalledOnce();
         expect(history.mock.calls[0][0].status).toBe("failed");
     });
+
+    it("bypasses organize wiring on right-click contextmenu and degrades cleanly when organize is disabled", async () => {
+        const submit = vi.fn(async () => ({ success: true, taskId: "t-right" }));
+        const { button, context, plugin } = loadOfflinePlugin(submit);
+        const organize = { enqueue: vi.fn(async () => {}) };
+        plugin.organize = organize;
+        plugin.settings = { snapshot: () => ({ enable115Offline: true, enable115OfflineOrganize: true, oneOneFiveOfflineFolderId: "5193736" }) };
+        plugin.offline.ensureFolderPath = vi.fn();
+        plugin.offline.listDirectory = vi.fn();
+        button.attr("data-resource", "magnet:?xt=urn:btih:0123456789012345678901234567890123456789");
+        plugin.bindSubmit();
+        plugin.syncOfflineButtonTitles();
+
+        expect(button.attr("title")).toBe("左键推送并整理 / 右键直接推送");
+        const rightClick = new plugin.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        button[0].dispatchEvent(rightClick);
+        expect(rightClick.defaultPrevented).toBe(true);
+        await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+
+        expect(plugin.offline.ensureFolderPath).not.toHaveBeenCalled();
+        expect(plugin.offline.listDirectory).not.toHaveBeenCalled();
+        expect(organize.enqueue).not.toHaveBeenCalled();
+        expect(context.show.ok).toHaveBeenCalledWith("已右键直推 115（跳过整理）");
+    });
 });
