@@ -37,6 +37,36 @@ export default defineFeature({
                     if (typeof releaseCompatibilityBean === "function") runtime.scope.addCleanup(releaseCompatibilityBean);
                     activeContributions.push("external-bridge.offline");
                 }
+                if (deps[SERVICE.offline]?.organize) {
+                    /** @type {import("./one-one-five-organize-controller.js").OneOneFiveOrganizeController | null} */
+                    let organizeController = null;
+                    try {
+                        const { OneOneFiveOrganizeController } = await import("./one-one-five-organize-controller.js");
+                        organizeController = new OneOneFiveOrganizeController({
+                            document,
+                            window,
+                            organize: deps[SERVICE.offline].organize,
+                            settings: deps[SERVICE.settings],
+                            dialog: deps[SERVICE.dialog],
+                            ui: deps[SERVICE.domUi],
+                            notifications: deps[SERVICE.notifications],
+                            styles: deps[PORT.style],
+                            diagnostics: runtime.diagnostics,
+                            scope: runtime.scope,
+                        });
+                        if (organizeController.start()) {
+                            runtime.provideCapability?.("external-bridge.115-organize", organizeController);
+                        }
+                    } catch (organizeError) {
+                        organizeController?.dispose();
+                        runtime.diagnostics.recordError({
+                            source: "external-bridge-feature",
+                            featureId: "external-bridge",
+                            contributionId: "external-bridge.115-organize",
+                            message: organizeError instanceof Error ? organizeError.message : String(organizeError),
+                        });
+                    }
+                }
             } catch (error) {
                 controller?.dispose();
                 runtime.diagnostics.recordError({ source: "external-bridge-feature", featureId: "external-bridge", contributionId: "external-bridge.offline", message: error instanceof Error ? error.message : String(error) });
