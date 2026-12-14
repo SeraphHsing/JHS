@@ -5,6 +5,7 @@ import { escapeHtml } from "../../core/constants.js";
 import { JhsSelect } from "../../core/ui-primitives.js";
 import { BUILT_IN_NATIVE_MAGNET_SOURCES, buildCustomMagnetSource, normalizeCloudSetting, validateRule } from "../../services/resource-settings-service.js";
 import { BUILT_IN_SCREENSHOT_SOURCES } from "../../services/screenshot-sources.js";
+import { ensureOne15OrganizeSubdialogRegistered } from "../../ui/settings/one115-organize-subdialog.js";
 import { createOne115SubdialogEntriesHost, ensureOne115SubdialogStyles, getRegisteredOne15SubdialogEntries, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
 import { bindSettingRows, enhanceSettingRows, renderSettingRow } from "../../ui/settings/setting-control-renderer.js";
 import { acquireButtonBusy } from "../../core/button-busy.js";
@@ -118,6 +119,7 @@ export function renderCloudSettings(owner, root, cloud) {
     const host = root.find("#cloud-settings-catalog");
     if (!host.length) return;
     const doc = root[0]?.ownerDocument || owner.document;
+    ensureOne15OrganizeSubdialogRegistered();
     ensureOne115SubdialogStyles(doc, owner._settingsDialog?.scope);
     const registry = owner.getRuntimeService("settingsRegistry"), settings = owner.fullSettings;
     const descriptors = registry.list({ surfaces: [ "full" ] }).filter((/** @type {any} */ descriptor) => descriptor.section === "cloud");
@@ -206,6 +208,7 @@ export function renderCloudSettings(owner, root, cloud) {
                 onApplied: () => {
                     root.data("jhsSettingsDraft")?.refresh();
                     owner._cloudSettingBinding?.sync(settings.snapshot());
+                    root.data("jhsCloudValidationSync")?.();
                     subdialogHost.sync(settings.snapshot());
                 },
             });

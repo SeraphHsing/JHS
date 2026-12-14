@@ -10,13 +10,13 @@ export const ONE115_SUBDIALOG_STYLES = `
 .jhs-cloud-115-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--jhs-space-half) var(--jhs-space-4);
+    gap: var(--jhs-space-half) var(--jhs-space-3);
     align-items: start;
 }
 .jhs-cloud-115-grid .jhs-setting-row {
     min-height: 0;
-    padding: var(--jhs-space-half) 0;
-    gap: var(--jhs-space-1) var(--jhs-space-2);
+    padding: 0;
+    gap: var(--jhs-space-half) var(--jhs-space-2);
     border-bottom: 0;
 }
 .jhs-cloud-115-grid .jhs-setting-row:not(.jhs-cloud-115-row--wide):not(:has(> .jhs-setting-row__control > input[type="checkbox"])) {
@@ -24,7 +24,7 @@ export const ONE115_SUBDIALOG_STYLES = `
 }
 .jhs-cloud-115-grid .jhs-setting-row:has(> .jhs-setting-row__control > input[type="checkbox"]) {
     grid-template-columns: minmax(0, 1fr) auto;
-    min-height: var(--jhs-control-height);
+    min-height: var(--jhs-control-height-sm);
     align-items: center;
 }
 .jhs-cloud-115-grid .jhs-setting-row:not(.jhs-cloud-115-row--wide):not(:has(> .jhs-setting-row__control > input[type="checkbox"])) .jhs-setting-row__control {
@@ -54,8 +54,8 @@ export const ONE115_SUBDIALOG_STYLES = `
 .jhs-115-subdialog-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--jhs-space-2);
-    margin-top: var(--jhs-space-2);
+    gap: var(--jhs-space-1) var(--jhs-space-2);
+    margin-top: var(--jhs-space-1);
 }
 .jhs-115-subdialog-grid[hidden] {
     display: none;
@@ -66,7 +66,7 @@ export const ONE115_SUBDIALOG_STYLES = `
     justify-content: space-between;
     gap: var(--jhs-space-2);
     min-width: 0;
-    padding: var(--jhs-space-2) var(--jhs-space-3);
+    padding: var(--jhs-space-1) var(--jhs-space-2);
     border: 1px solid var(--jhs-border);
     border-radius: var(--jhs-radius-sm);
     background: var(--jhs-surface-2);
@@ -119,6 +119,19 @@ export const ONE115_SUBDIALOG_STYLES = `
     line-height: var(--jhs-line-height-ui);
 }
 .jhs-115-subdialog__error:empty {
+    display: none;
+}
+.jhs-115-subdialog__dirty {
+    margin: 0 var(--jhs-space-4) var(--jhs-space-2);
+    padding: var(--jhs-space-1) var(--jhs-space-2);
+    border: 1px solid var(--jhs-warning);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-warning-tint);
+    color: var(--jhs-warning-text);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-tight);
+}
+.jhs-115-subdialog__dirty[hidden] {
     display: none;
 }
 .jhs-115-subdialog__footer {
@@ -270,8 +283,11 @@ export function createOne115SubdialogEntriesHost({ document, entries = getRegist
         button.textContent = "配置…";
 
         const onClick = () => { void onOpenEntry(entry, button); };
-        if (scope) scope.listen(button, "click", onClick);
-        else button.addEventListener("click", onClick);
+        if (typeof scope?.listen === "function") scope.listen(button, "click", onClick);
+        else {
+            button.addEventListener("click", onClick);
+            scope?.addCleanup?.(() => button.removeEventListener("click", onClick));
+        }
 
         card.append(copy, button);
         root.append(card);
@@ -365,6 +381,13 @@ export function openOne115Subdialog(options) {
     errorBanner.setAttribute("role", "alert");
     errorBanner.id = `jhs-115-subdialog-error-${crypto.randomUUID()}`;
 
+    const dirtyBanner = document.createElement("p");
+    dirtyBanner.className = "jhs-115-subdialog__dirty";
+    dirtyBanner.setAttribute("data-jhs-115-subdialog-dirty", "");
+    dirtyBanner.setAttribute("role", "status");
+    dirtyBanner.textContent = "有未应用的修改";
+    dirtyBanner.hidden = true;
+
     const footer = document.createElement("footer");
     footer.className = "jhs-115-subdialog__footer";
     const cancelBtn = document.createElement("button");
@@ -378,7 +401,7 @@ export function openOne115Subdialog(options) {
     applyBtn.setAttribute("data-jhs-115-subdialog-apply", "");
     applyBtn.textContent = "应用到草稿";
     footer.append(cancelBtn, applyBtn);
-    shell.append(body, errorBanner, footer);
+    shell.append(body, errorBanner, dirtyBanner, footer);
 
     /** @type {HTMLElement | null} */
     let markedInvalidField = null;
@@ -453,7 +476,18 @@ export function openOne115Subdialog(options) {
     });
     JhsSelect.enhance(jquery ? jquery(body) : body);
 
-    const revalidateLive = () => { runValidation({ focusFirst: false }); };
+    const syncDirtyBanner = () => {
+        const trackedKeys = Array.isArray(keys) && keys.length
+            ? keys
+            : [...new Set([...Object.keys(baseSnapshot), ...Object.keys(localDraft)])];
+        dirtyBanner.hidden = !trackedKeys.some(
+            (key) => JSON.stringify(localDraft[key]) !== JSON.stringify(baseSnapshot[key]),
+        );
+    };
+    const revalidateLive = () => {
+        runValidation({ focusFirst: false });
+        syncDirtyBanner();
+    };
     subScope.listen(body, "input", revalidateLive);
     subScope.listen(body, "change", revalidateLive);
 

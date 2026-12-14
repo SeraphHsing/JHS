@@ -7,6 +7,10 @@ import { MAGNET_SOURCE_IDS, validateCustomMagnetSource, validateHttpsBaseUrl } f
 export const ONE115_PLAYER_MODES = Object.freeze(["official", "115master", "potplayer"]);
 export const ONE115_SEARCH_SCOPE_MODES = Object.freeze(["list-video-detail-all", "all"]);
 export const ONE115_SUBTITLE_DIR_MAX_LENGTH = 240;
+export const ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT = "云下载/${actor}";
+export const ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT = "${code}${suffix}";
+export const ONE115_OFFLINE_MIN_SIZE_DEFAULT = 150;
+export const ONE115_OFFLINE_MIN_SIZE_MAX = 100000;
 const INVALID_115_DIR_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INVALID_115_DIR_NAME_CHARS = /[\\:*?"<>|]/;
 
@@ -47,26 +51,69 @@ export function parseFiniteNumberSetting(value, fallback, bounds = {}) {
     return rounded;
 }
 
+/** Validate and normalize a 115 directory or folder name template.
+ * @param {unknown} value
+ * @param {string} label
+ * @param {{ allowSlash?: boolean, defaultValue?: string }} [options]
+ */
+function normalizeOneOneFivePathValue(value, label, { allowSlash = true, defaultValue = "" } = {}) {
+    if (value == null) return defaultValue;
+    if (typeof value !== "string") throw new TypeError(`${label}必须是文本`);
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (INVALID_115_DIR_CONTROL_CHARS.test(trimmed)) throw new TypeError(`${label}不能包含控制字符`);
+    if (trimmed.length > ONE115_SUBTITLE_DIR_MAX_LENGTH) throw new TypeError(`${label}长度不能超过 ${ONE115_SUBTITLE_DIR_MAX_LENGTH} 个字符`);
+    if (trimmed.includes("..") || INVALID_115_DIR_NAME_CHARS.test(trimmed)) throw new TypeError(`${label}包含非法路径字符`);
+    if (!allowSlash && trimmed.includes("/")) throw new TypeError(`${label}不能包含 /`);
+    const segments = trimmed.split("/").map(segment => segment.trim()).filter(Boolean);
+    if (!segments.length || segments.some(segment => segment === "." || segment === "..")) throw new TypeError(`${label}路径无效`);
+    return trimmed;
+}
+
 /** Normalize and validate the optional 115 subtitle fallback directory path.
  * @param {unknown} value
  */
 export function normalizeOneOneFiveSubtitleDefaultDir(value) {
-    if (value == null) return "";
-    if (typeof value !== "string") throw new TypeError("115 字幕默认目录必须是文本");
-    const trimmed = value.trim();
-    if (!trimmed) return "";
-    if (INVALID_115_DIR_CONTROL_CHARS.test(trimmed)) throw new TypeError("115 字幕默认目录不能包含控制字符");
-    if (trimmed.length > ONE115_SUBTITLE_DIR_MAX_LENGTH) throw new TypeError(`115 字幕默认目录长度不能超过 ${ONE115_SUBTITLE_DIR_MAX_LENGTH} 个字符`);
-    if (trimmed.includes("..") || INVALID_115_DIR_NAME_CHARS.test(trimmed)) throw new TypeError("115 字幕默认目录包含非法路径字符");
-    const segments = trimmed.split("/").map(segment => segment.trim()).filter(Boolean);
-    if (!segments.length || segments.some(segment => segment === "." || segment === "..")) throw new TypeError("115 字幕默认目录路径无效");
-    return trimmed;
+    return normalizeOneOneFivePathValue(value, "115 字幕默认目录", { allowSlash: true, defaultValue: "" });
+}
+
+/** Normalize and validate the 115 offline target directory template.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveOfflineDirTemplate(value) {
+    return normalizeOneOneFivePathValue(value, "115 离线目录模板", {
+        allowSlash: true,
+        defaultValue: ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT,
+    });
+}
+
+/** Normalize and validate the 115 offline outer folder name template.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveOfflineFolderTemplate(value) {
+    return normalizeOneOneFivePathValue(value, "115 外层文件夹模板", {
+        allowSlash: false,
+        defaultValue: ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT,
+    });
+}
+
+/** Normalize the minimum retained video size (MB) for 115 offline cleanup.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveOfflineMinSizeMb(value) {
+    if (value == null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")) {
+        return ONE115_OFFLINE_MIN_SIZE_DEFAULT;
+    }
+    return parseFiniteNumberSetting(value, ONE115_OFFLINE_MIN_SIZE_DEFAULT, {
+        min: 0,
+        max: ONE115_OFFLINE_MIN_SIZE_MAX,
+    });
 }
 
 /** Normalize one canonical cloud setting before it reaches storage. */
 /** @param {string} key @param {unknown} value */
 export function normalizeCloudSetting(key, value) {
-    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect"].includes(key)) return parseBooleanSetting(value, false);
+    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten"].includes(key)) return parseBooleanSetting(value, false);
     if (key === "offlineProviderMode") return ["ask", "123", "115"].includes(String(value)) ? String(value) : "ask";
     if (key === "oneOneFiveConcurrency") return parseFiniteNumberSetting(value, 6, { min: 1, max: 10 });
     if (key === "oneOneFiveCacheMinutes") return parseFiniteNumberSetting(value, 60, { min: 1, max: 1440 });
@@ -80,6 +127,9 @@ export function normalizeCloudSetting(key, value) {
     if (key === "oneOneFivePlayerMode") return ONE115_PLAYER_MODES.includes(String(value)) ? String(value) : "official";
     if (key === "oneOneFiveSubtitleDefaultDir") return normalizeOneOneFiveSubtitleDefaultDir(value);
     if (key === "oneOneFiveSubtitleLangSuffix") return normalizeSubtitleLangSuffix(value);
+    if (key === "oneOneFiveOfflineDirTemplate") return normalizeOneOneFiveOfflineDirTemplate(value);
+    if (key === "oneOneFiveOfflineFolderTemplate") return normalizeOneOneFiveOfflineFolderTemplate(value);
+    if (key === "oneOneFiveOfflineMinSizeMb") return normalizeOneOneFiveOfflineMinSizeMb(value);
     throw new TypeError(`未知云盘设置: ${key}`);
 }
 
@@ -125,9 +175,10 @@ export class ResourceSettingsService {
     }
     getCloudSettings() {
         const settings = this.settings.snapshot();
-        let subtitleDefaultDir = "";
-        try { subtitleDefaultDir = normalizeOneOneFiveSubtitleDefaultDir(settings.oneOneFiveSubtitleDefaultDir); }
-        catch { subtitleDefaultDir = ""; }
+        const readSafe = (/** @type {() => string} */ fn, /** @type {string} */ fallback) => {
+            try { return fn(); }
+            catch { return fallback; }
+        };
         return {
             enable123Offline: parseBooleanSetting(settings.enable123Offline, true),
             enable115Offline: parseBooleanSetting(settings.enable115Offline),
@@ -140,8 +191,14 @@ export class ResourceSettingsService {
             oneOneFiveRenameTemplate: normalizeCloudSetting("oneOneFiveRenameTemplate", settings.oneOneFiveRenameTemplate),
             oneOneFiveSearchScope: normalizeCloudSetting("oneOneFiveSearchScope", settings.oneOneFiveSearchScope),
             oneOneFivePlayerMode: normalizeCloudSetting("oneOneFivePlayerMode", settings.oneOneFivePlayerMode),
-            oneOneFiveSubtitleDefaultDir: subtitleDefaultDir,
+            oneOneFiveSubtitleDefaultDir: readSafe(() => normalizeOneOneFiveSubtitleDefaultDir(settings.oneOneFiveSubtitleDefaultDir), ""),
             oneOneFiveSubtitleLangSuffix: normalizeCloudSetting("oneOneFiveSubtitleLangSuffix", settings.oneOneFiveSubtitleLangSuffix),
+            enable115OfflineOrganize: parseBooleanSetting(settings.enable115OfflineOrganize, false),
+            enable115OfflineAutoOrganize: parseBooleanSetting(settings.enable115OfflineAutoOrganize, false),
+            oneOneFiveOfflineDirTemplate: readSafe(() => normalizeOneOneFiveOfflineDirTemplate(settings.oneOneFiveOfflineDirTemplate), ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT),
+            oneOneFiveOfflineFolderTemplate: readSafe(() => normalizeOneOneFiveOfflineFolderTemplate(settings.oneOneFiveOfflineFolderTemplate), ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT),
+            enable115OfflineFlatten: parseBooleanSetting(settings.enable115OfflineFlatten, false),
+            oneOneFiveOfflineMinSizeMb: normalizeOneOneFiveOfflineMinSizeMb(settings.oneOneFiveOfflineMinSizeMb),
         };
     }
     async saveCloudSetting(/** @type {string} */ key, /** @type {unknown} */ value) {
@@ -151,7 +208,12 @@ export class ResourceSettingsService {
     }
     saveCloudSettings(/** @type {ResourceRecord} */ value) {
         const normalized = { enable123Offline: normalizeCloudSetting("enable123Offline", value.enable123Offline), enable115Offline: normalizeCloudSetting("enable115Offline", value.enable115Offline), enable115Match: normalizeCloudSetting("enable115Match", value.enable115Match), enable115LoginRedirect: normalizeCloudSetting("enable115LoginRedirect", value.enable115LoginRedirect), offlineProviderMode: normalizeCloudSetting("offlineProviderMode", value.providerMode || "ask"), oneOneFiveConcurrency: normalizeCloudSetting("oneOneFiveConcurrency", value.concurrency), oneOneFiveCacheMinutes: normalizeCloudSetting("oneOneFiveCacheMinutes", value.cacheMinutes) };
-        for (const key of /** @type {const} */ (["oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "oneOneFiveSearchScope", "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix"])) {
+        for (const key of /** @type {const} */ ([
+            "oneOneFiveOfflineFolderId", "oneOneFiveRenameTemplate", "oneOneFiveSearchScope",
+            "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix",
+            "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "oneOneFiveOfflineDirTemplate",
+            "oneOneFiveOfflineFolderTemplate", "enable115OfflineFlatten", "oneOneFiveOfflineMinSizeMb",
+        ])) {
             if (Object.hasOwn(value, key)) Object.assign(normalized, { [key]: normalizeCloudSetting(key, value[key]) });
         }
         return this.settings.patch(normalized);

@@ -157,7 +157,7 @@ describe("resource settings granular writes", () => {
 });
 
 describe("115 cloud layout, sync validation and subdialog draft shell", () => {
-    it("renders 14 cloud rows, attaches aria-describedby validation feedback and hides empty subdialog host", async () => {
+    it("renders 14 cloud rows, attaches aria-describedby validation feedback and exposes the organize subdialog entry", async () => {
         const { settings, instance } = await load();
         const registry = new SettingsRegistry();
         registerDefaultSettings(registry);
@@ -195,6 +195,16 @@ describe("115 cloud layout, sync validation and subdialog draft shell", () => {
             root.find("#oneOneFiveSearchScope").val("all").trigger("change");
             expect(session.snapshot().oneOneFiveSearchScope).toBe("all");
             expect(root.find('[data-jhs-cloud-group="115"] .jhs-cloud-115-grid')).toHaveLength(1);
+            expect(root.find('[data-jhs-115-subdialogs]').prop("hidden")).toBe(false);
+            expect(root.find('[data-jhs-115-subdialog="organize"]')).toHaveLength(1);
+            expect(root.find('[data-jhs-115-subdialog-summary="organize"]').text()).toBe("未开启");
+
+            // Empty custom entry list keeps the subdialog host hidden.
+            root.data("jhsOne115SubdialogEntries", []);
+            owner._cloudSettingBinding.dispose();
+            owner._cloudSettingBinding = null;
+            root.find("#cloud-settings-catalog").empty();
+            renderCloudSettings(owner, root, instance.getCloudSettings());
             expect(root.find('[data-jhs-115-subdialogs]').prop("hidden")).toBe(true);
 
             const dirInput = root.find("#oneOneFiveSubtitleDefaultDir")[0];

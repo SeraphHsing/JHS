@@ -14,7 +14,16 @@ import { parseBooleanSetting } from "../core/feature-helpers.js";
 import { MANUAL_SETTINGS } from "../contracts/manual-settings.js";
 import { stringList, booleanMap, resourceValidators } from "./settings-sync-validation.js";
 import { DEFAULT_TRANSLATION_PROMPT, normalizeTranslationPrompt } from "../core/translation-model.js";
-import { ONE115_PLAYER_MODES, ONE115_SEARCH_SCOPE_MODES, SUBTITLE_LANG_SUFFIXES, normalizeCloudSetting } from "../services/resource-settings-service.js";
+import {
+    ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT,
+    ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT,
+    ONE115_OFFLINE_MIN_SIZE_DEFAULT,
+    ONE115_OFFLINE_MIN_SIZE_MAX,
+    ONE115_PLAYER_MODES,
+    ONE115_SEARCH_SCOPE_MODES,
+    SUBTITLE_LANG_SUFFIXES,
+    normalizeCloudSetting,
+} from "../services/resource-settings-service.js";
 
 /** @param {import("./settings-registry.js").SettingsRegistry} registry */
 export function registerDefaultSettings(registry) {
@@ -174,7 +183,11 @@ export function registerDefaultSettings(registry) {
             return true;
         },
     });
-    registry.register({ key: "oneOneFiveRenameTemplate", owner: "OfflineFeature", label: "重命名模板", description: '留空沿用原规则。可用 ${code} 番号、${title} 标题、${actors} 演员、${suffix} 分段及清晰度等后缀。自动保留扩展名。', type: "text", defaultValue: "", section: "cloud", effect: "live", surfaces: ["full"] });
+    registry.register({
+        key: "oneOneFiveRenameTemplate", owner: "OfflineFeature", label: "重命名模板",
+        description: "留空沿用原规则。支持 ${code}、${prefix}、${c}、${crack}、${ltx}、${leak}、${vr}、${res}、${fps}、${disc}、${tags}、${suffix}、${title}、${actor}、${actors}、${maker}、${series}、${date}、${year}，自动保留扩展名。",
+        type: "text", defaultValue: "", section: "cloud", effect: "live", surfaces: ["full"],
+    });
     registry.register({
         key: "offlineProviderMode", owner: "OfflineFeature", label: "默认服务", description: "选择优先使用的离线服务",
         type: "select", defaultValue: "ask", effect: "live", surfaces: ["full"], section: "cloud",
@@ -229,5 +242,58 @@ export function registerDefaultSettings(registry) {
         options: Object.freeze([{ value: "", label: "无后缀" }, { value: ".chs", label: "简体 (.chs)" }, { value: ".cht", label: "繁体 (.cht)" }, { value: ".jpn", label: "日文 (.jpn)" }, { value: ".eng", label: "英文 (.eng)" }]),
         normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveSubtitleLangSuffix", value),
         validateSync: (/** @type {unknown} */ value) => typeof value === "string" && SUBTITLE_LANG_SUFFIXES.includes(value),
+    });
+
+    // ---- 115 离线整理（二级配置弹窗承载，不平铺主设置页） ----
+    registry.register({
+        key: "enable115OfflineOrganize", owner: "OfflineFeature", label: "离线后整理",
+        description: "启用 115 离线后整理队列与自动目录路由",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115OfflineOrganize", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "enable115OfflineAutoOrganize", owner: "OfflineFeature", label: "全自动清理改名",
+        description: "整理计划就绪后自动执行垃圾清理与规范改名；关闭时需在整理面板确认",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115OfflineAutoOrganize", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "oneOneFiveOfflineDirTemplate", owner: "OfflineFeature", label: "离线目录模板",
+        description: "离线任务目标根目录模板，仅支持 / 分隔路径，如 云下载/${actor}",
+        type: "text", defaultValue: ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveOfflineDirTemplate", value),
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveOfflineDirTemplate", value);
+            return true;
+        },
+    });
+    registry.register({
+        key: "oneOneFiveOfflineFolderTemplate", owner: "OfflineFeature", label: "外层文件夹模板",
+        description: "离线单作品外层夹名称模板，如 ${code}${suffix}（禁止 /）",
+        type: "text", defaultValue: ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveOfflineFolderTemplate", value),
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveOfflineFolderTemplate", value);
+            return true;
+        },
+    });
+    registry.register({
+        key: "enable115OfflineFlatten", owner: "OfflineFeature", label: "视频并入离线目录",
+        description: "视频直接并入离线目标目录，不保留种子外层夹",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115OfflineFlatten", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "oneOneFiveOfflineMinSizeMb", owner: "OfflineFeature", label: "最小视频体积（MB）",
+        description: "清理小于该体积的非字幕短片视频；设为 0 表示不按体积清理",
+        type: "number", defaultValue: ONE115_OFFLINE_MIN_SIZE_DEFAULT, min: 0, max: ONE115_OFFLINE_MIN_SIZE_MAX, step: 1, integer: true,
+        effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveOfflineMinSizeMb", value),
+        validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= ONE115_OFFLINE_MIN_SIZE_MAX,
     });
 }

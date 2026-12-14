@@ -20,6 +20,7 @@ export const JHS_Z_INDEX = Object.freeze({
     modal: 12345699,
     sheetBackdrop: 12345789,
     sheet: 12345790,
+    floatingPanel: 999_990_000,
     layer: 1_000_000_000,
     // 弹窗内部（如新片工作区）的悬停预览：须盖住所属 layer，但让位 viewer/loading
     dialogHoverPreview: 1_010_000_000,
@@ -119,6 +120,7 @@ export function buildThemeCss() {
         --jhs-z-modal: ${JHS_Z_INDEX.modal};
         --jhs-z-sheet-backdrop: ${JHS_Z_INDEX.sheetBackdrop};
         --jhs-z-sheet: ${JHS_Z_INDEX.sheet};
+        --jhs-z-floating-panel: ${JHS_Z_INDEX.floatingPanel};
         --jhs-z-layer: ${JHS_Z_INDEX.layer};
         --jhs-z-dialog-hover-preview: ${JHS_Z_INDEX.dialogHoverPreview};
         --jhs-z-viewer: ${JHS_Z_INDEX.viewer};
