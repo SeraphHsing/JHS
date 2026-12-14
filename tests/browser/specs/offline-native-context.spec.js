@@ -80,6 +80,7 @@ test("115 authentication failure offers a safe login link only while enabled", a
     await expect(login).toHaveAttribute("href", "https://115.com");
     await expect(login).toHaveAttribute("rel", "noopener noreferrer");
     await expect(login).toHaveText("登录 115");
+    await page.keyboard.press("Tab");
     await login.focus();
     await expect(login).toHaveAttribute("data-tip", "https://115.com");
     await expect(login).not.toHaveAttribute("title");
