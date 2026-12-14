@@ -614,7 +614,171 @@ function extractRenameTags(compactSuffix, restStem) {
     return [...new Set(tags)];
 }
 
-/** @param {string} fileName @param {string} carNum @param {{uppercase?: boolean, keepTitle?: boolean, keepSuffix?: boolean, maxLength?: number, template?: string, title?: string, actors?: string}} [options] */
+const ILLEGAL_FILENAME_CHARS = /[/\\:*?"<>|\x00-\x1f]/g;
+const LEGACY_TEMPLATE_VARS = new Set(["code", "title", "actors", "suffix"]);
+const EXTENDED_PREVIEW_OPTION_KEYS = [
+    "actor", "maker", "series", "date", "year", "prefix", "c", "crack", "ltx", "leak", "vr",
+    "res", "fps", "disc", "tags", "meta", "stripCodeFromTitle", "absorbSeparator", "verified",
+];
+
+/** Extract canonical studio/series prefix from a normalized movie code.
+ * @param {string} code
+ * @returns {string}
+ */
+export function extract115CodePrefix(code) {
+    if (!code) return "";
+    const tokyoHot = code.match(/^(Tokyo-Hot)-n?\d+$/i);
+    if (tokyoHot) return tokyoHot[1];
+    const uncensoredWithAlias = code.match(/^\d{6}[-_]\d{2,4}-([A-Za-z0-9]+)$/);
+    if (uncensoredWithAlias) return uncensoredWithAlias[1];
+    const western = code.match(/^([A-Za-z][A-Za-z0-9]*)\.\d{4}\.\d{2}\.\d{2}$/);
+    if (western) return western[1];
+    return code.replace(/-\d+$/, "").replace(/_\d+-.*$/, "");
+}
+
+/** Sanitize a single filename or path segment without collapsing valid separators.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function sanitize115Segment(value) {
+    return String(value ?? "").replace(ILLEGAL_FILENAME_CHARS, " ").replace(/\s+/g, " ").trim();
+}
+
+/** Strip duplicate movie codes (including MGS/FC2/Tokyo-Hot/zero-padded variants), empty brackets, and edge connectors from a title.
+ * @param {unknown} title
+ * @param {unknown} code
+ * @returns {string}
+ */
+export function strip115CodeFromTitle(title, code) {
+    const rawTitle = String(title ?? "").trim();
+    const rawCode = String(code ?? "").trim();
+    if (!rawTitle || !rawCode) return rawTitle;
+    const normalized = normalizeCarNum(rawCode) || rawCode.toUpperCase();
+    const candidates = [normalized, ...resolveMgsEquivalents(normalized)];
+    /** @type {RegExp[]} */
+    const patterns = [];
+    for (const candidate of candidates) {
+        const fc2 = candidate.match(/^FC2[-_.\s]*(?:PPV[-_.\s]*)?0*(\d+)$/i);
+        if (fc2) {
+            patterns.push(new RegExp(`(?:FC2[-_.\\s]*(?:PPV[-_.\\s]*)?|PPV[-_.\\s]*)0*${escapeRegex(fc2[1])}(?![0-9])`, "gi"));
+            continue;
+        }
+        const tokyoHot = candidate.match(/^TOKYO[-_\s]*HOT[-_\s]*N?0*(\d{3,5})$/i);
+        if (tokyoHot) {
+            patterns.push(new RegExp(`(?:Tokyo[-_.\\s]*Hot[-_.\\s]*[nN]?|TokyoHot[nN]?|Hot[-_.\\s]*[nN]?)0*${escapeRegex(tokyoHot[1])}(?![0-9])`, "gi"));
+            continue;
+        }
+        const uncensored = parseUncensored6Digit(candidate);
+        if (uncensored) {
+            const aliasGroup = uncensored.source
+                ? (ONE115_UNCENSORED_SOURCE_ALIASES[uncensored.source] ?? [uncensored.source]).map(escapeRegex).join("|")
+                : "";
+            patterns.push(new RegExp(
+                aliasGroup
+                    ? `(?:(?:${aliasGroup})[-_.\\s]*)?${uncensored.date}[-_.\\s]*${uncensored.num}(?:[-_.\\s]*(?:${aliasGroup}))?(?![0-9])`
+                    : `${uncensored.date}[-_.\\s]*${uncensored.num}(?![0-9])`,
+                "gi",
+            ));
+            continue;
+        }
+        const standard = candidate.match(/^([A-Z0-9]+)[-_.\s]+0*(\d{1,7})$/) || candidate.match(/^([A-Z0-9]*[A-Z])0*(\d{1,7})$/);
+        if (standard) {
+            patterns.push(new RegExp(`(?<![A-Za-z0-9])${escapeRegex(standard[1])}[-_.\\s]*0*${escapeRegex(standard[2])}(?![0-9])`, "gi"));
+            continue;
+        }
+        patterns.push(new RegExp(`(?<![A-Za-z0-9])${escapeRegex(candidate).replace(/[-_.]/g, "[-_.\\s]*")}(?![A-Za-z0-9])`, "gi"));
+    }
+    let cleaned = rawTitle;
+    for (const pattern of patterns) {
+        cleaned = cleaned.replace(pattern, " ");
+    }
+    return cleaned
+        .replace(/[\[【(（]\s*[\]】)）]/g, " ")
+        .replace(/^[\s\-_.\u00b7|]+|[\s\-_.\u00b7|]+$/g, "")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+}
+
+/** Render a filename template with leading separator absorption, empty bracket cleanup, illegal char stripping, and extension preservation.
+ * @param {unknown} template
+ * @param {Record<string, unknown> | null | undefined} fields
+ * @param {{ext?: unknown, maxLength?: number, verified?: boolean, allowUnverified?: boolean}} [options]
+ * @returns {string}
+ */
+export function render115TemplateString(template, fields, options = {}) {
+    const safeFields = fields && typeof fields === "object" ? fields : {};
+    if (options.verified === false || safeFields.verified === false) return "";
+    if (!options.allowUnverified && !String(safeFields.code ?? "").trim()) return "";
+
+    const rawTemplate = String(template ?? "");
+    if (!rawTemplate.trim()) return "";
+    const explicitExt = typeof options.ext === "string" ? sanitize115Segment(options.ext).replace(/\s+/g, "") : "";
+    const normalizedExt = explicitExt && !explicitExt.startsWith(".") ? `.${explicitExt}` : explicitExt;
+    const inlineExtMatch = !normalizedExt ? rawTemplate.match(/(\.[A-Za-z0-9]{1,8})$/) : null;
+    const inlineExt = inlineExtMatch ? inlineExtMatch[1] : "";
+    const stemTemplate = inlineExt ? rawTemplate.slice(0, -inlineExt.length) : rawTemplate;
+    const finalExt = normalizedExt || inlineExt;
+
+    const replaced = stemTemplate.replace(/([-_.\s]*)\$\{(\w+)\}/g, (_, sep, key) => {
+        if (!Object.prototype.hasOwnProperty.call(safeFields, key)) return "";
+        const sanitized = sanitize115Segment(safeFields[key]);
+        return sanitized ? `${sep}${sanitized}` : "";
+    });
+    const withoutEmptyBrackets = replaced.replace(/([-_.\s]*)(?:\[\s*\]|\(\s*\)|【\s*】|（\s*）)/g, "");
+    const maxLength = Number.isFinite(options.maxLength) && Number(options.maxLength) > 0 ? Number(options.maxLength) : 180;
+    const base = sanitize115Segment(withoutEmptyBrackets)
+        .replace(/^[-_.\s]+/, "")
+        .slice(0, maxLength)
+        .replace(/[. ]+$/, "");
+    if (!base) return "";
+    return finalExt ? `${base}${finalExt}` : base;
+}
+
+/** @param {string} str @returns {string} */
+function normalizePreviewActors(str) {
+    return str.trim();
+}
+
+/** @param {string} template @param {Record<string, any>} options */
+function shouldUseExtendedPreviewMode(template, options) {
+    if (EXTENDED_PREVIEW_OPTION_KEYS.some((key) => options[key] !== undefined)) return true;
+    for (const match of template.matchAll(/\$\{(\w+)\}/g)) {
+        if (!LEGACY_TEMPLATE_VARS.has(match[1])) return true;
+    }
+    return false;
+}
+
+/**
+ * @typedef {Object} Preview115RenameOptions
+ * @property {boolean} [uppercase]
+ * @property {boolean} [keepTitle]
+ * @property {boolean} [keepSuffix]
+ * @property {number} [maxLength]
+ * @property {string} [template]
+ * @property {string} [title]
+ * @property {string} [actors]
+ * @property {string} [actor]
+ * @property {string} [maker]
+ * @property {string} [series]
+ * @property {string} [date]
+ * @property {string} [year]
+ * @property {string} [prefix]
+ * @property {string} [c]
+ * @property {string} [crack]
+ * @property {string} [ltx]
+ * @property {string} [leak]
+ * @property {string} [vr]
+ * @property {string} [res]
+ * @property {string} [fps]
+ * @property {string} [disc]
+ * @property {string} [tags]
+ * @property {Record<string, any>} [meta]
+ * @property {boolean} [stripCodeFromTitle]
+ * @property {boolean} [absorbSeparator]
+ * @property {boolean} [verified]
+ */
+
+/** @param {string} fileName @param {string} carNum @param {Preview115RenameOptions} [options] */
 export function preview115Rename(fileName, carNum, options = {}) {
     const rawName = String(fileName ?? "");
     const extension = rawName.match(/\.[^.]+$/)?.[0] || "";
@@ -627,12 +791,70 @@ export function preview115Rename(fileName, carNum, options = {}) {
     const tagSuffix = tags.map(tag => `-${tag}`).join("");
     const maxLength = options.maxLength || 180;
     const template = options.template?.trim();
+    if (template && shouldUseExtendedPreviewMode(template, options)) {
+        if (options.verified === false || !code) return rawName;
+        const meta = options.meta && typeof options.meta === "object" ? options.meta : {};
+        const actorSource = options.actors ?? meta.actors ?? options.actor ?? meta.actor ?? "";
+        const actorList = Array.isArray(actorSource)
+            ? actorSource.map((item) => String(item ?? "").trim()).filter(Boolean)
+            : String(actorSource).split(/[,、;/|]+/).map((item) => item.trim()).filter(Boolean);
+        const dedupedActors = [...new Set(actorList)];
+        const rawTitle = String(options.title ?? meta.title ?? "");
+        const title = options.stripCodeFromTitle === false ? rawTitle.trim() : strip115CodeFromTitle(rawTitle, code);
+        const date = String(options.date ?? meta.date ?? "").trim();
+        const year = String(options.year ?? meta.year ?? (date ? date.slice(0, 4) : "")).trim();
+        const extendedRes = (() => {
+            if (/(?:^|[^A-Za-z0-9])8k(?=$|[^A-Za-z0-9]|(?:30|60|120)(?:fps)?(?=$|[^A-Za-z0-9]))/i.test(restStem)) return "8K";
+            if (/(?:^|[^A-Za-z0-9])(?:4k|2160p|uhd|3840[x×*]2160)(?=$|[^A-Za-z0-9]|(?:30|60|120)(?:fps)?(?=$|[^A-Za-z0-9])|[\u4e00-\u9fff])/i.test(restStem)) return "4K";
+            if (/(?:^|[^A-Za-z0-9])1440p(?=$|[^A-Za-z0-9]|(?:30|60|120)(?:fps)?(?=$|[^A-Za-z0-9]))/i.test(restStem)) return "1440P";
+            if (/(?:^|[^A-Za-z0-9])1080p(?=$|[^A-Za-z0-9]|(?:30|60|120)(?:fps)?(?=$|[^A-Za-z0-9]))/i.test(restStem)) return "1080P";
+            if (/(?:^|[^A-Za-z0-9])720p(?=$|[^A-Za-z0-9]|(?:30|60|120)(?:fps)?(?=$|[^A-Za-z0-9]))/i.test(restStem)) return "720P";
+            return "";
+        })();
+        const derivedRes = tags.find((tag) => /^(?:8K|4K|1440P|1080P|720P)$/i.test(tag))
+            || (tags.some((tag) => tag === "2160P" || tag === "UHD" || tag === "3840X2160") ? "4K" : "")
+            || extendedRes;
+        const fpsMatch = restStem.match(/(?:^|[^A-Za-z0-9])(?:(?:8k|4k|2160p|1440p|1080p|fhd|720p|uhd)(60|120)(?:\s*fps)?|(60|120)\s*fps)(?=$|[^A-Za-z0-9])/i);
+        const derivedFps = tags.find((tag) => /^\d+FPS$/i.test(tag))
+            || (fpsMatch ? `${Number(fpsMatch[1] || fpsMatch[2])}FPS` : "");
+        const hasVr = tags.includes("VR") || /(?:^|[^A-Za-z0-9])vr(?=$|[^A-Za-z0-9])/i.test(restStem);
+        const hasLtx = tags.includes("LTX") || Boolean(options.ltx ?? meta.ltx);
+        const hasC = tags.some((tag) => ["C", "UC", "CHS", "CHT", "CN", "中字", "中文", "简中", "繁中", "双语", "硬字幕", "内嵌字幕"].includes(tag));
+        const hasCrack = !hasLtx && tags.some((tag) => ["破解", "UC", "U", "无码", "無碼"].includes(tag));
+        const disc = String(options.disc ?? meta.disc ?? (discSuffix ? discSuffix.slice(1).toLowerCase() : "")).trim();
+        const combinedTags = [...tags, ...(discSuffix ? [discSuffix.slice(1)] : [])];
+        const fields = {
+            code,
+            prefix: String(options.prefix ?? meta.prefix ?? extract115CodePrefix(code)),
+            c: String(options.c ?? meta.c ?? (hasC ? "C" : "")),
+            crack: String(options.crack ?? meta.crack ?? (hasCrack ? "破解" : "")),
+            ltx: String(options.ltx ?? meta.ltx ?? (hasLtx ? "LTX" : "")),
+            leak: String(options.leak ?? meta.leak ?? (tags.includes("流出") ? "流出" : "")),
+            vr: String(options.vr ?? meta.vr ?? (hasVr ? "VR" : "")),
+            res: String(options.res ?? meta.res ?? derivedRes),
+            fps: String(options.fps ?? meta.fps ?? derivedFps),
+            disc,
+            tags: String(options.tags ?? meta.tags ?? combinedTags.join("-")),
+            suffix: discSuffix + tagSuffix,
+            title,
+            actor: String(options.actor ?? meta.actor ?? dedupedActors[0] ?? "").trim(),
+            actors: normalizePreviewActors(dedupedActors.join("、") || String(options.actors ?? meta.actors ?? "")),
+            maker: String(options.maker ?? meta.maker ?? "").trim(),
+            series: String(options.series ?? meta.series ?? "").trim(),
+            date,
+            year,
+        };
+        const rendered = render115TemplateString(template, fields, { ext: extension, maxLength, verified: true });
+        if (rendered) return rendered;
+        const fallbackBase = sanitize115Segment(`${code}${discSuffix}${tagSuffix}`).slice(0, maxLength).replace(/[. ]+$/, "");
+        const safeExt = extension.replace(ILLEGAL_FILENAME_CHARS, "");
+        return fallbackBase ? `${fallbackBase}${safeExt}` : rawName;
+    }
     if (template && template !== "${code}${suffix}") {
         const fields = { code, title: options.title ?? "", actors: options.actors ?? "", suffix: discSuffix + tagSuffix };
-        const illegal = /[/\\:*?"<>|\x00-\x1f]/g;
         const base = template.replace(/\$\{(code|title|actors|suffix)\}/g, (_, key) => fields[/** @type {keyof typeof fields} */ (key)])
-            .replace(illegal, "").trim().slice(0, maxLength).replace(/[. ]+$/, "");
-        if (base) return `${base}${extension.replace(illegal, "")}`;
+            .replace(ILLEGAL_FILENAME_CHARS, "").trim().slice(0, maxLength).replace(/[. ]+$/, "");
+        if (base) return `${base}${extension.replace(ILLEGAL_FILENAME_CHARS, "")}`;
     }
     const titleSuffix = options.keepTitle ? ` ${rawName.slice(0, rawName.length - extension.length).replace(/^.*?\s+/, "")}` : "";
     return `${(code + discSuffix + titleSuffix + tagSuffix).slice(0, maxLength)}${extension}`;
