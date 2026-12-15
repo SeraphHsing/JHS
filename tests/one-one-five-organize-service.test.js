@@ -1002,6 +1002,7 @@ describe("OneOneFiveOrganizeService", () => {
                 const offlineSvc = ctx.container.resolveDeclared([SERVICE.offline])[SERVICE.offline];
                 expect(offlineSvc.organize).toBeInstanceOf(OneOneFiveOrganizeService);
                 expect(ctx.services.one115Organize).toBe(offlineSvc.organize);
+                expect(offlineSvc.organize.diagnostics).toBe(ctx.services.diagnostics);
                 expect(gmRequest).not.toHaveBeenCalled();
 
                 const spy = vi.spyOn(ctx.services.one115Match, "invalidateMovies");
@@ -1634,6 +1635,685 @@ describe("OneOneFiveOrganizeService", () => {
             expect(legacyJob.plan.keeps[0]).not.toHaveProperty("entries");
             expect(legacyJob.plan.junk[0]).not.toHaveProperty("children");
             expect(legacyJob.plan.flattenPlan.moves[0]).not.toHaveProperty("entries");
+        });
+    });
+
+    describe("post-landing auto-relocate (pendingTargetDirPath)", () => {
+        it("relocates folder, flat (fold into work folder & flatten direct move), and merged (only mergedNewIds) to pendingTargetDirPath in manual mode and stops at PlanReady", async () => {
+            // 1. folder mode in manual mode (enable115OfflineAutoOrganize: false)
+            let folderRelocated = false;
+            const hFolder = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-folder", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "950", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true })),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (ids.includes("200") && targetId === "950") folderRelocated = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: folderRelocated ? [] : [{ folderId: "200", name: "SSIS-601", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: folderRelocated ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "950") {
+                            return {
+                                items: folderRelocated ? [{ folderId: "200", name: "SSIS-601", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: folderRelocated ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "200") {
+                            return {
+                                items: [{ fileId: "v-601", name: "SSIS-601.mp4", size: 2_000_000_000, isFolder: false }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hFolder.service);
+
+            const jFolder = await hFolder.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-601",
+                taskId: "t-folder",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                pendingTargetDirPath: " /番号库/2026/ ",
+                beforeIds: [],
+            });
+            expect(jFolder.pendingTargetDirPath).toBe("番号库/2026");
+
+            await waitUntil(() => hFolder.service.getJob(jFolder.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            const doneFolder = hFolder.service.getJob(jFolder.id);
+            expect(doneFolder?.targetFolderId).toBe("950");
+            expect(doneFolder?.targetFolderPath).toBe("/番号库/2026");
+            expect(doneFolder?.pendingTargetDirPath).toBe("");
+            expect(doneFolder?.kind).toBe("folder");
+            expect(doneFolder?.resultFolderId).toBe("200");
+            expect(hFolder.offline.ensureFolderPath).toHaveBeenCalledWith(
+                "one115",
+                "番号库/2026",
+                expect.objectContaining({ create: true, expectedAccountId: "acc-1" }),
+            );
+            expect(hFolder.offline.moveItems).toHaveBeenCalledWith(
+                "one115",
+                ["200"],
+                "950",
+                expect.objectContaining({ expectedAccountId: "acc-1", conflictPolicy: "keep_both" }),
+            );
+            expect(hFolder.offline.deleteFiles).not.toHaveBeenCalled();
+            expect(hFolder.offline.renameFile).not.toHaveBeenCalled();
+
+            // 2. flat mode (flatten=false & folderTemplate set): skips folding in old dir and creates work folder directly under destPath
+            let flatMovedToWork = false;
+            const hFlatFold = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-flat-1", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        const clean = path.replace(/^\/+/, "");
+                        if (clean === "番号库/2026") return { folderId: "951", path: "/番号库/2026", created: true, exists: true };
+                        if (clean === "番号库/2026/SSIS-602") return { folderId: "952", path: "/番号库/2026/SSIS-602", created: true, exists: true };
+                        return { folderId: "959", path, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (ids.includes("f-602") && targetId === "952") flatMovedToWork = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: flatMovedToWork ? [] : [{ fileId: "f-602", name: "SSIS-602.mp4", size: 2_000_000_000, isFolder: false }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: flatMovedToWork ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "952") {
+                            return {
+                                items: flatMovedToWork ? [{ fileId: "f-602", name: "SSIS-602.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: flatMovedToWork ? 1 : 0,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hFlatFold.service);
+
+            const jFlatFold = await hFlatFold.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-602",
+                taskId: "t-flat-1",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                pendingTargetDirPath: "/番号库/2026/",
+                beforeIds: [],
+                flatten: false,
+                folderTemplate: "${code}",
+            });
+
+            await waitUntil(() => hFlatFold.service.getJob(jFlatFold.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            const doneFlatFold = hFlatFold.service.getJob(jFlatFold.id);
+            expect(doneFlatFold?.targetFolderId).toBe("951");
+            expect(doneFlatFold?.targetFolderPath).toBe("/番号库/2026");
+            expect(doneFlatFold?.pendingTargetDirPath).toBe("");
+            expect(doneFlatFold?.kind).toBe("folder");
+            expect(doneFlatFold?.resultFolderId).toBe("952");
+            expect(doneFlatFold?.resultFolderName).toBe("SSIS-602");
+            // Never created a work folder under the old /云下载 directory
+            expect(hFlatFold.offline.ensureFolderPath).not.toHaveBeenCalledWith("one115", expect.stringContaining("/云下载/"), expect.anything());
+            expect(hFlatFold.offline.moveItems).toHaveBeenCalledTimes(1);
+            expect(hFlatFold.offline.moveItems).toHaveBeenCalledWith("one115", ["f-602"], "952", expect.objectContaining({ conflictPolicy: "keep_both" }));
+
+            // 3. flat mode (flatten=true): moves file directly into destFolderId and stays flat
+            let flatMovedDirect = false;
+            const hFlatDirect = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-flat-2", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "953", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true })),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (ids.includes("f-603") && targetId === "953") flatMovedDirect = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: flatMovedDirect ? [] : [{ fileId: "f-603", name: "SSIS-603.mp4", size: 2_000_000_000, isFolder: false }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: flatMovedDirect ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "953") {
+                            return {
+                                items: flatMovedDirect ? [{ fileId: "f-603", name: "SSIS-603.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: flatMovedDirect ? 1 : 0,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hFlatDirect.service);
+
+            const jFlatDirect = await hFlatDirect.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-603",
+                taskId: "t-flat-2",
+                targetFolderId: "100",
+                pendingTargetDirPath: "番号库/平铺",
+                beforeIds: [],
+                flatten: true,
+            });
+            await waitUntil(() => hFlatDirect.service.getJob(jFlatDirect.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            const doneFlatDirect = hFlatDirect.service.getJob(jFlatDirect.id);
+            expect(doneFlatDirect?.kind).toBe("flat");
+            expect(doneFlatDirect?.targetFolderId).toBe("953");
+            expect(doneFlatDirect?.pendingTargetDirPath).toBe("");
+            expect(hFlatDirect.offline.moveItems).toHaveBeenCalledWith("one115", ["f-603"], "953", expect.objectContaining({ conflictPolicy: "keep_both" }));
+
+            // 4. merged mode: moves only mergedNewIds, never moves old folder 300
+            let mergedMoved = false;
+            const hMerged = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-merged", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        const clean = path.replace(/^\/+/, "");
+                        if (clean === "番号库/2026") return { folderId: "960", path: "/番号库/2026", created: true, exists: true };
+                        if (clean === "番号库/2026/SSIS-604") return { folderId: "961", path: "/番号库/2026/SSIS-604", created: true, exists: true };
+                        return { folderId: "969", path, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "961" && ids.includes("new-604")) mergedMoved = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return { items: [{ folderId: "300", name: "SSIS-604", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        if (folderId === "300") {
+                            const items = [{ fileId: "old-existing", name: "old.mp4", size: 1_500_000_000, isFolder: false }];
+                            if (!mergedMoved) items.push({ fileId: "new-604", name: "SSIS-604.mp4", size: 2_000_000_000, isFolder: false });
+                            return { items, nextOffset: items.length, hasMore: false, total: items.length };
+                        }
+                        if (folderId === "961") {
+                            return {
+                                items: mergedMoved ? [{ fileId: "new-604", name: "SSIS-604.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: mergedMoved ? 1 : 0,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hMerged.service);
+
+            const jMerged = await hMerged.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-604",
+                taskId: "t-merged",
+                targetFolderId: "100",
+                pendingTargetDirPath: "番号库/2026",
+                beforeIds: ["300"],
+                beforeFolderIds: [{ folderId: "300", name: "SSIS-604", code: "SSIS-604", childIds: ["old-existing"] }],
+                flatten: false,
+                folderTemplate: "${code}",
+            });
+
+            await waitUntil(() => hMerged.service.getJob(jMerged.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            const doneMerged = hMerged.service.getJob(jMerged.id);
+            expect(doneMerged?.kind).toBe("folder");
+            expect(doneMerged?.targetFolderId).toBe("960");
+            expect(doneMerged?.resultFolderId).toBe("961");
+            expect(doneMerged?.mergedNewIds).toEqual([]);
+            expect(doneMerged?.pendingTargetDirPath).toBe("");
+            expect(hMerged.offline.moveItems).toHaveBeenCalledWith("one115", ["new-604"], "961", expect.objectContaining({ conflictPolicy: "keep_both" }));
+            // Must never move old folder 300 or old-existing
+            for (const call of hMerged.offline.moveItems.mock.calls) {
+                expect(call[1]).not.toContain("300");
+                expect(call[1]).not.toContain("old-existing");
+            }
+        });
+
+        it("blocks with relocate-unconfirmed and clears pendingTargetDirPath when item left source but polling timed out (safe retry without double-move), and marks Failed preserving pendingTargetDirPath when still in source", async () => {
+            // 1. Left source -> Blocked (relocate-unconfirmed) -> retry verifies in dest without calling moveItems again
+            let leftSource = false;
+            let visibleInDest = false;
+            const hUnconfirmed = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-unconf", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "970", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true })),
+                    moveItems: vi.fn(async () => {
+                        leftSource = true;
+                        return { success: true, moved: 1 };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: leftSource ? [] : [{ folderId: "210", name: "SSIS-610", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: leftSource ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "970") {
+                            return {
+                                items: visibleInDest ? [{ folderId: "210", name: "SSIS-610", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: visibleInDest ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "210") {
+                            return {
+                                items: [{ fileId: "v-610", name: "SSIS-610.mp4", size: 2_000_000_000, isFolder: false }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hUnconfirmed.service);
+
+            const jUnconf = await hUnconfirmed.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-610",
+                taskId: "t-unconf",
+                targetFolderId: "100",
+                pendingTargetDirPath: "番号库/待确认",
+                beforeIds: [],
+            });
+            await waitUntil(() => hUnconfirmed.service.getJob(jUnconf.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            const blocked = hUnconfirmed.service.getJob(jUnconf.id);
+            expect(blocked?.blockReason).toBe("relocate-unconfirmed");
+            expect(blocked?.targetFolderId).toBe("970");
+            expect(blocked?.targetFolderPath).toBe("/番号库/待确认");
+            expect(blocked?.pendingTargetDirPath).toBe("");
+            expect(hUnconfirmed.offline.moveItems).toHaveBeenCalledTimes(1);
+
+            // Retry after destination visibility catches up: should recover to PlanReady without calling moveItems again
+            visibleInDest = true;
+            await hUnconfirmed.service.retryJob(jUnconf.id);
+            await waitUntil(() => hUnconfirmed.service.getJob(jUnconf.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hUnconfirmed.offline.moveItems).toHaveBeenCalledTimes(1);
+
+            // 2. Still in source -> Failed, keeps pendingTargetDirPath for retry
+            let moveEffective = false;
+            const hStill = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-still", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "971", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true })),
+                    moveItems: vi.fn(async () => {
+                        return { success: true, moved: moveEffective ? 1 : 0 };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: moveEffective ? [] : [{ folderId: "211", name: "SSIS-611", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: moveEffective ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "971") {
+                            return {
+                                items: moveEffective ? [{ folderId: "211", name: "SSIS-611", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: moveEffective ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "211") {
+                            return {
+                                items: [{ fileId: "v-611", name: "SSIS-611.mp4", size: 2_000_000_000, isFolder: false }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hStill.service);
+
+            const jStill = await hStill.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-611",
+                taskId: "t-still",
+                targetFolderId: "100",
+                pendingTargetDirPath: "番号库/重试区",
+                beforeIds: [],
+            });
+            await waitUntil(() => hStill.service.getJob(jStill.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Failed);
+            const failedJob = hStill.service.getJob(jStill.id);
+            expect(failedJob?.pendingTargetDirPath).toBe("番号库/重试区");
+            expect(failedJob?.targetFolderId).toBe("100");
+
+            moveEffective = true;
+            await hStill.service.retryJob(jStill.id);
+            await waitUntil(() => hStill.service.getJob(jStill.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hStill.service.getJob(jStill.id)?.targetFolderId).toBe("971");
+            expect(hStill.service.getJob(jStill.id)?.pendingTargetDirPath).toBe("");
+        });
+    });
+
+    describe("transient read retry & sanitized diagnostic reporting", () => {
+        it("retries transient PARSE_ERROR/RATE_LIMITED on listTasks and listAllDirectory up to 2 times, never retries AUTH_REQUIRED, and reports redacted diagnostic summary on failure", async () => {
+            // 1. Transient failures recover within 2 retries (max 3 attempts total)
+            let taskAttempts = 0;
+            let dirAttempts = 0;
+            const hRecover = createServiceHarness({
+                serviceOptions: {
+                    transientRetryDelaysMs: [1, 2],
+                },
+                offline: {
+                    listTasks: vi.fn(async () => {
+                        taskAttempts += 1;
+                        if (taskAttempts === 1) {
+                            throw Object.assign(new Error("115 请求触发频控"), { code: "RATE_LIMITED" });
+                        }
+                        if (taskAttempts === 2) {
+                            throw Object.assign(new Error("115 返回异常响应"), {
+                                code: "PARSE_ERROR",
+                                details: { status: 200, contentType: "text/html", bodyLength: 320, snippet: "<html>busy</html>" },
+                            });
+                        }
+                        return { page: 1, total: 1, items: [{ id: "t-retry", status: 2 }] };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            dirAttempts += 1;
+                            if (dirAttempts <= 2) {
+                                throw Object.assign(new Error("115 返回异常响应"), {
+                                    code: "PARSE_ERROR",
+                                    details: { status: 502, contentType: "text/html", bodyLength: 100, snippet: "Bad Gateway" },
+                                });
+                            }
+                            return { items: [{ folderId: "220", name: "SSIS-700", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [{ fileId: "v-700", name: "SSIS-700.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hRecover.service);
+
+            const jRecover = await hRecover.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-700",
+                taskId: "t-retry",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            await waitUntil(() => hRecover.service.getJob(jRecover.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(taskAttempts).toBe(3);
+            expect(dirAttempts).toBe(3);
+
+            // 2. AUTH_REQUIRED must never be retried
+            let authAttempts = 0;
+            const hAuth = createServiceHarness({
+                serviceOptions: {
+                    transientRetryDelaysMs: [1, 2],
+                },
+                offline: {
+                    listTasks: vi.fn(async () => {
+                        authAttempts += 1;
+                        throw Object.assign(new Error("115 未登录或登录态已失效"), { code: "AUTH_REQUIRED" });
+                    }),
+                },
+            });
+            activeServices.push(hAuth.service);
+            const jAuth = await hAuth.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-701",
+                taskId: "t-auth",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            await waitUntil(() => hAuth.service.getJob(jAuth.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Failed);
+            expect(authAttempts).toBe(1);
+
+            // 3. Exhausted retries attach redacted diagnostic tail to job.errorMessage & diagnostics.recordError without leaking Cookie/Token/pickCode
+            const diagnostics = { recordError: vi.fn() };
+            let exhaustedCalls = 0;
+            const secretLongSnippet = "<html>   cookie=SECRET_COOKIE_VAL   token=SECRET_TOKEN_VAL   pickCode=SECRET_PICKCODE_VAL   very_long_diagnostic_suffix_exceeding_sixty_four_characters_1234567890</html>";
+            const hFail = createServiceHarness({
+                serviceOptions: {
+                    diagnostics,
+                    transientRetryDelaysMs: [1, 2],
+                },
+                offline: {
+                    listTasks: vi.fn(async () => {
+                        exhaustedCalls += 1;
+                        throw Object.assign(new Error("115 返回异常响应"), {
+                            code: "PARSE_ERROR",
+                            details: {
+                                status: 200,
+                                contentType: "text/html",
+                                bodyLength: 2048,
+                                snippet: secretLongSnippet,
+                                cookie: "TOP_LEVEL_COOKIE",
+                                token: "TOP_LEVEL_TOKEN",
+                                pickCode: "TOP_LEVEL_PICKCODE",
+                            },
+                        });
+                    }),
+                },
+            });
+            activeServices.push(hFail.service);
+
+            const jFail = await hFail.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-702",
+                taskId: "t-fail",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            await waitUntil(() => hFail.service.getJob(jFail.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Failed);
+            expect(exhaustedCalls).toBe(3);
+
+            const failed = hFail.service.getJob(jFail.id);
+            expect(failed?.errorMessage).toContain("115 返回异常响应");
+            expect(failed?.errorMessage).toContain("[HTTP 200 · text/html · len=2048 · ");
+            expect(failed?.errorMessage).toContain("[REDACTED]");
+            expect(failed?.errorMessage).not.toContain("SECRET_COOKIE_VAL");
+            expect(failed?.errorMessage).not.toContain("SECRET_TOKEN_VAL");
+            expect(failed?.errorMessage).not.toContain("SECRET_PICKCODE_VAL");
+            expect(failed?.errorMessage).not.toContain("TOP_LEVEL_");
+
+            expect(diagnostics.recordError).toHaveBeenCalledTimes(1);
+            const diagPayload = diagnostics.recordError.mock.calls[0][0];
+            expect(diagPayload).toEqual(expect.objectContaining({
+                source: "115-organize",
+                featureId: "external-bridge",
+                code: "PARSE_ERROR",
+            }));
+            expect(diagPayload.message).toBe(failed?.errorMessage);
+            const diagJson = JSON.stringify(diagPayload);
+            expect(diagJson).not.toContain("SECRET_COOKIE_VAL");
+            expect(diagJson).not.toContain("SECRET_TOKEN_VAL");
+            expect(diagJson).not.toContain("SECRET_PICKCODE_VAL");
+            expect(diagJson).not.toContain("TOP_LEVEL_COOKIE");
+            expect(diagJson).not.toContain("TOP_LEVEL_TOKEN");
+            expect(diagJson).not.toContain("TOP_LEVEL_PICKCODE");
+        });
+
+        it("supports merged flatten direct move (single file -> flat, multi-item safe) and skips move when destFolderId equals targetFolderId", async () => {
+            // 1. merged + flatten=true with 1 new file -> switches to flat in destFolderId
+            let singleMoved = false;
+            const hSingleMerged = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tm-1", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "980", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true })),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "980" && ids.includes("new-m1")) singleMoved = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return { items: [{ folderId: "310", name: "SSIS-620", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        if (folderId === "310") {
+                            const items = [{ fileId: "old-m1", name: "old.mp4", size: 1_000_000_000, isFolder: false }];
+                            if (!singleMoved) items.push({ fileId: "new-m1", name: "SSIS-620.mp4", size: 2_000_000_000, isFolder: false });
+                            return { items, nextOffset: items.length, hasMore: false, total: items.length };
+                        }
+                        if (folderId === "980") {
+                            return {
+                                items: singleMoved ? [{ fileId: "new-m1", name: "SSIS-620.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: singleMoved ? 1 : 0,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hSingleMerged.service);
+            const jSingle = await hSingleMerged.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-620",
+                taskId: "tm-1",
+                targetFolderId: "100",
+                pendingTargetDirPath: "番号库/平铺归位",
+                beforeIds: ["310"],
+                beforeFolderIds: [{ folderId: "310", name: "SSIS-620", code: "SSIS-620", childIds: ["old-m1"] }],
+                flatten: true,
+            });
+            await waitUntil(() => hSingleMerged.service.getJob(jSingle.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            const doneSingle = hSingleMerged.service.getJob(jSingle.id);
+            expect(doneSingle?.kind).toBe("flat");
+            expect(doneSingle?.resultItemId).toBe("new-m1");
+            expect(doneSingle?.targetFolderId).toBe("980");
+            expect(doneSingle?.mergedNewIds).toEqual([]);
+            expect(doneSingle?.pendingTargetDirPath).toBe("");
+
+            // 2. destFolderId === targetFolderId -> skips moveItems and clears pendingTargetDirPath
+            const hSameDir = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tm-same", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async () => ({ folderId: "100", path: "/云下载", created: false, exists: true })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "320", name: "SSIS-621", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-621", name: "SSIS-621.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hSameDir.service);
+            const jSame = await hSameDir.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-621",
+                taskId: "tm-same",
+                targetFolderId: "100",
+                pendingTargetDirPath: "/云下载/",
+                beforeIds: [],
+            });
+            await waitUntil(() => hSameDir.service.getJob(jSame.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hSameDir.offline.moveItems).not.toHaveBeenCalled();
+            expect(hSameDir.service.getJob(jSame.id)?.pendingTargetDirPath).toBe("");
+
+            // 3. Legacy persisted schema v1 job without pendingTargetDirPath defaults to "" cleanly
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                    updatedAt: 100_000,
+                    jobs: [{ id: "legacy-v1", accountId: "acc-1", carNum: "SSIS-622", targetFolderId: "100", status: "PlanReady" }],
+                },
+            });
+            const hLegacy = createServiceHarness({ storage, locks: null });
+            activeServices.push(hLegacy.service);
+            expect(hLegacy.service.getJob("legacy-v1")?.pendingTargetDirPath).toBe("");
+        });
+
+        it("creates work subfolder and moves flat single file into it when pendingTargetDirPath resolves to same destFolderId as targetFolderId with flatten=false and folderTemplate", async () => {
+            let movedToWorkFolder = false;
+            const hSameDirFlatFold = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-same-flat-fold", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        const clean = path.replace(/^\/+/, "");
+                        if (clean === "云下载") return { folderId: "100", path: "/云下载", created: false, exists: true };
+                        if (clean === "云下载/SSIS-623") return { folderId: "321", path: "/云下载/SSIS-623", created: true, exists: true };
+                        return { folderId: "999", path: `/${clean}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (ids.includes("f-623") && targetId === "321") movedToWorkFolder = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: movedToWorkFolder ? [] : [{ fileId: "f-623", name: "SSIS-623.mp4", size: 2_000_000_000, isFolder: false }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToWorkFolder ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "321") {
+                            return {
+                                items: movedToWorkFolder ? [{ fileId: "f-623", name: "SSIS-623.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToWorkFolder ? 1 : 0,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hSameDirFlatFold.service);
+
+            const job = await hSameDirFlatFold.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-623",
+                taskId: "t-same-flat-fold",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                pendingTargetDirPath: "/云下载/",
+                beforeIds: [],
+                flatten: false,
+                folderTemplate: "${code}",
+            });
+
+            await waitUntil(() => hSameDirFlatFold.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            const done = hSameDirFlatFold.service.getJob(job.id);
+            expect(hSameDirFlatFold.offline.ensureFolderPath).toHaveBeenCalledWith(
+                "one115",
+                "/云下载/SSIS-623",
+                expect.objectContaining({ create: true, expectedAccountId: "acc-1" }),
+            );
+            expect(hSameDirFlatFold.offline.moveItems).toHaveBeenCalledTimes(1);
+            expect(hSameDirFlatFold.offline.moveItems).toHaveBeenCalledWith(
+                "one115",
+                ["f-623"],
+                "321",
+                expect.objectContaining({ conflictPolicy: "keep_both" }),
+            );
+            expect(done?.kind).toBe("folder");
+            expect(done?.targetFolderId).toBe("100");
+            expect(done?.targetFolderPath).toBe("/云下载");
+            expect(done?.resultFolderId).toBe("321");
+            expect(done?.resultFolderName).toBe("SSIS-623");
+            expect(done?.pendingTargetDirPath).toBe("");
         });
     });
 });

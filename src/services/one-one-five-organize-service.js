@@ -46,6 +46,8 @@ const DEFAULT_SETTLE_TIMEOUT_MS = 15_000;
 const DEFAULT_SETTLE_STABLE_COUNT = 2;
 const DEFAULT_FOLD_POLL_ATTEMPTS = 3;
 const DEFAULT_FOLD_POLL_INTERVAL_MS = 600;
+const DEFAULT_TRANSIENT_RETRY_ATTEMPTS = 2;
+const DEFAULT_TRANSIENT_RETRY_DELAYS_MS = Object.freeze([1500, 3000]);
 const DEFAULT_FLATTEN_DELAY_MS = 1200;
 const DEFAULT_FLATTEN_MOVE_RETRIES = 4;
 const DEFAULT_FLATTEN_RETRY_DELAY_MS = 1800;
@@ -85,6 +87,7 @@ const MAX_BEFORE_FOLDERS = 3;
  * @property {string} infoHash
  * @property {string} targetFolderId
  * @property {string} targetFolderPath
+ * @property {string} pendingTargetDirPath
  * @property {string[]} beforeIds
  * @property {BeforeFolderSnapshot[]} beforeFolderIds
  * @property {string} status
@@ -118,6 +121,7 @@ const MAX_BEFORE_FOLDERS = 3;
  * @property {any} offline
  * @property {any} storage
  * @property {{snapshot?: () => Record<string, any>} | null} [settings]
+ * @property {{recordError?: (error: unknown) => void} | null} [diagnostics]
  * @property {(info: {carNum: string, accountId: string, jobId: string}) => void} [onMovieMutated]
  * @property {LockManager | null} [locks]
  * @property {string} [origin]
@@ -131,6 +135,8 @@ const MAX_BEFORE_FOLDERS = 3;
  * @property {number} [settleStableCount]
  * @property {number} [foldPollAttempts]
  * @property {number} [foldPollIntervalMs]
+ * @property {number} [transientRetryAttempts]
+ * @property {readonly number[]} [transientRetryDelaysMs]
  * @property {number} [flattenDelayMs]
  * @property {number} [flattenMoveRetries]
  * @property {number} [flattenRetryDelayMs]
@@ -261,6 +267,64 @@ function isAccountMismatchError(error) {
     return false;
 }
 
+/** @type {Set<string>} */
+const TRANSIENT_READ_ERROR_CODES = new Set(["RATE_LIMITED", "PARSE_ERROR", "TIMEOUT", "NETWORK_ERROR"]);
+
+/** @param {unknown} error @returns {boolean} */
+function isTransientReadError(error) {
+    if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) return false;
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const code = String(record?.code ?? "").trim().toUpperCase();
+    return TRANSIENT_READ_ERROR_CODES.has(code);
+}
+
+/** @param {unknown} raw @returns {string} */
+function normalizePendingTargetDirPath(raw) {
+    return String(raw ?? "")
+        .trim()
+        .split("/")
+        .map((segment) => segment.trim())
+        .filter(Boolean)
+        .join("/");
+}
+
+/** @param {unknown} raw @returns {string} */
+function redactSensitiveText(raw) {
+    return String(raw ?? "")
+        .replace(/\?[^"'<>\s#]+/g, "?[REDACTED]")
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+        .replace(/([?&])(cookie|cookies|token|access_token|refresh_token|pick_?code|sid|seid|uid|secret|auth|password|passwd|pwd|session(?:id)?)=([^&#\s"']+)/gi, "$1$2=[REDACTED]")
+        .replace(/"?(cookie|cookies|set-cookie|authorization|token|access_token|refresh_token|pick_?code|sid|seid|uid|secret|auth|password|passwd|pwd|session(?:id)?)"?\s*([:=])\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;,&"'<>}\]]+)/gi, "$1$2[REDACTED]")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+/** @template T @param {T} value @returns {T} */
+function redactSanitizedValue(value) {
+    const clean = cloneSanitizedValue(value);
+    if (typeof clean === "string") return /** @type {T} */ (redactSensitiveText(clean));
+    if (Array.isArray(clean)) return /** @type {T} */ (clean.map((item) => redactSanitizedValue(item)));
+    if (clean && typeof clean === "object") {
+        /** @type {Record<string, any>} */
+        const out = {};
+        for (const [key, val] of Object.entries(clean)) {
+            out[key] = redactSanitizedValue(val);
+        }
+        return /** @type {T} */ (out);
+    }
+    return clean;
+}
+
+/** @param {unknown} rawDetails @returns {Record<string, any> | undefined} */
+function sanitizeFailureDetails(rawDetails) {
+    if (!rawDetails || typeof rawDetails !== "object") return undefined;
+    const sanitized = redactSanitizedValue(/** @type {Record<string, any>} */ (rawDetails));
+    if (typeof sanitized.snippet === "string") {
+        sanitized.snippet = sanitized.snippet.slice(0, 64);
+    }
+    return sanitized;
+}
+
 /** @param {unknown} error @returns {string} */
 function errorMessage(error) {
     if (error instanceof Error) return error.message;
@@ -342,6 +406,7 @@ function sanitizeJob(raw) {
         infoHash: String(record.infoHash ?? extractInfoHash(record.resourceUrl)).trim().toLowerCase(),
         targetFolderId: String(record.targetFolderId ?? "0").trim() || "0",
         targetFolderPath: String(record.targetFolderPath ?? "").trim(),
+        pendingTargetDirPath: normalizePendingTargetDirPath(record.pendingTargetDirPath),
         beforeIds: Array.isArray(record.beforeIds)
             ? [...new Set(record.beforeIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
             : [],
@@ -492,6 +557,7 @@ export class OneOneFiveOrganizeService {
         this.offline = options.offline;
         this.storage = options.storage;
         this.settings = options.settings ?? null;
+        this.diagnostics = options.diagnostics ?? null;
         this.onMovieMutated = options.onMovieMutated ?? null;
         this.locks = options.locks === undefined ? globalThis.navigator?.locks ?? null : options.locks;
         this.origin = String(options.origin ?? globalThis.location?.origin ?? "");
@@ -512,6 +578,10 @@ export class OneOneFiveOrganizeService {
         this.settleStableCount = Math.max(2, Number(options.settleStableCount ?? DEFAULT_SETTLE_STABLE_COUNT));
         this.foldPollAttempts = Math.max(1, Number(options.foldPollAttempts ?? DEFAULT_FOLD_POLL_ATTEMPTS));
         this.foldPollIntervalMs = Number(options.foldPollIntervalMs ?? DEFAULT_FOLD_POLL_INTERVAL_MS);
+        this.transientRetryAttempts = Math.max(0, Number(options.transientRetryAttempts ?? DEFAULT_TRANSIENT_RETRY_ATTEMPTS));
+        this.transientRetryDelaysMs = options.transientRetryDelaysMs?.length
+            ? [...options.transientRetryDelaysMs]
+            : [...DEFAULT_TRANSIENT_RETRY_DELAYS_MS];
         this.flattenDelayMs = Number(options.flattenDelayMs ?? DEFAULT_FLATTEN_DELAY_MS);
         this.flattenMoveRetries = Math.max(0, Number(options.flattenMoveRetries ?? DEFAULT_FLATTEN_MOVE_RETRIES));
         this.flattenRetryDelayMs = Number(options.flattenRetryDelayMs ?? DEFAULT_FLATTEN_RETRY_DELAY_MS);
@@ -816,6 +886,7 @@ export class OneOneFiveOrganizeService {
             infoHash: extractInfoHash(resourceUrl),
             targetFolderId: String(input?.targetFolderId ?? "0").trim() || "0",
             targetFolderPath: String(input?.targetFolderPath ?? "").trim(),
+            pendingTargetDirPath: normalizePendingTargetDirPath(input?.pendingTargetDirPath),
             beforeIds: Array.isArray(input?.beforeIds)
                 ? [...new Set(input.beforeIds.map((/** @type {unknown} */ id) => String(id ?? "").trim()).filter(Boolean))]
                 : [],
@@ -1103,6 +1174,66 @@ export class OneOneFiveOrganizeService {
         }, scope);
     }
 
+    /** @param {unknown} error @returns {string} */
+    formatOrganizeFailureSummary(error) {
+        const baseMessage = redactSensitiveText(errorMessage(error)) || "未知错误";
+        const details = error && typeof error === "object" ? /** @type {Record<string, any>} */ (error).details : null;
+        if (!details || typeof details !== "object") return baseMessage;
+        const hasDiagnosticMeta = (
+            details.status !== undefined
+            || details.contentType !== undefined
+            || details.bodyLength !== undefined
+            || details.snippet !== undefined
+        );
+        if (!hasDiagnosticMeta) return baseMessage;
+        const statusText = details.status == null || details.status === "" ? "?" : String(details.status);
+        const contentTypeText = redactSensitiveText(details.contentType ?? "") || "unknown";
+        const bodyLenNum = Number(details.bodyLength ?? 0);
+        const bodyLengthText = Number.isFinite(bodyLenNum) ? bodyLenNum : 0;
+        const safeSnippet = details.snippet == null ? "" : redactSensitiveText(details.snippet).slice(0, 64);
+        const tail = `[HTTP ${statusText} · ${contentTypeText} · len=${bodyLengthText}${safeSnippet ? ` · ${safeSnippet}` : ""}]`;
+        return `${baseMessage} ${tail}`;
+    }
+
+    /** @template T @param {() => Promise<T>} action @param {LifecycleScope | null | undefined} scope @returns {Promise<T>} */
+    async callReadWithRetry(action, scope) {
+        let attempt = 0;
+        while (true) {
+            this.assertLeadershipActive(scope);
+            try {
+                return await action();
+            } catch (error) {
+                if (!isTransientReadError(error) || attempt >= this.transientRetryAttempts) {
+                    throw error;
+                }
+                const delay = this.transientRetryDelaysMs[Math.min(attempt, this.transientRetryDelaysMs.length - 1)] ?? 1500;
+                attempt += 1;
+                await waitWithSignal(delay, scope?.signal, this.timers);
+                this.assertLeadershipActive(scope);
+            }
+        }
+    }
+
+    /** @param {string} jobId @param {unknown} error @param {LifecycleScope | null} scope @param {string} [fallbackCode] */
+    async recordJobFailure(jobId, error, scope, fallbackCode = "ORGANIZE_FAILED") {
+        const formattedMessage = this.formatOrganizeFailureSummary(error);
+        const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+        const code = String(record?.code ?? fallbackCode);
+        const details = sanitizeFailureDetails(record?.details);
+        await this.updateJob(jobId, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Failed;
+            draft.errorMessage = formattedMessage;
+            draft.finishedAt = this.now();
+        }, scope);
+        this.diagnostics?.recordError?.({
+            source: "115-organize",
+            featureId: "external-bridge",
+            code,
+            message: formattedMessage,
+            details,
+        });
+    }
+
     /** @param {string} jobId @param {LifecycleScope} scope */
     async runJobLifecycle(jobId, scope) {
         try {
@@ -1112,7 +1243,7 @@ export class OneOneFiveOrganizeService {
             const settingsSnapshot = this.settings?.snapshot?.() ?? {};
             if (!needsAutomaticProcessing(job, settingsSnapshot)) return;
 
-            if (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling) {
+            if (!job.kind && (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling)) {
                 const polled = await this.runPollingStage(job, scope);
                 if (!polled) return;
                 job = this.getJob(jobId);
@@ -1126,7 +1257,14 @@ export class OneOneFiveOrganizeService {
                 if (!job || TERMINAL_STATUSES.has(job.status)) return;
             }
 
-            if (job.status === ONE115_ORGANIZE_JOB_STATUS.Settling) {
+            if (job.pendingTargetDirPath && !TERMINAL_STATUSES.has(job.status)) {
+                const relocated = await this.relocatePendingTarget(job, scope);
+                if (!relocated) return;
+                job = this.getJob(jobId);
+                if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            if (!job.plan && (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Settling)) {
                 await this.runSettlingStage(job, scope);
                 job = this.getJob(jobId);
                 if (!job || TERMINAL_STATUSES.has(job.status)) return;
@@ -1152,11 +1290,7 @@ export class OneOneFiveOrganizeService {
                 await this.markAccountMismatch(jobId, scope);
                 return;
             }
-            await this.updateJob(jobId, (draft) => {
-                draft.status = ONE115_ORGANIZE_JOB_STATUS.Failed;
-                draft.errorMessage = errorMessage(error);
-                draft.finishedAt = this.now();
-            }, scope);
+            await this.recordJobFailure(jobId, error, scope);
         }
     }
 
@@ -1175,16 +1309,23 @@ export class OneOneFiveOrganizeService {
             this.assertLeadershipActive(scope);
             await this.assertExpectedAccount(initialJob.accountId, scope);
             this.assertLeadershipActive(scope);
-            const taskList = await this.offline.listTasks("one115", { page: 1, scope });
+            const taskList = await this.callReadWithRetry(
+                () => this.offline.listTasks("one115", { page: 1, scope }),
+                scope,
+            );
             const matchedTask = matchTaskInList(initialJob, taskList?.items ?? []);
 
             if (matchedTask) {
                 if (isTaskFailedStatus(matchedTask.status)) {
-                    await this.updateJob(initialJob.id, (draft) => {
-                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Failed;
-                        draft.errorMessage = "115 离线任务下载失败";
-                        draft.finishedAt = this.now();
-                    }, scope);
+                    await this.recordJobFailure(
+                        initialJob.id,
+                        Object.assign(new Error("115 离线任务下载失败"), {
+                            code: "OFFLINE_TASK_FAILED",
+                            details: { jobId: initialJob.id },
+                        }),
+                        scope,
+                        "OFFLINE_TASK_FAILED",
+                    );
                     return false;
                 }
                 if (isTaskDoneStatus(matchedTask.status)) {
@@ -1249,8 +1390,8 @@ export class OneOneFiveOrganizeService {
             }
 
             let foldFallbackWarning = "";
-            // Single flat file: fold into a newly created folder if flatten=false & verified & folderTemplate set.
-            if (!resolvedSettings.flatten && job.verified !== false && String(resolvedSettings.folderTemplate || "").trim()) {
+            // Single flat file: fold into a newly created folder unless pendingTargetDirPath defers folder creation to relocatePendingTarget.
+            if (!job.pendingTargetDirPath && !resolvedSettings.flatten && job.verified !== false && String(resolvedSettings.folderTemplate || "").trim()) {
                 const folded = await this.tryFoldFlatResult(job, single, targetDir.path, resolvedSettings.folderTemplate, scope);
                 if (folded?.status === "folded") {
                     await this.updateJob(job.id, (draft) => {
@@ -1443,8 +1584,275 @@ export class OneOneFiveOrganizeService {
         return { status: "unconfirmed", folderId: createdFolderId, folderName, warning };
     }
 
+    /** @param {Readonly<OrganizeJob>} job @param {string} targetParentId @param {string[]} expectedIds @param {string} sourceParentId @param {LifecycleScope} scope */
+    async verifyRelocateLanding(job, targetParentId, expectedIds, sourceParentId, scope) {
+        const wanted = [...new Set(expectedIds)].filter(Boolean);
+        for (let attempt = 0; attempt < this.foldPollAttempts; attempt++) {
+            await waitWithSignal(this.foldPollIntervalMs, scope.signal, this.timers);
+            this.assertLeadershipActive(scope);
+            const landed = await this.listAllDirectory(targetParentId, scope);
+            const landedIds = new Set(landed.items.map(readEntryId).filter(Boolean));
+            if (wanted.length && wanted.every((id) => landedIds.has(id))) {
+                return { status: /** @type {const} */ ("confirmed"), dir: landed };
+            }
+        }
+        this.assertLeadershipActive(scope);
+        const sourceCheck = await this.listAllDirectory(sourceParentId, scope);
+        const sourceIds = new Set(sourceCheck.items.map(readEntryId).filter(Boolean));
+        if (wanted.some((id) => sourceIds.has(id))) {
+            return { status: /** @type {const} */ ("still_in_source"), dir: null };
+        }
+        this.logger?.warn?.("[115-organize] relocate left source but landing unconfirmed after polling", {
+            jobId: job.id,
+            targetParentId,
+            sourceParentId,
+        });
+        return { status: /** @type {const} */ ("unconfirmed"), dir: null };
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {string} destFolderId @param {string} destPath @param {(draft: OrganizeJob) => void} applyState @param {string} message @param {LifecycleScope} scope */
+    async markRelocateUnconfirmed(job, destFolderId, destPath, applyState, message, scope) {
+        await this.updateJob(job.id, (draft) => {
+            draft.targetFolderId = destFolderId;
+            draft.targetFolderPath = destPath;
+            draft.pendingTargetDirPath = "";
+            applyState(draft);
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+            draft.blockReason = "relocate-unconfirmed";
+            draft.errorMessage = message;
+            draft.finishedAt = this.now();
+        }, scope);
+    }
+
+    /**
+     * Move items to targetParentId and verify landing or handle still-in-source / unconfirmed states uniformly.
+     * @param {Readonly<OrganizeJob>} job
+     * @param {{ids: string[], targetParentId: string, sourceParentId: string, destFolderId: string, destPath: string, stillMessage: string, unconfirmedMessage: string, applyConfirmed: (draft: OrganizeJob, dir: any) => void, applyUnconfirmed?: (draft: OrganizeJob) => void}} params
+     * @param {LifecycleScope} scope
+     * @returns {Promise<boolean>}
+     */
+    async moveAndVerifyRelocate(job, params, scope) {
+        await this.assertSafeToWrite(job, scope);
+        await this.offline.moveItems("one115", params.ids, params.targetParentId, {
+            expectedAccountId: job.accountId,
+            conflictPolicy: "keep_both",
+            scope,
+        });
+        const verification = await this.verifyRelocateLanding(job, params.targetParentId, params.ids, params.sourceParentId, scope);
+        if (verification.status === "still_in_source") {
+            throw Object.assign(new Error(params.stillMessage), {
+                code: "RELOCATE_NOT_APPLIED",
+                retryable: true,
+            });
+        }
+        if (verification.status === "unconfirmed") {
+            await this.markRelocateUnconfirmed(
+                job,
+                params.destFolderId,
+                params.destPath,
+                params.applyUnconfirmed ?? (() => {}),
+                params.unconfirmedMessage,
+                scope,
+            );
+            return false;
+        }
+        await this.updateJob(job.id, (draft) => {
+            draft.targetFolderId = params.destFolderId;
+            draft.targetFolderPath = params.destPath;
+            draft.pendingTargetDirPath = "";
+            params.applyConfirmed(draft, verification.dir);
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+        }, scope);
+        this.notifyMovieMutated(job);
+        return true;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {string} seedName @param {{flatten: boolean, folderTemplate: string}} resolved @returns {string} */
+    resolveRelocateWorkFolderName(job, seedName, resolved) {
+        if (resolved.flatten || job.verified === false) return "";
+        const template = String(resolved.folderTemplate || "").trim();
+        if (!template || !seedName) return "";
+        const fields = build115TemplateFields(seedName, { ...job.meta, code: job.carNum || job.meta?.code }, { verified: job.verified });
+        return render115Template(template, fields, { verified: job.verified });
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @returns {Promise<boolean>} */
+    async relocatePendingTarget(job, scope) {
+        if (!job.pendingTargetDirPath || TERMINAL_STATUSES.has(job.status)) return true;
+
+        await this.assertSafeToWrite(job, scope);
+        const ensuredDest = await this.offline.ensureFolderPath("one115", job.pendingTargetDirPath, {
+            create: true,
+            expectedAccountId: job.accountId,
+            scope,
+        });
+        const destFolderId = String(ensuredDest?.folderId ?? "").trim();
+        const destPath = String(ensuredDest?.path ?? `/${job.pendingTargetDirPath}`).trim();
+        if (!destFolderId) {
+            throw new Error("无法创建或解析目标归位目录");
+        }
+
+        const resolved = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+        const flatWorkFolderName = job.kind === "flat"
+            ? this.resolveRelocateWorkFolderName(job, String(job.resultItemName ?? "").trim(), resolved)
+            : "";
+
+        if (destFolderId === job.targetFolderId && !flatWorkFolderName) {
+            await this.updateJob(job.id, (draft) => {
+                if (destPath) draft.targetFolderPath = destPath;
+                draft.pendingTargetDirPath = "";
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+            }, scope);
+            return true;
+        }
+
+        const baseDestPath = destPath.replace(/\/+$/, "");
+
+        /** @param {string} folderName */
+        const createWorkFolderUnderDest = async (folderName) => {
+            await this.assertSafeToWrite(job, scope);
+            const ensuredWork = await this.offline.ensureFolderPath("one115", `${baseDestPath}/${folderName}`, {
+                create: true,
+                expectedAccountId: job.accountId,
+                scope,
+            });
+            const workFolderId = String(ensuredWork?.folderId ?? "").trim();
+            if (!workFolderId || workFolderId === "0") {
+                throw new Error("无法创建目标作品目录");
+            }
+            return workFolderId;
+        };
+
+        if (job.kind === "folder") {
+            const folderId = job.resultFolderId;
+            if (!folderId) throw new Error("缺少待归位的结果目录 ID");
+            return this.moveAndVerifyRelocate(job, {
+                ids: [folderId],
+                targetParentId: destFolderId,
+                sourceParentId: job.targetFolderId,
+                destFolderId,
+                destPath,
+                stillMessage: "结果目录移动后仍停留在原目录，归位未生效，请重试",
+                unconfirmedMessage: "结果目录已移出原目录但暂未在新目标目录确认落地，请稍后重试从新目录核验恢复",
+                applyConfirmed: () => {},
+            }, scope);
+        }
+
+        if (job.kind === "flat") {
+            const fileId = job.resultItemId;
+            if (!fileId) throw new Error("缺少待归位的结果文件 ID");
+
+            const folderName = flatWorkFolderName;
+            if (folderName) {
+                const workFolderId = await createWorkFolderUnderDest(folderName);
+                const applyFolderState = (/** @type {OrganizeJob} */ draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = workFolderId;
+                    draft.resultFolderName = folderName;
+                };
+                return this.moveAndVerifyRelocate(job, {
+                    ids: [fileId],
+                    targetParentId: workFolderId,
+                    sourceParentId: job.targetFolderId,
+                    destFolderId,
+                    destPath,
+                    stillMessage: "单文件移动后仍停留在原目录，归位未生效，请重试",
+                    unconfirmedMessage: "单文件已移出原目录但暂未在目标作品目录确认落地，请稍后重试从新目录核验恢复",
+                    applyConfirmed: applyFolderState,
+                    applyUnconfirmed: applyFolderState,
+                }, scope);
+            }
+
+            return this.moveAndVerifyRelocate(job, {
+                ids: [fileId],
+                targetParentId: destFolderId,
+                sourceParentId: job.targetFolderId,
+                destFolderId,
+                destPath,
+                stillMessage: "单文件移动后仍停留在原目录，归位未生效，请重试",
+                unconfirmedMessage: "单文件已移出原目录但暂未在新目标目录确认落地，请稍后重试从新目录核验恢复",
+                applyConfirmed: () => {},
+            }, scope);
+        }
+
+        if (job.kind === "merged") {
+            const movedIds = [...new Set(job.mergedNewIds)].filter(Boolean);
+            const oldParentFolderId = job.resultFolderId;
+            if (!movedIds.length || !oldParentFolderId) {
+                throw new Error("缺少待归位的新增条目或源合流目录");
+            }
+
+            const seedName = job.resultFolderName || job.carNum || job.meta?.code || "";
+            const folderName = this.resolveRelocateWorkFolderName(job, seedName, resolved);
+            if (folderName) {
+                const workFolderId = await createWorkFolderUnderDest(folderName);
+                const applyFolderState = (/** @type {OrganizeJob} */ draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = workFolderId;
+                    draft.resultFolderName = folderName;
+                    draft.mergedNewIds = [];
+                };
+                return this.moveAndVerifyRelocate(job, {
+                    ids: movedIds,
+                    targetParentId: workFolderId,
+                    sourceParentId: oldParentFolderId,
+                    destFolderId,
+                    destPath,
+                    stillMessage: "新增文件移动后仍停留在原目录，归位未生效，请重试",
+                    unconfirmedMessage: "新增文件已移出原目录但暂未在目标作品目录确认落地，请稍后重试从新目录核验恢复",
+                    applyConfirmed: applyFolderState,
+                    applyUnconfirmed: applyFolderState,
+                }, scope);
+            }
+
+            return this.moveAndVerifyRelocate(job, {
+                ids: movedIds,
+                targetParentId: destFolderId,
+                sourceParentId: oldParentFolderId,
+                destFolderId,
+                destPath,
+                stillMessage: "新增文件移动后仍停留在原目录，归位未生效，请重试",
+                unconfirmedMessage: "新增文件已移出原目录但暂未在新目标目录确认落地，请稍后重试从新目录核验恢复",
+                applyUnconfirmed: (draft) => {
+                    draft.resultFolderId = destFolderId;
+                    draft.resultFolderName = destPath.split("/").filter(Boolean).pop() || "";
+                    draft.mergedNewIds = movedIds;
+                },
+                applyConfirmed: (draft, dir) => {
+                    const movedEntries = movedIds
+                        .map((id) => dir?.items.find((/** @type {any} */ entry) => readEntryId(entry) === id))
+                        .filter(Boolean);
+                    if (movedIds.length === 1 && movedEntries.length === 1 && !movedEntries[0].isFolder) {
+                        draft.kind = "flat";
+                        draft.resultItemId = movedIds[0];
+                        draft.resultItemName = String(movedEntries[0].name ?? "");
+                        draft.resultFolderId = "";
+                        draft.resultFolderName = "";
+                        draft.mergedNewIds = [];
+                    } else if (movedIds.length === 1 && movedEntries.length === 1 && movedEntries[0].isFolder) {
+                        draft.kind = "folder";
+                        draft.resultFolderId = movedIds[0];
+                        draft.resultFolderName = String(movedEntries[0].name ?? "");
+                        draft.mergedNewIds = [];
+                    } else {
+                        draft.resultFolderId = destFolderId;
+                        draft.resultFolderName = destPath.split("/").filter(Boolean).pop() || "";
+                        draft.mergedNewIds = movedIds;
+                    }
+                },
+            }, scope);
+        }
+
+        return true;
+    }
+
     /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
     async runSettlingStage(job, scope) {
+        if (job.status !== ONE115_ORGANIZE_JOB_STATUS.Settling) {
+            await this.updateJob(job.id, (draft) => {
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+            }, scope);
+        }
         const settleStart = this.now();
         let lastSignature = "";
         let stableCount = 0;
@@ -1627,7 +2035,10 @@ export class OneOneFiveOrganizeService {
         let total = 0;
         for (let page = 0; page < 50; page++) {
             scope?.assertActive?.();
-            const res = await this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope });
+            const res = await this.callReadWithRetry(
+                () => this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope }),
+                scope,
+            );
             if (!dirPath && typeof res?.path === "string" && res.path) {
                 dirPath = res.path;
             } else if (!dirPath && Array.isArray(res?.breadcrumbs) && res.breadcrumbs.length) {
@@ -1969,6 +2380,11 @@ export class OneOneFiveOrganizeService {
             if (!job.kind) {
                 const resolved = await this.resolveResultTarget(job, scope);
                 if (!resolved) return this.getJob(jobId);
+            }
+            const afterResolve = this.getJob(jobId);
+            if (afterResolve && afterResolve.pendingTargetDirPath && !TERMINAL_STATUSES.has(afterResolve.status)) {
+                const relocated = await this.relocatePendingTarget(afterResolve, scope);
+                if (!relocated) return this.getJob(jobId);
             }
             const refreshed = this.getJob(jobId);
             if (!refreshed) return null;

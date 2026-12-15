@@ -326,6 +326,8 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
     background: var(--jhs-danger-tint);
     color: var(--jhs-danger-text);
     font-size: var(--jhs-font-size-xs);
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 .jhs-115-org-warning {
     padding: var(--jhs-space-1) var(--jhs-space-2);
@@ -333,6 +335,8 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
     background: var(--jhs-warning-tint);
     color: var(--jhs-warning-text);
     font-size: var(--jhs-font-size-xs);
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 .jhs-115-org-drawer {
     display: grid;

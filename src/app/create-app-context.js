@@ -225,6 +225,7 @@ export function createAppContext(runtime) {
         offline,
         storage,
         settings,
+        diagnostics,
         onMovieMutated: ({ carNum }) => { if (carNum) one115Match.invalidateMovies([carNum]); },
         logger: feedback.clog,
     });
