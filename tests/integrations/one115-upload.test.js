@@ -61,9 +61,22 @@ it("reads unfiltered directory files including subtitles, folder entries, hashes
     });
     expect(request.mock.calls[0][0]).toMatchObject({
         headers: { Accept: "application/json, text/plain, */*", Referer: "https://115.com/" },
+        responseType: "text",
         requestOptions: { anonymous: false },
     });
     expect(new URL(request.mock.calls[0][0].url).searchParams.has("type")).toBe(false);
+    expect(Object.fromEntries(new URL(request.mock.calls[0][0].url).searchParams.entries())).toMatchObject({
+        cid: "10",
+        offset: "0",
+        limit: "100",
+        show_dir: "1",
+        format: "json",
+        aid: "1",
+        o: "user_ptime",
+        asc: "0",
+        natsort: "1",
+        record_open_time: "1",
+    });
 
     const emptyPathRequest = vi.fn(async () => ({
         data: { state: true, count: 0, path: [{ cid: 0, name: "根目录" }], data: [] },

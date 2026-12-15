@@ -1,5 +1,7 @@
 // @ts-check
+import { JhsError } from "../../core/jhs-error.js";
 import { SUBTITLE_EXTENSIONS, SUBTITLE_MAX_BYTES, subtitleFilename } from "../../core/subtitle-asset.js";
+import { classify115OfflineError, extractErrorMessage, isErrorPayload, parse115ResponseOrThrow } from "./response-parser.js";
 
 const policy115 = { trustClass: "builtin-public", hosts: ["115.com"] };
 const ONE115_WEB_HEADERS = Object.freeze({
@@ -12,8 +14,16 @@ export const ONE115_ASSET_EXTENSIONS = Object.freeze([
     "srt", "ass", "ssa", "vtt", "sub", "nfo", "jpg", "jpeg", "png", "webp",
 ]);
 
-/** @param {unknown} value */
-function payload(value) { return typeof value === "string" ? JSON.parse(value) : value; }
+/** @param {any} data @param {string} fallbackMessage */
+function assert115PayloadOk(data, fallbackMessage) {
+    if (!isErrorPayload(data)) return;
+    const message = extractErrorMessage(data, fallbackMessage);
+    const code = classify115OfflineError(message, data);
+    throw new JhsError(code, message, {
+        source: "one115",
+        ...(code === "RATE_LIMITED" ? { retryable: true } : {}),
+    });
+}
 
 /** @param {string} folderId */
 function assertFolder(folderId) { if (!/^\d+$/.test(folderId)) throw new TypeError("115 目标目录无效"); }
@@ -52,10 +62,22 @@ export async function list115Directory(http, folderId, options = {}) {
     assertFolder(folderId);
     const offset = Math.max(0, Math.trunc(options.offset || 0)), limit = Math.max(1, Math.min(100, Math.trunc(options.limit || 100)));
     const url = new URL("https://webapi.115.com/files");
-    for (const [key, value] of Object.entries({ cid: folderId, offset, limit, show_dir: 1, format: "json" })) url.searchParams.set(key, String(value));
-    const response = await http.request({ providerId: "one115", capability: "file.list", url: url.href, headers: { ...ONE115_WEB_HEADERS }, responseType: "json", requestOptions: { anonymous: false }, urlPolicy: policy115 }, options.scope);
-    const data = payload(response.data);
-    if (!data || data.state === false || data.state === 0 || !Array.isArray(data.data) || data.data.length > limit) throw new TypeError("115 目录读取失败");
+    for (const [key, value] of Object.entries({
+        cid: folderId,
+        offset,
+        limit,
+        show_dir: 1,
+        format: "json",
+        aid: 1,
+        o: "user_ptime",
+        asc: 0,
+        natsort: 1,
+        record_open_time: 1,
+    })) url.searchParams.set(key, String(value));
+    const response = await http.request({ providerId: "one115", capability: "file.list", url: url.href, headers: { ...ONE115_WEB_HEADERS }, responseType: "text", requestOptions: { anonymous: false }, urlPolicy: policy115 }, options.scope);
+    const data = parse115ResponseOrThrow(response);
+    assert115PayloadOk(data, "115 目录读取失败");
+    if (!data || !Array.isArray(data.data) || data.data.length > limit) throw new TypeError("115 目录读取失败");
     const items = data.data.map((/** @type {any} */ item) => {
         const isFolder = !item.fid;
         return {
@@ -106,8 +128,9 @@ export async function upload115Asset(http, identity, file, options = {}) {
         requestOptions: { anonymous: false },
         urlPolicy: policy115,
     }, options.scope);
-    const data = payload(init.data);
-    if (!data || data.state === false || data.state === 0) throw new TypeError("115 上传初始化失败");
+    const data = parse115ResponseOrThrow(init);
+    assert115PayloadOk(data, "115 上传初始化失败");
+    if (!data) throw new TypeError("115 上传初始化失败");
     if (!data.host) {
         const rapidFileId = String(data.file_id || data.fid || data.data?.file_id || data.data?.fid || "").trim();
         const rapidConfirmed = (data.state === true || data.state === 1) && Number(data.status) === 2 && Boolean(rapidFileId);
@@ -140,7 +163,8 @@ export async function upload115Asset(http, identity, file, options = {}) {
         urlPolicy: { trustClass: "builtin-public", hosts: ["aliyuncs.com"], expectedOrigin: new URL(target).origin, expectedUrl: target },
     }, options.scope);
     if (response.finalUrl && new URL(response.finalUrl).href !== target) throw new TypeError("115 上传响应离开已确认目标");
-    const result = payload(response.data);
+    const result = parse115ResponseOrThrow(response);
+    assert115PayloadOk(result, "115 上传结果尚未确认");
     if (result?.state !== true && result?.state !== 1) throw new TypeError("115 上传结果尚未确认");
     return { success: true, fileId: String(result.file_id || result.fid || result.data?.file_id || result.data?.fid || "") };
 }

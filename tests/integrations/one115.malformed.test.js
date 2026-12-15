@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { JhsError } from "../../src/core/jhs-error.js";
+import { list115Directory, upload115Asset } from "../../src/integrations/one115/file-transfers.js";
 import { classify115OfflineError, createOne115Adapter, normalize115SearchEntries, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
 
 it("rejects malformed 115 search responses", () => {
@@ -484,4 +485,106 @@ it("propagates RATE_LIMITED on errno 911 or rate-limit text across identity, fol
     await expect(entryAdapter.submit("magnet:?xt=urn:btih:abc")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "提交频繁" });
     await expect(entryAdapter.searchFolders("目录")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "目录搜索频繁" });
     await expect(entryAdapter.searchFolders("目录")).rejects.toMatchObject({ code: "OPERATION_FAILED", message: "关键词包含非法参数" });
+});
+
+it("classifies 10008 across errNo, errno, and errcode as TASK_EXISTS", () => {
+    expect(classify115OfflineError("", { errno: 10008 })).toBe("TASK_EXISTS");
+    expect(classify115OfflineError("", { errNo: "10008" })).toBe("TASK_EXISTS");
+    expect(classify115OfflineError("离线任务提交失败", { errcode: 10008 })).toBe("TASK_EXISTS");
+    expect(classify115OfflineError("", { errcode: "10008" })).toBe("TASK_EXISTS");
+});
+
+it("classifies malformed, prefixed, HTML login, and rate-limited responses in list115Directory without SyntaxError", async () => {
+    const request = vi.fn()
+        .mockResolvedValueOnce({
+            status: 200,
+            responseHeaders: "Content-Type: text/plain; charset=utf-8",
+            data: '200 OK {"state":true,"pickCode":"pc_secret_123","token":"tok_abc"}',
+        })
+        .mockResolvedValueOnce({
+            status: 200,
+            responseHeaders: "content-type: text/html; charset=utf-8",
+            data: '{"data":null}<html>blocked</html>',
+        })
+        .mockResolvedValueOnce({
+            status: 200,
+            data: '<script>window.location.href="https://passport.115.com/?goto=https://115.com"</script>',
+        })
+        .mockResolvedValueOnce({
+            status: 200,
+            data: JSON.stringify({ state: false, errno: 911, msg: "目录列表频控" }),
+        })
+        .mockResolvedValueOnce({
+            status: 200,
+            data: JSON.stringify({ state: false, errNo: 990001, msg: "登录过期" }),
+        })
+        .mockResolvedValueOnce({
+            status: 200,
+            data: "操作太频繁，触发风控",
+        });
+
+    const prefixedErr = await list115Directory({ request }, "10").catch(e => e);
+    expect(prefixedErr).toBeInstanceOf(JhsError);
+    expect(prefixedErr).not.toBeInstanceOf(SyntaxError);
+    expect(prefixedErr).toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "text/plain" },
+    });
+    expect(prefixedErr.details.bodyLength).toBeGreaterThan(20);
+    expect(prefixedErr.details.snippet).not.toMatch(/pc_secret_123|tok_abc/);
+
+    const suffixErr = await list115Directory({ request }, "10").catch(e => e);
+    expect(suffixErr).toBeInstanceOf(JhsError);
+    expect(suffixErr).toMatchObject({
+        code: "PARSE_ERROR",
+        details: { status: 200, contentType: "text/html", bodyLength: 33 },
+    });
+
+    await expect(list115Directory({ request }, "10")).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(list115Directory({ request }, "10")).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: true, message: "目录列表频控" });
+    await expect(list115Directory({ request }, "10")).rejects.toMatchObject({ code: "AUTH_REQUIRED", message: "登录过期" });
+    await expect(list115Directory({ request }, "10")).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: true });
+});
+
+it("classifies malformed, HTML, and rate-limited responses in upload115Asset without SyntaxError", async () => {
+    const identity = vi.fn(async () => ({ accountId: "1" }));
+    const file = { accountId: "1", folderId: "10", filename: "poster.jpg", bytes: new Uint8Array([1, 2, 3]).buffer };
+    const initTarget = "https://bucket.oss-cn-shenzhen.aliyuncs.com/";
+    const validInit = {
+        host: initTarget,
+        object: "files/fixed-object",
+        policy: "temporary-policy",
+        accessid: "temporary-access",
+        signature: "temporary-signature",
+        callback: "temporary-callback",
+    };
+
+    const request = vi.fn()
+        // 1. init returns prefixed non-JSON
+        .mockResolvedValueOnce({ status: 200, responseHeaders: "Content-Type: text/plain", data: '200 OK {"state":true}' })
+        // 2. init returns HTML login page
+        .mockResolvedValueOnce({ status: 200, data: "<!doctype html><html><title>登录 115</title></html>" })
+        // 3. init returns 911 payload
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify({ state: false, errno: 911, msg: "上传频繁" }) })
+        // 4. init succeeds as JSON string, OSS returns truncated HTML/non-JSON
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify(validInit) })
+        .mockResolvedValueOnce({ status: 200, responseHeaders: "Content-Type: text/html", data: "<html>502 Bad Gateway</html>", finalUrl: initTarget })
+        // 5. init succeeds as JSON string, OSS returns JSON string
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify(validInit) })
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify({ state: true, data: { file_id: "901" } }), finalUrl: initTarget });
+
+    const initParseErr = await upload115Asset({ request }, identity, file).catch(e => e);
+    expect(initParseErr).toBeInstanceOf(JhsError);
+    expect(initParseErr).not.toBeInstanceOf(SyntaxError);
+    expect(initParseErr).toMatchObject({ code: "PARSE_ERROR", details: { status: 200, contentType: "text/plain" } });
+
+    await expect(upload115Asset({ request }, identity, file)).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(upload115Asset({ request }, identity, file)).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: true, message: "上传频繁" });
+
+    const ossParseErr = await upload115Asset({ request }, identity, file).catch(e => e);
+    expect(ossParseErr).toBeInstanceOf(JhsError);
+    expect(ossParseErr).not.toBeInstanceOf(SyntaxError);
+    expect(ossParseErr).toMatchObject({ code: "PARSE_ERROR", details: { status: 200, contentType: "text/html" } });
+
+    await expect(upload115Asset({ request }, identity, file)).resolves.toEqual({ success: true, fileId: "901" });
 });
