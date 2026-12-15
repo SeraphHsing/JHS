@@ -48,6 +48,7 @@ const FATAL_OFFLINE_ROUTING_CODES = new Set([
     "LOGIN_REQUIRED",
     "TOKEN_EXPIRED",
     "TOKEN_MISSING",
+    "RATE_LIMITED",
     "ABORTED",
     "SUBMIT_CANCELLED",
     "SERVICE_DISABLED",
@@ -191,9 +192,33 @@ function readDirectoryEntryId(item) {
     return String(record.fileId ?? record.id ?? record.fid ?? "").trim();
 }
 
-/** @param {unknown} pathValue @returns {string} */
-function normalizeDirLockKeyPart(pathValue) {
-    return String(pathValue ?? "").trim().replace(/^\/+|\/+$/g, "");
+/** Parse and validate a 115 folder path into clean segments without leading/trailing slashes.
+ * @param {unknown} pathValue
+ * @returns {string[]}
+ */
+function parseFolderPathSegments(pathValue) {
+    const trimmed = String(pathValue ?? "").trim().replace(/^\/+|\/+$/g, "");
+    if (!trimmed || /[\\:*?"<>|\x00-\x1f]/.test(trimmed)) {
+        throw new JhsError("UNSUPPORTED", "115 目录路径无效", { source: "one115" });
+    }
+    const segments = trimmed.split("/").map((segment) => segment.trim());
+    if (segments.some((segment) => !segment || segment === "." || segment === ".." || /[\\:*?"<>|\x00-\x1f]/.test(segment))) {
+        throw new JhsError("UNSUPPORTED", "115 目录路径包含空段或非法段", { source: "one115" });
+    }
+    return segments;
+}
+
+/** Normalize a valid folder path without throwing on invalid input (used on non-fatal routing fallback).
+ * @param {unknown} pathValue
+ * @returns {string}
+ */
+function tryNormalizeFolderPath(pathValue) {
+    try {
+        return parseFolderPathSegments(pathValue).join("/");
+    } catch {
+        // Invalid path cannot be deferred safely; drop pendingTargetDirPath on fallback.
+        return "";
+    }
 }
 
 /** @template T @param {Promise<T>} promise @param {number} timeoutMs @param {(fn: () => void, ms: number) => any} setTimeoutFn @param {(id: any) => void} clearTimeoutFn @returns {Promise<T>} */
@@ -747,37 +772,108 @@ export class UnifiedOfflineController {
         }
     }
 
-    /** @template T @param {string} lockKey @param {() => Promise<T>} action @returns {Promise<T>} */
-    async withDirectoryLock(lockKey, action) {
-        const locks = this.window.navigator?.locks;
-        if (locks?.request) {
-            return locks.request(lockKey, { mode: "exclusive" }, () => action());
-        }
-        return action();
-    }
-
-    /** Create or resolve a 115 directory path under a directory-scoped Web Lock.
-     * @param {string} dirPath @param {string} accountId @param {() => boolean} active
+    /** Strictly read-only deep-to-shallow probe of a 115 directory path without ever creating folders.
+     * @param {string} dirPath
+     * @param {string} accountId
+     * @param {() => boolean} active
+     * @returns {Promise<
+     *   | { exists: true, targetFolderId: string, targetFolderPath: string, pendingTargetDirPath: "" }
+     *   | { exists: false, ancestorFolderId: string, ancestorFolderPath: string, pendingTargetDirPath: string }
+     * >}
      */
-    async ensureProtectedFolderPath(dirPath, accountId, active) {
+    async resolveExistingFolderPath(dirPath, accountId, active) {
         if (typeof this.offline?.ensureFolderPath !== "function") {
             throw new TypeError("115 服务不支持目录解析");
         }
-        const lockKey = `jhs_one115_dir_v1:${accountId || "default"}:${normalizeDirLockKeyPart(dirPath)}`;
-        return this.withDirectoryLock(lockKey, async () => {
-            if (!active()) throw new JhsError("ABORTED", "界面已关闭，未创建目录");
-            const ensured = await this.offline.ensureFolderPath("one115", dirPath, {
-                create: true,
+        const segments = parseFolderPathSegments(dirPath);
+        const normalizedPath = segments.join("/");
+        for (let prefixIndex = segments.length - 1; prefixIndex >= 0; prefixIndex -= 1) {
+            if (typeof active === "function" && !active()) {
+                throw new JhsError("ABORTED", "界面已关闭，停止目录探路");
+            }
+            const prefixPath = segments.slice(0, prefixIndex + 1).join("/");
+            const ensured = await this.offline.ensureFolderPath("one115", prefixPath, {
+                create: false,
                 ...(accountId && { expectedAccountId: accountId }),
                 scope: this.scope,
             });
             const folderId = String(ensured?.folderId ?? "").trim();
-            if (!/^\d+$/.test(folderId) || folderId === "0") {
-                throw new Error(`未获取到有效的 115 目标目录 ID: ${dirPath}`);
+            if (!ensured?.exists || !/^\d+$/.test(folderId) || folderId === "0") continue;
+            const resolvedPath = String(ensured?.path ?? "").trim() || `/${prefixPath}`;
+            if (prefixIndex === segments.length - 1) {
+                return {
+                    exists: true,
+                    targetFolderId: folderId,
+                    targetFolderPath: resolvedPath,
+                    pendingTargetDirPath: "",
+                };
             }
-            const targetFolderPath = String(ensured?.path ?? "").trim() || (dirPath.startsWith("/") ? dirPath : `/${dirPath}`);
-            return { targetFolderId: folderId, targetFolderPath };
-        });
+            return {
+                exists: false,
+                ancestorFolderId: folderId,
+                ancestorFolderPath: resolvedPath,
+                pendingTargetDirPath: normalizedPath,
+            };
+        }
+        return {
+            exists: false,
+            ancestorFolderId: "",
+            ancestorFolderPath: "",
+            pendingTargetDirPath: normalizedPath,
+        };
+    }
+
+    /** Probe a candidate 115 path read-only and defer missing segments via pendingTargetDirPath.
+     * @param {string} dirPath
+     * @param {"actor-folder" | "dir-template"} tier
+     * @param {string} accountId
+     * @param {boolean} organizeEnabled
+     * @param {string} errorSource
+     * @param {() => boolean} active
+     * @returns {Promise<{aborted: boolean, resolved: {targetFolderId: string, targetFolderPath: string, submitFolderId: string, pendingTargetDirPath: string, tier: string} | null, pendingTargetDirPath: string}>}
+     */
+    async probe115TargetPath(dirPath, tier, accountId, organizeEnabled, errorSource, active) {
+        try {
+            const probed = await this.resolveExistingFolderPath(dirPath, accountId, active);
+            if (!active()) return { aborted: true, resolved: null, pendingTargetDirPath: "" };
+            if (probed.exists) {
+                return {
+                    aborted: false,
+                    resolved: {
+                        targetFolderId: probed.targetFolderId,
+                        targetFolderPath: probed.targetFolderPath,
+                        submitFolderId: probed.targetFolderId,
+                        pendingTargetDirPath: "",
+                        tier,
+                    },
+                    pendingTargetDirPath: "",
+                };
+            }
+            const pendingTargetDirPath = organizeEnabled ? probed.pendingTargetDirPath : "";
+            if (probed.ancestorFolderId) {
+                return {
+                    aborted: false,
+                    resolved: {
+                        targetFolderId: probed.ancestorFolderId,
+                        targetFolderPath: probed.ancestorFolderPath,
+                        submitFolderId: probed.ancestorFolderId,
+                        pendingTargetDirPath,
+                        tier,
+                    },
+                    pendingTargetDirPath,
+                };
+            }
+            return { aborted: false, resolved: null, pendingTargetDirPath };
+        } catch (error) {
+            if (!active()) return { aborted: true, resolved: null, pendingTargetDirPath: "" };
+            if (isFatalOfflineRoutingError(error)) throw error;
+            this.recordError(errorSource, error);
+            return {
+                aborted: false,
+                resolved: null,
+                pendingTargetDirPath: organizeEnabled ? tryNormalizeFolderPath(dirPath) : "",
+            };
+        }
     }
 
     /** Resolve 115 target folder using the 4-tier priority:
@@ -788,6 +884,8 @@ export class UnifiedOfflineController {
      * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, organizeSettings: ReturnType<UnifiedOfflineController["readOrganizeSettings"]>, bypassOrganize: boolean, options: Record<string, any>, active: () => boolean}} params
      */
     async resolve115TargetFolder({ info, metaSnapshot, accountId, organizeSettings, bypassOrganize, options, active }) {
+        let fallbackPendingTargetDirPath = "";
+
         if (!bypassOrganize) {
             // Tier 1: ActorFolders explicit route seam (PR 4 reservation)
             let actorRoute = null;
@@ -814,6 +912,7 @@ export class UnifiedOfflineController {
             }
             if (!active()) return null;
 
+            let actorPathHandled = false;
             if (actorRoute) {
                 const rawStr = typeof actorRoute === "string" ? actorRoute.trim() : "";
                 const explicitId = typeof actorRoute === "object"
@@ -824,34 +923,47 @@ export class UnifiedOfflineController {
                     : (/^\d+$/.test(rawStr) ? "" : rawStr);
 
                 if (/^\d+$/.test(explicitId) && explicitId !== "0") {
-                    return { targetFolderId: explicitId, targetFolderPath: explicitPath, submitFolderId: explicitId, tier: "actor-folder" };
+                    return {
+                        targetFolderId: explicitId,
+                        targetFolderPath: explicitPath,
+                        submitFolderId: explicitId,
+                        pendingTargetDirPath: "",
+                        tier: "actor-folder",
+                    };
                 }
                 if (explicitPath) {
-                    try {
-                        const ensured = await this.ensureProtectedFolderPath(explicitPath, accountId, active);
-                        return { ...ensured, submitFolderId: ensured.targetFolderId, tier: "actor-folder" };
-                    } catch (error) {
-                        if (!active()) return null;
-                        if (isFatalOfflineRoutingError(error)) throw error;
-                        this.recordError("offline-actor-folder-ensure", error);
-                    }
+                    actorPathHandled = true;
+                    const outcome = await this.probe115TargetPath(
+                        explicitPath,
+                        "actor-folder",
+                        accountId,
+                        organizeSettings.organizeEnabled,
+                        "offline-actor-folder-ensure",
+                        active,
+                    );
+                    if (outcome.aborted) return null;
+                    if (outcome.resolved) return outcome.resolved;
+                    fallbackPendingTargetDirPath = outcome.pendingTargetDirPath;
                 }
             }
 
-            // Tier 2: Offline directory template
-            if (organizeSettings.organizeEnabled && organizeSettings.dirTemplate) {
+            // Tier 2: Offline directory template (skipped when Tier 1 explicit path already took precedence)
+            if (!actorPathHandled && organizeSettings.organizeEnabled && organizeSettings.dirTemplate) {
                 const verified = Boolean(metaSnapshot?.code || normalizeOrganizeCode(info.carNum));
                 const fields = build115TemplateFields("", metaSnapshot, { verified });
                 const dirPath = render115DirPath(organizeSettings.dirTemplate, fields, { verified });
                 if (dirPath) {
-                    try {
-                        const ensured = await this.ensureProtectedFolderPath(dirPath, accountId, active);
-                        return { ...ensured, submitFolderId: ensured.targetFolderId, tier: "dir-template" };
-                    } catch (error) {
-                        if (!active()) return null;
-                        if (isFatalOfflineRoutingError(error)) throw error;
-                        this.recordError("offline-ensure-folder", error);
-                    }
+                    const outcome = await this.probe115TargetPath(
+                        dirPath,
+                        "dir-template",
+                        accountId,
+                        true,
+                        "offline-ensure-folder",
+                        active,
+                    );
+                    if (outcome.aborted) return null;
+                    if (outcome.resolved) return outcome.resolved;
+                    fallbackPendingTargetDirPath = outcome.pendingTargetDirPath;
                 }
             }
         }
@@ -859,11 +971,23 @@ export class UnifiedOfflineController {
         // Tier 3: Fixed oneOneFiveOfflineFolderId (compatible with 5193736)
         const fixedFolderId = String(normalizeCloudSetting("oneOneFiveOfflineFolderId", this.getSetting("oneOneFiveOfflineFolderId", "")) ?? "").trim();
         if (fixedFolderId && fixedFolderId !== "0") {
-            return { targetFolderId: fixedFolderId, targetFolderPath: "", submitFolderId: fixedFolderId, tier: "fixed-folder" };
+            return {
+                targetFolderId: fixedFolderId,
+                targetFolderPath: "",
+                submitFolderId: fixedFolderId,
+                pendingTargetDirPath: fallbackPendingTargetDirPath,
+                tier: "fixed-folder",
+            };
         }
 
         // Tier 4: Default 115 root
-        return { targetFolderId: "0", targetFolderPath: "/", submitFolderId: "", tier: "root" };
+        return {
+            targetFolderId: "0",
+            targetFolderPath: "/",
+            submitFolderId: "",
+            pendingTargetDirPath: fallbackPendingTargetDirPath,
+            tier: "root",
+        };
     }
 
     /** @param {string} folderId @param {number} maxPages @param {() => boolean} active */
@@ -1227,7 +1351,7 @@ export class UnifiedOfflineController {
                 let organizeAccountId = "";
                 /** @type {Record<string, any> | null} */
                 let metaSnapshot = null;
-                /** @type {{targetFolderId:string, targetFolderPath:string, submitFolderId:string, tier:string} | null} */
+                /** @type {{targetFolderId:string, targetFolderPath:string, submitFolderId:string, pendingTargetDirPath:string, tier:string} | null} */
                 let resolvedTarget = null;
                 /** @type {{beforeIds:string[], beforeFolderIds:any[], folderPath:string}} */
                 let beforeSnapshot = { beforeIds: [], beforeFolderIds: [], folderPath: "" };
@@ -1349,6 +1473,7 @@ export class UnifiedOfflineController {
                                 taskId: String(submitResult?.taskId ?? "").trim(),
                                 targetFolderId: resolvedTarget.targetFolderId,
                                 targetFolderPath: resolvedTarget.targetFolderPath,
+                                pendingTargetDirPath: resolvedTarget.pendingTargetDirPath || "",
                                 beforeIds: beforeSnapshot.beforeIds,
                                 beforeFolderIds: beforeSnapshot.beforeFolderIds,
                                 meta: metaSnapshot ?? { metaSource: "none" },

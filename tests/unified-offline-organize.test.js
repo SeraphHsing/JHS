@@ -62,7 +62,7 @@ function createHarness(overrides = {}) {
         ensureFolderPath: vi.fn(async (_id, dirPath) => ({
             folderId: "888001",
             path: dirPath.startsWith("/") ? dirPath : `/${dirPath}`,
-            created: true,
+            created: false,
             exists: true,
         })),
         listDirectory: vi.fn(async () => ({ items: [], total: 0, hasMore: false, nextOffset: 0, path: "/云下载/三上悠亜" })),
@@ -165,10 +165,10 @@ function createHarness(overrides = {}) {
 
 describe("unified offline organize wiring", () => {
     it("resolves 4-tier target folder priority: ActorFolders > DirTemplate > FixedFolderId > Root", async () => {
-        // Tier 1: ActorFolders explicit seam overrides dir template & fixed folderId
+        // Tier 1: ActorFolders explicit seam overrides dir template & fixed folderId (read-only hit -> pendingTargetDirPath: "")
         const actorHook = vi.fn(async () => ({ folderPath: "专属演员/三上悠亜" }));
         const t1 = createHarness({ resolveActorFolderRoute: actorHook });
-        t1.offline.ensureFolderPath.mockResolvedValueOnce({ folderId: "999001", path: "/专属演员/三上悠亜", created: true, exists: true });
+        t1.offline.ensureFolderPath.mockResolvedValueOnce({ folderId: "999001", path: "/专属演员/三上悠亜", created: false, exists: true });
         await t1.controller.submitResource({}, MAGNET_SSIS, t1.button);
         expect(actorHook).toHaveBeenCalledWith(expect.objectContaining({
             carNum: "SSIS-001",
@@ -177,18 +177,35 @@ describe("unified offline organize wiring", () => {
             site: "javdb",
         }));
         expect(t1.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "专属演员/三上悠亜", expect.objectContaining({
-            create: true,
+            create: false,
             expectedAccountId: "10086",
         }));
+        expect(t1.offline.ensureFolderPath.mock.calls.some((call) => call[2]?.create === true)).toBe(false);
         expect(t1.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
             folderId: "999001",
+            expectedAccountId: "10086",
         }));
         expect(t1.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
             targetFolderId: "999001",
             targetFolderPath: "/专属演员/三上悠亜",
+            pendingTargetDirPath: "",
         }));
 
-        // Tier 2: Dir template with cascade fallback and directory-level lock when ActorFolders returns null
+        // Tier 1b: ActorFolders explicit numeric folderId bypasses read-only folder probing and emits pendingTargetDirPath: ""
+        const t1Id = createHarness({ resolveActorFolderRoute: async () => ({ folderId: "999002", folderPath: "/专属演员/三上悠亜" }) });
+        await t1Id.controller.submitResource({}, MAGNET_SSIS, t1Id.button);
+        expect(t1Id.offline.ensureFolderPath).not.toHaveBeenCalled();
+        expect(t1Id.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "999002",
+            expectedAccountId: "10086",
+        }));
+        expect(t1Id.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "999002",
+            targetFolderPath: "/专属演员/三上悠亜",
+            pendingTargetDirPath: "",
+        }));
+
+        // Tier 2: Dir template with cascade fallback using read-only probing when ActorFolders returns null
         const t2 = createHarness({
             resolveActorFolderRoute: async () => null,
             settings: { oneOneFiveOfflineDirTemplate: "云下载/片商/${maker}/女优/${actor}" },
@@ -202,12 +219,17 @@ describe("unified offline organize wiring", () => {
         await t2.controller.submitResource({}, MAGNET_SSIS, t2.button);
         // Empty ${actor} cascades away "女优" static segment
         expect(t2.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/片商/S1", expect.objectContaining({
-            create: true,
+            create: false,
             expectedAccountId: "10086",
         }));
-        expect(t2.lockCalls.some((call) => call.name.includes("jhs_one115_dir_v1:") && call.name.includes("云下载/片商/S1"))).toBe(true);
+        expect(t2.offline.ensureFolderPath.mock.calls.some((call) => call[2]?.create === true)).toBe(false);
+        expect(t2.lockCalls.some((call) => call.name.includes("jhs_one115_dir_v1:"))).toBe(false);
         expect(t2.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
             folderId: "888001",
+        }));
+        expect(t2.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "888001",
+            pendingTargetDirPath: "",
         }));
 
         // Tier 2b: FC2 strips template variables when rendering dir path
@@ -220,16 +242,20 @@ describe("unified offline organize wiring", () => {
             },
         });
         await t2Fc2.controller.submitResource({}, MAGNET_FC2, t2Fc2.button);
-        expect(t2Fc2.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载", expect.any(Object));
+        expect(t2Fc2.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载", expect.objectContaining({ create: false }));
         expect(t2Fc2.movie.resolve).not.toHaveBeenCalled();
 
-        // Tier 3: Falls back to fixed oneOneFiveOfflineFolderId when ensureFolderPath fails
+        // Tier 3: Falls back to fixed oneOneFiveOfflineFolderId on non-fatal probe error and preserves pendingTargetDirPath when organize is enabled
         const t3 = createHarness({ settings: { oneOneFiveOfflineFolderId: "5193736" } });
-        t3.offline.ensureFolderPath.mockRejectedValueOnce(new Error("115 rate limited"));
+        t3.offline.ensureFolderPath.mockRejectedValueOnce(new Error("transient probe error"));
         await t3.controller.submitResource({}, MAGNET_SSIS, t3.button);
         expect(t3.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-ensure-folder" }));
         expect(t3.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
             folderId: "5193736",
+        }));
+        expect(t3.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "5193736",
+            pendingTargetDirPath: "云下载/三上悠亜",
         }));
 
         // Tier 4: Falls back to root "0" (omitting folderId on submit) when fixed folderId is also empty
@@ -238,6 +264,7 @@ describe("unified offline organize wiring", () => {
         expect(t4.offline.submitWithIntegration.mock.calls[0][2]).not.toHaveProperty("folderId");
         expect(t4.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
             targetFolderId: "0",
+            pendingTargetDirPath: "",
         }));
 
         // Non-115 provider (pan123) is completely unaffected
@@ -441,6 +468,7 @@ describe("unified offline organize wiring", () => {
             taskId: "task-999",
             targetFolderId: "888001",
             targetFolderPath: "/云下载/三上悠亜",
+            pendingTargetDirPath: "",
             beforeIds: ["f1", "d1", "d2", "d_other", "d3", "d4"],
             beforeFolderIds: [
                 { folderId: "d1", name: "SSIS-001 备份1", code: "SSIS-001", childIds: ["c1"] },
@@ -655,8 +683,23 @@ describe("unified offline organize wiring", () => {
         }
     });
 
-    it("does not fall back to Tier 3/4 when ensureFolderPath fails with account mismatch or auth error", async () => {
-        for (const errorCode of ["PAN115_ACCOUNT_MISMATCH", "SUBMISSION_ACCOUNT_CHANGED", "SUBMISSION_ACCOUNT_UNVERIFIED", "PAN115_AUTH_REQUIRED", "AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING", "ABORTED"]) {
+    it("does not fall back to Tier 3/4 when ensureFolderPath fails with account mismatch, auth, rate limit, or abort error", async () => {
+        const fatalErrors = [
+            Object.assign(new Error("115 error PAN115_ACCOUNT_MISMATCH"), { code: "PAN115_ACCOUNT_MISMATCH" }),
+            Object.assign(new Error("115 error SUBMISSION_ACCOUNT_CHANGED"), { code: "SUBMISSION_ACCOUNT_CHANGED" }),
+            Object.assign(new Error("115 error SUBMISSION_ACCOUNT_UNVERIFIED"), { code: "SUBMISSION_ACCOUNT_UNVERIFIED" }),
+            Object.assign(new Error("115 error PAN115_AUTH_REQUIRED"), { code: "PAN115_AUTH_REQUIRED" }),
+            Object.assign(new Error("115 error AUTH_REQUIRED"), { code: "AUTH_REQUIRED" }),
+            Object.assign(new Error("115 error LOGIN_REQUIRED"), { code: "LOGIN_REQUIRED" }),
+            Object.assign(new Error("115 error TOKEN_EXPIRED"), { code: "TOKEN_EXPIRED" }),
+            Object.assign(new Error("115 error TOKEN_MISSING"), { code: "TOKEN_MISSING" }),
+            Object.assign(new Error("115 error RATE_LIMITED"), { code: "RATE_LIMITED" }),
+            Object.assign(new Error("115 error SERVICE_DISABLED"), { code: "SERVICE_DISABLED" }),
+            Object.assign(new Error("115 error SUBMIT_CANCELLED"), { code: "SUBMIT_CANCELLED" }),
+            Object.assign(new Error("115 error ABORTED"), { code: "ABORTED" }),
+            Object.assign(new Error("Aborted"), { name: "AbortError" }),
+        ];
+        for (const fatalError of fatalErrors) {
             const h = createHarness({
                 settings: {
                     enable115OfflineOrganize: true,
@@ -664,7 +707,7 @@ describe("unified offline organize wiring", () => {
                     oneOneFiveOfflineFolderId: "5193736",
                 },
             });
-            h.offline.ensureFolderPath.mockRejectedValueOnce(Object.assign(new Error(`115 error ${errorCode}`), { code: errorCode }));
+            h.offline.ensureFolderPath.mockRejectedValueOnce(fatalError);
 
             await h.controller.submitResource({}, MAGNET_SSIS, h.button);
 
@@ -810,5 +853,245 @@ describe("unified offline organize wiring", () => {
         failedRight.button[0].dispatchEvent(new failedRight.dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
         await vi.waitFor(() => expect(failedRight.notifications.error).toHaveBeenCalled());
         expect(failedRight.notifications.ok).not.toHaveBeenCalledWith("已右键直推 115（跳过整理）");
+    });
+
+    it("defers folder creation before submit: probes read-only deep-to-shallow, falls back to ancestor/fixed/root, passes pendingTargetDirPath, and creates 0 folders on failure/TASK_EXISTS", async () => {
+        // 1. resolveExistingFolderPath normalizes leading/trailing slashes, rejects empty/invalid segments, and returns the 3 exact shapes
+        const validator = createHarness();
+        await expect(validator.controller.resolveExistingFolderPath("", "10086", () => true)).rejects.toThrow();
+        await expect(validator.controller.resolveExistingFolderPath("/", "10086", () => true)).rejects.toThrow();
+        await expect(validator.controller.resolveExistingFolderPath("云下载//三上悠亜", "10086", () => true)).rejects.toThrow();
+        await expect(validator.controller.resolveExistingFolderPath("云下载/../三上悠亜", "10086", () => true)).rejects.toThrow();
+        await expect(validator.controller.resolveExistingFolderPath("云下载/./三上悠亜", "10086", () => true)).rejects.toThrow();
+        await expect(validator.controller.resolveExistingFolderPath("云下载/bad:name", "10086", () => true)).rejects.toThrow();
+
+        validator.offline.ensureFolderPath.mockResolvedValueOnce({ folderId: "888001", path: "/云下载/三上悠亜", created: false, exists: true });
+        await expect(validator.controller.resolveExistingFolderPath("/云下载/三上悠亜/", "10086", () => true)).resolves.toEqual({
+            exists: true,
+            targetFolderId: "888001",
+            targetFolderPath: "/云下载/三上悠亜",
+            pendingTargetDirPath: "",
+        });
+
+        validator.offline.ensureFolderPath
+            .mockResolvedValueOnce({ folderId: null, path: "/云下载/三上悠亜", created: false, exists: false })
+            .mockResolvedValueOnce({ folderId: "777001", path: "/云下载", created: false, exists: true });
+        await expect(validator.controller.resolveExistingFolderPath("/云下载/三上悠亜/", "10086", () => true)).resolves.toEqual({
+            exists: false,
+            ancestorFolderId: "777001",
+            ancestorFolderPath: "/云下载",
+            pendingTargetDirPath: "云下载/三上悠亜",
+        });
+
+        validator.offline.ensureFolderPath.mockResolvedValue({ folderId: null, path: "/", created: false, exists: false });
+        await expect(validator.controller.resolveExistingFolderPath("/云下载/三上悠亜/", "10086", () => true)).resolves.toEqual({
+            exists: false,
+            ancestorFolderId: "",
+            ancestorFolderPath: "",
+            pendingTargetDirPath: "云下载/三上悠亜",
+        });
+
+        // 1b. Fatal error raised mid-way during ancestor probe still aborts without falling back to Tier 3/4
+        const midFatal = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        midFatal.offline.ensureFolderPath
+            .mockResolvedValueOnce({ folderId: null, path: "/云下载/三上悠亜", created: false, exists: false })
+            .mockRejectedValueOnce(Object.assign(new Error("rate limited"), { code: "RATE_LIMITED" }));
+        await midFatal.controller.submitResource({}, MAGNET_SSIS, midFatal.button);
+        expect(midFatal.offline.submitWithIntegration).not.toHaveBeenCalled();
+        expect(midFatal.organize.enqueue).not.toHaveBeenCalled();
+
+        // 1c. Invalid ActorFolders explicit path degrades non-fatally to Tier 3 with empty pendingTargetDirPath
+        const badActorPath = createHarness({
+            resolveActorFolderRoute: async () => ({ folderPath: "云下载/../非法" }),
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        await badActorPath.controller.submitResource({}, MAGNET_SSIS, badActorPath.button);
+        expect(badActorPath.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-actor-folder-ensure" }));
+        expect(badActorPath.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({ folderId: "5193736" }));
+        expect(badActorPath.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "5193736",
+            pendingTargetDirPath: "",
+        }));
+
+        // 2. Target missing, intermediate ancestor exists: deep-to-shallow read-only probe, submit to ancestor, snapshot ancestor, enqueue with pendingTargetDirPath
+        const ancestorHarness = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "/云下载/${actor}/",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        const probeOrder = [];
+        ancestorHarness.offline.ensureFolderPath.mockImplementation(async (_id, prefix, opts) => {
+            probeOrder.push({ prefix, create: opts?.create, expectedAccountId: opts?.expectedAccountId });
+            if (prefix === "云下载") {
+                return { folderId: "777001", path: "/云下载", created: false, exists: true };
+            }
+            return { folderId: null, path: `/${prefix}`, created: false, exists: false };
+        });
+        ancestorHarness.offline.listDirectory.mockImplementation(async (_id, folderId) => {
+            if (folderId === "777001") {
+                return {
+                    items: [{ fileId: "anc_f1", name: "existing-in-ancestor.mp4", isFolder: false }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    total: 1,
+                    path: "/云下载",
+                };
+            }
+            return { items: [], hasMore: false, path: "/" };
+        });
+
+        await ancestorHarness.controller.submitResource({}, MAGNET_SSIS, ancestorHarness.button);
+
+        expect(probeOrder).toEqual([
+            { prefix: "云下载/三上悠亜", create: false, expectedAccountId: "10086" },
+            { prefix: "云下载", create: false, expectedAccountId: "10086" },
+        ]);
+        expect(ancestorHarness.offline.ensureFolderPath.mock.calls.some((call) => call[2]?.create === true)).toBe(false);
+        expect(ancestorHarness.offline.listDirectory).toHaveBeenCalledWith("one115", "777001", expect.any(Object));
+        expect(ancestorHarness.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "777001",
+            expectedAccountId: "10086",
+        }));
+        expect(ancestorHarness.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "777001",
+            targetFolderPath: "/云下载",
+            pendingTargetDirPath: "云下载/三上悠亜",
+            beforeIds: ["anc_f1"],
+        }));
+
+        // 3a. Whole prefix missing -> falls back to Tier 3 fixed folderId, snapshots Tier 3, forwards pendingTargetDirPath
+        const tier3Fallback = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${maker}/${actor}",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        tier3Fallback.offline.ensureFolderPath.mockResolvedValue({ folderId: null, path: "/", created: false, exists: false });
+        tier3Fallback.offline.listDirectory.mockResolvedValueOnce({
+            items: [{ fileId: "fixed_f1", name: "fixed.mp4", isFolder: false }],
+            hasMore: false,
+            path: "/离线固定目录",
+        });
+
+        await tier3Fallback.controller.submitResource({}, MAGNET_SSIS, tier3Fallback.button);
+
+        expect(tier3Fallback.offline.ensureFolderPath.mock.calls.map((c) => c[1])).toEqual([
+            "云下载/S1/三上悠亜",
+            "云下载/S1",
+            "云下载",
+        ]);
+        expect(tier3Fallback.offline.ensureFolderPath.mock.calls.some((call) => call[2]?.create === true)).toBe(false);
+        expect(tier3Fallback.offline.listDirectory).toHaveBeenCalledWith("one115", "5193736", expect.any(Object));
+        expect(tier3Fallback.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "5193736",
+        }));
+        expect(tier3Fallback.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "5193736",
+            targetFolderPath: "/离线固定目录",
+            pendingTargetDirPath: "云下载/S1/三上悠亜",
+            beforeIds: ["fixed_f1"],
+        }));
+
+        // 3b. Whole prefix missing and no fixed folderId -> falls back to Tier 4 root "0", snapshots "0", forwards pendingTargetDirPath
+        const rootFallback = createHarness({
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderId: "",
+            },
+        });
+        rootFallback.offline.ensureFolderPath.mockResolvedValue({ folderId: null, path: "/", created: false, exists: false });
+        rootFallback.offline.listDirectory.mockResolvedValueOnce({
+            items: [{ fileId: "root_f1", name: "root.mp4", isFolder: false }],
+            hasMore: false,
+            path: "/",
+        });
+
+        await rootFallback.controller.submitResource({}, MAGNET_SSIS, rootFallback.button);
+
+        expect(rootFallback.offline.ensureFolderPath.mock.calls.some((call) => call[2]?.create === true)).toBe(false);
+        expect(rootFallback.offline.listDirectory).toHaveBeenCalledWith("one115", "0", expect.any(Object));
+        expect(rootFallback.offline.submitWithIntegration.mock.calls[0][2]).not.toHaveProperty("folderId");
+        expect(rootFallback.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "0",
+            targetFolderPath: "/",
+            pendingTargetDirPath: "云下载/三上悠亜",
+            beforeIds: ["root_f1"],
+        }));
+
+        // 4. TASK_EXISTS (or 10008 / submit failure) -> 0 create:true calls and 0 enqueue calls even when target path does not exist
+        for (const submitErr of [
+            Object.assign(new Error("TASK_EXISTS"), { code: "TASK_EXISTS" }),
+            Object.assign(new Error("离线任务已存在 (10008)"), { code: "10008" }),
+            new Error("network reject"),
+        ]) {
+            const failHarness = createHarness({
+                settings: {
+                    oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                    oneOneFiveOfflineFolderId: "5193736",
+                },
+            });
+            failHarness.offline.ensureFolderPath.mockResolvedValue({ folderId: null, path: "/", created: false, exists: false });
+            failHarness.offline.submitWithIntegration.mockRejectedValueOnce(submitErr);
+
+            await failHarness.controller.submitResource({}, MAGNET_SSIS, failHarness.button);
+
+            expect(failHarness.offline.ensureFolderPath.mock.calls.some((call) => call[2]?.create === true)).toBe(false);
+            expect(failHarness.organize.enqueue).not.toHaveBeenCalled();
+        }
+
+        // 5. ActorFolders explicit path misses full path, hits ancestor, and non-fatal probe error falls back to Tier 3 keeping ActorFolders pendingTargetDirPath
+        const actorAncestor = createHarness({
+            resolveActorFolderRoute: async () => ({ folderPath: "/专属演员/三上悠亜/" }),
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        actorAncestor.offline.ensureFolderPath.mockImplementation(async (_id, prefix) => {
+            if (prefix === "专属演员") return { folderId: "666001", path: "/专属演员", created: false, exists: true };
+            return { folderId: null, path: `/${prefix}`, created: false, exists: false };
+        });
+        await actorAncestor.controller.submitResource({}, MAGNET_SSIS, actorAncestor.button);
+        expect(actorAncestor.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "666001",
+            expectedAccountId: "10086",
+        }));
+        expect(actorAncestor.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "666001",
+            targetFolderPath: "/专属演员",
+            pendingTargetDirPath: "专属演员/三上悠亜",
+        }));
+
+        // 6. ActorFolders non-fatal probe error does not leak to Tier 2 dirTemplate; falls back to Tier 3 preserving ActorFolders pendingTargetDirPath
+        const actorErrFallback = createHarness({
+            resolveActorFolderRoute: async () => ({ folderPath: "专属演员/三上悠亜" }),
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        actorErrFallback.offline.ensureFolderPath.mockRejectedValueOnce(new Error("temporary probe error"));
+        await actorErrFallback.controller.submitResource({}, MAGNET_SSIS, actorErrFallback.button);
+        expect(actorErrFallback.diagnostics.recordError).toHaveBeenCalledWith(expect.objectContaining({ source: "offline-actor-folder-ensure" }));
+        expect(actorErrFallback.offline.submitWithIntegration).toHaveBeenCalledWith("one115", MAGNET_SSIS, expect.objectContaining({
+            folderId: "5193736",
+        }));
+        expect(actorErrFallback.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            targetFolderId: "5193736",
+            pendingTargetDirPath: "专属演员/三上悠亜",
+        }));
     });
 });
