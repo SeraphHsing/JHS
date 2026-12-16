@@ -28,6 +28,22 @@ export const configurationList = validate => (/** @type {any} */ value) => {
     for (const item of list) { if (!object(item)) return false; validate(item); }
     return true;
 };
+export const MAGNET_DISPLAY_MODES = Object.freeze(["native-replace", "native-dialog"]);
+export const NATIVE_MAGNET_DEFAULT_TABS = Object.freeze(["native", "aggregate"]);
+export const MAGNET_SORT_MODES = Object.freeze(["quality", "sources", "seeders", "date-desc", "date-asc", "size-desc", "size-asc"]);
+
+/** @param {any} value */
+export function normalizeMagnetHubSelectedEngine(value) {
+    return typeof value === "string" ? value.trim() : "";
+}
+
+export const magnetValidators = Object.freeze({
+    magnetDisplayMode: (/** @type {any} */ value) => typeof value === "string" && MAGNET_DISPLAY_MODES.includes(value),
+    nativeMagnetDefaultTab: (/** @type {any} */ value) => typeof value === "string" && NATIVE_MAGNET_DEFAULT_TABS.includes(value),
+    magnetSortMode: (/** @type {any} */ value) => typeof value === "string" && MAGNET_SORT_MODES.includes(value),
+    magnetHubSelectedEngine: (/** @type {any} */ value) => typeof value === "string" && value.length <= 128 && !/[\u0000-\u001f\u007f]/.test(value),
+});
+
 export const resourceValidators = Object.freeze({
     customMagnetSources: configurationList(validateCustomMagnetSource),
     magnetTagRules: configurationList(validateRule),

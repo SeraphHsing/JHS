@@ -12,7 +12,16 @@ import { PRODUCT_NAMES } from "../core/product-names.js";
 import { DEFAULT_QUICK_FILTER_OPTIONS } from "../core/list-filters.js";
 import { parseBooleanSetting } from "../core/feature-helpers.js";
 import { MANUAL_SETTINGS } from "../contracts/manual-settings.js";
-import { stringList, booleanMap, resourceValidators } from "./settings-sync-validation.js";
+import {
+    MAGNET_DISPLAY_MODES,
+    MAGNET_SORT_MODES,
+    NATIVE_MAGNET_DEFAULT_TABS,
+    booleanMap,
+    magnetValidators,
+    normalizeMagnetHubSelectedEngine,
+    resourceValidators,
+    stringList,
+} from "./settings-sync-validation.js";
 import { DEFAULT_TRANSLATION_PROMPT, normalizeTranslationPrompt } from "../core/translation-model.js";
 import {
     ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT,
@@ -33,7 +42,12 @@ export function registerDefaultSettings(registry) {
         ["magnetHubSelectedEngine", "磁力来源选择", "text", ""], ["newVideoViewMode", "新作品视图", "text", ""],
         ["tagExpanded", "标签展开", "boolean", false], ["actressAvatarSourceIndex", "头像来源", "number", 0],
     ])) registry.register({ key, label, type, defaultValue, owner: "PersonalPreferencesFeature", effect: "live", surfaces: [],
-        ...(key === "enabledExternalSites" ? { validateSync: stringList } : key === "imageSearchSelections" ? { validateSync: booleanMap } : key === "tagExpanded" ? { validateSync: (/** @type {any} */ value) => typeof value === "boolean" } : key === "actressAvatarSourceIndex" ? { validateSync: (/** @type {any} */ value) => Number.isSafeInteger(value) && value >= 0 } : {}),
+        ...(key === "enabledExternalSites" ? { validateSync: stringList }
+            : key === "imageSearchSelections" ? { validateSync: booleanMap }
+            : key === "magnetHubSelectedEngine" ? { normalize: normalizeMagnetHubSelectedEngine, validateSync: magnetValidators.magnetHubSelectedEngine }
+            : key === "tagExpanded" ? { validateSync: (/** @type {any} */ value) => typeof value === "boolean" }
+            : key === "actressAvatarSourceIndex" ? { validateSync: (/** @type {any} */ value) => Number.isSafeInteger(value) && value >= 0 }
+            : {}),
     });
     for (const [key, validateSync] of Object.entries(resourceValidators)) registry.register({ key, label: ({ customMagnetSources: "自定义磁力源", magnetTagRules: "磁力标签规则", magnetFilterRules: "磁力过滤规则", magnetBuiltInSources: "内置磁力源", detailShortcuts: "详情快捷键" })[key], type: "json", owner: key === "detailShortcuts" ? "DetailShortcutFeature" : "MagnetFeature", effect: "manual", surfaces: [], validateSync });
     const boolean = { type: "boolean", effect: "live" };
@@ -135,6 +149,44 @@ export function registerDefaultSettings(registry) {
     toggle("enableMagnetsFilter", "MagnetFeature", "磁力质量过滤", {
         description: "隐藏低质量磁力",
         surfaces: ["full"],
+    });
+    registry.register({
+        key: "magnetDisplayMode", owner: "MagnetFeature", label: "详情磁力展示模式",
+        description: "选择详情页磁力区域呈现方式",
+        section: "detail", type: "select", defaultValue: "native-replace", effect: "live", surfaces: ["full"],
+        options: Object.freeze([
+            { value: "native-replace", label: "原位增强双页签（站内 / 聚合）" },
+            { value: "native-dialog", label: "保留原生 + 按钮弹窗" },
+        ]),
+        normalize: (/** @type {unknown} */ value) => MAGNET_DISPLAY_MODES.includes(String(value)) ? String(value) : "native-replace",
+        validateSync: magnetValidators.magnetDisplayMode,
+    });
+    registry.register({
+        key: "nativeMagnetDefaultTab", owner: "MagnetFeature", label: "详情磁力默认页签",
+        description: "原位增强模式下默认打开的磁力页签",
+        section: "detail", type: "select", defaultValue: "native", effect: "live", surfaces: ["full"],
+        options: Object.freeze([
+            { value: "native", label: "站内磁力" },
+            { value: "aggregate", label: "聚合搜索" },
+        ]),
+        normalize: (/** @type {unknown} */ value) => NATIVE_MAGNET_DEFAULT_TABS.includes(String(value)) ? String(value) : "native",
+        validateSync: magnetValidators.nativeMagnetDefaultTab,
+    });
+    registry.register({
+        key: "magnetSortMode", owner: "MagnetFeature", label: "磁力默认排序",
+        description: "磁力结果默认排序方式",
+        section: "detail", type: "select", defaultValue: "quality", effect: "live", surfaces: ["full"],
+        options: Object.freeze([
+            { value: "quality", label: "综合质量" },
+            { value: "sources", label: "多站优先" },
+            { value: "seeders", label: "做种数" },
+            { value: "date-desc", label: "最新" },
+            { value: "date-asc", label: "最早" },
+            { value: "size-desc", label: "大小降序" },
+            { value: "size-asc", label: "大小升序" },
+        ]),
+        normalize: (/** @type {unknown} */ value) => MAGNET_SORT_MODES.includes(String(value)) ? String(value) : "quality",
+        validateSync: magnetValidators.magnetSortMode,
     });
 
     registry.register({ key: "privacyTargets", owner: "PrivacyFeature", label: "隐私遮罩目标", type: "json", defaultValue: ["title", "code", "actors", "images", "video"], effect: "live", surfaces: [], validateSync: (/** @type {any} */ value) => Array.isArray(value) && value.every(item => ["title", "code", "actors", "images", "video"].includes(item)) });

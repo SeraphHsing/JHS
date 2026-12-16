@@ -1,6 +1,35 @@
 // @ts-check
 
-export const MAGNET_SOURCE_IDS = Object.freeze(["native-javdb", "native-javbus", "u9a9", "u3c3", "sukebei", "btsow"]);
+import { ExternalUrlPolicy } from "./external-url-policy.js";
+
+export const MAGNET_SOURCE_IDS = Object.freeze(["native-javdb", "native-javbus", "javdb", "u9a9", "u3c3", "sukebei", "btsow", "sokitty", "omagnet"]);
+
+export const DEFAULT_BUILT_IN_MAGNET_BASE_URLS = Object.freeze({
+    javdb: "https://javdb.com",
+    u9a9: "https://u9a9.com",
+    u3c3: "https://u3c3.com",
+    sukebei: "https://sukebei.nyaa.si",
+    btsow: "https://so2.btsow.top",
+    sokitty: "https://w1.sokitty.me",
+    omagnet: "https://xn--mag-zna.net",
+});
+
+export const BUILT_IN_EXTERNAL_MAGNET_SOURCES = Object.freeze([
+    Object.freeze({ id: "javdb", name: "JavDB", type: "跨站来源", domain: "javdb.com", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.javdb, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.javdb, priority: 15, enabled: true }),
+    Object.freeze({ id: "u9a9", name: "U9A9", type: "网页来源", domain: "u9a9.com", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.u9a9, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.u9a9, priority: 20, enabled: true }),
+    Object.freeze({ id: "u3c3", name: "U3C3", type: "网页来源", domain: "u3c3.com", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.u3c3, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.u3c3, priority: 30, enabled: true }),
+    Object.freeze({ id: "sukebei", name: "Sukebei", type: "网页来源", domain: "sukebei.nyaa.si", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.sukebei, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.sukebei, priority: 40, enabled: true }),
+    Object.freeze({ id: "sokitty", name: "SoKitty", type: "网页来源", domain: "w1.sokitty.me", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.sokitty, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.sokitty, priority: 45, enabled: true }),
+    Object.freeze({ id: "btsow", name: "BTSOW", type: "网页来源", domain: "so2.btsow.top", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.btsow, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.btsow, priority: 50, enabled: false, cacheTtlMs: 30 * 60_000 }),
+    Object.freeze({ id: "omagnet", name: "ØMagnet", type: "网页来源", domain: "xn--mag-zna.net", baseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.omagnet, defaultBaseUrl: DEFAULT_BUILT_IN_MAGNET_BASE_URLS.omagnet, priority: 60, enabled: false, slow: true }),
+]);
+
+const PUBLIC_URL_POLICY = new ExternalUrlPolicy();
+
+/** @param {string} id @returns {string} */
+export function getDefaultBuiltInSourceBaseUrl(id) {
+    return DEFAULT_BUILT_IN_MAGNET_BASE_URLS[/** @type {keyof typeof DEFAULT_BUILT_IN_MAGNET_BASE_URLS} */ (id)] || "";
+}
 
 /** @typedef {Record<string, any>} MagnetRecord */
 /** @typedef {MagnetRecord & {id: string, name: string, search: (...args: any[]) => unknown, targetUrl: (...args: any[]) => unknown, enabled?: boolean, priority?: number}} MagnetProvider */
@@ -67,7 +96,38 @@ export class MagnetSourceRegistry {
 export function validateHttpsBaseUrl(/** @type {string} */ value) {
     const url = new URL(value);
     if ("https:" !== url.protocol) throw new TypeError("Source URL must use https");
+    if (url.username || url.password) throw new TypeError("Source URL must not contain credentials");
     return url.origin;
+}
+
+/** Validate a user-editable built-in mirror URL against the public HTTPS boundary. @param {string} value */
+export function validatePublicHttpsBaseUrl(value) {
+    const origin = validateHttpsBaseUrl(value);
+    PUBLIC_URL_POLICY.assertAllowed(origin, { trustClass: "custom-public", expectedOrigin: origin });
+    return origin;
+}
+
+/** Merge persisted built-in overrides with the current catalog without dropping user switches or legacy order.
+ * @param {readonly MagnetRecord[]} [persisted]
+ * @param {readonly MagnetRecord[]} [catalog]
+ */
+export function mergeBuiltInSourceConfigs(persisted = [], catalog = BUILT_IN_EXTERNAL_MAGNET_SOURCES) {
+    const list = Array.isArray(persisted) ? persisted.filter((item) => item && typeof item === "object" && MAGNET_SOURCE_IDS.includes(item.id)) : [];
+    const catalogMap = new Map(catalog.map((item) => [item.id, item]));
+    const seen = new Set();
+    /** @type {MagnetRecord[]} */
+    const merged = [];
+    for (const item of list) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        const defaults = catalogMap.get(item.id);
+        merged.push(defaults ? { ...defaults, ...item, defaultBaseUrl: defaults.defaultBaseUrl ?? defaults.baseUrl ?? "" } : { ...item });
+    }
+    for (const defaults of catalog) {
+        if (seen.has(defaults.id)) continue;
+        merged.push({ ...defaults });
+    }
+    return merged;
 }
 
 export function validateCustomMagnetSource(/** @type {MagnetRecord} */ config) {
@@ -84,7 +144,11 @@ export function validateCustomMagnetSource(/** @type {MagnetRecord} */ config) {
 
 export function applyMagnetRules(/** @type {MagnetRecord} */ result, /** @type {MagnetRecord[]} */ tagRules = [], /** @type {MagnetRecord[]} */ titleFilters = [], /** @type {MagnetRecord[]} */ fileFilters = []) {
     const text = `${result.title || ""} ${(result.files || []).join(" ")}`;
-    const matches = (/** @type {MagnetRecord} */ rule, /** @type {string} */ value) => "regex" === rule.type ? new RegExp(rule.pattern, "i").test(value) : value.toLowerCase().includes(rule.pattern.toLowerCase());
+    const matches = (/** @type {MagnetRecord} */ rule, /** @type {string} */ value) => {
+        if ("regex" !== rule.type) return value.toLowerCase().includes(String(rule.pattern || "").toLowerCase());
+        try { return new RegExp(rule.pattern, "i").test(value); }
+        catch { return false; }
+    };
     const tags = tagRules.filter((rule => rule.enabled && matches(rule, text)));
     let hidden = false, penalty = 0;
     /** @type {string[]} */
@@ -94,7 +158,10 @@ export function applyMagnetRules(/** @type {MagnetRecord} */ result, /** @type {
     filterRules.filter((rule => rule.enabled)).forEach((rule => {
         if (!matches(rule, rule.value)) return; filteredReasons.push(rule.id || rule.pattern); "hide" === rule.action ? hidden = true : penalty += Number(rule.penalty) || 0;
     }));
-    return { ...result, tags: tags.map((rule => rule.name)), customTagWeight: tags.reduce(((sum, rule) => sum + (Number(rule.weight) || 0)), 0), hidden, filterPenalty: penalty, filteredReasons };
+    const baseTags = Array.isArray(result.nativeTags) ? result.nativeTags : [];
+    const ruleTagNames = tags.map((rule => rule.name));
+    const mergedTags = baseTags.length ? [...new Set([...baseTags, ...ruleTagNames])] : ruleTagNames;
+    return { ...result, tags: mergedTags, customTagWeight: tags.reduce(((sum, rule) => sum + (Number(rule.weight) || 0)), 0), hidden, filterPenalty: penalty, filteredReasons };
 }
 
 /** @param {Document | Element} root @param {string} source */

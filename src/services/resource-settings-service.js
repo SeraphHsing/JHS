@@ -2,7 +2,16 @@
 
 import { parseBooleanSetting as parseBooleanSettingValue } from "../core/feature-helpers.js";
 import { normalizeSubtitleLangSuffix, SUBTITLE_LANG_SUFFIXES } from "../core/subtitle-asset.js";
-import { MAGNET_SOURCE_IDS, validateCustomMagnetSource, validateHttpsBaseUrl } from "./magnet-source-registry.js";
+import {
+    BUILT_IN_EXTERNAL_MAGNET_SOURCES,
+    DEFAULT_BUILT_IN_MAGNET_BASE_URLS,
+    MAGNET_SOURCE_IDS,
+    getDefaultBuiltInSourceBaseUrl,
+    mergeBuiltInSourceConfigs,
+    validateCustomMagnetSource,
+    validateHttpsBaseUrl,
+    validatePublicHttpsBaseUrl,
+} from "./magnet-source-registry.js";
 
 export const ONE115_PLAYER_MODES = Object.freeze(["official", "115master", "potplayer"]);
 export const ONE115_SEARCH_SCOPE_MODES = Object.freeze(["list-video-detail-all", "all"]);
@@ -19,6 +28,7 @@ export const BUILT_IN_NATIVE_MAGNET_SOURCES = Object.freeze([
     { id: "native-javbus", name: "JavBus 本站", type: "本站资源", domain: "javbus.com", priority: 11, enabled: true, testMode: "host-page" }
 ]);
 export const BUILT_IN_MAGNET_SOURCES = BUILT_IN_NATIVE_MAGNET_SOURCES;
+export { BUILT_IN_EXTERNAL_MAGNET_SOURCES, DEFAULT_BUILT_IN_MAGNET_BASE_URLS };
 
 /** @typedef {Record<string, any>} ResourceRecord */
 
@@ -162,8 +172,67 @@ export class ResourceSettingsService {
     saveMagnetTagRules(/** @type {ResourceRecord[]} */ value) { value.forEach(validateRule); return this.saveArray("magnetTagRules", value); }
     getMagnetFilterRules() { return this.getArray("magnetFilterRules"); }
     saveMagnetFilterRules(/** @type {ResourceRecord[]} */ value) { value.forEach(validateRule); return this.saveArray("magnetFilterRules", value); }
-    getBuiltInSources() { return this.getArray("magnetBuiltInSources"); }
-    saveBuiltInSources(/** @type {ResourceRecord[]} */ value) { value.forEach((source => { if (!MAGNET_SOURCE_IDS.includes(source.id)) throw new TypeError("未知的内置磁力源"); if (source.baseUrl) validateHttpsBaseUrl(source.baseUrl); if (source.priority != null && (!Number.isFinite(Number(source.priority)) || Number(source.priority) < 1)) throw new TypeError("来源优先级无效"); })); return this.saveArray("magnetBuiltInSources", value); }
+    /** @param {{ includeDefaults?: boolean }} [options] */
+    getBuiltInSources(options = {}) {
+        const stored = this.getArray("magnetBuiltInSources");
+        if (!stored.length) return options.includeDefaults ? mergeBuiltInSourceConfigs([]) : [];
+        return mergeBuiltInSourceConfigs(stored);
+    }
+    /** @param {{ includeNative?: boolean }} [options] */
+    getResolvedBuiltInSources(options = {}) {
+        const catalog = options.includeNative
+            ? [...BUILT_IN_NATIVE_MAGNET_SOURCES, ...BUILT_IN_EXTERNAL_MAGNET_SOURCES]
+            : BUILT_IN_EXTERNAL_MAGNET_SOURCES;
+        return mergeBuiltInSourceConfigs(this.getArray("magnetBuiltInSources"), catalog)
+            .sort((left, right) => Number(left.priority ?? 100) - Number(right.priority ?? 100));
+    }
+    saveBuiltInSources(/** @type {ResourceRecord[]} */ value) {
+        value.forEach((source => {
+            if (!MAGNET_SOURCE_IDS.includes(source.id)) throw new TypeError("未知的内置磁力源");
+            if (source.baseUrl) validateHttpsBaseUrl(source.baseUrl);
+            if (source.priority != null && (!Number.isFinite(Number(source.priority)) || Number(source.priority) < 1)) throw new TypeError("来源优先级无效");
+        }));
+        return this.saveArray("magnetBuiltInSources", value);
+    }
+    /** Persist a validated public HTTPS mirror override for a built-in source (empty string restores default).
+     * @param {string} sourceId @param {string | null | undefined} baseUrl */
+    async saveBuiltInSourceBaseUrl(sourceId, baseUrl) {
+        if (!MAGNET_SOURCE_IDS.includes(sourceId)) throw new TypeError("未知的内置磁力源");
+        const trimmed = baseUrl == null ? "" : String(baseUrl).trim();
+        if (!trimmed) return this.resetBuiltInSourceBaseUrl(sourceId);
+        const origin = validatePublicHttpsBaseUrl(trimmed);
+        const domain = new URL(origin).hostname;
+        return this.updateArray("magnetBuiltInSources", (list) => {
+            const merged = mergeBuiltInSourceConfigs(list);
+            const target = merged.find((item) => item.id === sourceId);
+            if (target) {
+                target.baseUrl = origin;
+                target.domain = domain;
+            } else {
+                merged.push({ id: sourceId, baseUrl: origin, domain });
+            }
+            return merged;
+        });
+    }
+    /** Restore a built-in source's mirror URL back to its factory default. @param {string} sourceId */
+    async resetBuiltInSourceBaseUrl(sourceId) {
+        if (!MAGNET_SOURCE_IDS.includes(sourceId)) throw new TypeError("未知的内置磁力源");
+        const defaultUrl = getDefaultBuiltInSourceBaseUrl(sourceId);
+        const defaultDomain = defaultUrl ? new URL(defaultUrl).hostname : "";
+        return this.updateArray("magnetBuiltInSources", (list) => {
+            const merged = mergeBuiltInSourceConfigs(list);
+            const target = merged.find((item) => item.id === sourceId);
+            if (target) {
+                if (defaultUrl) {
+                    target.baseUrl = defaultUrl;
+                    target.domain = defaultDomain;
+                } else {
+                    delete target.baseUrl;
+                }
+            }
+            return merged;
+        });
+    }
     getScreenshotSettings() {
         const { screenshotMode = "auto", screenshotProviders } = this.settings.snapshot();
         return { mode: screenshotMode, providers: readResourceArray(screenshotProviders) };

@@ -196,7 +196,7 @@ export function createAppContext(runtime) {
     const actressInfo = new ActressInfoService(integrations, cache);
     const review = { list: (/** @type {Record<string, unknown>} */ movieRef, /** @type {Record<string, any>} */ options = {}) => integrations.invokeList("movie.reviews", "listReviews", movieRef, options) };
     const related = { list: (/** @type {Record<string, unknown>} */ movieRef, /** @type {Record<string, any>} */ options = {}) => integrations.invokeList("movie.related", "listRelated", movieRef, options) };
-    const magnet = new MagnetService(integrations);
+    const magnet = new MagnetService(integrations, { settings, urlPolicy });
     const screenshot = new ScreenshotService(integrations, diagnostics);
     const translation = new TranslationService(integrations, storage, {credential,settings,urlPolicy,diagnostics,enabled:true,googleOnly:platform.googleTranslationOnly});
     rootScope.addCleanup(() => translation.dispose());

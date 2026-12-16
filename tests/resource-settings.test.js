@@ -658,3 +658,70 @@ describe("115 auth sync, auto-probe and dialog busy shade guards", () => {
         }
     });
 });
+
+describe("built-in magnet sources upgrade and mirror validation", () => {
+    it("registers all 9 source ids and defaults 5 fast sources enabled with btsow/omagnet disabled", async () => {
+        const { MAGNET_SOURCE_IDS, BUILT_IN_EXTERNAL_MAGNET_SOURCES, DEFAULT_BUILT_IN_MAGNET_BASE_URLS } = await import("../src/services/magnet-source-registry.js");
+        expect(MAGNET_SOURCE_IDS).toEqual(["native-javdb", "native-javbus", "javdb", "u9a9", "u3c3", "sukebei", "btsow", "sokitty", "omagnet"]);
+        expect(BUILT_IN_EXTERNAL_MAGNET_SOURCES.filter(s => s.enabled).map(s => s.id)).toEqual(["javdb", "u9a9", "u3c3", "sukebei", "sokitty"]);
+        expect(BUILT_IN_EXTERNAL_MAGNET_SOURCES.filter(s => !s.enabled).map(s => s.id)).toEqual(["btsow", "omagnet"]);
+        expect(DEFAULT_BUILT_IN_MAGNET_BASE_URLS).toMatchObject({
+            javdb: "https://javdb.com",
+            btsow: "https://so2.btsow.top",
+            sokitty: "https://w1.sokitty.me",
+            omagnet: "https://xn--mag-zna.net",
+        });
+    });
+
+    it("smoothly upgrades legacy 4-source persistence without losing switches, custom sources, or rules", async () => {
+        const legacyBuiltIn = [
+            { id: "u9a9", enabled: false, priority: 25, baseUrl: "https://mirror.u9a9.example" },
+            { id: "u3c3", enabled: true, priority: 30 },
+            { id: "sukebei", enabled: true, priority: 40 },
+            { id: "btsow", enabled: true, priority: 50 },
+        ];
+        const customSource = buildCustomMagnetSource(form);
+        const tagRule = { id: "t1", name: "中字", type: "contains", pattern: "中字", enabled: true, weight: 10 };
+        const filterRule = { id: "f1", name: "广告", type: "contains", pattern: "广告", enabled: true, action: "hide" };
+        const { instance } = await load({
+            magnetBuiltInSources: JSON.stringify(legacyBuiltIn),
+            customMagnetSources: JSON.stringify([customSource]),
+            magnetTagRules: JSON.stringify([tagRule]),
+            magnetFilterRules: JSON.stringify([filterRule]),
+        });
+
+        const builtIn = instance.getBuiltInSources();
+        expect(builtIn.find(s => s.id === "u9a9")).toMatchObject({ enabled: false, priority: 25, baseUrl: "https://mirror.u9a9.example" });
+        expect(builtIn.find(s => s.id === "btsow")).toMatchObject({ enabled: true, priority: 50 });
+        expect(builtIn.find(s => s.id === "javdb")).toMatchObject({ enabled: true, baseUrl: "https://javdb.com" });
+        expect(builtIn.find(s => s.id === "sokitty")).toMatchObject({ enabled: true, baseUrl: "https://w1.sokitty.me" });
+        expect(builtIn.find(s => s.id === "omagnet")).toMatchObject({ enabled: false, baseUrl: "https://xn--mag-zna.net" });
+        expect(instance.getMagnetSources()).toEqual([customSource]);
+        expect(instance.getMagnetTagRules()).toEqual([tagRule]);
+        expect(instance.getMagnetFilterRules()).toEqual([filterRule]);
+    });
+
+    it("validates public HTTPS mirror baseUrl overrides and supports restoring defaults", async () => {
+        const { instance } = await load();
+        await expect(instance.saveBuiltInSourceBaseUrl("sokitty", "http://w1.sokitty.me")).rejects.toThrow();
+        await expect(instance.saveBuiltInSourceBaseUrl("sokitty", "https://127.0.0.1")).rejects.toThrow();
+        await expect(instance.saveBuiltInSourceBaseUrl("sokitty", "https://localhost:8443")).rejects.toThrow();
+        await expect(instance.saveBuiltInSourceBaseUrl("sokitty", "https://[::1]")).rejects.toThrow();
+        await expect(instance.saveBuiltInSourceBaseUrl("sokitty", "https://user:pass@mirror.sokitty.example")).rejects.toThrow();
+
+        const updated = await instance.saveBuiltInSourceBaseUrl("sokitty", "https://mirror.sokitty.example/path?x=1");
+        expect(updated.find(s => s.id === "sokitty")).toMatchObject({ baseUrl: "https://mirror.sokitty.example" });
+
+        const reset = await instance.resetBuiltInSourceBaseUrl("sokitty");
+        expect(reset.find(s => s.id === "sokitty")).toMatchObject({ baseUrl: "https://w1.sokitty.me" });
+
+        await expect(instance.saveBuiltInSourceBaseUrl("sokitty", "https://192.168.1.10")).rejects.toThrow();
+        await instance.saveBuiltInSourceBaseUrl("sokitty", "https://mirror.sokitty.example");
+        const cleared = await instance.saveBuiltInSourceBaseUrl("sokitty", "   ");
+        expect(cleared.find(s => s.id === "sokitty")).toMatchObject({ baseUrl: "https://w1.sokitty.me" });
+
+        const allResolved = instance.getResolvedBuiltInSources({ includeNative: true });
+        expect(allResolved).toHaveLength(9);
+        expect(allResolved.map(s => s.id).slice(0, 2)).toEqual(["native-javdb", "native-javbus"]);
+    });
+});

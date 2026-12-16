@@ -142,4 +142,58 @@ describe("settings business navigation", () => {
         expect(document.activeElement).toBe(navs[0]);
         cleanup();
     });
+
+    it("registers magnetDisplayMode, nativeMagnetDefaultTab, and magnetSortMode as live detail settings with sync validation", async () => {
+        const { PersonalPreferencesService } = await import("../src/services/personal-preferences-service.js");
+        const { plugin, root, binding, stored, settings } = await fixture();
+        const registry = new SettingsRegistry();
+        registerDefaultSettings(registry);
+
+        const expectedDescriptors = [
+            ["magnetDisplayMode", "native-replace", ["native-replace", "native-dialog"]],
+            ["nativeMagnetDefaultTab", "native", ["native", "aggregate"]],
+            ["magnetSortMode", "quality", ["quality", "sources", "seeders", "date-desc", "date-asc", "size-desc", "size-asc"]],
+        ];
+        const detailHost = root.find('#detail-settings [data-jhs-setting-section="detail"]');
+        for (const [key, defaultValue, values] of expectedDescriptors) {
+            const descriptor = registry.get(key);
+            expect(descriptor).toMatchObject({ key, section: "detail", effect: "live", type: "select", defaultValue });
+            expect(descriptor.surfaces).toEqual(["full"]);
+            expect(descriptor.options.map((opt) => opt.value)).toEqual(values);
+            expect(detailHost.find(`[data-jhs-setting="${key}"]`)).toHaveLength(1);
+            for (const val of values) expect(registry.validateSync(key, val)).toBe(true);
+            expect(() => registry.validateSync(key, "invalid-option")).toThrow();
+        }
+
+        // Select controls update FullSettingsSession draft on flush and persist on save
+        detailHost.find('[data-jhs-setting="magnetDisplayMode"] select').val("native-dialog").trigger("change");
+        detailHost.find('[data-jhs-setting="nativeMagnetDefaultTab"] select').val("aggregate").trigger("change");
+        detailHost.find('[data-jhs-setting="magnetSortMode"] select').val("sources").trigger("change");
+        await binding.flush({ throwOnFailure: true });
+        expect(plugin.fullSettings.snapshot()).toMatchObject({
+            magnetDisplayMode: "native-dialog",
+            nativeMagnetDefaultTab: "aggregate",
+            magnetSortMode: "sources",
+        });
+        await saveSettingForm(plugin.getFormDependencies(), root);
+        expect(stored.setting).toMatchObject({
+            magnetDisplayMode: "native-dialog",
+            nativeMagnetDefaultTab: "aggregate",
+            magnetSortMode: "sources",
+        });
+
+        // magnetHubSelectedEngine sync validation & legacy localStorage migration compatibility
+        expect(registry.validateSync("magnetHubSelectedEngine", "sokitty")).toBe(true);
+        expect(registry.validateSync("magnetHubSelectedEngine", "")).toBe(true);
+        expect(() => registry.validateSync("magnetHubSelectedEngine", {})).toThrow();
+        expect(() => registry.validateSync("magnetHubSelectedEngine", "bad\u0000engine")).toThrow();
+
+        const legacyValues = new Map([["jhs_magnetHub_selectedEngine", "all"]]);
+        const local = { getItem: (k) => legacyValues.get(k) ?? null, setItem: (k, v) => legacyValues.set(k, v) };
+        const prefs = new PersonalPreferencesService(settings, local);
+        await prefs.migrate();
+        expect(settings.snapshot().magnetHubSelectedEngine).toBe("all");
+        expect(prefs.get("jhs_magnetHub_selectedEngine")).toBe("all");
+        expect(registry.validateSync("magnetHubSelectedEngine", settings.snapshot().magnetHubSelectedEngine)).toBe(true);
+    });
 });
