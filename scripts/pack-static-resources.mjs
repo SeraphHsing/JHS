@@ -36,7 +36,7 @@ const resourceOwners = new Set([
     "src/services/layout-settings-service.js",
     "src/ui/detail/fc2-workspace-styles.js", "src/ui/detail/panel-styles.js",
     "src/ui/detail/related-panel.js", "src/ui/detail/fc2-workspace-view.js",
-    "src/ui/detail/screenshot-panel.js", "src/ui/detail/magnet-results.js", "src/ui/detail/fc2-detail-workspace.js",
+    "src/ui/detail/screenshot-panel.js", "src/ui/detail/magnet-results.js", "src/ui/detail/magnet-workspace.js", "src/ui/detail/fc2-detail-workspace.js",
     "src/ui/detail/one115-organize-panel.js", "src/ui/detail/one115-rename-preview.js", "src/ui/detail/subtitle-workspace.js",
     "src/ui/settings/enhancement-settings.js", "src/ui/settings/media-connections.js",
     "src/ui/settings/one115-organize-subdialog.js", "src/ui/settings/one115-subdialogs.js",

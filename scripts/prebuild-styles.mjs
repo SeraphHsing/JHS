@@ -15,6 +15,7 @@ const staticStyleFiles = new Set([
     "src/ui/settings/setting-styles.js", "src/ui/settings/shortcut-recorder.js",
     "src/ui/settings/one115-subdialogs.js", "src/ui/settings/one115-organize-subdialog.js",
     "src/ui/detail/one115-organize-panel.js",
+    "src/ui/detail/magnet-results.js", "src/ui/detail/magnet-workspace.js",
     "src/features/detail/detail-shortcut-controller.js",
     "src/features/system/responsive-shell-controller.js", "src/features/list/cover-button-controller.js",
     "src/features/detail/javbus-preview-controller.js",
