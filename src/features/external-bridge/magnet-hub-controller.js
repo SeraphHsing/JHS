@@ -1,59 +1,52 @@
 // @ts-check
 
-import { CACHE_TTL, ProviderError } from "../../core/cache-policy.js";
 import { escapeHtml } from "../../core/constants.js";
 import { openOwnedDialog } from "../../core/dialog-shell.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
-import { renderStateView } from "../../core/ui-primitives.js";
-import { MagnetResultsView } from "../../ui/detail/magnet-results.js";
-import { mapLimit } from "../../core/feature-helpers.js";
+import { canonicalSubmissionResource, normalizeMagnetKey } from "../../core/magnet-model.js";
 import { calcMagnetScore } from "../../core/magnet-quality.js";
 import { createMovieContext, normalizeMovieContext } from "../../core/movie-context.js";
-import { BUILT_IN_NATIVE_MAGNET_SOURCES } from "../../services/resource-settings-service.js";
-import { MagnetSourceRegistry, applyMagnetRules, deduplicateMagnetResults, parseCustomMagnetResponse, parseNativeMagnets } from "../../services/magnet-source-registry.js";
+import { renderStateView } from "../../core/ui-primitives.js";
+import { MagnetService } from "../../services/magnet-service.js";
+import { MagnetSourceRegistry, applyMagnetRules, parseNativeMagnets } from "../../services/magnet-source-registry.js";
+import { BUILT_IN_NATIVE_MAGNET_SOURCES, ResourceSettingsService } from "../../services/resource-settings-service.js";
+import { MagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
 
 /** @typedef {any} JQueryHandle */
-/** @typedef {{ id: string, name: string, enabled?: boolean, applicable?: boolean, priority?: number, baseUrl?: string, search: (keyword: string, root?: JQueryHandle | Document, scope?: LifecycleScope, refreshCache?: boolean) => Promise<MagnetResult[]>, targetUrl: (keyword: string) => string, targetPage?: string, parseHtml?: Function, parseJson?: Function, url?: string }} MagnetSource */
+/** @typedef {{ id: string, name: string, enabled?: boolean, applicable?: boolean, priority?: number, baseUrl?: string, [key: string]: any }} MagnetSource */
 /** @typedef {{ title: string, magnet: string, size?: string | number, date?: string, seeders?: number, tags?: string[], customTagWeight?: number, filterPenalty?: number, hidden?: boolean, _score?: any, [key: string]: any }} MagnetResult */
 /** @typedef {{ id: string, name: string, enabled?: boolean, searchUrlTemplate: string, targetUrlTemplate: string, parserType?: string, [key: string]: any }} CustomSource */
-/** @typedef {{ root?: JQueryHandle | Element, method?: string, body?: unknown, headers?: Record<string, string>, responseType?: string, ttlMs?: number, custom?: boolean, hosts?: string[], scope?: LifecycleScope, refreshCache?: boolean }} MagnetRequestOptions */
-/** @typedef {{ movieContext?: import("../../core/movie-context.js").MovieContext, keyword?: string, root?: JQueryHandle | Element | Document, initialEngineId?: string, requireExternal?: boolean, excludeNative?: boolean, isActive?: () => boolean, scope?: LifecycleScope }} MagnetHubOptions */
-/** @typedef {{ movieContext?: Record<string, any> | null, carNum?: string, keyword?: string, excludeNative?: boolean, root?: JQueryHandle | Element | Document, trigger?: HTMLElement | null, scope?: LifecycleScope }} MagnetDialogOptions */
-/** @typedef {{ source: MagnetSource, status: "success" | "empty" | "error", results: MagnetResult[] }} MagnetSourceOutcome */
-const allSources = { id: "all", name: "全部", targetPage: "#", targetUrl: () => "#" };
-/** @typedef {MagnetSource | typeof allSources} MagnetEngine */
-/** @typedef {{ generation: number, engines: MagnetEngine[], outcomes: MagnetSourceOutcome[], engineId: string, pending: boolean, isActive: () => boolean, ownerScope?: LifecycleScope, queryScope?: LifecycleScope, showHidden?: boolean, releaseQuery?: () => void }} MagnetPanelState */
+/** @typedef {{ movieContext?: import("../../core/movie-context.js").MovieContext, keyword?: string, nativeItems?: Record<string, any>[], nativeRows?: Record<string, any>[], root?: JQueryHandle | Element | Document, initialEngineId?: string, requireExternal?: boolean, excludeNative?: boolean, isActive?: () => boolean, scope?: LifecycleScope }} MagnetHubOptions */
+/** @typedef {{ movieContext?: Record<string, any> | null, movieMeta?: Record<string, any> | null, carNum?: string, title?: string, keyword?: string, nativeRows?: Record<string, any>[], nativeItems?: Record<string, any>[], excludeNative?: boolean, root?: JQueryHandle | Element | Document, trigger?: HTMLElement | null, scope?: LifecycleScope }} MagnetDialogOptions */
+
+const SELECTED_ENGINE_KEY = "jhs_magnetHub_selectedEngine";
+const SUBMISSION_RECEIPT_MS = 24 * 60 * 60 * 1000;
 
 export const MAGNET_HUB_STYLES = `
-    .jhs-magnet-dialog { padding:var(--jhs-space-4); }
-    .magnet-query-status,.magnet-tags { margin-block:var(--jhs-space-1); font-size:var(--jhs-font-size-sm); }
-    .magnet-container { width:100%; margin:var(--jhs-space-3) auto; color:var(--jhs-text); }
-    .magnet-tabs { display:flex; align-items:center; justify-content:space-between; gap:var(--jhs-space-3); margin-bottom:var(--jhs-space-3); }
-    .magnet-results { min-height:200px; overflow:hidden; border:1px solid var(--jhs-border); border-radius:var(--jhs-radius-md); background:var(--jhs-surface); }
-    .magnet-result { min-height:68px; padding:var(--jhs-space-3) var(--jhs-space-4); border-bottom:1px solid var(--jhs-border); }
-    .magnet-result:last-child { border-bottom:0; }
-    .magnet-result:hover { background:var(--jhs-surface-hover); }
-    .magnet-title { margin-bottom:var(--jhs-space-1); font-weight:var(--jhs-font-weight-semibold); }
-    .magnet-title a { display:inline-block; max-width:100%; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; white-space:nowrap; }
-    .magnet-score { margin-right:var(--jhs-space-1); cursor:help; }
-    .magnet-info { display:flex; flex-wrap:wrap; gap:var(--jhs-space-1) var(--jhs-space-4); color:var(--jhs-text-muted); font-size:var(--jhs-font-size-xs); }
-    .magnet-info,.magnet-tags { overflow-wrap:anywhere; }
-    .magnet-copy { display:flex; flex-wrap:wrap; gap:var(--jhs-space-2); margin-top:var(--jhs-space-2); }
-    .magnet-copy .magnet-hub-btn { min-height:var(--jhs-control-height-sm); padding-inline:var(--jhs-space-2); font-size:var(--jhs-font-size-xs); white-space:nowrap; }
-    .magnet-copy .magnet-hub-btn.copied { border-color:transparent; background:var(--jhs-success-tint); color:var(--jhs-success-text); }
-    .jhs-magnet-controls { display:flex; flex-wrap:wrap; align-items:center; gap:var(--jhs-space-3); padding:var(--jhs-space-2); }
-    .jhs-magnet-controls [role="group"] { display:flex; flex-wrap:wrap; gap:var(--jhs-space-2); }
-    .jhs-magnet-controls label { display:flex; align-items:center; gap:var(--jhs-space-1); min-height:var(--jhs-touch-target); cursor:pointer; }
-    @media (max-width:767px) {
-        .magnet-tabs { align-items:stretch; flex-direction:column; }
-        .magnet-tabs__options { min-width:0; max-width:100%; overflow-x:auto; }
-        .magnet-tab { flex:0 0 auto; min-height:var(--jhs-touch-target); }
-        .magnet-copy .magnet-hub-btn { min-height:var(--jhs-touch-target); }
-    }
+.jhs-magnet-dialog{padding:var(--jhs-space-4);}
+.magnet-container{width:100%;margin:var(--jhs-space-3) auto;color:var(--jhs-text);}
 `;
 
+/** @param {unknown} raw @returns {string[]} */
+function parseSelectedPref(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text || text === "all") return [];
+    return text.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+/** @param {Set<string>} selected @param {MagnetSource[]} available @returns {string} */
+function encodeSelectedPref(selected, available) {
+    const enabled = available.filter((src) => src.enabled !== false);
+    const ids = available.filter((src) => selected.has(src.id)).map((src) => src.id);
+    if (enabled.length && ids.length === enabled.length && enabled.every((src) => selected.has(src.id))) {
+        return "all";
+    }
+    const joined = ids.join(",");
+    return joined.length <= 128 ? joined : "all";
+}
+
 export class MagnetHubController {
-    /** @param {{storage: any, http: any, magnet: any, resourceSettings: any, settings?: EventTarget, scope: LifecycleScope, site: string, jquery: (value: any) => JQueryHandle, clipboard: any, dialog?: any, ui?: any, notifications?: any, diagnostics?: any, document?: Document, window?: Window}} options */
+    /** @param {{storage: any, http: any, magnet: any, resourceSettings: any, settings?: any, submissionReceipts?: any, events?: any, scope: LifecycleScope, site: string, jquery: (value: any) => JQueryHandle, clipboard: any, dialog?: any, ui?: any, notifications?: any, diagnostics?: any, document?: Document, window?: Window}} options */
     constructor(options) {
         this.storage = options.storage;
         this.http = options.http;
@@ -70,52 +63,351 @@ export class MagnetHubController {
         this.window = options.window ?? globalThis.window;
         this.resourceSettings = options.resourceSettings;
         this.settings = options.settings;
+        this.submissionReceipts = options.submissionReceipts ?? null;
+        this.events = options.events ?? null;
         this.managedByFeature = true;
         this.runtimeStatus = "managed-feature";
-        /** @type {MagnetSourceRegistry} */ this.sourceRegistry = new MagnetSourceRegistry();
-        /** @type {MagnetEngine[]} */ this.searchEngines = [];
-        /** @type {{ close: () => void, root: HTMLElement } | null} */ this.activeDialog = null;
+        /** @type {MagnetSourceRegistry} */
+        this.sourceRegistry = new MagnetSourceRegistry();
+        /** @type {MagnetSource[]} */
+        this.searchEngines = [];
+        /** @type {{ close: () => void, root: HTMLElement, workspace?: MagnetWorkspace | null } | null} */
+        this.activeDialog = null;
     }
-    async initializeSources() {
-        const settings = this.resourceSettings, magnet = this.magnet, overrides = await settings.getBuiltInSources();
-        const custom = /** @type {CustomSource[]} */ (/** @type {unknown} */ (await settings.getMagnetSources()));
-        const integrationSources = magnet.getBuiltInSources(), catalog = [...BUILT_IN_NATIVE_MAGNET_SOURCES, ...integrationSources];
-        const configured = (/** @type {string} */ id) => ({ ...(catalog.find((/** @type {MagnetSource} */ source) => source.id === id) || {}), ...(overrides.find((/** @type {MagnetSource} */ source) => source.id === id) || {}) });
-        const externalSources = integrationSources.map(((/** @type {MagnetSource} */ source) => {
-            const config = configured(source.id), baseUrl = String(config.baseUrl || source.baseUrl).replace(/\/$/, "");
-            return {
-                ...source, ...config,
-                search: async (/** @type {string} */ keyword, /** @type {any} */ root, /** @type {LifecycleScope | undefined} */ scope, /** @type {boolean} */ refreshCache) => magnet.searchSource(source.id, keyword, { baseUrl, scope: scope ?? this.scope, refreshCache }),
-                targetUrl: (/** @type {string} */ keyword) => magnet.getSourceTargetUrl(source.id, keyword, { baseUrl }),
-            };
-        }));
-        this.sourceRegistry = new MagnetSourceRegistry([{
-            name: "JavDB 本站", id: "native-javdb", applicable: this.site === "javdb", enabled: this.site === "javdb", priority: 1, search: async (/** @type {string} */ keyword, root = this.document) => parseNativeMagnets((/** @type {any} */ (root))?.jquery ? (/** @type {any} */ (root))[0] : root, "javdb"), targetUrl: () => this.window.location.href
-        }, { name: "JavBus 本站", id: "native-javbus", applicable: this.site === "javbus", enabled: this.site === "javbus", priority: 2, search: async (/** @type {string} */ keyword, root = this.document) => parseNativeMagnets((/** @type {any} */ (root))?.jquery ? (/** @type {any} */ (root))[0] : root, "javbus"), targetUrl: () => this.window.location.href
-        }, ...externalSources
-        ].map((source => { const config = configured(source.id), applicable = source.applicable ?? true; return { ...source, ...config, enabled: applicable && (config.enabled ?? source.enabled ?? true), search: source.search, targetUrl: source.targetUrl }; })));
-        custom.filter((/** @type {CustomSource} */ source) => source.enabled).forEach((/** @type {CustomSource} */ config) => this.sourceRegistry.register({ ...config, id: `custom:${config.id}`, search: (/** @type {string} */ keyword, root, scope, refreshCache) => this.searchCustomSource(config, keyword, scope, refreshCache), targetUrl: (/** @type {string} */ keyword) => config.targetUrlTemplate.replaceAll("{keyword}", encodeURIComponent(keyword)) }));
-        const enabled = this.sourceRegistry.getEnabledSources().map((source => ({ ...source, targetPage: source.targetUrl("{keyword}").replace("%7Bkeyword%7D", "{keyword}") })));
-        this.searchEngines = enabled.length ? [allSources, ...enabled] : [];
-    }
+
     getName() {
         return "MagnetHubPlugin";
     }
+
     async initCss() {
         return MAGNET_HUB_STYLES;
     }
+
+    /** Preserve legacy source initialization and searchEngines inspection surface. */
+    async initializeSources() {
+        const settings = this.resourceSettings;
+        const [overrides = [], custom = []] = await Promise.all([
+            settings?.getBuiltInSources?.() ?? [],
+            settings?.getMagnetSources?.() ?? [],
+        ]);
+        const integrationSources = this.magnet?.getBuiltInSources?.() ?? [];
+        const catalog = [...BUILT_IN_NATIVE_MAGNET_SOURCES, ...integrationSources];
+        const configured = (/** @type {string} */ id) => ({
+            ...(catalog.find((/** @type {MagnetSource} */ source) => source.id === id) || {}),
+            ...(overrides.find((/** @type {MagnetSource} */ source) => source.id === id) || {}),
+        });
+        const externalSources = integrationSources.map((/** @type {MagnetSource} */ source) => {
+            const config = configured(source.id);
+            const baseUrl = String(config.baseUrl || source.baseUrl || "").replace(/\/$/, "");
+            return {
+                ...source,
+                ...config,
+                search: async (/** @type {string} */ keyword, /** @type {any} */ _root, /** @type {LifecycleScope | undefined} */ scope, /** @type {boolean} */ refreshCache) =>
+                    this.magnet.searchSource(source.id, keyword, { baseUrl, scope: scope ?? this.scope, refreshCache }),
+                targetUrl: (/** @type {string} */ keyword) => this.magnet.getSourceTargetUrl(source.id, keyword, { baseUrl }),
+            };
+        });
+        this.sourceRegistry = new MagnetSourceRegistry([
+            {
+                name: "JavDB 本站",
+                id: "native-javdb",
+                applicable: this.site === "javdb",
+                enabled: this.site === "javdb",
+                priority: 1,
+                search: async (/** @type {string} */ _keyword, root = this.document) => parseNativeMagnets((/** @type {any} */ (root))?.jquery ? (/** @type {any} */ (root))[0] : root, "javdb"),
+                targetUrl: () => this.window.location.href,
+            },
+            {
+                name: "JavBus 本站",
+                id: "native-javbus",
+                applicable: this.site === "javbus",
+                enabled: this.site === "javbus",
+                priority: 2,
+                search: async (/** @type {string} */ _keyword, root = this.document) => parseNativeMagnets((/** @type {any} */ (root))?.jquery ? (/** @type {any} */ (root))[0] : root, "javbus"),
+                targetUrl: () => this.window.location.href,
+            },
+            ...externalSources,
+        ].map((source) => {
+            const config = configured(source.id);
+            const applicable = source.applicable ?? true;
+            return { ...source, ...config, enabled: applicable && (config.enabled ?? source.enabled ?? true), search: source.search, targetUrl: source.targetUrl };
+        }));
+        /** @type {CustomSource[]} */ (custom)
+            .filter((source) => source?.enabled)
+            .forEach((config) => this.sourceRegistry.register({
+                ...config,
+                id: `custom:${config.id}`,
+                search: async () => [],
+                targetUrl: (/** @type {string} */ keyword) => String(config.targetUrlTemplate || config.searchUrlTemplate || "").replaceAll("{keyword}", encodeURIComponent(keyword)),
+            }));
+        const enabled = this.sourceRegistry.getEnabledSources().map((source) => ({
+            ...source,
+            targetPage: typeof source.targetUrl === "function" ? source.targetUrl("{keyword}").replace("%7Bkeyword%7D", "{keyword}") : "#",
+        }));
+        this.searchEngines = enabled.length ? [{ id: "all", name: "全部", targetPage: "#", targetUrl: () => "#" }, ...enabled] : [];
+    }
+
+    /** @param {MagnetResult[]} results @param {boolean} [showHidden] */
+    async applyRuntimeRules(results, showHidden = false) {
+        const service = this.resourceSettings;
+        const [tags = [], filters = []] = await Promise.all([
+            service?.getMagnetTagRules?.() ?? [],
+            service?.getMagnetFilterRules?.() ?? [],
+        ]);
+        const titleFilters = filters.filter((/** @type {any} */ rule) => (rule?.target || "title") === "title");
+        const fileFilters = filters.filter((/** @type {any} */ rule) => rule?.target === "file");
+        return /** @type {MagnetResult[]} */ (/** @type {unknown} */ (results
+            .map((result) => applyMagnetRules(result, tags, titleFilters, fileFilters))
+            .filter((result) => showHidden || !result.hidden)));
+    }
+
+    offlineEnabled() {
+        const cloud = this.resourceSettings?.getCloudSettings?.();
+        return !cloud || cloud.enable123Offline || cloud.enable115Offline;
+    }
+
+    /** @param {MagnetResult} result */
+    calcMagnetScore(result) {
+        return calcMagnetScore(result);
+    }
+
+    /** Build a settings snapshot + MagnetService instance compatible with both production MagnetService and unit-test mocks.
+     * @param {{ excludeNative?: boolean }} [options]
+     */
+    async _prepareRuntime(options = {}) {
+        const rs = this.resourceSettings;
+        const hasRealSettings = Boolean(this.settings && typeof this.settings.snapshot === "function");
+        const usesStockRs = Boolean(
+            hasRealSettings
+            && rs instanceof ResourceSettingsService
+            && rs.getBuiltInSources === ResourceSettingsService.prototype.getBuiltInSources
+            && rs.getMagnetSources === ResourceSettingsService.prototype.getMagnetSources
+            && rs.getMagnetTagRules === ResourceSettingsService.prototype.getMagnetTagRules
+            && rs.getMagnetFilterRules === ResourceSettingsService.prototype.getMagnetFilterRules,
+        );
+
+        const baseSnapshot = hasRealSettings ? this.settings.snapshot() : {};
+        /** @type {MagnetSource[]} */
+        let builtInOverrides = [];
+        /** @type {CustomSource[]} */
+        let customSources = [];
+        let runtimeSettings = this.settings;
+
+        if (!usesStockRs) {
+            const [builtIn = [], custom = [], tagRules = [], filterRules = []] = await Promise.all([
+                rs?.getBuiltInSources?.() ?? [],
+                rs?.getMagnetSources?.() ?? [],
+                rs?.getMagnetTagRules?.() ?? [],
+                rs?.getMagnetFilterRules?.() ?? [],
+            ]);
+            builtInOverrides = builtIn;
+            customSources = custom;
+            const merged = {
+                ...baseSnapshot,
+                magnetBuiltInSources: JSON.stringify(builtIn),
+                customMagnetSources: JSON.stringify(custom),
+                magnetTagRules: JSON.stringify(tagRules),
+                magnetFilterRules: JSON.stringify(filterRules),
+            };
+            runtimeSettings = { snapshot: () => merged };
+        } else {
+            try {
+                const rawCustom = baseSnapshot.customMagnetSources;
+                customSources = typeof rawCustom === "string" ? JSON.parse(rawCustom) : (Array.isArray(rawCustom) ? rawCustom : []);
+            } catch {
+                customSources = [];
+            }
+        }
+
+        const isRealMagnetService = typeof this.magnet?.aggregate === "function"
+            && typeof this.magnet?.retryFailedSources === "function";
+
+        let service = this.magnet;
+        if (!isRealMagnetService) {
+            const legacy = this.magnet;
+            const adapter = {
+                getSources: () => legacy?.getBuiltInSources?.() ?? [],
+                search: (/** @type {string} */ id, /** @type {string} */ keyword, /** @type {any} */ ctx) =>
+                    legacy?.searchSource?.(id, keyword, ctx) ?? [],
+                targetUrl: (/** @type {string} */ id, /** @type {string} */ keyword, /** @type {any} */ ctx) =>
+                    legacy?.getSourceTargetUrl?.(id, keyword, ctx) ?? "",
+            };
+            service = new MagnetService(/** @type {any} */ ({
+                list: (/** @type {string} */ cap) => (cap === "magnet.search" ? [{ id: "legacy-magnet" }] : []),
+                getAdapter: (/** @type {string} */ id) => (id === "legacy-magnet" ? adapter : null),
+            }), { settings: runtimeSettings });
+            service.getResolvedBuiltInSources = (/** @type {{ enabledOnly?: boolean }} */ opts = {}) => {
+                const list = (adapter.getSources() || [])
+                    .filter((/** @type {MagnetSource} */ src) => src?.id && (!options.excludeNative || !String(src.id).startsWith("native-")))
+                    .map((/** @type {MagnetSource} */ src) => {
+                        const ov = builtInOverrides.find((item) => item?.id === src.id);
+                        return ov ? { ...src, ...ov } : { ...src };
+                    });
+                return opts.enabledOnly ? list.filter((/** @type {MagnetSource} */ src) => src.enabled !== false) : list;
+            };
+        }
+
+        return { service, runtimeSettings, customSources };
+    }
+
+    /** Attach asynchronous submission receipt sync & live receipt event updates to a MagnetWorkspace.
+     * @param {() => MagnetWorkspace | null} getWs
+     * @param {any} service
+     * @param {LifecycleScope} mountScope
+     * @param {() => boolean} [isActive]
+     */
+    _attachReceiptSync(getWs, service, mountScope, isActive) {
+        /** @type {Set<string>} */
+        const receiptSet = new Set();
+        /** @type {Set<string>} */
+        const checked = new Set();
+
+        /** @param {unknown} rawResource */
+        const addResourceKeys = (rawResource) => {
+            const trimmed = String(rawResource ?? "").trim();
+            if (!trimmed) return false;
+            let added = false;
+            for (const candidate of [trimmed, canonicalSubmissionResource(trimmed), normalizeMagnetKey(trimmed)]) {
+                if (candidate && !receiptSet.has(candidate)) {
+                    receiptSet.add(candidate);
+                    added = true;
+                }
+            }
+            return added;
+        };
+
+        const checkRecords = async (/** @type {readonly any[]} */ records) => {
+            const ws = getWs();
+            if (!ws || !this.submissionReceipts || !Array.isArray(records) || !records.length) return;
+            const subtle = this.window?.crypto?.subtle;
+            const Encoder = /** @type {any} */ (this.window)?.TextEncoder ?? globalThis.TextEncoder;
+            if (!subtle || typeof Encoder !== "function") return;
+
+            let updated = false;
+            for (const rec of records) {
+                const raw = String(rec?.magnet || rec?.resource || "").trim();
+                const canonical = canonicalSubmissionResource(raw);
+                if (!canonical || checked.has(canonical)) continue;
+                checked.add(canonical);
+                try {
+                    const digestBuf = await subtle.digest("SHA-256", new Encoder().encode(canonical));
+                    const hex = Array.from(new Uint8Array(digestBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+                    const receiptKey = `jhs_offline_receipt_v1:${hex}`;
+                    const receipt = await this.submissionReceipts.read(receiptKey, SUBMISSION_RECEIPT_MS);
+                    if (mountScope.disposed || ws.disposed) return;
+                    if (receipt?.state === "submitted" && addResourceKeys(raw)) {
+                        updated = true;
+                    }
+                } catch {
+                    /* Best-effort receipt lookup */
+                }
+            }
+            if (updated && !mountScope.disposed && !ws.disposed) {
+                ws.aggregateView.setState({ receiptSet: new Set(receiptSet) });
+            }
+        };
+
+        if (typeof this.events?.on === "function") {
+            const off = this.events.on("offline-receipt-updated", (/** @type {any} */ payload) => {
+                const ws = getWs();
+                if (!ws || mountScope.disposed || ws.disposed || !payload) return;
+                const changed = [payload.resource, payload.rawResource, payload.normalizedKey]
+                    .reduce((acc, val) => (addResourceKeys(val) ? true : acc), false);
+                if (changed) {
+                    ws.aggregateView.setState({ receiptSet: new Set(receiptSet) });
+                }
+            });
+            if (typeof off === "function") mountScope.addCleanup(off);
+        }
+
+        const guardActive = (/** @type {any} */ opts) => {
+            if (typeof isActive === "function" && !isActive()) {
+                const ws = getWs();
+                ws?._cancelScheduledRender?.();
+                ws?.queryScope?.dispose?.();
+                return false;
+            }
+            return !mountScope.disposed && !getWs()?.disposed && !opts?.signal?.aborted;
+        };
+
+        const proxyService = Object.create(service);
+        proxyService.aggregate = async (/** @type {any} */ input, /** @type {any} */ opts = {}) => {
+            const snap = await service.aggregate(input, {
+                ...opts,
+                onUpdate: (/** @type {any} */ s) => {
+                    if (!guardActive(opts)) return;
+                    opts.onUpdate?.(s);
+                    void checkRecords(s?.allItems ?? s?.items);
+                },
+            });
+            if (!guardActive(opts)) return null;
+            void checkRecords(snap?.allItems ?? snap?.items);
+            return snap;
+        };
+        proxyService.retryFailedSources = async (/** @type {any} */ state, /** @type {any} */ failedIds, /** @type {any} */ opts = {}) => {
+            const snap = await service.retryFailedSources(state, failedIds, {
+                ...opts,
+                onUpdate: (/** @type {any} */ s) => {
+                    if (!guardActive(opts)) return;
+                    opts.onUpdate?.(s);
+                    void checkRecords(s?.allItems ?? s?.items);
+                },
+            });
+            if (!guardActive(opts)) return null;
+            void checkRecords(snap?.allItems ?? snap?.items);
+            return snap;
+        };
+
+        return { proxyService, receiptSet };
+    }
+
+    /** Persist selected engine / source IDs to both `magnetHubSelectedEngine` setting and legacy storage.
+     * @param {string} value
+     */
+    _persistSelectedEngine(value) {
+        if (typeof this.settings?.set === "function") {
+            Promise.resolve(this.settings.set("magnetHubSelectedEngine", value)).catch((/** @type {unknown} */ error) => {
+                this.diagnostics?.recordError?.({ source: "magnet-hub", message: "保存磁力来源偏好失败", error });
+            });
+            return;
+        }
+        this.storage?.setLocal?.(SELECTED_ENGINE_KEY, value);
+    }
+
+    /** @param {string} sortMode */
+    _persistSortMode(sortMode) {
+        if (typeof this.settings?.set === "function") {
+            Promise.resolve(this.settings.set("magnetSortMode", sortMode)).catch((/** @type {unknown} */ error) => {
+                this.diagnostics?.recordError?.({ source: "magnet-hub", message: "保存磁力排序偏好失败", error });
+            });
+        }
+    }
+
     /** Open a standalone magnet aggregation dialog anchored to a trigger and movie context. */
     /** @param {MagnetDialogOptions} [options] */
     openDialog(options = {}) {
         if (this.activeDialog) return this.activeDialog;
         if (!this.dialog || !this.scope || this.scope.disposed) return null;
-        const context = normalizeMovieContext(options.movieContext ?? (options.carNum ? { carNum: options.carNum } : null), "list-item");
+
+        const rawContext = options.movieContext ?? (options.movieMeta || options.carNum || options.title
+            ? {
+                ...(options.movieMeta || {}),
+                ...(options.carNum ? { carNum: options.carNum } : {}),
+                ...(options.title ? { title: options.title } : {}),
+            }
+            : null);
+        const context = normalizeMovieContext(rawContext, "list-item");
         if (!context) {
             this.notifications?.info?.("无法确定影片身份，未加载磁力");
             return null;
         }
+
         const keyword = typeof options.keyword === "string" && options.keyword.trim() ? options.keyword.trim() : undefined;
-        const excludeNative = options.excludeNative ?? true;
+        const nativeRows = Array.isArray(options.nativeRows)
+            ? options.nativeRows
+            : (Array.isArray(options.nativeItems) ? options.nativeItems : undefined);
+        const excludeNative = options.excludeNative ?? (nativeRows ? false : true);
+
         const dialogScope = new LifecycleScope("magnet-dialog");
         const releaseParent = this.scope.addCleanup(() => dialogScope.dispose());
         dialogScope.addCleanup(releaseParent);
@@ -123,31 +415,47 @@ export class MagnetHubController {
             const releaseCaller = options.scope.addCleanup(() => dialogScope.dispose());
             dialogScope.addCleanup(releaseCaller);
         }
+
         const focusTarget = options.trigger || /** @type {HTMLElement | null} */ (this.document.activeElement);
         dialogScope.addCleanup(() => {
             if (focusTarget?.isConnected) focusTarget.focus({ preventScroll: true });
         });
+
         const content = this.jquery('<div class="jhs-magnet-dialog jhs-ui"></div>');
         const contentElement = /** @type {HTMLElement} */ (content[0]);
         /** @type {any} */ (contentElement).__jhsMovieContext = context;
         content.data("jhsMovieContext", context);
-        const workspace = { close: () => dialogScope.dispose(), root: contentElement };
-        this.activeDialog = workspace;
+
+        /** @type {{ close: () => void, root: HTMLElement, workspace: MagnetWorkspace | null }} */
+        const handle = { close: () => dialogScope.dispose(), root: contentElement, workspace: null };
+        this.activeDialog = handle;
         dialogScope.addCleanup(() => {
-            if (this.activeDialog === workspace) this.activeDialog = null;
+            if (this.activeDialog === handle) this.activeDialog = null;
         });
+
         contentElement.style.display = "none";
         this.document.body.append(contentElement);
+
         const load = async () => {
             if (dialogScope.disposed || !contentElement.isConnected) return;
             content.attr("aria-busy", "true");
             renderStateView(content, { type: "loading", title: "正在加载磁力来源…", jquery: this.jquery });
             try {
                 const hub = await this.createMagnetHub(
-                    { movieContext: context, keyword, root: options.root ?? this.document, excludeNative },
+                    {
+                        movieContext: context,
+                        keyword,
+                        ...(nativeRows ? { nativeItems: nativeRows } : {}),
+                        root: options.root ?? this.document,
+                        excludeNative,
+                    },
                     { scope: dialogScope, isActive: () => !dialogScope.disposed && contentElement.isConnected },
                 );
-                if (dialogScope.disposed || !contentElement.isConnected) return;
+                if (dialogScope.disposed || !contentElement.isConnected) {
+                    hub?.data?.("jhsMagnetWorkspace")?.dispose?.();
+                    return;
+                }
+                handle.workspace = hub?.data?.("jhsMagnetWorkspace") ?? null;
                 content.removeAttr("role").empty().append(hub);
             } catch (error) {
                 if (dialogScope.disposed || !contentElement.isConnected) return;
@@ -157,6 +465,7 @@ export class MagnetHubController {
                 content.attr("aria-busy", "false");
             }
         };
+
         const area = this.ui?.getResponsiveArea?.(["76%", "82%"]);
         openOwnedDialog(this.dialog, dialogScope, {
             root: contentElement,
@@ -171,281 +480,139 @@ export class MagnetHubController {
                 void load();
             },
         });
-        return workspace;
+        return handle;
     }
-    /** Create a magnet surface carrying the owning movie context to offline actions. */
+
+    /** Create a magnet aggregation surface backed by MagnetWorkspace and MagnetService. */
     /** @param {string | MagnetHubOptions} movie @param {MagnetHubOptions} [options] */
     async createMagnetHub(movie, options = {}) {
         await this.initializeSources();
         const input = typeof movie === "string" ? null : movie;
         const movieContext = typeof movie === "string" ? createMovieContext({ carNum: movie }) : input?.movieContext;
+        const container = this.jquery('<div class="magnet-container jhs-ui"></div>');
         if (!movieContext?.carNum) {
-            const empty = this.jquery('<div class="magnet-container jhs-ui"></div>');
-            return empty.append(this.jquery('<div class="magnet-error"></div>').text("无法确定影片身份，未加载磁力"));
+            return container.append(this.jquery('<div class="magnet-error"></div>').text("无法确定影片身份，未加载磁力"));
         }
-        const keyword = input?.keyword ?? movieContext.carNum.replace("FC2-", "");
+
+        container.data("jhsMovieContext", movieContext);
+        /** @type {any} */ (container[0]).__jhsMovieContext = movieContext;
+
+        const keyword = typeof input?.keyword === "string" && input.keyword.trim() ? input.keyword.trim() : movieContext.carNum;
         const excludeNative = Boolean(options.excludeNative ?? input?.excludeNative);
-        const filteredEngines = excludeNative
-            ? this.searchEngines.filter((engine) => engine.id === "all" || !engine.id.startsWith("native-"))
-            : [...this.searchEngines];
-        const engines = filteredEngines.some((engine) => engine.id !== "all") ? filteredEngines : [];
-        const root = (options.root ?? input?.root) ? this.jquery(options.root ?? input?.root) : this.jquery(this.document);
-        const storage = this.storage, t = this.jquery('<div class="magnet-container jhs-ui"></div>'), n = this.jquery('<div class="magnet-tabs"></div>'), a = "jhs_magnetHub_selectedEngine", i = storage.getLocal(a);
-        t.data("jhsMovieContext", movieContext);
-        /** @type {any} */ (t[0]).__jhsMovieContext = movieContext;
-        const o = this.jquery('<div class="jhs-segmented magnet-tabs__options" role="tablist" aria-label="磁力来源"></div>');
-        const initialEngine = engines.find((engine => engine.id === (options.initialEngineId ?? input?.initialEngineId ?? i))) || engines[0];
-        if (!initialEngine) return t.append(this.jquery('<div class="magnet-error"></div>').text("暂无可用磁力来源，请前往设置启用来源"));
-        /** @type {MagnetEngine} */
-        let currentEngine = initialEngine;
-        engines.forEach((engine => o.append(this.jquery('<button type="button" class="jhs-segmented__item magnet-tab" role="tab" aria-selected="false" tabindex="-1"></button>').attr("data-engine", engine.id).text(engine.name).toggleClass("active", engine.id === currentEngine.id))));
-        const target = this.jquery('<a class="jhs-btn jhs-btn--ghost" data-jhs-role="magnet-target" target="_blank" rel="noopener noreferrer">原网页</a>').attr("href", (currentEngine.targetPage || "#").replace("{keyword}", encodeURIComponent(keyword))).toggle("all" !== currentEngine.id);
-        const controls = this.jquery('<div class="jhs-toolbar"></div>');
-        const refresh = this.jquery('<button type="button" class="jhs-btn jhs-btn--secondary">刷新</button>').attr("title", "跳过缓存重新查询");
-        const reveal = this.jquery('<button type="button" class="jhs-btn jhs-btn--ghost" aria-pressed="false">显示被过滤项</button>');
-        controls.append(target, refresh, reveal);
-        n.append(o), n.append(controls),
-        o.find(".magnet-tab.active").attr({ "aria-selected": "true", tabindex: "0" }),
-        t.append(n);
-        const r = this.jquery('<div class="magnet-results" aria-live="polite"></div>');
-        const owner = options.scope ?? input?.scope;
-        /** @type {MagnetPanelState} */
-        const state = { generation: 0, engines, outcomes: [], engineId: "", pending: false, ownerScope: owner, isActive: options.isActive ?? input?.isActive ?? (() => root[0]?.isConnected !== false) };
-        r.data("jhsMagnetPanel", state);
-        if (owner && this.settings && !owner.disposed && !this.scope.disposed) {
-            const unsubscribe = owner.listen(this.settings, "settings.changed", (/** @type {any} */ event) => {
-                const names = event.detail?.names;
-                if (!state.isActive() || !(names?.includes("enable123Offline") || names?.includes("enable115Offline"))) return;
-                r.data("jhsMagnetView")?.setOfflineEnabled(this.offlineEnabled());
+        const requireExternal = Boolean(options.requireExternal ?? input?.requireExternal);
+        const ownerScope = options.scope ?? input?.scope ?? this.scope;
+        if (!ownerScope || ownerScope.disposed) return container;
+
+        const { service, runtimeSettings, customSources } = await this._prepareRuntime({ excludeNative });
+        if (ownerScope.disposed) return container;
+
+        const builtIn = service.getResolvedBuiltInSources({ settings: runtimeSettings });
+        const customEnabled = (Array.isArray(customSources) ? customSources : [])
+            .filter((src) => src?.id)
+            .map((src) => ({ ...src, id: String(src.id).startsWith("custom:") ? src.id : `custom:${src.id}` }));
+        const available = [...builtIn, ...customEnabled];
+        const enabledExternalIds = available
+            .filter((src) => src.enabled !== false && !String(src.id).startsWith("native-"))
+            .map((src) => src.id);
+        const enabledIds = available
+            .filter((src) => src.enabled !== false)
+            .map((src) => src.id);
+
+        if ((requireExternal && !enabledExternalIds.length) || (!requireExternal && !enabledIds.length)) {
+            const msg = requireExternal ? "第三方磁力来源未启用，请前往资源来源设置" : "暂无可用磁力来源，请前往设置启用来源";
+            return container.append(this.jquery('<div class="magnet-query-status" role="status"></div>').text(msg));
+        }
+
+        const savedPref = options.initialEngineId
+            ?? input?.initialEngineId
+            ?? this.settings?.snapshot?.()?.magnetHubSelectedEngine
+            ?? this.storage?.getLocal?.(SELECTED_ENGINE_KEY)
+            ?? "";
+        const requestedIds = requireExternal ? [] : parseSelectedPref(savedPref);
+        const availableSet = new Set(available.map((src) => src.id));
+        const matchedIds = requestedIds.filter((id) => availableSet.has(id));
+        const selectedSourceIds = matchedIds.length ? matchedIds : (requireExternal ? enabledExternalIds : enabledIds);
+
+        const sortMode = String(this.settings?.snapshot?.()?.magnetSortMode || "quality");
+        const nativeItems = Array.isArray(input?.nativeItems)
+            ? input.nativeItems
+            : (Array.isArray(input?.nativeRows) ? input.nativeRows : []);
+
+        const mountScope = new LifecycleScope("magnet-hub-mount");
+        const releaseOwner = ownerScope.addCleanup(() => mountScope.dispose());
+        mountScope.addCleanup(releaseOwner);
+
+        /** @type {MagnetWorkspace | null} */
+        let ws = null;
+        const isActive = options.isActive ?? input?.isActive;
+        const { proxyService, receiptSet } = this._attachReceiptSync(() => ws, service, mountScope, isActive);
+
+        ws = new MagnetWorkspace({
+            container: container[0],
+            magnetService: proxyService,
+            jquery: this.jquery,
+            document: this.document,
+            window: this.window,
+            scope: mountScope,
+            mode: "aggregate-only",
+            carNum: movieContext.carNum,
+            keyword,
+            movieContext,
+            nativeItems,
+            includeNative: !excludeNative && !requireExternal,
+            customSources,
+            selectedSourceIds,
+            sortMode,
+            settings: runtimeSettings,
+            offlineEnabled: this.offlineEnabled(),
+            receiptSet,
+            onCopy: (/** @type {MagnetResult} */ rec) => this.clipboard?.copyText?.("磁力链接", rec.magnet),
+            onSortChange: (/** @type {string} */ nextSort) => this._persistSortMode(nextSort),
+            autoStart: false,
+        });
+
+        if (this.settings && typeof this.settings.addEventListener === "function") {
+            mountScope.listen(this.settings, "settings.changed", (/** @type {any} */ event) => {
+                if (mountScope.disposed || ws.disposed) return;
+                const names = event?.detail?.names;
+                if (names?.some((/** @type {string} */ n) => ["enable123Offline", "enable115Offline"].includes(n))) {
+                    ws.setOfflineEnabled(this.offlineEnabled());
+                }
+                if (names?.includes("magnetSortMode")) {
+                    const nextSort = String(this.settings.snapshot()?.magnetSortMode || "quality");
+                    ws.sortMode = nextSort;
+                    for (const btn of ws.sortBar.querySelectorAll("button[data-sort]")) {
+                        btn.setAttribute("aria-pressed", String(btn.getAttribute("data-sort") === nextSort));
+                    }
+                    ws.aggregateView.setState({ sort: nextSort });
+                }
             });
-            owner.addCleanup(this.scope.addCleanup(unsubscribe));
         }
-        refresh.on("click", () => void this.searchEngine(r, currentEngine, keyword, root, { refreshCache: true }));
-        reveal.on("click", () => {
-            state.showHidden = !state.showHidden;
-            reveal.attr("aria-pressed", String(state.showHidden)).text(state.showHidden ? "恢复过滤" : "显示被过滤项");
-            void this.searchEngine(r, currentEngine, keyword, root, { reuse: state.outcomes.length > 0 && !state.pending });
+
+        mountScope.listen(ws.pickerMenu, "change", () => {
+            if (mountScope.disposed || ws.disposed) return;
+            this._persistSelectedEngine(encodeSelectedPref(ws.selectedSourceIds, ws.availableSources));
         });
-        /** @param {string} id @param {boolean} [remember] @param {boolean} [requireExternal] */
-        const selectEngine = (id, remember = false, requireExternal = false) => {
-            const engine = engines.find((candidate => candidate.id === id));
-            if (!engine || !state.isActive() || this.scope?.disposed) return;
-            currentEngine = engine;
-            t.find('[data-jhs-role="magnet-target"]').attr("href", engine.targetUrl(keyword)).toggle("all" !== id);
-            if (remember) storage.setLocal(a, id);
-            o.find(".magnet-tab").removeClass("active").attr({ "aria-selected": "false", tabindex: "-1" });
-            o.find(".magnet-tab").filter((/** @type {number} */ _, /** @type {HTMLElement} */ tab) => tab.dataset.engine === id).addClass("active").attr({ "aria-selected": "true", tabindex: "0" });
-            const hasExternal = engines.some((source => source.id !== "all" && !source.id.startsWith("native-")));
-            if (state.engineId === id && !remember && (!requireExternal || hasExternal)) return;
-            void this.searchEngine(r, engine, keyword, root, { requireExternal });
-        };
-        t.data("jhsOpenExternalMagnets", () => selectEngine("all", false, true));
-        t.append(r);
-        t.on("click", ".magnet-tab", ((/** @type {MouseEvent} */ event) => selectEngine(this.jquery(event.currentTarget).data("engine"), true)));
-        r.on("click", '[data-jhs-action="retry-magnets"]', () => void this.searchEngine(r, currentEngine, keyword, root, { retryFailed: true }));
-        this.bindResultActions(r);
-        t.on("keydown", ".magnet-tab", ((/** @type {KeyboardEvent} */ e) => {
-            if (![ "ArrowLeft", "ArrowRight", "Home", "End" ].includes(e.key)) return;
-            e.preventDefault();
-            const n = t.find(".magnet-tab"), a = n.index(e.currentTarget);
-            let i = "Home" === e.key ? 0 : "End" === e.key ? n.length - 1 : "ArrowRight" === e.key ? (a + 1) % n.length : (a - 1 + n.length) % n.length;
-            n.eq(i).trigger("click").trigger("focus");
-        }));
-        selectEngine(initialEngine.id, false, options.requireExternal ?? input?.requireExternal ?? false);
-        return t;
-    }
-    /** Query one panel without allowing old responses to replace a newer selection. */
-    /** @param {JQueryHandle} panel @param {MagnetEngine} engine @param {string} keyword @param {JQueryHandle | Document} [root] @param {{retryFailed?: boolean, requireExternal?: boolean, refreshCache?: boolean, reuse?: boolean}} [options] */
-    async searchEngine(panel, engine, keyword, root = this.jquery(this.document), options = {}) {
-        /** @type {MagnetPanelState} */
-        const state = panel.data("jhsMagnetPanel") || { generation: 0, engines: this.searchEngines, outcomes: [], engineId: "", pending: false, isActive: () => true };
-        panel.data("jhsMagnetPanel", state);
-        if (!state.isActive() || this.scope?.disposed || state.ownerScope?.disposed || (options.retryFailed && state.pending)) return;
-        const previous = state.engineId === engine.id ? state.outcomes : [];
-        const sources = engine.id === "all"
-            ? state.engines.filter(/** @returns {source is MagnetSource} */ source => source.id !== "all" && "search" in source)
-            : "search" in engine ? [engine] : [];
-        state.releaseQuery?.();
-        state.queryScope?.dispose();
-        const queryScope = state.queryScope = new LifecycleScope("magnet-query");
-        const disposeQuery = () => queryScope.dispose();
-        const releaseFromFeature = !this.scope?.disposed ? this.scope?.addCleanup?.(disposeQuery) : undefined;
-        const releaseFromOwner = state.ownerScope && state.ownerScope !== this.scope && !state.ownerScope.disposed
-            ? state.ownerScope.addCleanup?.(disposeQuery)
-            : undefined;
-        const releaseAll = () => {
-            releaseFromOwner?.();
-            releaseFromFeature?.();
-        };
-        queryScope.addCleanup(releaseAll);
-        state.releaseQuery = releaseAll;
-        const generation = ++state.generation;
-        state.engineId = engine.id;
-        const canCommit = () => generation === state.generation && !queryScope.disposed && state.isActive() && !this.scope?.disposed && !state.ownerScope?.disposed;
-        if (options.requireExternal && !sources.some((source => !source.id.startsWith("native-")))) {
-            state.pending = false;
-            state.outcomes = [];
-            queryScope.dispose();
-            state.releaseQuery?.();
-            state.releaseQuery = undefined;
-            panel.empty().append(this.jquery('<div class="magnet-query-status" role="status"></div>').text("第三方磁力来源未启用，请前往资源来源设置"));
-            return;
-        }
-        const retrySources = previous.filter((outcome => outcome.status === "error")).map((outcome => outcome.source));
-        const selected = options.reuse ? [] : options.retryFailed && retrySources.length ? retrySources : sources;
-        state.pending = true;
-        panel.find('[data-jhs-action="retry-magnets"]').prop("disabled", true);
-        if (!options.retryFailed) panel.children().remove();
-        panel.find(".magnet-loading").remove();
-        panel.prepend(this.jquery('<div class="magnet-loading" role="status"></div>').text(`正在从 ${engine.name} 搜索「${keyword}」…`));
-        panel.find(".magnet-source-status").remove();
-        const sourceStatus = this.jquery('<div class="magnet-source-status" role="status"></div>').prependTo(panel);
-        const updateSourceStatus = (/** @type {Map<string, MagnetSourceOutcome>} */ outcomes) => {
-            sourceStatus.text(sources.map(source => {
-                const outcome = outcomes.get(source.id);
-                const label = outcome ? { success: "成功", empty: "无结果", error: "失败" }[outcome.status] : "查询中";
-                return `${source.name} ${label}`;
-            }).join(" · "));
-        };
-        try {
-            const completed = new Map(previous.map(outcome => [outcome.source.id, outcome]));
-            for (const source of selected) completed.delete(source.id);
-            updateSourceStatus(completed);
-            let rendering = Promise.resolve();
-            /** @type {unknown} */ let renderError;
-            const publish = (/** @type {MagnetSourceOutcome} */ outcome) => {
-                if (!canCommit()) return;
-                completed.set(outcome.source.id, outcome);
-                const snapshot = sources.flatMap(source => { const item = completed.get(source.id); return item ? [item] : []; });
-                rendering = rendering.then(async () => {
-                    if (!canCommit()) return;
-                    const results = await this.applyRuntimeRules(/** @type {MagnetResult[]} */ (deduplicateMagnetResults(snapshot.flatMap(item => item.results))), state.showHidden);
-                    if (!canCommit()) return;
-                    if (results.length) await this.displayResults(panel, results, engine.name);
-                    updateSourceStatus(new Map(snapshot.map(item => [item.source.id, item])));
-                    panel.find(".magnet-loading").text(`已完成 ${snapshot.length}/${sources.length} 个来源`);
-                }).catch(error => { renderError = error; });
-            };
-            const queried = await this.querySources(selected, keyword, root, publish, queryScope, options.refreshCache || options.retryFailed);
-            await rendering;
-            if (renderError) throw renderError;
-            if (!canCommit()) return;
-            const outcomes = options.reuse ? previous : options.retryFailed && retrySources.length
-                ? previous.map((outcome => queried.find((item => item.source.id === outcome.source.id)) || outcome)) : queried;
-            const raw = /** @type {MagnetResult[]} */ (deduplicateMagnetResults(outcomes.flatMap((outcome => outcome.results))));
-            const results = await this.applyRuntimeRules(raw, state.showHidden);
-            if (!canCommit()) return;
-            state.outcomes = outcomes;
-            state.pending = false;
-            panel.find(".magnet-loading,.magnet-error").remove();
-            const failures = outcomes.filter((outcome => outcome.status === "error"));
-            const allFailed = outcomes.length > 0 && failures.length === outcomes.length;
-            if (results.length) await this.displayResults(panel, results, engine.name);
-            else {
-                panel.find(".jhs-magnet-view,.magnet-query-status").remove();
-                panel.append(this.jquery('<div class="magnet-query-status" role="status"></div>').text(
-                allFailed ? "磁力查询失败" : raw.length ? "相关资源已被当前过滤规则隐藏" : failures.length ? "已完成查询的来源未找到资源，部分来源查询失败" : "未找到相关资源"
-            ));
-            }
-            if (!canCommit()) return;
-            if (failures.length) {
-                const warning = this.jquery('<div class="magnet-error" role="status"></div>').text(`查询失败：${failures.map((outcome => outcome.source.name)).join("、")} `);
-                warning.append(this.jquery('<button type="button" class="jhs-btn jhs-btn--secondary jhs-btn--sm" data-jhs-action="retry-magnets"></button>').text(engine.id === "all" ? "重试失败来源" : "重试"));
-                panel.prepend(warning);
-            }
-        } catch (error) {
-            if (!canCommit()) return;
-            state.pending = false;
-            this.diagnostics?.recordError?.({ source: "magnet-hub", message: "磁力查询结果处理失败", error });
-            panel.empty().append(this.jquery('<div class="magnet-error" role="status"></div>').text("磁力查询结果处理失败，请检查资源规则后重试 ").append(this.jquery('<button type="button" class="jhs-btn jhs-btn--secondary jhs-btn--sm" data-jhs-action="retry-magnets">重试</button>')));
-        } finally {
-            queryScope.dispose();
-            if (state.queryScope === queryScope) {
-                state.releaseQuery?.();
-                state.releaseQuery = undefined;
-            }
-        }
-    }
-    /** Keep source failures separate from successful empty searches. */
-    /** @param {MagnetSource[]} sources @param {string} keyword @param {JQueryHandle | Document} root @param {(outcome: MagnetSourceOutcome) => void} [onOutcome] @param {LifecycleScope} [scope] @param {boolean} [refreshCache] @returns {Promise<MagnetSourceOutcome[]>} */
-    async querySources(sources, keyword, root, onOutcome, scope, refreshCache = false) {
-        return mapLimit(sources, 3, async source => {
-            scope?.assertActive();
-            /** @type {MagnetSourceOutcome} */ let outcome;
-            try {
-                const results = await source.search(keyword, root, scope, refreshCache);
-                outcome = { source, status: results.length ? "success" : "empty", results };
-            } catch (error) {
-                scope?.assertActive();
-                this.diagnostics?.recordError?.({ source: "magnet-hub", message: `磁力源 ${source.name} 请求失败`, error });
-                outcome = { source, status: "error", results: [] };
-            }
-            onOutcome?.(outcome);
-            return outcome;
-        });
-    }
-    /** Bind delegated copy actions once for this result panel. @param {JQueryHandle} panel */
-    bindResultActions(panel) {
-        if (panel.data("jhsMagnetCopyBound")) return;
-        panel.data("jhsMagnetCopyBound", true).on("click", ".copy-btn", async (/** @type {MouseEvent} */ event) => {
-            const button = this.jquery(event.currentTarget), label = button.data("jhsCopyLabel") ?? button.text();
-            button.data("jhsCopyLabel", label);
-            try {
-                if (!await this.clipboard.copyText("磁力链接", button.data("magnet"))) return;
-            } catch (error) {
-                this.diagnostics?.recordError?.({ source: "magnet-hub", message: "复制磁力链接失败", error });
+
+        container.data("jhsMagnetWorkspace", ws);
+        container.data("jhsOpenExternalMagnets", () => {
+            if (!ws || ws.disposed || mountScope.disposed) return;
+            const extIds = ws.availableSources
+                .filter((src) => src.enabled !== false && !String(src.id).startsWith("native-"))
+                .map((src) => src.id);
+            if (!extIds.length) {
+                ws.dispose();
+                container.empty().append(this.jquery('<div class="magnet-query-status" role="status"></div>').text("第三方磁力来源未启用，请前往资源来源设置"));
                 return;
             }
-            if (this.scope?.disposed || !button[0]?.isConnected) return;
-            button.data("jhsCopyTimer")?.();
-            button.addClass("copied").text("已复制");
-            const release = this.scope.ownTimeout(setTimeout(() => {
-                release();
-                button.removeData("jhsCopyTimer").removeClass("copied").text(label);
-            }, 2000));
-            button.data("jhsCopyTimer", release);
+            const sameSet = ws.selectedSourceIds.size === extIds.length && extIds.every((id) => ws.selectedSourceIds.has(id));
+            if (sameSet && (ws.queryPending || ws.aggregateLoaded)) return;
+            ws.selectedSourceIds = new Set(extIds);
+            ws._renderSourcePicker();
+            void ws.loadAggregate();
         });
-    }
-    /** @param {CustomSource} config @param {string} keyword @param {LifecycleScope} [scope] @param {boolean} [refreshCache] */
-    async searchCustomSource(config, keyword, scope, refreshCache) {
-        const url = config.searchUrlTemplate.replaceAll("{keyword}", encodeURIComponent(keyword));
-        const payload = await this.requestSource(config.id, url, { scope, refreshCache, ttlMs: CACHE_TTL.magnet, custom: true, responseType: config.parserType === "json" ? "json" : "text" });
-        return parseCustomMagnetResponse(config, "json" === config.parserType && "string" === typeof payload ? JSON.parse(payload) : payload, config.id);
-    }
-    /** 通过统一 HTTP/URL Policy 边界请求磁力来源。 */
-    /** @param {string} sourceId @param {string} url @param {MagnetRequestOptions} [options] */
-    async requestSource(sourceId, url, options = {}) {
-        const response = await this.http.request({
-            providerId: `magnet:${sourceId}`, method: options.method || "GET", url, body: options.body,
-            headers: options.headers, responseType: options.responseType || "text",
-            refreshCache: options.refreshCache,
-            cacheScope: options.method && options.method !== "GET" ? "none" : "public", ttlMs: options.ttlMs ?? CACHE_TTL.magnet,
-            urlPolicy: options.custom ? { trustClass: "custom-public" } : { trustClass: "builtin-public", hosts: options.hosts || [new URL(url).hostname] },
-        }, options.scope ?? this.scope);
-        return response.data;
-    }
-    /** @param {MagnetResult[]} results */
-    async applyRuntimeRules(results, showHidden = false) {
-        const service = this.resourceSettings, [tags, filters] = await Promise.all([service.getMagnetTagRules(), service.getMagnetFilterRules()]);
-        return /** @type {MagnetResult[]} */ (/** @type {unknown} */ (results.map((result => applyMagnetRules(result, tags, filters.filter((/** @type {any} */ rule) => (rule.target || "title") === "title"), filters.filter((/** @type {any} */ rule) => rule.target === "file")))).filter(result => showHidden || !result.hidden)));
-    }
-    /** @param {JQueryHandle} panel @param {MagnetResult[]} results @param {string} sourceName */
-    async displayResults(panel, results, sourceName) {
-        this.bindResultActions(panel);
-        let view = panel.data("jhsMagnetView");
-        if (!view || view.root[0].parentNode !== panel[0]) {
-            view = new MagnetResultsView(panel, this.jquery, view?.preferences());
-            panel.data("jhsMagnetView", view);
-        }
-        view.update(results, this.offlineEnabled());
-    }
 
-    offlineEnabled() {
-        const cloud = this.resourceSettings.getCloudSettings?.();
-        return !cloud || cloud.enable123Offline || cloud.enable115Offline;
-    }
-    /** @param {MagnetResult} e */
-    calcMagnetScore(e) {
-        return calcMagnetScore(e);
+        void ws.loadAggregate();
+        return container;
     }
 }

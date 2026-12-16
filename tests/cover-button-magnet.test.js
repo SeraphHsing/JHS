@@ -542,7 +542,8 @@ describe("list card magnet and subtitle quick buttons", () => {
         await vi.waitFor(() => expect(workspace.root.querySelector(".jhs-offline-btn")).not.toBeNull());
         expect(/** @type {any} */ (workspace.root.querySelector(".magnet-container")).__jhsMovieContext).toMatchObject({ carNum: "JAVDB-W1", displayCarNum: "BLACKED" });
         expect(workspace.root.querySelector('[data-engine="native-javdb"]')).toBeNull();
-        expect(workspace.root.querySelector('[data-engine="ext-src"]')).not.toBeNull();
+        expect(workspace.root.querySelector('[data-role="source-picker-menu"] input[value="ext-src"]')).not.toBeNull();
+        await vi.waitFor(() => expect(workspace.root.querySelector('.jhs-magnet-source-chip[data-source-id="ext-src"]')).not.toBeNull());
 
         // Simulate missing globalThis.$ so readOwnedMovieContext relies on __jhsMovieContext.
         const savedDollar = /** @type {any} */ (globalThis).$;
@@ -670,14 +671,14 @@ describe("list card magnet and subtitle quick buttons", () => {
         });
         expect(workspace).not.toBeNull();
         await vi.waitFor(() => expect(workspace.root.querySelector(".magnet-result")).not.toBeNull());
-        await vi.waitFor(() => expect(workspace.root.querySelector(".magnet-loading")).toBeNull());
+        await vi.waitFor(() => expect(workspace.data?.workspace?.queryPending ?? workspace.workspace?.queryPending).toBe(false));
         await Promise.resolve();
         // Only the dialog cleanup should remain on featureScope after query completes.
         expect(featureScope.cleanups.size).toBe(1);
         // Triggering a second search while dialog is open must not accumulate cleanups on featureScope.
-        /** @type {HTMLButtonElement} */ (workspace.root.querySelector('[title="跳过缓存重新查询"]')).click();
+        /** @type {HTMLButtonElement} */ (workspace.root.querySelector('[data-action="refresh"]')).click();
         await vi.waitFor(() => expect(searchSource).toHaveBeenCalledTimes(2));
-        await vi.waitFor(() => expect(workspace.root.querySelector(".magnet-loading")).toBeNull());
+        await vi.waitFor(() => expect(workspace.workspace?.queryPending).toBe(false));
         await Promise.resolve();
         expect(featureScope.cleanups.size).toBe(1);
         workspace.close();
@@ -726,16 +727,123 @@ describe("list card magnet and subtitle quick buttons", () => {
         const firstScope = pending[0].scope;
         expect(firstScope.disposed).toBe(false);
 
-        // Switching engine tab must abort the previous in-flight queryScope.
-        /** @type {HTMLButtonElement} */ (hub[0].querySelector('[data-engine="ext-2"]')).click();
-        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        // Toggling a source checkbox in the picker must abort the previous in-flight queryScope.
+        const ext2Input = /** @type {HTMLInputElement} */ (hub[0].querySelector('[data-role="source-picker-menu"] input[value="ext-2"]'));
+        ext2Input.checked = true;
+        ext2Input.dispatchEvent(new Event("change", { bubbles: true }));
+        await vi.waitFor(() => expect(pending).toHaveLength(3));
         expect(firstScope.disposed).toBe(true);
         expect(firstScope.signal.aborted).toBe(true);
 
         const secondScope = pending[1].scope;
+        const latestScope = pending[2].scope;
         expect(secondScope.disposed).toBe(false);
+        expect(latestScope.disposed).toBe(false);
         featureScope.dispose();
         expect(secondScope.disposed).toBe(true);
-        expect(secondScope.signal.aborted).toBe(true);
+        expect(latestScope.disposed).toBe(true);
+        expect(latestScope.signal.aborted).toBe(true);
+    });
+
+    it("supports optional magnet.open parameters (carNum, movieMeta, title, nativeRows, trigger) for cross-surface callers", async () => {
+        const searchSource = vi.fn(async () => []);
+        const commands = new CommandRegistry();
+        const diagnostics = new DiagnosticsService();
+        const settings = createSettings({ enable115Offline: false, enable123Offline: false });
+        const dialog = createDialogPort(document);
+        const container = new DependencyContainer()
+            .register(PORT.style, new BrowserStyleAdapter(document))
+            .register(SERVICE.clog, { debug: vi.fn(), warn: vi.fn(), error: vi.fn() })
+            .register(SERVICE.storage, { getLocal: () => null, setLocal: vi.fn() })
+            .register(SERVICE.http, { request: vi.fn() })
+            .register(SERVICE.magnet, {
+                getBuiltInSources: () => [{ id: "ext-src", name: "ExtSrc", baseUrl: "https://ext.example.test", enabled: true }],
+                searchSource,
+                getSourceTargetUrl: (_id, keyword) => `https://ext.example.test/${keyword}`,
+            })
+            .register(SERVICE.clipboard, { copyText: vi.fn(async () => true) })
+            .register(SERVICE.dialog, dialog)
+            .register(SERVICE.domUi, { jquery: jqueryFactory, getResponsiveArea: () => ["720px", "700px"] })
+            .register(SERVICE.notifications, { info: vi.fn(), error: vi.fn(), ok: vi.fn() })
+            .register(SERVICE.settings, Object.assign(settings, { get: vi.fn(async () => undefined), set: vi.fn(async () => {}) }))
+            .register(SERVICE.offline, { api: {}, receipts: {}, pan123Credential: { startTokenSync: vi.fn(), getStoredToken: vi.fn(async () => "") } })
+            .register(SERVICE.state, {})
+            .register(SERVICE.events, { on: () => () => {} });
+        const runtime = new FeatureRuntime({ container, commands, diagnostics, disabled: [], site: "javdb", route: "detail" });
+        runtime.register(externalBridgeManifest);
+        runtime.register(magnetDialogManifest);
+        await runtime.start();
+
+        const trigger = document.createElement("button");
+        document.body.append(trigger);
+        const handle = await commands.execute("magnet.open", {
+            carNum: "SSIS-777",
+            keyword: "SSIS-777",
+            movieMeta: { maker: "S1", actress: "三上悠亜" },
+            title: "Original Title",
+            nativeRows: [{ title: "站内ED2K", magnet: "ed2k://|file|SSIS-777.mp4|1024|0123456789abcdef0123456789abcdef|/", sourceKey: "native-javdb" }],
+            trigger,
+        });
+        expect(handle).not.toBeNull();
+        expect(handle.root.__jhsMovieContext).toMatchObject({ carNum: "SSIS-777", maker: "S1", title: "Original Title" });
+        await vi.waitFor(() => expect(searchSource).toHaveBeenCalledWith("ext-src", "SSIS-777", expect.any(Object)));
+        handle.close();
+        (await runtime.activate("external-bridge")).dispose();
+        (await runtime.activate("magnet-dialog")).dispose();
+    });
+
+    it("aborts in-flight queries and discards late results when closing openDialog", async () => {
+        /** @type {Array<{ scope: LifecycleScope, resolve: (value: any[]) => void }>} */
+        const pending = [];
+        const searchSource = vi.fn((_id, _keyword, options) => new Promise((resolve) => {
+            pending.push({ scope: options.scope, resolve });
+        }));
+        const featureScope = new LifecycleScope("magnet-dialog-abort-scope");
+        scopes.push(featureScope);
+        const dialog = createDialogPort(document);
+
+        const controller = new MagnetHubController({
+            storage: { getLocal: () => null, setLocal: vi.fn() },
+            http: { request: vi.fn() },
+            magnet: {
+                getBuiltInSources: () => [{ id: "ext-src", name: "ExtSrc", baseUrl: "https://ext.example.test", enabled: true }],
+                searchSource,
+                getSourceTargetUrl: (_id, keyword) => `https://ext.example.test/${keyword}`,
+            },
+            resourceSettings: {
+                getBuiltInSources: async () => [],
+                getMagnetSources: async () => [],
+                getMagnetTagRules: async () => [],
+                getMagnetFilterRules: async () => [],
+                getCloudSettings: () => ({ enable123Offline: false, enable115Offline: false }),
+            },
+            scope: featureScope,
+            site: "javdb",
+            jquery: jqueryFactory,
+            clipboard: { copyText: vi.fn(async () => true) },
+            dialog,
+            ui: { jquery: jqueryFactory },
+            notifications: { info: vi.fn(), error: vi.fn(), ok: vi.fn() },
+            diagnostics: { recordError: vi.fn() },
+        });
+
+        const handle = controller.openDialog({
+            movieContext: { carNum: "ABC-123" },
+            excludeNative: true,
+        });
+        expect(handle).not.toBeNull();
+        await vi.waitFor(() => expect(pending).toHaveLength(1));
+        const inFlightScope = pending[0].scope;
+        expect(inFlightScope.disposed).toBe(false);
+
+        handle.close();
+        expect(inFlightScope.disposed).toBe(true);
+        expect(inFlightScope.signal.aborted).toBe(true);
+
+        pending[0].resolve([{ title: "Late magnet", magnet: "magnet:?xt=urn:btih:" + "1".repeat(40), source: "ext-src" }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(handle.root.querySelector(".magnet-result")).toBeNull();
+        expect(controller.diagnostics.recordError).not.toHaveBeenCalled();
     });
 });

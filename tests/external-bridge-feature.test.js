@@ -67,7 +67,7 @@ describe("external bridge Feature ownership", () => {
     });
 
     it("declares the host and state boundaries required by page-scoped offline actions", () => {
-        expect(externalBridge.optionalRequires).toContain(PORT.host);
+        expect(externalBridge.optionalRequires).toEqual(expect.arrayContaining([PORT.host, SERVICE.movie, SERVICE.translation]));
         expect(externalBridge.requires).toContain(SERVICE.state);
         expect(externalBridge.requires).not.toContain(SERVICE.movie);
     });

@@ -17,8 +17,33 @@ function installMockBridges(page) {
         queueMicrotask(() => options.onload?.({ status: 200, responseText: html, response: html, responseHeaders: "content-type: text/html" }));
         return { abort() {} };
       }
-      if (url.includes("u3c3.com") || url.includes("nyaa.si") || url.includes("btsow")) {
+      if (url.includes("u3c3.com")) {
+        const html = "<!doctype html><html><head><script>function search21(){var t=\"mock1234\";}</script></head><body><table class=\"torrent-list\"><tbody></tbody></table></body></html>";
+        queueMicrotask(() => options.onload?.({ status: 200, responseText: html, response: html, responseHeaders: "content-type: text/html" }));
+        return { abort() {} };
+      }
+      if (url.includes("nyaa.si") || url.includes("btsow")) {
         const html = "<!doctype html><html><body><table class=\"torrent-list\"><tbody></tbody></table></body></html>";
+        queueMicrotask(() => options.onload?.({ status: 200, responseText: html, response: html, responseHeaders: "content-type: text/html" }));
+        return { abort() {} };
+      }
+      if (url.includes("sokitty")) {
+        const html = "<!doctype html><html><head><title>SoKitty 搜索结果</title></head><body></body></html>";
+        queueMicrotask(() => options.onload?.({ status: 200, responseText: html, response: html, responseHeaders: "content-type: text/html" }));
+        return { abort() {} };
+      }
+      if (url.includes("xn--mag-zna.net")) {
+        const html = "<!doctype html><html><body><input name=\"q\" value=\"\"></body></html>";
+        queueMicrotask(() => options.onload?.({ status: 200, responseText: html, response: html, responseHeaders: "content-type: text/html" }));
+        return { abort() {} };
+      }
+      if (url.includes("jdforrepam.com")) {
+        const payload = JSON.stringify({ success: 1, data: { movies: [] } });
+        queueMicrotask(() => options.onload?.({ status: 200, responseText: payload, response: { success: 1, data: { movies: [] } }, responseHeaders: "content-type: application/json" }));
+        return { abort() {} };
+      }
+      if (url.includes("javdb.com")) {
+        const html = "<!doctype html><html><body><div class=\"movie-list\"></div></body></html>";
         queueMicrotask(() => options.onload?.({ status: 200, responseText: html, response: html, responseHeaders: "content-type: text/html" }));
         return { abort() {} };
       }

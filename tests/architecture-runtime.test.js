@@ -101,7 +101,7 @@ describe("architecture runtime contracts", () => {
         expect(featureManifests.find((item) => item.id === "detail").contributes).not.toContain("detail.javbus-images");
         expect(featureManifests.find((item) => item.id === "external-bridge").contributes).toContain("detail.external-magnets");
         expect(featureManifests.find((item) => item.id === "external-bridge").contributes).toContain("external-bridge.javtrailers");
-        expect(featureManifests.find((item) => item.id === "external-bridge")).toMatchObject({ requires: expect.arrayContaining([SERVICE.notifications]), optionalRequires: [PORT.host, SERVICE.movie] });
+        expect(featureManifests.find((item) => item.id === "external-bridge")).toMatchObject({ requires: expect.arrayContaining([SERVICE.notifications]), optionalRequires: [PORT.host, SERVICE.movie, SERVICE.translation] });
         expect(featureManifests.find((item) => item.id === "fc2-catalog")).toMatchObject({ sites: ["javdb"], startup: "idle", requires: expect.arrayContaining([PORT.host, SERVICE.movie]), contributes: ["detail.fc2-lookup"], providesCommands: ["fc2-catalog.ensure"] });
         expect(featureManifests.find((item) => item.id === "detail").contributes).not.toContain("detail.fc2-lookup");
         expect(featureManifests.find((item) => item.id === "external-bridge").contributes).not.toContain("external-bridge.115-match");

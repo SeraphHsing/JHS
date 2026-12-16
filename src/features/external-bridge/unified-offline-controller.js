@@ -1,14 +1,17 @@
 // @ts-check
 import { normalizeCarNum } from "../../core/constants.js";
+import { normalizeMagnetKey } from "../../core/magnet-model.js";
 import { JAVDB_WORK_KEY } from "../../core/movie-identity.js";
 import { offlineErrorLabel } from "../../core/offline-error-label.js";
 import { OFFLINE_PROVIDER_INTEGRATIONS } from "../../core/offline-submission-state.js";
+import { templateUses115Variable } from "../../core/one-one-five-file-identity.js";
 import {
     build115TemplateFields,
     extractLocal115Code,
     is115Fc2Code,
     render115DirPath,
 } from "../../core/one-one-five-organize-rules.js";
+import { readOriginalCardTitle, readRenderedPageTitleZh, resolveTitleZhThreeTier } from "./one-one-five-title-zh.js";
 
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 import { JhsError } from "../../core/jhs-error.js";
@@ -237,7 +240,7 @@ function withTimeout(promise, timeoutMs, setTimeoutFn, clearTimeoutFn) {
 
 /** Owns offline providers, detail controls, and submission state inside the External Bridge Feature. */
 export class UnifiedOfflineController {
-    /** @param {{document?:Document, window?:any, route?:string, site?:string, hostAdapter:any, offline:any, organize?:any, movie?:any, resolveActorFolderRoute?:ActorFolderRouteResolver|null, submissionReceipts?:any, submissionSession?:()=>number|null, dialog:any, state:any, settings:any, styles:any, events:any, pan123Credential:any, ui:any, notifications:any, diagnostics:any, scope:any}} options */
+    /** @param {{document?:Document, window?:any, route?:string, site?:string, hostAdapter:any, offline:any, organize?:any, movie?:any, translation?:any, resolveActorFolderRoute?:ActorFolderRouteResolver|null, submissionReceipts?:any, submissionSession?:()=>number|null, dialog:any, state:any, settings:any, styles:any, events:any, pan123Credential:any, ui:any, notifications:any, diagnostics:any, scope:any}} options */
     constructor(options) {
         this.document = options.document ?? globalThis.document;
         this.window = options.window ?? this.document?.defaultView ?? globalThis.window;
@@ -247,6 +250,7 @@ export class UnifiedOfflineController {
         this.offline = options.offline;
         this.organize = options.organize ?? null;
         this.movie = options.movie ?? null;
+        this.translation = options.translation ?? null;
         this.resolveActorFolderRoute = typeof options.resolveActorFolderRoute === "function" ? options.resolveActorFolderRoute : null;
         this.submissionReceipts = options.submissionReceipts;
         this.submissionSession = options.submissionSession;
@@ -547,13 +551,14 @@ export class UnifiedOfflineController {
 
     /** @param {JQueryHandle} button @param {any} [explicitContext] */
     getVideoInfo(button, explicitContext = null) {
+        const $ = this.getJQuery();
         const trigger = button?.[0] || button;
         const item = this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger));
         const attrCarNum = trigger?.getAttribute?.("data-car-num")?.trim();
         const attrTitle = trigger?.getAttribute?.("data-title")?.trim();
         const result = resolveMovieContext({
             explicitContext, trigger,
-            listResolver: () => item ? readListItem(item) : null,
+            listResolver: () => item ? readListItem(item, $) : null,
             nativeResolver: () => this.route === "detail" ? this.hostAdapter?.readMovieInfo?.() ?? this.hostAdapter?.readMovieRef?.() : null,
             legacyResolver: () => this.hostAdapter?.readMovieInfo?.() ?? this.hostAdapter?.readMovieRef?.() ?? (attrCarNum ? { carNum: attrCarNum, ...(attrTitle && { title: attrTitle }) } : null),
             logger: (message, context) => this.diagnostics?.recordError?.({ source: "offline-movie-context", featureId: "external-bridge", message, context }),
@@ -602,15 +607,23 @@ export class UnifiedOfflineController {
                 hostDetail = candidate;
             }
         }
-        const listItem = this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger));
-        const fc2Root = trigger?.closest?.(".jhs-fc2-workspace, .jhs-fc2-detail, .jhs-fc2-dialog, [data-jhs-fc2-root]") || null;
+        const listItem = info?.listItem || this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger)) || null;
+        const fc2Root = info?.fc2Root || trigger?.closest?.(".jhs-fc2-workspace, .jhs-fc2-detail, .jhs-fc2-dialog, [data-jhs-fc2-root]") || null;
 
-        const title = String(
+        const rawTitle = String(
             info?.title
             || trigger?.getAttribute?.("data-title")
             || hostDetail?.title
             || ""
         ).trim();
+        const title = listItem ? readOriginalCardTitle(listItem, rawTitle) : rawTitle;
+        const explicitTitleZh = String(info?.titleZh ?? info?.titlezh ?? "").trim();
+        const titleZh = explicitTitleZh || readRenderedPageTitleZh({
+            document: this.document,
+            trigger,
+            listItem,
+            fc2Root,
+        });
 
         const rawActorSource = typeof info?.actress === "string"
             ? (info.actress.trim() ? info.actress : (Array.isArray(info.actors) ? info.actors : ""))
@@ -644,6 +657,7 @@ export class UnifiedOfflineController {
             code,
             carNum,
             title,
+            titleZh,
             actor: actors[0] || "",
             actors,
             date,
@@ -658,102 +672,129 @@ export class UnifiedOfflineController {
         return snapshot;
     }
 
-    /** Enrich missing template metadata fields on demand via SERVICE.movie without ever blocking submission.
+    /** Enrich missing template metadata fields on demand via SERVICE.movie and resolve `${titlezh}` without blocking submission.
      * @param {Record<string, any>} snapshot
      * @param {Record<string, any>} info
      * @param {{dirTemplate:string, folderTemplate:string, renameTemplate:string}} organizeSettings
      * @param {() => boolean} active
+     * @param {{trigger?: Element | null, listItem?: Element | null, fc2Root?: Element | null}} [triggerContext]
      */
-    async enrichMetadataOnDemand(snapshot, info, organizeSettings, active) {
+    async enrichMetadataOnDemand(snapshot, info, organizeSettings, active, triggerContext = {}) {
         const carNum = snapshot.carNum;
-        if (!carNum || !snapshot.code || is115Fc2Code(snapshot.code)) return snapshot;
-        if (!this.movie || (typeof this.movie.resolve !== "function" && typeof this.movie.detail !== "function")) return snapshot;
+        if (!carNum) return snapshot;
 
         const effectiveRenameTemplate = organizeSettings.renameTemplate || "${code}${suffix}";
-        const referencedVars = extractTemplateVariables([
+        const templates = [
             organizeSettings.dirTemplate,
             organizeSettings.folderTemplate,
             effectiveRenameTemplate,
-        ]);
-        const missingFields = [...referencedVars].filter((name) => TEMPLATE_META_FIELDS.has(name) && isTemplateFieldMissing(snapshot, name));
-        if (!missingFields.length) return snapshot;
+        ];
+        const usesTitleZh = templateUses115Variable(templates, "titlezh");
 
-        const pageHadMeta = hasAnyPageMetadata(snapshot);
-        try {
-            const setTimeoutFn = this.window.setTimeout.bind(this.window);
-            const clearTimeoutFn = this.window.clearTimeout.bind(this.window);
-            /** @type {Record<string, any> | null} */
-            let resolvedRef = info?.movieId ? { carNum, movieId: info.movieId, providerId: info.providerId || "javdb" } : null;
-            /** @type {Record<string, any> | null} */
-            let detail = null;
+        if (snapshot.code && !is115Fc2Code(snapshot.code) && this.movie && (typeof this.movie.resolve === "function" || typeof this.movie.detail === "function")) {
+            const referencedVars = extractTemplateVariables(templates);
+            const missingFields = [...referencedVars].filter((name) => TEMPLATE_META_FIELDS.has(name) && isTemplateFieldMissing(snapshot, name));
+            if (usesTitleZh && !snapshot.titleZh && isTemplateFieldMissing(snapshot, "title") && !missingFields.includes("title")) {
+                missingFields.push("title");
+            }
+            if (missingFields.length) {
+                const pageHadMeta = hasAnyPageMetadata(snapshot);
+                try {
+                    const setTimeoutFn = this.window.setTimeout.bind(this.window);
+                    const clearTimeoutFn = this.window.clearTimeout.bind(this.window);
+                    /** @type {Record<string, any> | null} */
+                    let resolvedRef = info?.movieId ? { carNum, movieId: info.movieId, providerId: info.providerId || "javdb" } : null;
+                    /** @type {Record<string, any> | null} */
+                    let detail = null;
 
-            const enrichTask = (async () => {
-                if (!resolvedRef && typeof this.movie.resolve === "function") {
-                    resolvedRef = await this.movie.resolve({ carNum }, { scope: this.scope });
-                }
-                if (!active()) return;
-                if (typeof this.movie.detail === "function") {
-                    if (resolvedRef?.movieId || resolvedRef?.providerId || typeof this.movie.resolve !== "function") {
-                        detail = await this.movie.detail(resolvedRef || { carNum }, { scope: this.scope });
+                    const enrichTask = (async () => {
+                        if (!resolvedRef && typeof this.movie.resolve === "function") {
+                            resolvedRef = await this.movie.resolve({ carNum }, { scope: this.scope });
+                        }
+                        if (!active()) return;
+                        if (typeof this.movie.detail === "function") {
+                            if (resolvedRef?.movieId || resolvedRef?.providerId || typeof this.movie.resolve !== "function") {
+                                detail = await this.movie.detail(resolvedRef || { carNum }, { scope: this.scope });
+                            }
+                        }
+                    })();
+
+                    await withTimeout(enrichTask, DEFAULT_META_ENRICH_TIMEOUT_MS, setTimeoutFn, clearTimeoutFn);
+                    if (!active()) return snapshot;
+
+                    const merged = detail || resolvedRef;
+                    if (merged && typeof merged === "object") {
+                        let enrichedAny = false;
+                        const fillString = (/** @type {string} */ key, /** @type {unknown} */ candidate) => {
+                            if (snapshot[key]) return;
+                            const value = String(candidate ?? "").trim();
+                            if (value) {
+                                snapshot[key] = value;
+                                enrichedAny = true;
+                            }
+                        };
+                        fillString("title", merged.title);
+                        if (!snapshot.actor && !snapshot.actors.length) {
+                            const enrichedActors = extractActorNames(merged.actress ?? merged.actor ?? merged.actors);
+                            if (enrichedActors.length) {
+                                snapshot.actors = enrichedActors;
+                                snapshot.actor = enrichedActors[0];
+                                enrichedAny = true;
+                            }
+                        }
+                        if (!snapshot.date) {
+                            const enrichedDate = normalizeMetaDate(merged.releaseDate ?? merged.publishTime ?? merged.date);
+                            if (enrichedDate) {
+                                snapshot.date = enrichedDate;
+                                enrichedAny = true;
+                            }
+                        }
+                        if (!snapshot.year) {
+                            const yearMatch = String(merged.year ?? snapshot.date).match(/\d{4}/);
+                            if (yearMatch) {
+                                snapshot.year = yearMatch[0];
+                                enrichedAny = true;
+                            }
+                        }
+                        fillString("maker", merged.maker);
+                        fillString("series", merged.series);
+                        if (!snapshot.tags.length) {
+                            const enrichedTags = normalizeMetaTags(merged.tags);
+                            if (enrichedTags.length) {
+                                snapshot.tags = enrichedTags;
+                                enrichedAny = true;
+                            }
+                        }
+                        fillString("coverUrl", merged.coverUrl ?? merged.cover);
+
+                        if (enrichedAny) {
+                            const providerName = String(merged.providerId || resolvedRef?.providerId || "javdb").trim().toLowerCase() || "javdb";
+                            snapshot.metaSource = pageHadMeta ? `page+${providerName}` : providerName;
+                        }
                     }
+                } catch (error) {
+                    this.recordError("offline-meta-enrich", error);
                 }
-            })();
+            }
+        }
 
-            await withTimeout(enrichTask, DEFAULT_META_ENRICH_TIMEOUT_MS, setTimeoutFn, clearTimeoutFn);
-            if (!active()) return snapshot;
-
-            const merged = detail || resolvedRef;
-            if (!merged || typeof merged !== "object") return snapshot;
-
-            let enrichedAny = false;
-            const fillString = (/** @type {string} */ key, /** @type {unknown} */ candidate) => {
-                if (snapshot[key]) return;
-                const value = String(candidate ?? "").trim();
-                if (value) {
-                    snapshot[key] = value;
-                    enrichedAny = true;
-                }
-            };
-            fillString("title", merged.title);
-            if (!snapshot.actor && !snapshot.actors.length) {
-                const enrichedActors = extractActorNames(merged.actress ?? merged.actor ?? merged.actors);
-                if (enrichedActors.length) {
-                    snapshot.actors = enrichedActors;
-                    snapshot.actor = enrichedActors[0];
-                    enrichedAny = true;
-                }
+        if (active() && usesTitleZh && !snapshot.titleZh && snapshot.title) {
+            const { titleZh } = await resolveTitleZhThreeTier({
+                templates,
+                title: snapshot.title,
+                carNum,
+                document: this.document,
+                trigger: triggerContext.trigger ?? null,
+                listItem: triggerContext.listItem ?? null,
+                fc2Root: triggerContext.fc2Root ?? null,
+                translation: this.translation,
+                scope: this.scope,
+                timeoutMs: 5000,
+                onError: (error) => this.recordError("offline-titlezh-enrich", error),
+            });
+            if (active() && titleZh && !snapshot.titleZh) {
+                snapshot.titleZh = titleZh;
             }
-            if (!snapshot.date) {
-                const enrichedDate = normalizeMetaDate(merged.releaseDate ?? merged.publishTime ?? merged.date);
-                if (enrichedDate) {
-                    snapshot.date = enrichedDate;
-                    enrichedAny = true;
-                }
-            }
-            if (!snapshot.year) {
-                const yearMatch = String(merged.year ?? snapshot.date).match(/\d{4}/);
-                if (yearMatch) {
-                    snapshot.year = yearMatch[0];
-                    enrichedAny = true;
-                }
-            }
-            fillString("maker", merged.maker);
-            fillString("series", merged.series);
-            if (!snapshot.tags.length) {
-                const enrichedTags = normalizeMetaTags(merged.tags);
-                if (enrichedTags.length) {
-                    snapshot.tags = enrichedTags;
-                    enrichedAny = true;
-                }
-            }
-            fillString("coverUrl", merged.coverUrl ?? merged.cover);
-
-            if (enrichedAny) {
-                const providerName = String(merged.providerId || resolvedRef?.providerId || "javdb").trim().toLowerCase() || "javdb";
-                snapshot.metaSource = pageHadMeta ? `page+${providerName}` : providerName;
-            }
-        } catch (error) {
-            this.recordError("offline-meta-enrich", error);
         }
         return snapshot;
     }
@@ -886,6 +927,7 @@ export class UnifiedOfflineController {
     async resolve115TargetFolder({ info, metaSnapshot, accountId, organizeSettings, bypassOrganize, options, active }) {
         let fallbackPendingTargetDirPath = "";
 
+        let actorPathHandled = false;
         if (!bypassOrganize) {
             // Tier 1: ActorFolders explicit route seam (PR 4 reservation)
             let actorRoute = null;
@@ -912,7 +954,6 @@ export class UnifiedOfflineController {
             }
             if (!active()) return null;
 
-            let actorPathHandled = false;
             if (actorRoute) {
                 const rawStr = typeof actorRoute === "string" ? actorRoute.trim() : "";
                 const explicitId = typeof actorRoute === "object"
@@ -976,6 +1017,7 @@ export class UnifiedOfflineController {
                 targetFolderPath: "",
                 submitFolderId: fixedFolderId,
                 pendingTargetDirPath: fallbackPendingTargetDirPath,
+                pendingDirFromTemplate: Boolean(fallbackPendingTargetDirPath && !actorPathHandled),
                 tier: "fixed-folder",
             };
         }
@@ -986,6 +1028,7 @@ export class UnifiedOfflineController {
             targetFolderPath: "/",
             submitFolderId: "",
             pendingTargetDirPath: fallbackPendingTargetDirPath,
+            pendingDirFromTemplate: Boolean(fallbackPendingTargetDirPath && !actorPathHandled),
             tier: "root",
         };
     }
@@ -1351,7 +1394,7 @@ export class UnifiedOfflineController {
                 let organizeAccountId = "";
                 /** @type {Record<string, any> | null} */
                 let metaSnapshot = null;
-                /** @type {{targetFolderId:string, targetFolderPath:string, submitFolderId:string, pendingTargetDirPath:string, tier:string} | null} */
+                /** @type {{targetFolderId:string, targetFolderPath:string, submitFolderId:string, pendingTargetDirPath:string, pendingDirFromTemplate?:boolean, tier:string} | null} */
                 let resolvedTarget = null;
                 /** @type {{beforeIds:string[], beforeFolderIds:any[], folderPath:string}} */
                 let beforeSnapshot = { beforeIds: [], beforeFolderIds: [], folderPath: "" };
@@ -1374,7 +1417,9 @@ export class UnifiedOfflineController {
                             }
                             metaSnapshot = this.collectOrganizeMetadata(info, button);
                             if (shouldRunOrganize) {
-                                await this.enrichMetadataOnDemand(metaSnapshot, info, organizeSettings, active);
+                                const listItem = info?.listItem || this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger)) || null;
+                                const fc2Root = info?.fc2Root || trigger?.closest?.(".jhs-fc2-workspace, .jhs-fc2-detail, .jhs-fc2-dialog, [data-jhs-fc2-root]") || null;
+                                await this.enrichMetadataOnDemand(metaSnapshot, info, organizeSettings, active, { trigger, listItem, fc2Root });
                                 if (!active()) {
                                     await restorePendingReceipt();
                                     return false;
@@ -1446,6 +1491,14 @@ export class UnifiedOfflineController {
                     }
                 }
                 if (submitted && active()) this.registry.updateAvailability(selected.provider.id, { available: true, authState: "ready", reason: "最近提交成功" });
+                if (submitted) {
+                    void this.events?.emit?.("offline-receipt-updated", {
+                        resource: resourceKey,
+                        rawResource: String(resource ?? "").trim(),
+                        normalizedKey: normalizeMagnetKey(resource) || resourceKey,
+                        providerId: selected.provider.id,
+                    }, { broadcast: false });
+                }
                 const failureRecord = /** @type {any} */ (failure);
                 if (["SUBMIT_CANCELLED", "SERVICE_DISABLED", "ABORTED"].includes(failureRecord?.code) && !dispatched) throw failure;
                 try {
@@ -1474,6 +1527,8 @@ export class UnifiedOfflineController {
                                 targetFolderId: resolvedTarget.targetFolderId,
                                 targetFolderPath: resolvedTarget.targetFolderPath,
                                 pendingTargetDirPath: resolvedTarget.pendingTargetDirPath || "",
+                                dirTemplate: organizeSettings.dirTemplate,
+                                pendingDirFromTemplate: Boolean(resolvedTarget.pendingTargetDirPath && resolvedTarget.tier !== "actor-folder" && resolvedTarget.pendingDirFromTemplate !== false),
                                 beforeIds: beforeSnapshot.beforeIds,
                                 beforeFolderIds: beforeSnapshot.beforeFolderIds,
                                 meta: metaSnapshot ?? { metaSource: "none" },

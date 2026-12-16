@@ -12,6 +12,7 @@ export default defineFeature({
     routes: ["list", "detail", "owned-detail"],
     startup: "on-command",
     requires: [PORT.style, SERVICE.storage, SERVICE.http, SERVICE.magnet, SERVICE.clipboard, SERVICE.dialog, SERVICE.domUi, SERVICE.notifications, SERVICE.settings],
+    optionalRequires: [SERVICE.offline, SERVICE.events],
     contributes: [],
     providesCommands: ["magnet.open"],
     activate: async (/** @type {any} */ deps, /** @type {any} */ runtime) => {
@@ -29,6 +30,8 @@ export default defineFeature({
             notifications: deps[SERVICE.notifications],
             diagnostics: runtime.diagnostics,
             settings: deps[SERVICE.settings],
+            submissionReceipts: deps[SERVICE.offline]?.receipts ?? null,
+            events: deps[SERVICE.events] ?? null,
             resourceSettings: new ResourceSettingsService(deps[SERVICE.settings]),
         });
         return {

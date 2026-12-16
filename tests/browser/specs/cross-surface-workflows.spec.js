@@ -87,13 +87,20 @@ test("FC2 magnet result offline action preserves the dialog movie identity", asy
   await page.evaluate(async () => {
     await window.stateService.patch("ABC-001", { downloaded: false }, { type: "fixture-seed", record: { carNum: "ABC-001", url: "/v/abc-001", names: "" } });
     const hub = window.unsafeWindow.pluginManager.getBean("MagnetHubPlugin");
-    hub.initializeSources = async () => {
-      hub.searchEngines = [{
-        id: "fixture", name: "Fixture", targetPage: "#", targetUrl: () => "#",
-        search: async () => [{ title: "FC2 fixture magnet", magnet: "magnet:?xt=urn:btih:fc2-hub-fixture", size: "1 GB", seeders: 10 }],
-      }];
+    hub.resourceSettings.getBuiltInSources = async () => [{ id: "fixture", enabled: true }];
+    hub.resourceSettings.getMagnetSources = async () => [];
+    hub.resourceSettings.getMagnetTagRules = async () => [];
+    hub.resourceSettings.getMagnetFilterRules = async () => [];
+    hub.magnet = {
+      getBuiltInSources: () => [{ id: "fixture", name: "Fixture", enabled: true, baseUrl: "https://fixture.example" }],
+      searchSource: async () => [{
+        title: "FC2 fixture magnet",
+        magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        size: "1 GB",
+        seeders: 10,
+      }],
+      getSourceTargetUrl: () => "https://fixture.example",
     };
-    hub.applyRuntimeRules = async (results) => results;
     const offline = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin");
     offline.registry = {
       getCandidates: async () => [{ provider: { id: "fixture", name: "Fixture", isEnabled: async () => true, submit: async (_resource, info) => { window.__hubOfflineContext = info; } }, availability: { authState: "ready" } }],
@@ -119,22 +126,23 @@ test("FC2 aggregate magnet search excludes magnets from the underlying page", as
     link.textContent = "Underlying movie magnet";
     document.body.append(link);
     const hub = window.unsafeWindow.pluginManager.getBean("MagnetHubPlugin");
-    hub.magnet.getBuiltInSources = () => [];
-    hub.resourceSettings.getBuiltInSources = async () => [];
+    hub.resourceSettings.getBuiltInSources = async () => [{ id: "fixture", enabled: true }];
     hub.resourceSettings.getMagnetSources = async () => [];
     hub.resourceSettings.getMagnetTagRules = async () => [];
     hub.resourceSettings.getMagnetFilterRules = async () => [];
+    hub.magnet = {
+      getBuiltInSources: () => [{ id: "fixture", name: "Fixture", enabled: true, baseUrl: "https://fixture.example" }],
+      searchSource: async () => [{
+        title: "FC2 movie magnet",
+        magnet: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        size: "1 GB",
+      }],
+      getSourceTargetUrl: () => "https://fixture.example",
+    };
     hub.storage.setLocal("jhs_magnetHub_selectedEngine", "all");
   });
-  await dialog.locator(".jhs-fc2-workspace").evaluate((workspace) => {
-    const link = document.createElement("a");
-    link.href = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    link.textContent = "FC2 movie magnet";
-    workspace.append(link);
-  });
   await dialog.locator('[data-jhs-action="magnet-hub"]').click();
-  await expect(dialog.locator(".magnet-container .magnet-tab.active")).toHaveAttribute("data-engine", "all");
-  await expect(dialog.locator(".magnet-container .magnet-loading")).toHaveCount(0);
+  await expect(dialog.locator(".magnet-container .jhs-magnet-ws")).toBeVisible();
   await expect(dialog.locator(".magnet-container .magnet-result")).toHaveCount(1);
   await expect(dialog.locator(".magnet-container .magnet-result")).toContainText("FC2 movie magnet");
   await expect(dialog.locator(".magnet-container .magnet-result")).not.toContainText("Underlying movie magnet");

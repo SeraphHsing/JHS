@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { normalizeMagnetKey } from "../src/core/magnet-model.js";
 import { deduplicateMagnetResults, extractInfoHash } from "../src/services/magnet-source-registry.js";
 import { magnetSizeBytes, selectMagnetResults } from "../src/ui/detail/magnet-results.js";
 
@@ -31,5 +32,19 @@ describe("magnet result identity and selection", () => {
     it("places unknown seeder counts after a real zero", () => {
         const records = [null, "", undefined, -1, 0, 7].map(seeders => ({ seeders }));
         expect(selectMagnetResults(records, "seeders").map(item => item.seeders)).toEqual([7, 0, null, "", undefined, -1]);
+    });
+
+    it("normalizes ed2k:// keys by 32-hex MD4 hash and derives fallback sizeBytes", () => {
+        const hash = "0123456789abcdef0123456789abcdef";
+        const linkA = `ed2k://|file|MovieA.mp4|1073741824|${hash}|/`;
+        const linkB = `ed2k://|file|MovieA_dup.mp4|1073741824|${hash.toUpperCase()}|/`;
+        expect(normalizeMagnetKey(linkA)).toBe(`ed2k:${hash.toUpperCase()}`);
+        expect(normalizeMagnetKey(linkB)).toBe(`ed2k:${hash.toUpperCase()}`);
+        const sorted = selectMagnetResults(
+            [{ magnet: linkA, size: "" }, { magnet: link("1".repeat(40)), size: "2 GiB" }],
+            "size-desc",
+        );
+        expect(sorted[0].size).toBe("2 GiB");
+        expect(sorted[1].magnet).toBe(linkA);
     });
 });

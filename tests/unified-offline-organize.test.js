@@ -92,6 +92,8 @@ function createHarness(overrides = {}) {
         ...overrides.movie,
     };
 
+    const translation = overrides.translation === undefined ? null : overrides.translation;
+
     const hostAdapter = {
         site: "javdb",
         locateListItems: () => [],
@@ -116,6 +118,7 @@ function createHarness(overrides = {}) {
         getState: vi.fn(async () => ({ stateFlags: { downloaded: true } })),
     };
 
+    const events = { on: vi.fn(() => () => {}), emit: vi.fn(), ...overrides.events };
     const controller = new UnifiedOfflineController({
         window: dom.window,
         document: dom.window.document,
@@ -125,12 +128,14 @@ function createHarness(overrides = {}) {
         offline,
         organize,
         movie,
+        translation,
+        submissionReceipts: overrides.submissionReceipts,
         resolveActorFolderRoute: overrides.resolveActorFolderRoute,
         dialog: { open: vi.fn(() => 1), close: vi.fn() },
         state,
         settings,
         styles: { register: vi.fn(() => () => {}) },
-        events: { on: vi.fn(() => () => {}) },
+        events,
         pan123Credential: { getStoredToken: vi.fn(async () => "pan123-token") },
         ui: { jquery: $, confirm: vi.fn(), closePage: vi.fn(async () => true), getOwningLayerIndex: () => null },
         notifications,
@@ -149,6 +154,7 @@ function createHarness(overrides = {}) {
         controller,
         diagnostics,
         dom,
+        events,
         hostAdapter,
         lockCalls,
         locks,
@@ -469,6 +475,8 @@ describe("unified offline organize wiring", () => {
             targetFolderId: "888001",
             targetFolderPath: "/云下载/三上悠亜",
             pendingTargetDirPath: "",
+            dirTemplate: "云下载/${actor}",
+            pendingDirFromTemplate: false,
             beforeIds: ["f1", "d1", "d2", "d_other", "d3", "d4"],
             beforeFolderIds: [
                 { folderId: "d1", name: "SSIS-001 备份1", code: "SSIS-001", childIds: ["c1"] },
@@ -1092,6 +1100,217 @@ describe("unified offline organize wiring", () => {
         expect(actorErrFallback.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
             targetFolderId: "5193736",
             pendingTargetDirPath: "专属演员/三上悠亜",
+        }));
+    });
+
+    it("preserves original card title via data-jhs-original-title, captures translated titleZh, and forwards dirTemplate/pendingDirFromTemplate", async () => {
+        const translation = {
+            peekCached: vi.fn(async () => ""),
+            translate: vi.fn(async () => "不应触发在线翻译"),
+        };
+        const h = createHarness({
+            route: "list",
+            translation,
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${titlezh}",
+                oneOneFiveRenameTemplate: "${code} ${titlezh} - ${title}",
+            },
+        });
+        const card = h.$(`<div class="item" data-jhs-original-title="SSIS-001 原文タイトル" data-jhs-translation-key="k1">
+            <a href="/v/ssis-001" title="SSIS-001 已翻译中文标题">
+                <div class="video-title"><strong>SSIS-001</strong> SSIS-001 已翻译中文标题</div>
+            </a>
+            <button type="button" class="jhs-offline-btn" data-car-num="SSIS-001" data-title="SSIS-001 已翻译中文标题">离线</button>
+        </div>`).appendTo(h.dom.window.document.body);
+        h.hostAdapter.locateListItems = () => [card[0]];
+        h.hostAdapter.readMovieInfo = () => null;
+        h.movie.resolve.mockResolvedValueOnce({ carNum: "SSIS-001", movieId: "m-1", providerId: "javdb" });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, card.find(".jhs-offline-btn"));
+
+        expect(translation.translate).not.toHaveBeenCalled();
+        expect(h.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/已翻译中文标题", expect.any(Object));
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            dirTemplate: "云下载/${titlezh}",
+            pendingDirFromTemplate: false,
+            meta: expect.objectContaining({
+                title: "SSIS-001 原文タイトル",
+                titleZh: "SSIS-001 已翻译中文标题",
+            }),
+        }));
+    });
+
+    it("ignores pending/error DOM title placeholders, resolves cached/on-demand titleZh, and renders titlezh dirTemplate", async () => {
+        const translation = {
+            peekCached: vi.fn(async () => ""),
+            translate: vi.fn(async () => "SSIS-001 按需翻译中文"),
+        };
+        const h = createHarness({
+            translation,
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${titlezh}",
+                oneOneFiveRenameTemplate: "${code} ${titlezh}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "SSIS-001 日本語タイトル", actress: "三上悠亜" }),
+            },
+        });
+        h.$(`<div class="translated-title" aria-busy="true">翻译中…</div><div class="translated-title is-error">翻译失败</div>`).appendTo(h.dom.window.document.body);
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(translation.peekCached).toHaveBeenCalledOnce();
+        expect(translation.translate).toHaveBeenCalledOnce();
+        expect(h.offline.ensureFolderPath).toHaveBeenCalledWith("one115", "云下载/按需翻译中文", expect.any(Object));
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            dirTemplate: "云下载/${titlezh}",
+            meta: expect.objectContaining({
+                title: "SSIS-001 日本語タイトル",
+                titleZh: "SSIS-001 按需翻译中文",
+            }),
+        }));
+    });
+
+    it("does not block 115 submission on titlezh translation timeout and passes pendingDirFromTemplate for post-download retry", async () => {
+        vi.useFakeTimers();
+        try {
+            const translation = {
+                peekCached: vi.fn(async () => ""),
+                translate: vi.fn(() => new Promise(() => {})),
+            };
+            const h = createHarness({
+                translation,
+                settings: {
+                    oneOneFiveOfflineDirTemplate: "云下载/${titlezh}",
+                    oneOneFiveOfflineFolderId: "5193736",
+                    oneOneFiveRenameTemplate: "${code} ${titlezh}",
+                },
+                hostAdapter: {
+                    site: "javdb",
+                    locateListItems: () => [],
+                    readMovieInfo: () => ({ carNum: "SSIS-001", title: "SSIS-001 日本語タイトル", actress: "三上悠亜" }),
+                },
+            });
+            h.offline.ensureFolderPath.mockResolvedValue({ folderId: null, path: "/", created: false, exists: false });
+
+            const pending = h.controller.submitResource({}, MAGNET_SSIS, h.button);
+            await vi.waitFor(() => expect(translation.translate).toHaveBeenCalledOnce());
+            await vi.advanceTimersByTimeAsync(5200);
+            await pending;
+
+            expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+            expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+                targetFolderId: "5193736",
+                pendingTargetDirPath: "云下载/日本語タイトル",
+                dirTemplate: "云下载/${titlezh}",
+                pendingDirFromTemplate: true,
+                meta: expect.objectContaining({
+                    title: "SSIS-001 日本語タイトル",
+                    titleZh: "",
+                }),
+            }));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("supports ed2k:// offline submission, persists receipt, and emits receipt update event", async () => {
+        const hash = "0123456789abcdef".repeat(2);
+        const ed2kUrl = `ed2k://|file|SSIS-001.mp4|2147483648|${hash}|/`;
+        const store = new Map();
+        const receipts = {
+            getRaw: vi.fn((key) => store.get(key) ?? null),
+            read: vi.fn((key) => {
+                const raw = store.get(key);
+                return raw ? JSON.parse(raw) : null;
+            }),
+            prune: vi.fn(),
+            write: vi.fn((key, state, attempt = {}) => {
+                store.set(key, JSON.stringify({ ...attempt, state, at: Date.now() }));
+            }),
+            restore: vi.fn((key, prev) => {
+                if (prev == null) store.delete(key);
+                else store.set(key, prev);
+            }),
+        };
+        const h = createHarness({ submissionReceipts: receipts });
+        await h.controller.submitResource({}, ed2kUrl, h.button);
+
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith("one115", ed2kUrl, expect.any(Object));
+        expect(h.state.appendOfflineHistory).toHaveBeenCalledWith(expect.objectContaining({
+            resource: ed2kUrl,
+            resourceType: "ed2k",
+            status: "submitted",
+        }));
+        expect(receipts.write).toHaveBeenCalledWith(expect.stringMatching(/^jhs_offline_receipt_v1:/), "submitted", expect.any(Object));
+        expect(h.events.emit).toHaveBeenCalledWith(
+            "offline-receipt-updated",
+            expect.objectContaining({
+                resource: ed2kUrl,
+                normalizedKey: `ed2k:${hash.toUpperCase()}`,
+            }),
+            expect.any(Object),
+        );
+    });
+
+    it("does not invoke translation when templates do not reference titlezh", async () => {
+        const translation = {
+            peekCached: vi.fn(async () => "不应命中缓存"),
+            translate: vi.fn(async () => "不应在线翻译"),
+        };
+        const h = createHarness({
+            translation,
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${actor}",
+                oneOneFiveOfflineFolderTemplate: "${code}",
+                oneOneFiveRenameTemplate: "${code} - ${title}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "SSIS-001 日本語タイトル", actress: "三上悠亜" }),
+            },
+        });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(translation.peekCached).not.toHaveBeenCalled();
+        expect(translation.translate).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            meta: expect.objectContaining({
+                title: "SSIS-001 日本語タイトル",
+                titleZh: "",
+            }),
+        }));
+    });
+
+    it("gracefully degrades when templates use titlezh but SERVICE.translation is null", async () => {
+        const h = createHarness({
+            translation: null,
+            settings: {
+                oneOneFiveOfflineDirTemplate: "云下载/${titlezh}",
+                oneOneFiveRenameTemplate: "${code} ${titlezh}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "SSIS-001 日本語タイトル", actress: "三上悠亜" }),
+            },
+        });
+
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+
+        expect(h.diagnostics.recordError).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            dirTemplate: "云下载/${titlezh}",
+            meta: expect.objectContaining({
+                title: "SSIS-001 日本語タイトル",
+                titleZh: "",
+            }),
         }));
     });
 });
