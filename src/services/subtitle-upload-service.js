@@ -23,6 +23,16 @@ export function normalizeFolderPath(value) {
     return `/${segments.join("/")}`;
 }
 
+/** @param {any} dir */
+function extractDirFolderPath(dir) {
+    const direct = normalizeFolderPath(dir?.path);
+    if (direct) return direct;
+    const parts = Array.isArray(dir?.breadcrumbs)
+        ? dir.breadcrumbs.map((/** @type {any} */ b) => String(b?.name ?? "").trim()).filter(Boolean)
+        : [];
+    return parts.length ? normalizeFolderPath(`/${parts.join("/")}`) : "";
+}
+
 /** @param {unknown} name */
 function hasHardSubtitleSignal(name) {
     const stem = typeof name === "string" ? name.trim().replace(/\.[^.]+$/, "") : "";
@@ -142,26 +152,40 @@ export class SubtitleUploadService {
     /** @param {Parameters<typeof resolveTargets>[0]} options */
     resolveTargets(options) { return resolveTargets(options); }
 
-    /** Inspect up to 6 matched movie directories for readable paths and subtitle signals.
+    /** Resolve readable paths for all unique matched directories and scan up to 6 for subtitle signals.
      * @param {readonly any[]} targets @param {{scope?: any, carNum?: string, accountId?: string}} [options]
      * @returns {Promise<Record<string, {folderPath: string, hasExternalSubtitle: boolean, hasHardSubtitle: boolean}>>}
      */
     async inspectTargets(targets, options = {}) {
-        const candidates = (Array.isArray(targets) ? targets : [])
-            .filter(target => target && !target.isFallbackDir && /^\d+$/.test(String(target.folderId ?? "").trim()))
-            .slice(0, 6);
+        /** @type {any[]} */
+        const candidates = [];
+        const seenFolderIds = new Set();
+        for (const target of Array.isArray(targets) ? targets : []) {
+            if (!target || target.isFallbackDir) continue;
+            const folderId = String(target.folderId ?? "").trim();
+            if (!/^\d+$/.test(folderId) || seenFolderIds.has(folderId)) continue;
+            seenFolderIds.add(folderId);
+            candidates.push({ ...target, folderId });
+        }
         /** @type {Record<string, {folderPath: string, hasExternalSubtitle: boolean, hasHardSubtitle: boolean}>} */
         const summary = {};
         if (!candidates.length) return summary;
-        const folderIds = candidates.map(target => String(target.folderId));
+        const allFolderIds = candidates.map(target => target.folderId);
         /** @type {Record<string, string>} */
         let resolvedPaths = {};
         if (typeof this.options.matching?.resolveFolderPaths === "function") {
             try {
-                resolvedPaths = await this.options.matching.resolveFolderPaths(folderIds, options);
+                resolvedPaths = (await this.options.matching.resolveFolderPaths(allFolderIds, options)) || {};
             } catch (error) {
                 if (options.scope?.disposed || isAuthOrAbortError(error)) throw error;
             }
+        }
+        for (const target of candidates) {
+            summary[target.folderId] = {
+                folderPath: normalizeFolderPath(resolvedPaths[target.folderId]) || normalizeFolderPath(target.folderPath) || "",
+                hasExternalSubtitle: false,
+                hasHardSubtitle: (Array.isArray(target.videos) ? target.videos : []).some((/** @type {any} */ video) => hasHardSubtitleSignal(video?.name)),
+            };
         }
         /** @type {Set<string>} */
         const updatedFolderIds = new Set();
@@ -169,13 +193,11 @@ export class SubtitleUploadService {
         const updatedCarNums = new Set();
         let emitAccountId = String(options.accountId || this.options.matching?.accountId || "").trim();
         let hasUpdatedState = false;
-        for (const target of candidates) {
+        for (const target of candidates.slice(0, 6)) {
             options.scope?.assertActive();
-            const folderId = String(target.folderId);
+            const folderId = target.folderId;
+            const entry = summary[folderId];
             const targetAccountId = String(target.accountId || options.accountId || this.options.matching?.accountId || "").trim();
-            let folderPath = resolvedPaths[folderId] || String(target.folderPath || "");
-            let hasExternalSubtitle = false;
-            let hasHardSubtitle = (Array.isArray(target.videos) ? target.videos : []).some((/** @type {any} */ video) => hasHardSubtitleSignal(video?.name));
             let scanComplete = false;
             if (typeof this.options.offline?.listDirectory === "function") {
                 try {
@@ -184,16 +206,13 @@ export class SubtitleUploadService {
                         options.scope?.assertActive();
                         const dir = await this.options.offline.listDirectory("one115", folderId, { ...options, offset, limit: 100 });
                         options.scope?.assertActive();
-                        if (!folderPath) {
-                            folderPath = typeof dir?.path === "string" && dir.path
-                                ? dir.path
-                                : Array.isArray(dir?.breadcrumbs) && dir.breadcrumbs.length
-                                    ? `/${dir.breadcrumbs.map((/** @type {any} */ b) => b.name).join("/")}`
-                                    : "";
+                        if (!entry.folderPath) {
+                            const dirPath = extractDirFolderPath(dir);
+                            if (dirPath) entry.folderPath = dirPath;
                         }
                         for (const item of Array.isArray(dir?.items) ? dir.items : []) {
-                            if (isExternalSubtitleItem(item)) hasExternalSubtitle = true;
-                            if (isVideoItem(item) && hasHardSubtitleSignal(item?.name)) hasHardSubtitle = true;
+                            if (isExternalSubtitleItem(item)) entry.hasExternalSubtitle = true;
+                            if (isVideoItem(item) && hasHardSubtitleSignal(item?.name)) entry.hasHardSubtitle = true;
                         }
                         if (!dir?.hasMore || !(dir.nextOffset > offset)) {
                             scanComplete = !dir?.hasMore;
@@ -205,12 +224,11 @@ export class SubtitleUploadService {
                     if (options.scope?.disposed || isAuthOrAbortError(error)) throw error;
                 }
             }
-            summary[folderId] = { folderPath, hasExternalSubtitle, hasHardSubtitle };
-            if (hasExternalSubtitle || scanComplete) {
-                const hadExternalBefore = !hasExternalSubtitle
+            if (entry.hasExternalSubtitle || scanComplete) {
+                const hadExternalBefore = !entry.hasExternalSubtitle
                     && this.options.matching?.hasSessionExternalSubtitle?.([{ accountId: targetAccountId, folderId }]) === true;
-                this.options.matching?.recordFolderSubtitleState?.(targetAccountId, folderId, Boolean(hasExternalSubtitle));
-                if (hasExternalSubtitle) {
+                this.options.matching?.recordFolderSubtitleState?.(targetAccountId, folderId, Boolean(entry.hasExternalSubtitle));
+                if (entry.hasExternalSubtitle) {
                     hasUpdatedState = true;
                     if (!emitAccountId && targetAccountId) emitAccountId = targetAccountId;
                     updatedFolderIds.add(folderId);
@@ -254,7 +272,10 @@ export class SubtitleUploadService {
 
     /** @param {any} record @param {string} state @param {string} message */
     async save(record, state, message) {
+        const folderPath = normalizeFolderPath(record?.folderPath);
         const next = { ...record, state, message, updatedAt: Date.now() };
+        if (folderPath) next.folderPath = folderPath;
+        else delete next.folderPath;
         await this.options.storage.setValue(record.key, next);
         return next;
     }
@@ -273,8 +294,10 @@ export class SubtitleUploadService {
         const visited = new Set();
         /** @type {any[]} */ const sameNameFiles = [];
         /** @type {Set<string>} */ const existingNames = new Set();
+        let folderPath = normalizeFolderPath(record.folderPath);
         for (let page = 0; page < 10; page++) {
             const result = await this.options.offline.listDirectory("one115", record.folderId, { ...options, offset, limit: 100 });
+            if (!folderPath) folderPath = extractDirFolderPath(result);
             const fingerprint = result.items.map((/** @type {any} */ item) => `${item.fileId}/${item.name}`).join("|");
             if (fingerprint && visited.has(fingerprint)) throw new TypeError("115 目录分页重复，结果未完整");
             visited.add(fingerprint);
@@ -284,13 +307,13 @@ export class SubtitleUploadService {
             }
             if (!result.hasMore) {
                 const identical = sameNameFiles.find(item => item.size === record.size && (item.sha1 && item.sha1.toLowerCase() === record.sha1 || record.fileId && item.fileId === record.fileId)) || null;
-                return verified({ identical, sameName: sameNameFiles.length > 0, sameNameFiles, existingNames, complete: true });
+                return verified({ identical, sameName: sameNameFiles.length > 0, sameNameFiles, existingNames, complete: true, ...(folderPath ? { folderPath } : {}) });
             }
             if (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= offset) throw new TypeError("115 目录分页未推进");
             offset = result.nextOffset;
         }
         const identical = sameNameFiles.find(item => item.size === record.size && (item.sha1 && item.sha1.toLowerCase() === record.sha1 || record.fileId && item.fileId === record.fileId)) || null;
-        return verified({ identical, sameName: sameNameFiles.length > 0, sameNameFiles, existingNames, complete: false });
+        return verified({ identical, sameName: sameNameFiles.length > 0, sameNameFiles, existingNames, complete: false, ...(folderPath ? { folderPath } : {}) });
     }
 
     /** Settle a confirmed landed upload, cleaning up older replaced files when recorded.
@@ -327,8 +350,11 @@ export class SubtitleUploadService {
             if (!current || !Number.isInteger(current.version) || current.version < 1) throw new TypeError("上传恢复记录无效");
             if (current.version > RECORD_VERSION) throw new TypeError("检测到高版本上传记录，请升级脚本后再核对");
             const evidence = await this.inspect(current, options);
-            if (evidence.identical) return this.settleAfterLanding(current, evidence.identical.fileId, options);
-            return this.save(current, "pending", evidence.complete ? "远端证据不足，请保留记录并核对目录" : "目录结果未完整，上传结果待确认");
+            const nextRecord = !normalizeFolderPath(current.folderPath) && evidence.folderPath
+                ? { ...current, folderPath: evidence.folderPath }
+                : current;
+            if (evidence.identical) return this.settleAfterLanding(nextRecord, evidence.identical.fileId, options);
+            return this.save(nextRecord, "pending", evidence.complete ? "远端证据不足，请保留记录并核对目录" : "目录结果未完整，上传结果待确认");
         });
     }
 
@@ -374,6 +400,7 @@ export class SubtitleUploadService {
 
         let accountId = String(input.accountId ?? "").trim();
         let folderId = String(input.folderId ?? "").trim();
+        let resolvedPath = "";
         if (!folderId && input.folderPath) {
             const normalizedPath = normalizeFolderPath(input.folderPath);
             if (!normalizedPath) throw new TypeError("字幕默认目录路径无效");
@@ -383,7 +410,7 @@ export class SubtitleUploadService {
             accountId = liveAccountId;
             if (!/^\d+$/.test(accountId)) throw new TypeError("115 账号信息无效");
             const folderLockKey = PREFIX + "folder_" + await digest(new TextEncoder().encode(JSON.stringify([accountId, "folder", normalizedPath])).buffer);
-            folderId = await /** @type {LockManager} */ (this.locks).request(folderLockKey, async () => {
+            const ensured = await /** @type {LockManager} */ (this.locks).request(folderLockKey, async () => {
                 options.scope?.assertActive();
                 const resolved = await this.options.offline.ensureFolderPath("one115", normalizedPath, {
                     create: true,
@@ -392,10 +419,13 @@ export class SubtitleUploadService {
                 });
                 const resolvedId = String(resolved?.folderId ?? "").trim();
                 if (!/^\d+$/.test(resolvedId)) throw new TypeError("未能创建或定位 115 字幕默认目录");
-                return resolvedId;
+                return { folderId: resolvedId, path: normalizeFolderPath(resolved?.path) };
             });
+            folderId = ensured.folderId;
+            resolvedPath = ensured.path;
         }
         if (!/^\d+$/.test(accountId) || !/^\d+$/.test(folderId)) throw new TypeError("字幕上传目标无效");
+        const folderPath = normalizeFolderPath(input.folderPath) || resolvedPath || "";
 
         const key = PREFIX + await digest(new TextEncoder().encode(JSON.stringify([accountId, folderId, input.filename])).buffer);
         const outcome = await /** @type {LockManager} */ (this.locks).request(key, async () => {
@@ -420,12 +450,14 @@ export class SubtitleUploadService {
             }
 
             if (!record || (conflictMode === "overwrite" && isTerminal)) {
+                const effectiveFolderPath = folderPath || normalizeFolderPath(record?.folderPath);
                 record = {
                     version: RECORD_VERSION,
                     key,
                     carNum: input.carNum,
                     accountId,
                     folderId,
+                    ...(effectiveFolderPath ? { folderPath: effectiveFolderPath } : {}),
                     filename: input.filename,
                     size: asset.size,
                     sha1,
@@ -435,6 +467,8 @@ export class SubtitleUploadService {
                     fileId: "",
                     createdAt: record?.createdAt || Date.now(),
                 };
+            } else if (!normalizeFolderPath(record.folderPath) && folderPath) {
+                record = { ...record, folderPath };
             }
             // This write must complete before directory requests and either POST.
             const initialState = !isTerminal ? previous : "prepared";
@@ -442,6 +476,9 @@ export class SubtitleUploadService {
             record = await this.save(record, initialState, initialMessage);
 
             const before = await this.inspect(record, options);
+            if (!normalizeFolderPath(record.folderPath) && before.folderPath) {
+                record = { ...record, folderPath: before.folderPath };
+            }
             if (before.identical) return { result: await this.settleAfterLanding(record, before.identical.fileId, options) };
             if (!isTerminal || (conflictMode !== "overwrite" && previous === "success")) {
                 return { result: await this.save(record, "pending", "原请求结果尚未核实，未重复上传") };
@@ -456,7 +493,7 @@ export class SubtitleUploadService {
                 if (conflictMode === "keep-both") {
                     const nextFilename = pickUniqueFilename(input.filename, before.existingNames);
                     await this.save(record, "skipped", `目录已有同名文件，已另存为 ${nextFilename}`);
-                    return { redirectFilename: nextFilename };
+                    return { redirectFilename: nextFilename, folderPath: normalizeFolderPath(record.folderPath) };
                 }
                 replaceFileIds = before.sameNameFiles
                     .map((/** @type {any} */ item) => String(item.fileId ?? "").trim())
@@ -475,6 +512,9 @@ export class SubtitleUploadService {
                 const response = await this.options.offline.uploadSubtitle("one115", { ...input, accountId, folderId, bytes: asset.bytes }, { ...options, onMutationDispatch: () => { dispatched = true; } });
                 record = await this.save({ ...record, fileId: response.fileId || "" }, "pending", "上传请求已完成，正在核对目录");
                 const after = await this.inspect(record, options);
+                if (!normalizeFolderPath(record.folderPath) && after.folderPath) {
+                    record = { ...record, folderPath: after.folderPath };
+                }
                 if (after.identical) return { result: await this.settleAfterLanding(record, after.identical.fileId, options) };
                 return { result: await this.save(record, "pending", "上传响应已返回，远端文件尚待核实") };
             } catch (error) {
@@ -482,7 +522,14 @@ export class SubtitleUploadService {
             }
         });
         if (outcome.redirectFilename) {
-            return this.submit({ ...input, accountId, folderId, filename: outcome.redirectFilename, conflictMode: "skip" }, options);
+            return this.submit({
+                ...input,
+                accountId,
+                folderId,
+                folderPath: outcome.folderPath || folderPath,
+                filename: outcome.redirectFilename,
+                conflictMode: "skip",
+            }, options);
         }
         return outcome.result;
     }

@@ -139,7 +139,7 @@ it("resolves locked matches, multi-video directories ranked by main feature, and
     })]);
 });
 
-it("inspects up to 6 directories for readable paths, external subtitles, and hard-subtitle signals", async () => {
+it("resolves folder paths for all unique directories while limiting heavy directory scans to 6", async () => {
     const h = harness();
     h.offline.listDirectory.mockImplementation(async (_provider, folderId) => {
         if (folderId === "10") return { items: [{ fileId: "s1", name: "ABC-123.chs.srt", isFolder: false }], hasMore: false };
@@ -148,13 +148,18 @@ it("inspects up to 6 directories for readable paths, external subtitles, and har
     const targets = Array.from({ length: 7 }, (_, i) => ({
         accountId: "1",
         folderId: String((i + 1) * 10),
-        videos: [{ name: i === 1 ? "ABC-123-C.mp4" : "ABC-123.mp4" }],
+        videos: [{ name: i === 1 || i === 6 ? "ABC-123-C.mp4" : "ABC-123.mp4" }],
     }));
-    const info = await h.service.inspectTargets(targets);
-    expect(Object.keys(info)).toHaveLength(6);
+    const info = await h.service.inspectTargets([
+        ...targets,
+        { accountId: "1", folderId: "10", videos: [] },
+    ]);
+    expect(h.matching.resolveFolderPaths).toHaveBeenCalledWith(["10", "20", "30", "40", "50", "60", "70"], expect.any(Object));
+    expect(Object.keys(info)).toHaveLength(7);
     expect(h.offline.listDirectory).toHaveBeenCalledTimes(6);
     expect(info["10"]).toEqual({ folderPath: "/AV/10", hasExternalSubtitle: true, hasHardSubtitle: false });
     expect(info["20"]).toEqual({ folderPath: "/AV/20", hasExternalSubtitle: false, hasHardSubtitle: true });
+    expect(info["70"]).toEqual({ folderPath: "/AV/70", hasExternalSubtitle: false, hasHardSubtitle: true });
 });
 
 it("creates default directory lazily inside folder-level lock before writing transaction and uploading", async () => {
@@ -560,4 +565,207 @@ it("recognizes .ssa/.vtt/.sub external subtitles, avoids emitting when nothing c
         folderIds: ["88"],
         carNums: ["DEF-777"],
     });
+});
+
+it("persists normalized folderPath for matched and lazy default directories while omitting blank paths", async () => {
+    const h = harness();
+    const uploadedByFolder = new Map();
+    h.offline.uploadSubtitle.mockImplementation(async (_p, target, opts) => {
+        const fileId = `fid-${target.folderId}`;
+        uploadedByFolder.set(target.folderId, { name: target.filename, size: bytes.byteLength, fileId });
+        opts.onMutationDispatch();
+        return { fileId };
+    });
+    h.offline.listDirectory.mockImplementation(async (_p, folderId) => ({
+        items: uploadedByFolder.has(folderId) ? [uploadedByFolder.get(folderId)] : [],
+        hasMore: false,
+    }));
+
+    const matchedResult = await h.service.submit({ ...file, folderPath: " AV//10/ " });
+    expect(matchedResult).toMatchObject({ state: "success", folderId: "10", folderPath: "/AV/10", fileId: "fid-10" });
+    expect(h.values.get(matchedResult.key)).toMatchObject({ folderPath: "/AV/10" });
+
+    h.offline.ensureFolderPath.mockResolvedValueOnce({ folderId: "99", path: "/字幕默认", created: true });
+    const lazyResult = await h.service.submit({
+        carNum: "ABC-123",
+        accountId: "1",
+        folderId: "",
+        folderPath: " 字幕默认// ",
+        filename: "ABC-123.chs.srt",
+        bytes,
+    });
+    expect(lazyResult).toMatchObject({ state: "success", folderId: "99", folderPath: "/字幕默认", fileId: "fid-99" });
+    expect(h.values.get(lazyResult.key)).toMatchObject({ folderPath: "/字幕默认" });
+
+    const blankPathResult = await h.service.submit({ ...file, folderId: "11", folderPath: "   " });
+    expect(blankPathResult).toMatchObject({ state: "success", folderId: "11", fileId: "fid-11" });
+    expect(blankPathResult.folderPath).toBeUndefined();
+    expect("folderPath" in h.values.get(blankPathResult.key)).toBe(false);
+});
+
+it("backfills missing folderPath from directory path or breadcrumbs on inspect and reconcile for legacy v1/v2 records", async () => {
+    const h = harness();
+    const first = await h.service.submit(file);
+    const legacyV1 = { ...first, version: 1, state: "pending" };
+    delete legacyV1.folderPath;
+    await h.storage.setValue(first.key, legacyV1);
+
+    h.offline.listDirectory.mockResolvedValueOnce({
+        path: " AV/历史//目录 ",
+        items: [{ fileId: "55", name: file.filename, size: bytes.byteLength, sha1: first.sha1 }],
+        hasMore: false,
+    });
+    const reconciledV1 = await h.service.reconcile(legacyV1);
+    expect(reconciledV1).toMatchObject({ version: 1, state: "success", folderPath: "/AV/历史/目录" });
+    expect(h.values.get(first.key)).toMatchObject({ version: 1, folderPath: "/AV/历史/目录" });
+
+    const second = await h.service.submit({ ...file, folderId: "20" });
+    const legacyV2 = { ...second, version: 2, state: "pending" };
+    delete legacyV2.folderPath;
+    await h.storage.setValue(second.key, legacyV2);
+
+    h.offline.listDirectory.mockResolvedValueOnce({
+        breadcrumbs: [{ name: "根目录" }, { name: "影片" }, { name: "ABC-123" }],
+        items: [],
+        hasMore: false,
+    });
+    const reconciledV2 = await h.service.reconcile(legacyV2);
+    expect(reconciledV2).toMatchObject({ version: 2, state: "pending", folderPath: "/根目录/影片/ABC-123" });
+    expect(h.values.get(second.key)).toMatchObject({ folderPath: "/根目录/影片/ABC-123" });
+});
+
+it("supplements missing folderPath when reusing existing terminal records and preserves folderPath across keep-both redirect", async () => {
+    const h = harness();
+    let uploaded10 = false;
+    let uploaded20 = false;
+    h.offline.uploadSubtitle.mockImplementation(async (_p, target, opts) => {
+        opts.onMutationDispatch();
+        if (target.folderId === "10") {
+            uploaded10 = true;
+            return { fileId: "55" };
+        }
+        uploaded20 = true;
+        return { fileId: "new-2" };
+    });
+    h.offline.listDirectory.mockImplementation(async (_p, folderId) => {
+        if (folderId === "10") {
+            return {
+                items: uploaded10 ? [{ name: file.filename, size: bytes.byteLength, fileId: "55" }] : [],
+                hasMore: false,
+            };
+        }
+        return {
+            items: [
+                { fileId: "old-1", name: file.filename, size: 99, sha1: "old" },
+                ...(uploaded20 ? [{ fileId: "new-2", name: "ABC-123.zh (1).srt", size: bytes.byteLength }] : []),
+            ],
+            hasMore: false,
+        };
+    });
+
+    const terminal = await h.service.submit(file);
+    expect(terminal).toMatchObject({ state: "success", fileId: "55" });
+    expect(terminal.folderPath).toBeUndefined();
+
+    const reused = await h.service.submit({ ...file, folderPath: "/AV/补齐目录" });
+    expect(reused).toMatchObject({ state: "success", fileId: "55", folderPath: "/AV/补齐目录" });
+    expect(h.values.get(terminal.key)).toMatchObject({ folderPath: "/AV/补齐目录" });
+    expect(h.offline.uploadSubtitle).toHaveBeenCalledTimes(1);
+
+    const redirected = await h.service.submit({ ...file, folderId: "20", folderPath: "/AV/20/", conflictMode: "keep-both" });
+    expect(redirected).toMatchObject({ state: "success", filename: "ABC-123.zh (1).srt", folderId: "20", folderPath: "/AV/20" });
+    expect(h.values.get(redirected.key)).toMatchObject({ folderPath: "/AV/20" });
+    const records = await h.service.records({ carNum: "ABC-123" });
+    const skippedOrigin = records.find(item => item.filename === file.filename && item.folderId === "20");
+    expect(skippedOrigin).toMatchObject({ state: "skipped", folderPath: "/AV/20" });
+});
+
+it("handles 8+ mixed targets without overwriting existing or root paths, cleans empty breadcrumbs, and rethrows AbortError/ABORTED", async () => {
+    const h = harness();
+    h.matching.resolveFolderPaths.mockResolvedValueOnce({
+        "10": "//AV///10/",
+        "20": "/",
+        "70": "//AV///70/",
+    });
+    h.offline.listDirectory.mockImplementation(async (_provider, folderId) => {
+        if (folderId === "10") return { path: "/SHOULD/NOT/OVERWRITE", breadcrumbs: [{ name: "Ignored" }], items: [], hasMore: false };
+        if (folderId === "20") return { path: "/SHOULD/NOT/OVERWRITE_ROOT", items: [], hasMore: false };
+        if (folderId === "30") return { path: " AV//30/ ", items: [], hasMore: false };
+        if (folderId === "40") return { breadcrumbs: [{ name: "根目录" }, { name: "" }, { name: "  " }, { name: "SSIS-698" }], items: [], hasMore: false };
+        if (folderId === "50") return { breadcrumbs: [{ name: "" }, { name: "  " }], items: [], hasMore: false };
+        return { items: [], hasMore: false };
+    });
+
+    const summary = await h.service.inspectTargets([
+        { isFallbackDir: true, folderId: "", folderPath: "/默认" },
+        { folderId: "bad-id", videos: [] },
+        { accountId: "1", folderId: "10", videos: [] },
+        { accountId: "1", folderId: "20", videos: [] },
+        { accountId: "1", folderId: "30", videos: [] },
+        { accountId: "1", folderId: "40", videos: [] },
+        { accountId: "1", folderId: "50", videos: [] },
+        { accountId: "1", folderId: "60", folderPath: " AV//60/ ", videos: [] },
+        { accountId: "1", folderId: "70", folderPath: "/FALLBACK/70", videos: [] },
+        { accountId: "1", folderId: "80", folderPath: " AV//80/ ", videos: [{ name: "ABC-123-C.mp4" }] },
+        { accountId: "1", folderId: "10", videos: [] },
+    ]);
+
+    expect(h.matching.resolveFolderPaths).toHaveBeenCalledWith(["10", "20", "30", "40", "50", "60", "70", "80"], expect.any(Object));
+    expect(h.offline.listDirectory).toHaveBeenCalledTimes(6);
+    expect(Object.keys(summary)).toEqual(["10", "20", "30", "40", "50", "60", "70", "80"]);
+    expect(summary["10"].folderPath).toBe("/AV/10");
+    expect(summary["20"].folderPath).toBe("/");
+    expect(summary["30"].folderPath).toBe("/AV/30");
+    expect(summary["40"].folderPath).toBe("/根目录/SSIS-698");
+    expect(summary["50"].folderPath).toBe("");
+    expect(summary["60"].folderPath).toBe("/AV/60");
+    expect(summary["70"].folderPath).toBe("/AV/70");
+    expect(summary["80"]).toEqual({ folderPath: "/AV/80", hasExternalSubtitle: false, hasHardSubtitle: true });
+
+    const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
+    h.matching.resolveFolderPaths.mockRejectedValueOnce(abortErr);
+    await expect(h.service.inspectTargets([{ folderId: "10", videos: [] }])).rejects.toThrow("aborted");
+
+    const codeAbortedErr = Object.assign(new Error("cancelled"), { code: "ABORTED" });
+    h.matching.resolveFolderPaths.mockRejectedValueOnce(codeAbortedErr);
+    await expect(h.service.inspectTargets([{ folderId: "10", videos: [] }])).rejects.toThrow("cancelled");
+});
+
+it("preserves root '/' folderPath across submit/reconcile, omits empty folderPath on save, and supplements pending recovery records", async () => {
+    expect(normalizeFolderPath("//AV///SSIS-698/")).toBe("/AV/SSIS-698");
+    const h = harness();
+
+    // 1. Root path "/" is treated as non-empty and never overwritten or stripped on save/inspect/reconcile.
+    h.offline.uploadSubtitle.mockImplementationOnce(async (_p, _t, opts) => { opts.onMutationDispatch(); return { fileId: "root-f" }; });
+    const rootPending = await h.service.submit({ ...file, folderId: "0", folderPath: "/" });
+    expect(rootPending).toMatchObject({ state: "pending", folderId: "0", folderPath: "/" });
+    h.offline.listDirectory.mockResolvedValueOnce({
+        path: "/IGNORED",
+        items: [{ fileId: "root-f", name: file.filename, size: bytes.byteLength, sha1: rootPending.sha1 }],
+        hasMore: false,
+    });
+    const rootDone = await h.service.reconcile(rootPending);
+    expect(rootDone).toMatchObject({ state: "success", folderId: "0", folderPath: "/" });
+
+    // 2. Legacy record without folderPath and no remote path never persists folderPath: "".
+    const blankPending = await h.service.submit({ ...file, folderId: "30", folderPath: "   " });
+    expect("folderPath" in h.values.get(blankPending.key)).toBe(false);
+    await h.service.save({ ...blankPending, folderPath: "" }, "pending", "无路径保持缺省");
+    expect("folderPath" in h.values.get(blankPending.key)).toBe(false);
+    const blankReconciled = await h.service.reconcile(blankPending);
+    expect("folderPath" in blankReconciled).toBe(false);
+    expect("folderPath" in h.values.get(blankPending.key)).toBe(false);
+
+    // 3. Re-submitting an existing pending recovery record supplements missing folderPath without re-uploading.
+    const uploadCallsBefore = h.offline.uploadSubtitle.mock.calls.length;
+    const recoveredViaSubmit = await h.service.submit({ ...file, folderId: "30", folderPath: " AV//恢复目录/ " });
+    expect(h.offline.uploadSubtitle).toHaveBeenCalledTimes(uploadCallsBefore);
+    expect(recoveredViaSubmit).toMatchObject({ state: "pending", folderId: "30", folderPath: "/AV/恢复目录" });
+    expect(h.values.get(blankPending.key)).toMatchObject({ folderPath: "/AV/恢复目录" });
+
+    // 4. All storage keys remain jhs_subtitle_upload_v1_* with RECORD_VERSION = 2 and zero leaked tokens/paths.
+    for (const key of h.values.keys()) expect(key).toMatch(/^jhs_subtitle_upload_v1_/);
+    const list = await h.service.records();
+    expect(list.length).toBe(2);
+    expect(JSON.stringify(list)).not.toMatch(/pickCode|pick_code|signature|policy/);
 });
