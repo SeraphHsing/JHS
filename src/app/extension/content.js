@@ -8,6 +8,7 @@ import { PORT } from "../../contracts/tokens.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { getMovieStateEligibility, normalizeCarNum } from "../../core/movie-identity.js";
 import { readCardNames, readListItem } from "../../core/list-item-reader.js";
+import { extractNativeMagnetRows } from "../../ui/detail/detail-resource-adapter.js";
 
 /** @param {string | null | undefined} raw @param {string} base */
 function resolveAssetUrl(raw, base) {
@@ -21,7 +22,7 @@ function resolveAssetUrl(raw, base) {
 }
 
 /** @param {any} host @param {string} siteName */
-function readDetailSnapshot(host, siteName) {
+export function readDetailSnapshot(host, siteName) {
     const info = host.readMovieInfo();
     if (!info) return null;
     const doc = host.document ?? document;
@@ -30,25 +31,15 @@ function readDetailSnapshot(host, siteName) {
         : doc.querySelector(".bigImage img, .screencap img");
     const coverUrl = resolveAssetUrl(coverNode?.getAttribute("src") || coverNode?.getAttribute("data-src"), doc.baseURI || location.href);
     const boundary = typeof host.getDetailResourceBoundary === "function" ? host.getDetailResourceBoundary() : null;
-    /** @type {Array<{resource: string, title: string, sizeText: string, date: string, hasHdTag: boolean, hasSubtitleTag: boolean}>} */
-    const magnets = [];
-    if (boundary && typeof boundary.rows === "function") {
-        for (const row of boundary.rows()) {
-            const resource = boundary.getResource?.(row);
-            if (!resource) continue;
-            const titleText = boundary.getTitleTarget?.(row)?.textContent?.trim() || "";
-            const rowText = row.textContent || "";
-            const sizeText = row.querySelector(".meta")?.textContent?.trim()
-                || row.querySelector("td:nth-child(2) a")?.textContent?.trim()
-                || "";
-            const date = row.querySelector(".date, .time")?.textContent?.trim()
-                || row.querySelector("td:nth-child(3)")?.textContent?.trim()
-                || "";
-            const hasHdTag = Boolean(row.querySelector(".tag.is-info, .is-primary") || /\b(HD|1080P|4K|FHD)\b/i.test(rowText));
-            const hasSubtitleTag = Boolean(boundary.hasSubtitleTag?.(row) || row.querySelector(".tag.is-warning") || /(字幕|中字|中文|CNSUB)/i.test(rowText));
-            magnets.push({ resource, title: titleText || info.carNum, sizeText, date, hasHdTag, hasSubtitleTag });
-        }
-    }
+    const rawRows = extractNativeMagnetRows(boundary?.resourceRoot || doc, {
+        site: siteName,
+        ...(boundary ? { boundary } : {}),
+    });
+    const magnets = rawRows.slice(0, 80).map((row) => ({
+        ...row,
+        title: row.title || info.carNum,
+        sizeText: row.size || "",
+    }));
     return {
         mode: "detail",
         carNum: info.carNum,
@@ -59,7 +50,7 @@ function readDetailSnapshot(host, siteName) {
         publishTime: info.publishTime || "",
         actress: info.actress || "",
         actors: info.actors || "",
-        magnets: magnets.slice(0, 80),
+        magnets,
     };
 }
 
@@ -147,4 +138,6 @@ async function start() {
     lifetime.listen(window, "pagehide", event => { context.rootScope.dispose(); client.dispose(); if (!/** @type {PageTransitionEvent} */ (event).persisted) lifetime.dispose(); });
     lifetime.listen(window, "pageshow", event => { if (/** @type {PageTransitionEvent} */ (event).persisted) location.reload(); });
 }
-void start().catch(mountBootstrapError);
+if (typeof chrome !== "undefined" && Boolean(chrome?.runtime?.id)) {
+    void start().catch(mountBootstrapError);
+}

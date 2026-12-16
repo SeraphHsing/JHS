@@ -2,8 +2,13 @@
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { normalizeCarNum, getMovieStateEligibility } from "../../core/movie-identity.js";
 import { normalizeStateFlags } from "../../core/state-model.js";
-import { assessMagnetQuality } from "../../core/magnet-quality.js";
+import { canonicalSubmissionResource, mergeAggregatedMagnets, normalizeMagnetKey } from "../../core/magnet-model.js";
+import { MagnetService } from "../../services/magnet-service.js";
+import { MAGNET_RESULTS_STYLES } from "../../ui/detail/magnet-results.js";
+import { MAGNET_WORKSPACE_STYLES, MagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
 import { formatSubtitleDisplayName, isBareHashSubtitleName, parseSubtitleAsset, subtitleFilename } from "../../core/subtitle-asset.js";
+
+const SUBMISSION_RECEIPT_MS = 24 * 60 * 60 * 1000;
 
 /** @param {string} tag @param {string} [text] @param {string} [className] @returns {any} */
 function el(tag, text, className) {
@@ -11,13 +16,6 @@ function el(tag, text, className) {
     if (text !== undefined) node.textContent = text;
     if (className) node.className = className;
     return node;
-}
-
-/** @param {number | undefined | null} sizeMb */
-function formatSizeMb(sizeMb) {
-    const n = Number(sizeMb);
-    if (!Number.isFinite(n) || n <= 0) return "";
-    return n >= 1024 ? `${(n / 1024).toFixed(2)} GB` : `${n.toFixed(0)} MB`;
 }
 
 /** @param {string} resource */
@@ -115,10 +113,17 @@ export class ExtensionMovieDrawer {
             stateFlags: normalizeStateFlags(localRecord?.stateFlags),
             personalRating: ratings?.[carNum]?.rating ?? null,
             pageMagnets: Array.isArray(seed.magnets) ? seed.magnets : [],
-            remoteMagnets: /** @type {any[]} */ ([]),
             mediaHits: /** @type {any} */ (null),
             translatedTitle: "",
         };
+
+        /** @param {string} id @param {string} css */
+        const registerDrawerStyle = (id, css) => {
+            if (typeof services.styles?.register !== "function" || document.getElementById(id)) return;
+            scope.addCleanup(services.styles.register(id, css));
+        };
+        registerDrawerStyle("jhs-ext-magnet-results", MAGNET_RESULTS_STYLES);
+        registerDrawerStyle("jhs-ext-magnet-workspace", MAGNET_WORKSPACE_STYLES);
 
         const backdrop = this.mode === "drawer" ? el("div", undefined, "jhs-ext-drawer-backdrop") : null;
         const panel = el("aside", undefined, this.mode === "drawer" ? "jhs-ext-drawer jhs-ui" : "jhs-ext-inline-detail jhs-ui");
@@ -411,18 +416,98 @@ export class ExtensionMovieDrawer {
         switchTab("magnets");
         body.append(hero, tabBar, tabBody);
 
-        // 1) Magnets pane
-        let magnetFilter = "all";
-        const magnetControls = el("div", undefined, "jhs-ext-magnet-controls");
-        const magnetFilterGroup = el("div", undefined, "jhs-ext-chip-group");
-        const magnetListEl = el("div", undefined, "jhs-ext-magnet-list");
-        const fetchExtraMagnetsBtn = el("button", "搜索第三方磁力", "jhs-btn jhs-btn--secondary jhs-btn--sm");
-        fetchExtraMagnetsBtn.type = "button";
-        magnetControls.append(magnetFilterGroup, fetchExtraMagnetsBtn);
-        magnetPane.append(magnetControls, magnetListEl);
+        // 1) Magnets pane (unified MagnetService + MagnetWorkspace in compact mode)
+        const magnetService = services.magnet && typeof services.magnet.aggregate === "function"
+            ? services.magnet
+            : new MagnetService(null, { settings: services.settings });
 
-        /** @param {"pan123" | "one115"} integrationId @param {string} resource @param {HTMLButtonElement} btn */
-        const submitOffline = async (integrationId, resource, btn) => {
+        /** @type {Set<string>} */
+        const receiptSet = new Set();
+        /** @type {Set<string>} */
+        const checkedReceiptKeys = new Set();
+        /** @type {Map<string, string>} */
+        const pendingReceiptResources = new Map();
+        let receiptFlushScheduled = false;
+        /** @type {MagnetWorkspace | null} */
+        let magnetWorkspace = null;
+
+        /** @param {string} receiptKey */
+        const readReceiptEntry = async (receiptKey) => {
+            if (!receiptKey) return null;
+            try {
+                if (typeof services.offlineSubmissionReceipts?.read === "function") {
+                    return await services.offlineSubmissionReceipts.read(receiptKey, SUBMISSION_RECEIPT_MS);
+                }
+                if (typeof this.client?.call === "function") {
+                    return await this.client.call("receipts.read", [receiptKey, SUBMISSION_RECEIPT_MS]);
+                }
+            } catch {
+                /* Gracefully degrade when submission receipts storage is unavailable. */
+            }
+            return null;
+        };
+
+        /** @param {string} resource @param {string} [recordKey] */
+        const recordReceiptHit = (resource, recordKey = "") => {
+            const canonical = canonicalSubmissionResource(resource);
+            const normKey = normalizeMagnetKey(resource);
+            let changed = false;
+            for (const token of [recordKey, canonical, normKey, resource]) {
+                if (token && !receiptSet.has(token)) {
+                    receiptSet.add(token);
+                    changed = true;
+                }
+            }
+            return changed;
+        };
+
+        const flushReceiptChecks = async () => {
+            receiptFlushScheduled = false;
+            if (!isActive() || !pendingReceiptResources.size) return;
+            const batch = [...pendingReceiptResources.entries()];
+            pendingReceiptResources.clear();
+            let updated = false;
+            await Promise.all(batch.map(async ([checkKey, resource]) => {
+                const canonical = canonicalSubmissionResource(resource);
+                const canonicalKey = await buildReceiptKey(canonical || resource);
+                let receipt = canonicalKey ? await readReceiptEntry(canonicalKey) : null;
+                const trimmed = resource.trim();
+                if (!receipt && trimmed && canonical && trimmed !== canonical) {
+                    const legacyKey = await buildReceiptKey(trimmed);
+                    if (legacyKey) receipt = await readReceiptEntry(legacyKey);
+                }
+                if (receipt && (receipt.state === "submitted" || receipt.submitted === true)) {
+                    if (recordReceiptHit(resource, checkKey)) updated = true;
+                }
+            }));
+            if (updated && isActive()) {
+                magnetWorkspace?.aggregateView.setState({ receiptSet: new Set(receiptSet) });
+            }
+        };
+
+        /** @param {Record<string, any>} record */
+        const isRecordSubmitted = (record) => {
+            const resource = String(record?.magnet || record?.resource || "").trim();
+            if (!resource) return false;
+            const canonical = canonicalSubmissionResource(resource);
+            const normKey = normalizeMagnetKey(resource);
+            const checkKey = String(record?.key || normKey || canonical || resource);
+            if (receiptSet.has(checkKey) || (canonical && receiptSet.has(canonical)) || (normKey && receiptSet.has(normKey)) || receiptSet.has(resource)) {
+                return true;
+            }
+            if (!checkedReceiptKeys.has(checkKey)) {
+                checkedReceiptKeys.add(checkKey);
+                pendingReceiptResources.set(checkKey, resource);
+                if (!receiptFlushScheduled) {
+                    receiptFlushScheduled = true;
+                    queueMicrotask(() => { void flushReceiptChecks(); });
+                }
+            }
+            return false;
+        };
+
+        /** @param {"pan123" | "one115"} integrationId @param {string} resource @param {HTMLButtonElement} btn @param {Record<string, any>} [record] */
+        const submitOffline = async (integrationId, resource, btn, record) => {
             const providerId = integrationId === "pan123" ? "123" : "115";
             const providerName = integrationId === "pan123" ? "123 云盘" : "115 网盘";
             const originalLabel = btn.textContent || "";
@@ -434,7 +519,7 @@ export class ExtensionMovieDrawer {
             try {
                 const token = integrationId === "pan123" ? await services.pan123Credential.getStoredToken() : "";
                 if (integrationId === "pan123" && !token) throw new Error("请先在 123 云盘网页同步登录授权");
-                receiptKey = await buildReceiptKey(resource);
+                receiptKey = await buildReceiptKey(canonicalSubmissionResource(resource) || resource);
                 if (receiptKey) {
                     previousReceipt = await this.client.call("receipts.getRaw", [receiptKey]);
                     await this.client.call("receipts.write", [receiptKey, "pending", { attemptId: crypto.randomUUID(), providerId }, previousReceipt]);
@@ -454,13 +539,22 @@ export class ExtensionMovieDrawer {
                 if (!isActive()) return;
                 model.stateFlags.downloaded = true;
                 syncFlagButtons();
+                if (recordReceiptHit(resource, String(record?.key || ""))) {
+                    magnetWorkspace?.aggregateView.setState({ receiptSet: new Set(receiptSet) });
+                }
                 btn.textContent = "已提交";
                 this.onStatus?.(`已推送至 ${providerName} 并标记已下载`);
                 this.onMutated?.();
             } catch (error) {
                 if (submitted) {
                     report(error);
-                    if (isActive()) { btn.textContent = "已提交"; this.onStatus?.("云盘已接收任务，本地记录未完整更新"); }
+                    if (isActive()) {
+                        if (recordReceiptHit(resource, String(record?.key || ""))) {
+                            magnetWorkspace?.aggregateView.setState({ receiptSet: new Set(receiptSet) });
+                        }
+                        btn.textContent = "已提交";
+                        this.onStatus?.("云盘已接收任务，本地记录未完整更新");
+                    }
                     return;
                 }
                 if (receiptKey) {
@@ -480,107 +574,62 @@ export class ExtensionMovieDrawer {
             }
         };
 
-        const renderMagnets = (loadingNote = "") => {
-            magnetFilterGroup.replaceChildren();
-            for (const [key, label] of [["all", "全部"], ["sub", "中字"], ["hd", "高清"]]) {
-                const chip = el("button", label, "jhs-chip");
-                chip.type = "button";
-                chip.setAttribute("aria-pressed", String(magnetFilter === key));
-                scope.listen(chip, "click", () => { magnetFilter = key; renderMagnets(); });
-                magnetFilterGroup.append(chip);
-            }
-
-            const seen = new Set();
-            /** @type {any[]} */
-            const merged = [];
-            for (const raw of [...model.pageMagnets, ...model.remoteMagnets]) {
-                const resource = raw.resource || raw.magnet || (raw.hash ? `magnet:?xt=urn:btih:${raw.hash}&dn=${encodeURIComponent(raw.title || carNum)}` : "");
-                if (!resource) continue;
-                const dedupeKey = resource.toLowerCase().slice(0, 64);
-                if (seen.has(dedupeKey)) continue;
-                seen.add(dedupeKey);
-                const quality = assessMagnetQuality({
-                    title: raw.title,
-                    hasHdTag: raw.hasHdTag,
-                    hasSubtitleTag: raw.hasSubtitleTag,
-                    date: raw.createdAt || raw.date,
-                    seeders: raw.seeders,
-                });
-                merged.push({
-                    resource,
-                    title: raw.title || carNum,
-                    sizeText: raw.sizeText || raw.size || formatSizeMb(raw.sizeMb),
-                    date: String(raw.createdAt || raw.date || "").slice(0, 10),
-                    source: raw.source || raw.providerId || "page",
-                    quality,
-                });
-            }
-
-            const filtered = merged.filter(item => {
-                if (magnetFilter === "sub") return item.quality.subtitle;
-                if (magnetFilter === "hd") return item.quality.highQuality;
-                return true;
-            }).sort((a, b) => b.quality.score.total - a.quality.score.total);
-
-            magnetListEl.replaceChildren();
-            if (loadingNote) magnetListEl.append(el("p", loadingNote, "jhs-ext-muted"));
-            if (!filtered.length) {
-                magnetListEl.append(el("p", loadingNote ? "正在加载磁力资源…" : "暂无匹配磁力，可尝试点击“搜索第三方磁力”。", "jhs-ext-empty"));
-                return;
-            }
-            for (const item of filtered) {
-                const row = el("article", undefined, "jhs-ext-magnet-row");
-                const info = el("div", undefined, "jhs-ext-magnet-row__info");
-                const titleLine = el("div", item.title, "jhs-ext-magnet-row__title");
-                const badges = el("div", undefined, "jhs-ext-magnet-row__badges");
-                if (item.quality.subtitle) badges.append(el("span", "中字", "jhs-badge jhs-badge--watch"));
-                if (item.quality.highQuality) badges.append(el("span", item.quality.resolution ? item.quality.resolution.toUpperCase() : "高清", "jhs-badge jhs-badge--accent"));
-                if (item.sizeText) badges.append(el("span", item.sizeText, "jhs-badge jhs-badge--neutral"));
-                if (item.date) badges.append(el("span", item.date, "jhs-badge jhs-badge--neutral"));
-                badges.append(el("span", `评分 ${item.quality.score.total}`, "jhs-badge jhs-badge--neutral"));
-                info.append(titleLine, badges);
-
-                const actions = el("div", undefined, "jhs-ext-magnet-row__actions");
-                const copyBtn = el("button", "复制", "jhs-btn jhs-btn--ghost jhs-btn--sm");
-                copyBtn.type = "button";
-                scope.listen(copyBtn, "click", async () => {
-                    await this.context.services.clipboard.copyText("磁力链接", item.resource);
-                    copyBtn.textContent = "已复制";
-                    setTimeout(() => { if (isActive()) copyBtn.textContent = "复制"; }, 1200);
-                });
-                const push115 = el("button", "115 离线", "jhs-btn jhs-btn--secondary jhs-btn--sm");
-                push115.type = "button";
-                scope.listen(push115, "click", () => void submitOffline("one115", item.resource, push115));
-
-                const push123 = el("button", "123 离线", "jhs-btn jhs-btn--primary jhs-btn--sm");
-                push123.type = "button";
-                scope.listen(push123, "click", () => void submitOffline("pan123", item.resource, push123));
-
-                actions.append(copyBtn, push115, push123);
-                row.append(info, actions);
-                magnetListEl.append(row);
-            }
-        };
-        renderMagnets("正在查询磁力列表…");
-
-        scope.listen(fetchExtraMagnetsBtn, "click", async () => {
-            fetchExtraMagnetsBtn.disabled = true;
-            fetchExtraMagnetsBtn.textContent = "检索中…";
-            try {
-                const sources = (services.magnet.getBuiltInSources?.() || []).filter((/** @type {any} */ s) => s.enabled !== false);
-                const settled = await Promise.allSettled(sources.map((/** @type {any} */ source) => services.magnet.searchSource(source.id, carNum, { scope })));
-                if (!isActive()) return;
-                for (const item of settled) {
-                    if (item.status === "fulfilled" && Array.isArray(item.value)) model.remoteMagnets.push(...item.value);
+        const sortMode = String(settings.magnetSortMode || "quality");
+        /** @type {any[]} */
+        let customSources = [];
+        try {
+            const rawCustom = settings.customMagnetSources;
+            const parsedCustom = Array.isArray(rawCustom)
+                ? rawCustom
+                : (typeof rawCustom === "string" && rawCustom.trim() ? JSON.parse(rawCustom) : []);
+            if (Array.isArray(parsedCustom)) customSources = parsedCustom;
+        } catch {
+            /* Ignore malformed customMagnetSources JSON while keeping built-in sources active. */
+        }
+        magnetWorkspace = new MagnetWorkspace({
+            container: magnetPane,
+            magnetService,
+            scope,
+            carNum,
+            keyword: carNum,
+            movieContext: model.movieId ? { carNum, movieId: model.movieId, providerId: "javdb" } : { carNum },
+            nativeItems: model.pageMagnets,
+            customSources,
+            mode: "aggregate-only",
+            compact: true,
+            settings: services.settings,
+            sortMode,
+            splitOfflineButtons: true,
+            showOffline115: true,
+            showOffline123: true,
+            receiptSet,
+            isSubmitted: isRecordSubmitted,
+            onSortChange: (/** @type {string} */ nextSort) => {
+                if (typeof services.settings?.set === "function") {
+                    void Promise.resolve(services.settings.set("magnetSortMode", nextSort)).catch((/** @type {unknown} */ err) => {
+                        services.diagnostics?.recordError({ source: "extension-magnet", message: "保存排序偏好失败", error: err });
+                    });
                 }
-                renderMagnets();
-                fetchExtraMagnetsBtn.textContent = "已更新第三方磁力";
-            } catch (error) {
-                if (isActive()) this.onStatus?.(error instanceof Error ? error.message : String(error));
-            } finally {
-                if (isActive()) fetchExtraMagnetsBtn.disabled = false;
-            }
+            },
+            onCopy: async (/** @type {Record<string, any>} */ record) => {
+                const target = String(record?.magnet || record?.resource || "");
+                if (!target) return false;
+                await services.clipboard.copyText("磁力链接", target);
+                return true;
+            },
+            onOffline: (/** @type {Record<string, any>} */ record, /** @type {{ provider?: string, button?: HTMLButtonElement }} */ ctx) => {
+                const resource = String(record?.magnet || record?.resource || "");
+                if (!resource || !ctx?.button) return;
+                const integrationId = ctx.provider === "123" ? "pan123" : "one115";
+                void submitOffline(integrationId, resource, ctx.button, record);
+            },
         });
+
+        if (model.pageMagnets.length) {
+            const preMerged = mergeAggregatedMagnets(magnetService.getSeededNativeRows(carNum));
+            const preRuled = magnetService.applyRules(preMerged, { settings: services.settings, sortMode });
+            magnetWorkspace.aggregateView.update(preRuled, { offlineEnabled: true, emptyText: "正在检索磁力…" });
+        }
 
         // 2) Gallery & Preview pane
         const previewHost = el("div", undefined, "jhs-ext-preview-host");
@@ -768,10 +817,7 @@ export class ExtensionMovieDrawer {
                 if (resolved?.movieId) {
                     model.movieId = resolved.movieId;
                     extLink.href = `${javdbOrigin}/v/${encodeURIComponent(resolved.movieId)}`;
-                    const [detail, nativeMagnets] = await Promise.all([
-                        services.movie.detail(resolved, { scope }).catch((/** @type {unknown} */ error) => services.diagnostics?.recordError({ source: "extension-movie", message: "读取详情失败", error })),
-                        services.magnet.listNative(resolved, { scope }).catch(() => []),
-                    ]);
+                    const detail = await services.movie.detail(resolved, { scope }).catch((/** @type {unknown} */ error) => services.diagnostics?.recordError({ source: "extension-movie", message: "读取详情失败", error }));
                     if (!isActive()) return;
                     if (detail) {
                         model.title = detail.title || model.title;
@@ -787,9 +833,6 @@ export class ExtensionMovieDrawer {
                         }
                         renderMeta();
                     }
-                    if (Array.isArray(nativeMagnets) && nativeMagnets.length) {
-                        model.remoteMagnets.push(...nativeMagnets);
-                    }
                 }
                 if (!model.imageUrls.length) {
                     const shots = await services.screenshot.resolve({ carNum, movieId: model.movieId || undefined }, { scope, settings, allowWhenDisabled: true }).catch((/** @type {unknown} */ error) => services.diagnostics?.recordError({ source: "extension-movie", message: "读取剧照失败", error }));
@@ -800,12 +843,10 @@ export class ExtensionMovieDrawer {
                 }
                 if (isActive()) {
                     subStatus.textContent = model.movieId ? "已关联详情数据" : "仅显示本地记录";
-                    renderMagnets();
                 }
             } catch (error) {
                 if (isActive()) {
                     subStatus.textContent = "详情补全受限（保留本地视图）";
-                    renderMagnets();
                 }
             }
         })();
