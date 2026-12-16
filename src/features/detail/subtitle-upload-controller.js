@@ -3,7 +3,7 @@ import { subtitleUploadEnabled } from "../../core/enhancement-controls.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { formatSubtitleUploadName, normalizeSubtitleLangSuffix, subtitleFilename } from "../../core/subtitle-asset.js";
 import { RECORD_VERSION, resolveTargets } from "../../services/subtitle-upload-service.js";
-import { createSubtitleUploadView } from "../../ui/detail/subtitle-upload.js";
+import { createSubtitleUploadView, UNAVAILABLE_PATH_LABEL } from "../../ui/detail/subtitle-upload.js";
 
 /** @param {any} settingsSnapshot */
 function isMatchEnabled(settingsSnapshot) {
@@ -31,16 +31,56 @@ function applySuffixToCustomName(filename, extension, langSuffix) {
     return formatSubtitleUploadName({ fallbackName: `${withoutKnownSuffix}.${extension}`, extension, langSuffix });
 }
 
+/** @param {any} error */
+function isAuthOrAbortError(error) {
+    const name = String(error?.name || "");
+    const code = String(error?.code || "");
+    const msg = String(error?.message || "");
+    return name === "AbortError" || code === "ABORTED" || code === "AUTH_REQUIRED" || /账号|登录|auth|abort|disposed/i.test(msg);
+}
+
+/** Format a readable target directory label without exposing raw folderId.
+ * @param {any} item
+ * @param {{isRecord?: boolean}} [options]
+ */
+export function formatUploadTargetLabel(item, { isRecord = false } = {}) {
+    const folderPath = typeof item?.folderPath === "string" ? item.folderPath.trim() : "";
+    if (folderPath) return `目录 ${folderPath}`;
+    if (isRecord) return `目录 ${UNAVAILABLE_PATH_LABEL}`;
+    return `目录 ${item?.selectedVideo?.name || item?.name || UNAVAILABLE_PATH_LABEL}`;
+}
+
 export class SubtitleUploadController {
     /** @param {{document: Document, dialog: any, ui: any, settings?: any, matching?: any, uploads: any}} options */
     constructor(options) { this.options = options; }
+
+    /** Batch-resolve missing folder paths for stored upload records; non-auth/non-abort errors degrade gracefully.
+     * @param {readonly any[]} records @param {LifecycleScope} scope
+     * @returns {Promise<Record<string, string>>}
+     */
+    async resolveRecordFolderPaths(records, scope) {
+        const matching = this.options.matching;
+        if (typeof matching?.resolveFolderPaths !== "function" || !Array.isArray(records) || !records.length) return {};
+        const folderIds = [...new Set(
+            records
+                .filter(record => !(record?.version > RECORD_VERSION) && !String(record?.folderPath || "").trim() && /^\d+$/.test(String(record?.folderId ?? "").trim()))
+                .map(record => String(record.folderId).trim()),
+        )];
+        if (!folderIds.length) return {};
+        try {
+            return (await matching.resolveFolderPaths(folderIds, { scope })) || {};
+        } catch (error) {
+            if (scope?.disposed || isAuthOrAbortError(error)) throw error;
+            return {};
+        }
+    }
 
     /** Render a record status entry and wire retry button for failed cleanup without touching v>2 records.
      * @param {any} view @param {any} record @param {LifecycleScope} scope @param {() => boolean} [isBusy] @param {(busy: boolean) => void} [setBusy]
      */
     renderRecordResult(view, record, scope, isBusy, setBusy) {
         const { uploads } = this.options;
-        const label = record.folderId ? `目录 ${record.folderId}` : `目录 ${record.folderPath || "默认"}`;
+        const label = formatUploadTargetLabel(record, { isRecord: true });
         if (record.version > RECORD_VERSION) {
             view.result(`${label} · ${record.filename} · 检测到高版本上传记录（v${record.version}），请升级脚本后再核对`);
             return;
@@ -55,8 +95,12 @@ export class SubtitleUploadController {
                 try {
                     const updated = await uploads.reconcile(record, { scope });
                     if (scope.disposed) return;
+                    const updatedLabel = formatUploadTargetLabel(
+                        { ...record, ...updated, folderPath: updated?.folderPath || record?.folderPath },
+                        { isRecord: true },
+                    );
                     const textNode = row.querySelector("p");
-                    if (textNode) textNode.textContent = `${label} · ${updated.filename} · ${updated.message}`;
+                    if (textNode) textNode.textContent = `${updatedLabel} · ${updated.filename} · ${updated.message}`;
                     if (updated.state === "success" || updated.cleanupState !== "failed") btn.remove();
                     view.message(updated.state === "success" ? "旧同名文件清理重试成功" : updated.message);
                 } catch (error) {
@@ -90,12 +134,16 @@ export class SubtitleUploadController {
                 const { accountId } = await uploads.currentAccount({ scope });
                 const records = await uploads.records({ accountId, carNum: input.movie.carNum });
                 scope.assertActive();
+                const resolvedPaths = await this.resolveRecordFolderPaths(records, scope);
+                scope.assertActive();
                 view.results.replaceChildren();
                 for (const record of records) {
-                    let current = record;
+                    const fallbackPath = String(record?.folderPath || resolvedPaths[String(record?.folderId ?? "")] || "").trim();
+                    let current = fallbackPath && !record?.folderPath ? { ...record, folderPath: fallbackPath } : record;
                     if (!(record.version > RECORD_VERSION) && ["pending", "dispatching"].includes(record.state)) {
                         try { current = await uploads.reconcile(record, { scope }); }
-                        catch (error) { current = { ...record, message: error instanceof Error ? error.message : String(error) }; }
+                        catch (error) { current = { ...current, message: error instanceof Error ? error.message : String(error) }; }
+                        if (fallbackPath && !current?.folderPath) current = { ...current, folderPath: fallbackPath };
                     }
                     scope.assertActive();
                     this.renderRecordResult(view, current, scope, () => busy, value => { busy = value; button.disabled = value; });
@@ -246,7 +294,7 @@ export class SubtitleUploadController {
                     view.addTargets(targets);
                     complete = true;
                     await inspectNewTargets(targets);
-                    view.message(`已锁定单视频直传目标（${lockedMatch.name || lockedMatch.folderId}）。`);
+                    view.message(`已锁定单视频直传目标（${lockedMatch.name || lockedMatch.folderPath || "当前匹配视频"}）。`);
                 } else if (!matchEnabled) {
                     const targets = buildTargets([]);
                     view.addTargets(targets);
@@ -305,7 +353,6 @@ export class SubtitleUploadController {
                 for (const target of selected) {
                     if (scope.disposed || !subtitleUploadEnabled(settings.snapshot())) break;
                     const targetFilename = computeTargetFilename(target);
-                    const targetLabel = target.folderId ? `目录 ${target.folderId}` : `目录 ${target.folderPath}`;
                     try {
                         const result = await uploads.submit({
                             carNum: input.movie.carNum,
@@ -317,28 +364,36 @@ export class SubtitleUploadController {
                             bytes: input.asset.bytes,
                         }, { scope });
                         if (scope.disposed) return;
+                        if (result?.folderPath) {
+                            target.folderPath = result.folderPath;
+                            if (target.folderId) view.applyInspection({ [String(target.folderId)]: { folderPath: result.folderPath } });
+                        }
+                        const settledTarget = { ...target, folderPath: result?.folderPath || target.folderPath };
                         if (result.state === "pending" && result.cleanupState === "failed") {
-                            this.renderRecordResult(view, result, scope, () => busy, value => { busy = value; update(); });
+                            const displayRecord = !result.folderPath && settledTarget.folderPath
+                                ? { ...result, folderPath: settledTarget.folderPath }
+                                : result;
+                            this.renderRecordResult(view, displayRecord, scope, () => busy, value => { busy = value; update(); });
                         } else {
-                            view.result(`${targetLabel} · ${result.message}`);
+                            view.result(`${formatUploadTargetLabel(settledTarget)} · ${result.message}`);
                         }
                         if (result.state === "success") {
                             succeeded++;
-                            view.mark(target, "已完成");
+                            view.mark(settledTarget, "已完成");
                         } else if (result.state === "skipped") {
                             skipped++;
-                            view.mark(target, "已跳过");
+                            view.mark(settledTarget, "已跳过");
                         } else if (["pending", "dispatching"].includes(result.state)) {
                             needsReview++;
-                            pending.set(result.key, target);
-                            view.mark(target, "待核对");
+                            pending.set(result.key, settledTarget);
+                            view.mark(settledTarget, "待核对");
                         } else {
                             failed++;
                         }
                     } catch (error) {
                         if (scope.disposed) return;
                         failed++;
-                        view.result(`${targetLabel} · ${error instanceof Error ? error.message : String(error)}`);
+                        view.result(`${formatUploadTargetLabel(target)} · ${error instanceof Error ? error.message : String(error)}`);
                     }
                 }
                 if (scope.disposed) return;
@@ -365,15 +420,21 @@ export class SubtitleUploadController {
                 const accountId = allMatches[0]?.accountId || (await uploads.currentAccount?.({ scope }))?.accountId;
                 if (!accountId) throw new TypeError("请先确认当前账号与目录");
                 const records = await uploads.records({ carNum: input.movie.carNum, accountId });
-                for (const record of records.filter((/** @type {any} */ item) => ["pending", "dispatching"].includes(item.state))) {
+                scope.assertActive();
+                const pendingRecords = records.filter((/** @type {any} */ item) => ["pending", "dispatching"].includes(item.state));
+                const resolvedPaths = await this.resolveRecordFolderPaths(pendingRecords, scope);
+                scope.assertActive();
+                for (const record of pendingRecords) {
+                    const target = pending.get(record.key);
+                    const fallbackPath = String(record?.folderPath || target?.folderPath || resolvedPaths[String(record?.folderId ?? "")] || "").trim();
+                    const withDisplayPath = (/** @type {any} */ item) => (fallbackPath && !item?.folderPath ? { ...item, folderPath: fallbackPath } : item);
                     if (record.version > RECORD_VERSION) {
-                        this.renderRecordResult(view, record, scope, () => busy, value => { busy = value; update(); });
+                        this.renderRecordResult(view, withDisplayPath(record), scope, () => busy, value => { busy = value; update(); });
                         continue;
                     }
                     const result = await uploads.reconcile(record, { scope });
                     if (scope.disposed) return;
-                    this.renderRecordResult(view, result, scope, () => busy, value => { busy = value; update(); });
-                    const target = pending.get(record.key);
+                    this.renderRecordResult(view, withDisplayPath(result), scope, () => busy, value => { busy = value; update(); });
                     if (target && result.state === "success") { view.mark(target, "已完成"); pending.delete(record.key); }
                 }
                 if (!scope.disposed) view.message("待确认记录核对完成");

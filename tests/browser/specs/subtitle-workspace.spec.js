@@ -171,20 +171,22 @@ for (const theme of ["light", "dark"]) test(`115 subtitle upload aligns per dire
     await workspace.locator(".jhs-subtitles__row:visible").getByRole("button", { name: "上传至 115" }).click();
     const dialog = page.getByRole("dialog", { name: "字幕上传 ABC-123" });
     await expect(dialog.getByRole("checkbox")).toHaveCount(2);
-    const row20 = dialog.locator(".jhs-subtitles__row", { hasText: "目录 20" });
-    const row10 = dialog.locator(".jhs-subtitles__row", { hasText: "目录 10" });
+    const row20 = dialog.locator(".jhs-subtitles__row", { hasText: "/AV/AV目录B" });
+    const row10 = dialog.locator(".jhs-subtitles__row", { hasText: "/AV/AV目录A" });
     await expect(row20).toContainText("/AV/AV目录B");
     await expect(row20.locator(".jhs-badge", { hasText: "已有外挂字幕" })).toBeHidden();
     await expect(row20.locator(".jhs-badge", { hasText: "硬字幕版" })).toBeHidden();
     await expect(row10).toContainText("/AV/AV目录A");
     await expect(row10.locator(".jhs-badge", { hasText: "已有外挂字幕" })).toBeVisible();
     await expect(row10.locator(".jhs-badge", { hasText: "硬字幕版" })).toBeVisible();
+    await expect(dialog).not.toContainText("目录 10");
+    await expect(dialog).not.toContainText("目录 20");
 
     for (const checkbox of await dialog.getByRole("checkbox").all()) await checkbox.check();
     await expect(dialog).toContainText("已选 2 个目录 · 按各自视频自动对齐（首项 ABC-123-4K.srt）");
 
     // Switch multi-video candidate in folder 10 and verify preview updates, then switch back
-    const videoCombo = dialog.getByRole("combobox", { name: "目录 10 目标视频" });
+    const videoCombo = dialog.getByRole("combobox", { name: "/AV/AV目录A 目标视频" });
     await expect(videoCombo).toBeVisible();
     await videoCombo.click();
     await page.getByRole("option", { name: /ABC-123-trailer\.mp4/ }).click();
@@ -216,8 +218,10 @@ for (const theme of ["light", "dark"]) test(`115 subtitle upload aligns per dire
     await expect(dialog).toContainText("已核实上传完成并清理旧同名文件");
     await expect(dialog).toContainText("上传结果不明");
     await expect(dialog).toContainText("本次提交已结算");
+    await expect(dialog).not.toContainText("目录 10");
+    await expect(dialog).not.toContainText("目录 20");
     await expect(dialog.getByLabel("最终字幕文件名")).toBeEnabled();
-    await expect(dialog.getByRole("checkbox", { name: /目录 10.*已完成/ })).toBeDisabled();
+    await expect(dialog.getByRole("checkbox", { name: /\/AV\/AV目录A.*已完成/ })).toBeDisabled();
     expect(await page.evaluate(() => window.subtitleUploads)).toEqual([
         { folder: "20", name: "ABC-123-4K.chs.srt" },
         { folder: "10", name: "ABC-123-C.chs.srt" },
@@ -235,6 +239,9 @@ for (const theme of ["light", "dark"]) test(`115 subtitle upload aligns per dire
     const records = page.getByRole("dialog", { name: "字幕上传记录 ABC-123" });
     await expect(records).toContainText("当前账号上传记录已读取");
     await expect(records).toContainText("已核实上传完成");
+    await expect(records).not.toContainText("目录 10");
+    await expect(records).not.toContainText("目录 20");
+    await expect(records).not.toContainText("目录 99");
     expect(await page.evaluate(() => window.subtitleUploads)).toHaveLength(2);
     await page.keyboard.press("Escape");
     await expect(workspace.getByRole("button", { name: "上传记录", exact: true })).toBeFocused();
@@ -260,6 +267,7 @@ test("115 subtitle upload creates default dir lazily without searching 115 files
 
     await dialog.getByRole("button", { name: "上传至所选目录", exact: true }).click();
     await expect(dialog).toContainText("全部 1 个目录上传成功");
+    await expect(dialog).not.toContainText("目录 99");
     expect(await page.evaluate(() => window.search115Calls)).toEqual([]);
     expect(await page.evaluate(() => window.created115Folders)).toEqual([{ pid: "0", name: "字幕默认" }]);
     expect(await page.evaluate(() => window.subtitleUploads)).toEqual([{ folder: "99", name: "ABC-123.chs.srt" }]);
@@ -288,6 +296,7 @@ test("115 subtitle upload supports lockedMatch banner without searching and bloc
     await workspace.getByRole("button", { name: "上传记录", exact: true }).click();
     const recordsDialog = page.getByRole("dialog", { name: "字幕上传记录 ABC-123" });
     await expect(recordsDialog).toContainText("检测到高版本上传记录（v3），请升级脚本后再核对");
+    await expect(recordsDialog).not.toContainText("目录 10");
     expect(await page.evaluate(() => window.directoryReads)).toEqual([]);
     await page.keyboard.press("Escape");
     await expect(recordsDialog).toHaveCount(0);
@@ -296,7 +305,9 @@ test("115 subtitle upload supports lockedMatch banner without searching and bloc
     await expect(workspace).toHaveCount(0);
 
     // Trigger lockedMatch mode through runtime command just like chooser row [字幕]
+    await expect(page.getByText("115 ×3")).toBeVisible();
     await page.evaluate(async () => {
+        window.search115Calls = [];
         const plugin = window.unsafeWindow.pluginManager.getBean("DetailPageButtonPlugin");
         const lockedMatch = { accountId: "1", folderId: "10", name: "ABC-123-trailer.mp4", folderPath: "/AV/AV目录A", fileId: "video-10-tp" };
         await plugin.openSubtitles({ carNum: "ABC-123", lockedMatch });
@@ -314,5 +325,74 @@ test("115 subtitle upload supports lockedMatch banner without searching and bloc
     const viewportOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
     expect(viewportOverflow).toBe(false);
     await uploadDialog.screenshot({ path: info.outputPath("subtitle-upload-locked.png") });
+    expect(errors).toEqual([]);
+});
+
+test("unified subtitle workspace hides bare 40-char hex hash names", async ({ page, context }) => {
+    const hashA = "a".repeat(40);
+    const hashB = "b".repeat(40);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("console", message => {
+        if (message.type() === "error" && !message.text().includes("ERR_BLOCKED_BY_CLIENT")) errors.push(message.text());
+    });
+    await fulfillHostFixtures(context);
+    const html = await readFile(new URL("../fixtures/javdb-detail-interactions.html", import.meta.url), "utf8");
+    await context.route("https://javdb.com/v/**", route => route.fulfill({ contentType: "text/html", body: html }));
+    await page.goto("https://javdb.com/v/test-id");
+    await injectUserscriptRuntime(page, {
+        hostStyles: true,
+        realFeedback: true,
+        settingOverrides: {
+            themeMode: "light",
+            enable115Match: "no",
+            enableLoadPreviewVideo: "no",
+            enableLoadScreenShot: "no",
+            enableLoadReview: "no",
+            enableLoadOtherSite: "no",
+            enableLoadRelatedList: "no",
+        },
+        beforeUserscriptInjection: async host => {
+            await host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) });
+            await host.evaluate(({ hashA, hashB, subtitleText }) => {
+                const original = window.GM_xmlhttpRequest;
+                const bytes = new TextEncoder().encode(subtitleText).buffer;
+                window.GM_xmlhttpRequest = options => {
+                    const url = new URL(options.url);
+                    if (!["api-shoulei-ssl.xunlei.com", "subtitle.example", "www.subtitlecat.com"].includes(url.hostname)) return original(options);
+                    queueMicrotask(() => {
+                        let data;
+                        if (url.hostname === "api-shoulei-ssl.xunlei.com") {
+                            data = {
+                                data: [
+                                    { name: hashA, ext: "srt", language: "zh", url: "https://subtitle.example/hash-a.srt" },
+                                    { name: `[简体] ${hashB}.chs.srt`, ext: "srt", url: "https://subtitle.example/hash-b.srt" },
+                                ],
+                            };
+                        } else if (url.hostname === "subtitle.example") {
+                            data = bytes.slice(0);
+                        } else {
+                            data = "<html><body></body></html>";
+                        }
+                        options.onload?.({
+                            status: 200,
+                            response: data,
+                            responseText: typeof data === "string" ? data : "",
+                            finalUrl: url.href,
+                            responseHeaders: `content-type: ${data instanceof ArrayBuffer ? "application/octet-stream" : typeof data === "string" ? "text/html" : "application/json"}`,
+                        });
+                    });
+                    return { abort() {} };
+                };
+            }, { hashA, hashB, subtitleText });
+        },
+    });
+    await page.locator("#xunLeiSubtitleBtn").click();
+    const workspace = page.locator(".jhs-subtitles").first();
+    await expect(workspace.locator(".jhs-subtitles__row")).toHaveCount(2);
+    await expect(workspace).toContainText("ABC-123 字幕 #1");
+    await expect(workspace).toContainText("ABC-123 字幕 #2");
+    await expect(workspace).not.toContainText(hashA);
+    await expect(workspace).not.toContainText(hashB);
     expect(errors).toEqual([]);
 });

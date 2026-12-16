@@ -1,4 +1,5 @@
 // @ts-check
+import { formatSubtitleDisplayName, isBareHashSubtitleName } from "../../core/subtitle-asset.js";
 
 export const SUBTITLE_WORKSPACE_STYLES = `
 .jhs-subtitles { display:flex; flex-direction:column; height:100%; min-height:0; gap:var(--jhs-space-3); padding:var(--jhs-space-4); color:var(--jhs-text); box-sizing:border-box; overflow-y:auto; overscroll-behavior:contain; }
@@ -13,7 +14,7 @@ export const SUBTITLE_WORKSPACE_STYLES = `
 .jhs-subtitles__preview { max-height:40vh; white-space:pre-wrap; overflow:auto; overscroll-behavior:contain; margin:0; padding:var(--jhs-space-3); border:1px solid var(--jhs-border); border-radius:var(--jhs-radius-sm); background:var(--jhs-surface-2); color:var(--jhs-text); font-size:var(--jhs-font-size-sm); }
 `;
 
-/** All provider strings enter text nodes. @param {{document: Document, scope: any, onSearch: (keyword: string) => void, keyword?: string, onRecords?: (trigger: HTMLButtonElement) => void, onDismissPreview: () => void, onAction: (record: any, action: string, trigger: HTMLButtonElement) => void}} options */
+/** All provider strings enter text nodes. @param {{document: Document, scope: any, carNum?: string, onSearch: (keyword: string) => void, keyword?: string, onRecords?: (trigger: HTMLButtonElement) => void, onDismissPreview: () => void, onAction: (record: any, action: string, trigger: HTMLButtonElement) => void}} options */
 export function createSubtitleWorkspace(options) {
     const { document, scope } = options;
     const root = document.createElement("div");
@@ -53,6 +54,7 @@ export function createSubtitleWorkspace(options) {
     /** @type {Map<string, HTMLElement>} */ const rows = new Map();
     /** @type {Map<string, any>} */ const rowRecords = new Map();
     /** @type {Map<string, string>} */ const states = new Map();
+    /** @type {Map<string, number>} */ const fallbackSeqByKey = new Map();
     let provider = "", note = "";
     const label = (/** @type {string} */ id) => id === "xunlei" ? "迅雷" : id === "subtitlecat" ? "SubtitleCat" : id;
     const button = (/** @type {string} */ text, /** @type {() => void} */ action) => {
@@ -117,12 +119,20 @@ export function createSubtitleWorkspace(options) {
                 const key = JSON.stringify([id, record.url]);
                 keep.add(key);
                 rowRecords.set(key, record);
+                const rawName = typeof record.name === "string" ? record.name : "";
+                const needsFallback = !rawName.trim() || isBareHashSubtitleName(rawName);
+                let fallbackIndex = 0;
+                if (needsFallback) {
+                    fallbackIndex = fallbackSeqByKey.get(key) ?? (fallbackSeqByKey.size + 1);
+                    if (!fallbackSeqByKey.has(key)) fallbackSeqByKey.set(key, fallbackIndex);
+                }
+                const displayTitle = formatSubtitleDisplayName(record.name, { carNum: options.carNum, index: fallbackIndex });
                 let row = rows.get(key);
                 if (!row) {
                     row = document.createElement("article");
                     row.className = "jhs-subtitles__row";
                     const name = document.createElement("strong"), meta = document.createElement("div"), actions = document.createElement("div");
-                    name.textContent = record.name || "字幕";
+                    name.textContent = displayTitle;
                     meta.className = "jhs-subtitles__meta";
                     meta.textContent = `${label(id)} · ${record.language || "语言未知"} · ${String(record.extension).toUpperCase()}`;
                     actions.className = "jhs-subtitles__actions";
@@ -139,7 +149,7 @@ export function createSubtitleWorkspace(options) {
                     rows.set(key, row);
                     results.append(row);
                 }
-                row.hidden = Boolean(provider && id !== provider || text && !`${record.name} ${record.extension}`.toLowerCase().includes(text) || lang && !String(record.language || "unknown").toLowerCase().includes(lang));
+                row.hidden = Boolean(provider && id !== provider || text && !`${displayTitle} ${record.extension}`.toLowerCase().includes(text) || lang && !String(record.language || "unknown").toLowerCase().includes(lang));
                 if (!row.hidden) count++;
             }
         }
@@ -160,7 +170,7 @@ export function createSubtitleWorkspace(options) {
     return {
         root,
         hidePreview,
-        reset() { hidePreview(); records.clear(); states.clear(); note = ""; for (const id of ["xunlei", "subtitlecat"]) states.set(id, "查询中"); render(); },
+        reset() { hidePreview(); records.clear(); states.clear(); fallbackSeqByKey.clear(); note = ""; for (const id of ["xunlei", "subtitlecat"]) states.set(id, "查询中"); render(); },
         /** @param {{providerId: string, status: string, records: any[], error?: string, failures?: number}} result */
         update(result) { records.set(result.providerId, result.records); states.set(result.providerId, result.status === "error" ? `失败 ${result.error || ""}` : `${result.records.length ? result.records.length + " 项" : "无结果"}${result.failures ? " · " + result.failures + " 项详情失败" : ""}`); render(); },
         /** @param {string} text */ message(text) { note = text; render(); },

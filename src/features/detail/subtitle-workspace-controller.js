@@ -34,7 +34,7 @@ export class SubtitleWorkspaceController {
             catch (error) { if (!scope.disposed && !requestScope.disposed) view.message(error instanceof Error ? error.message : String(error)); }
             finally { requestScope.dispose(); if (searchScope === requestScope) searchScope = null; }
         };
-        const view = createSubtitleWorkspace({ document, scope, keyword: movie.keyword ?? movie.carNum, onDismissPreview: () => { previewRevision++; }, onSearch: keyword => void search(true, keyword), onRecords: this.options.uploadRecords ? trigger => {
+        const view = createSubtitleWorkspace({ document, scope, carNum: movie.carNum, keyword: movie.keyword ?? movie.carNum, onDismissPreview: () => { previewRevision++; }, onSearch: keyword => void search(true, keyword), onRecords: this.options.uploadRecords ? trigger => {
             void this.options.uploadRecords({ movie, scope, trigger }).catch((/** @type {unknown} */ error) => { if (!scope.disposed) view.message(error instanceof Error ? error.message : String(error)); });
         } : undefined, onAction: async (record, action, trigger) => {
             const release = acquireButtonBusy(trigger);

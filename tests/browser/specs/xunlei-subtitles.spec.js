@@ -10,7 +10,7 @@ const bodies = {
   ass: "[Script Info]\nTitle: ABC-123\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,字幕\n",
 };
 
-async function boot(page, context, { theme = "light", mode = "results" } = {}) {
+async function boot(page, context, { theme = "light", mode = "results", customResults = null } = {}) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await fulfillHostFixtures(context);
@@ -21,7 +21,7 @@ async function boot(page, context, { theme = "light", mode = "results" } = {}) {
   page.addScriptTag = async options => {
     if (options.path?.endsWith(".user.js")) {
       await addScript({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) });
-      await page.evaluate(({ bodies, mode }) => {
+      await page.evaluate(({ bodies, mode, customResults }) => {
         const original = window.GM_xmlhttpRequest;
         window.__subtitleRequests = [];
         window.__subtitleRejections = [];
@@ -35,7 +35,7 @@ async function boot(page, context, { theme = "light", mode = "results" } = {}) {
             if (aborted) return;
             if (mode === "failure") return options.onerror?.({ error: "Fixture subtitle network failure" });
             const search = url.includes("/oracle/subtitle");
-            const payload = { data: mode === "empty" ? [] : [
+            const payload = { data: mode === "empty" ? [] : customResults || [
               { name: "ABC-123 SRT", ext: "srt", url: "https://subtitle.example/ABC-123.srt" },
               { name: "ABC-123 ASS", ext: "ass", url: "https://subtitle.example/ABC-123.ass" },
             ] };
@@ -44,7 +44,7 @@ async function boot(page, context, { theme = "light", mode = "results" } = {}) {
           });
           return { abort() { aborted = true; options.onabort?.(); } };
         };
-      }, { bodies, mode });
+      }, { bodies, mode, customResults });
     }
     return addScript(options);
   };
@@ -211,4 +211,36 @@ for (const action of ["preview", "download"]) test(`subtitle ${action} gives foc
   await expect(page.locator("#xunlei-table-container")).toHaveCount(0);
   await page.evaluate(() => window.__actionResolve("late subtitle"));
   expect(await page.evaluate(() => window.__subtitleRejections)).toEqual([]); expect(errors).toEqual([]);
+});
+
+test("Xunlei fallback table hides bare 40-char hex hash names and uses language-aware download filenames", async ({ page, context }) => {
+  const hashA = "a".repeat(40);
+  const hashB = "b".repeat(40);
+  const errors = await boot(page, context, {
+    customResults: [
+      { name: hashA, ext: "srt", language: "zh", url: "https://subtitle.example/hash1.srt" },
+      { name: hashB, ext: "srt", url: "https://subtitle.example/hash2.srt" },
+    ],
+  });
+  await openLegacySubtitles(page);
+  const dialog = page.locator(".layui-layer").filter({ has: page.locator("#xunlei-table-container") });
+  const rows = dialog.locator(".tabulator-row").filter({ has: page.locator(".subtitle-preview-btn") });
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("ABC-123 字幕 #1");
+  await expect(rows.nth(1)).toContainText("ABC-123 字幕 #2");
+  await expect(dialog).not.toContainText(hashA);
+  await expect(dialog).not.toContainText(hashB);
+
+  const firstPending = page.waitForEvent("download");
+  await rows.nth(0).locator(".subtitle-download-btn").click();
+  const firstDownload = await firstPending;
+  expect(firstDownload.suggestedFilename()).toBe("ABC-123.zh.srt");
+
+  const secondPending = page.waitForEvent("download");
+  await rows.nth(1).locator(".subtitle-download-btn").click();
+  const secondDownload = await secondPending;
+  expect(secondDownload.suggestedFilename()).toBe("ABC-123.srt");
+
+  expect(await page.evaluate(() => window.__subtitleRejections)).toEqual([]);
+  expect(errors).toEqual([]);
 });

@@ -119,7 +119,8 @@ it("preselects a single subtitle directory and retries a known failure while kee
     upload.click();
     await flush();
     expect(upload.disabled).toBe(false);
-    expect(root.textContent).toContain("目录 10 · 上传失败");
+    expect(root.textContent).toContain("ABC-123.mp4");
+    expect(root.textContent).not.toContain("目录 10");
     expect(root.textContent).toContain("本次提交已结算，0 个成功，1 个失败，可重试");
     button("继续加载匹配目录").click();
     await flush();
@@ -534,5 +535,196 @@ it("guards shade close via ui.canShadeClose during openRecords retry/recheck and
     resolveRecover({ key: "k-fail", version: 2, state: "success", cleanupState: "done", folderId: "20", filename: "ABC-123.srt", message: "已核实上传完成并清理旧同名文件" });
     await flush();
     expect(uploadOptions.ui.canShadeClose()).toBe(true);
+    h.scope.dispose();
+});
+
+it("never exposes 19-digit folderId in upload rows, locked banner, settlement lines, or retry/recover records", async () => {
+    const longFolderId = "3344556677889900112";
+    const secondFolderId = "9988776655443322110";
+    const h = harness();
+    const settings = Object.assign(new EventTarget(), { snapshot: () => ({ enable115Match: true }) });
+    const matching = {
+        matchMovie: vi.fn(async () => ({
+            matches: [{ accountId: "1", folderId: longFolderId, name: "ABC-123.mp4", fileId: "v1" }],
+            complete: true,
+            continuation: null,
+        })),
+        resolveFolderPaths: vi.fn(async (ids) => {
+            const map = {
+                [longFolderId]: "/AV/反查目录A",
+                [secondFolderId]: "/AV/反查目录B",
+            };
+            return Object.fromEntries(ids.filter(id => map[id]).map(id => [id, map[id]]));
+        }),
+    };
+    const uploads = {
+        availability: () => null,
+        inspectTargets: vi.fn(async () => ({})),
+        currentAccount: vi.fn(async () => ({ accountId: "1" })),
+        records: vi.fn(async () => [
+            { key: "r1", version: 2, state: "pending", folderId: longFolderId, filename: "ABC-123.srt", message: "待确认" },
+            { key: "r2", version: 2, state: "pending", cleanupState: "failed", folderId: secondFolderId, filename: "ABC-123.chs.srt", message: "清理失败" },
+            { key: "r3", version: 2, state: "success", folderId: "1122334455667788990", filename: "ABC-123.eng.srt", message: "已核实上传完成" },
+        ]),
+        reconcile: vi.fn(async record => {
+            if (record.key === "r1") return { ...record, state: "success", folderPath: "/AV/核实目录A", message: "已核实上传完成" };
+            if (record.key === "r2" && !record.retried) {
+                record.retried = true;
+                return { ...record, state: "pending", cleanupState: "failed", message: "仍待删旧" };
+            }
+            return { ...record, state: "success", cleanupState: "done", folderPath: "/AV/重试后路径B", message: "已核实上传完成并清理旧同名文件" };
+        }),
+        submit: vi.fn(async () => ({ state: "success", folderId: longFolderId, folderPath: "/AV/直传结算目录", message: "已核实上传完成" })),
+    };
+
+    const uploader = new SubtitleUploadController({ ...h, document, settings, matching, uploads });
+    await uploader.open({
+        movie: { carNum: "ABC-123" },
+        lockedMatch: { accountId: "1", folderId: longFolderId, name: "ABC-123.mp4", fileId: "v1" },
+        filename: "ABC-123.srt",
+        asset: { extension: "srt", bytes: new ArrayBuffer(4) },
+        scope: h.scope,
+        trigger: h.trigger,
+    });
+    await flush();
+    const uploadRoot = document.querySelector(".jhs-subtitles");
+    expect(uploadRoot.textContent).toContain("路径暂不可用");
+    expect(uploadRoot.textContent).not.toContain(longFolderId);
+
+    [...uploadRoot.querySelectorAll("button")].find(b => b.textContent === "上传至所选目录").click();
+    await flush();
+    expect(uploadRoot.textContent).toContain("目录 /AV/直传结算目录 · 已核实上传完成");
+    expect(uploadRoot.textContent).toContain("/AV/直传结算目录");
+    expect(uploadRoot.textContent).not.toContain(longFolderId);
+
+    [...uploadRoot.querySelectorAll("button")].find(b => b.textContent === "核对待确认记录").click();
+    await flush();
+    expect(matching.resolveFolderPaths).toHaveBeenCalledWith([longFolderId, secondFolderId], expect.any(Object));
+    expect(uploadRoot.textContent).toContain("目录 /AV/核实目录A · ABC-123.srt · 已核实上传完成");
+    expect(uploadRoot.textContent).toContain("目录 /AV/反查目录B · ABC-123.chs.srt · 仍待删旧");
+    expect(uploadRoot.textContent).not.toContain(longFolderId);
+    expect(uploadRoot.textContent).not.toContain(secondFolderId);
+
+    h.dialog.close(1);
+    document.body.replaceChildren();
+
+    // Verify openRecords resolves missing folderPath, degrades to UNAVAILABLE_PATH_LABEL, and updates on retry
+    matching.resolveFolderPaths.mockResolvedValueOnce({ [longFolderId]: "/AV/记录反查A" });
+    await uploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    await flush();
+    const recordsRoot = document.querySelector(".jhs-subtitles");
+    expect(recordsRoot.textContent).toContain("目录 /AV/核实目录A · ABC-123.srt");
+    expect(recordsRoot.textContent).toContain("目录 路径暂不可用 · ABC-123.eng.srt");
+    expect(recordsRoot.textContent).not.toContain(longFolderId);
+    expect(recordsRoot.textContent).not.toContain(secondFolderId);
+    expect(recordsRoot.textContent).not.toContain("1122334455667788990");
+
+    const retryBtn = [...recordsRoot.querySelectorAll("button")].find(b => b.textContent === "重试删旧");
+    retryBtn.click();
+    await flush();
+    expect(recordsRoot.textContent).toContain("目录 /AV/重试后路径B · ABC-123.chs.srt · 已核实上传完成并清理旧同名文件");
+
+    h.dialog.close(2);
+    document.body.replaceChildren();
+
+    // Non-abort/non-auth errors degrade gracefully; abort/auth errors propagate
+    matching.resolveFolderPaths.mockRejectedValueOnce(new Error("transient network failure"));
+    await uploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    await flush();
+    expect(document.querySelector(".jhs-subtitles").textContent).toContain("当前账号上传记录已读取");
+    expect(document.querySelector(".jhs-subtitles").textContent).not.toContain(secondFolderId);
+
+    h.dialog.close(3);
+    document.body.replaceChildren();
+
+    matching.resolveFolderPaths.mockRejectedValueOnce(Object.assign(new Error("115 登录态失效"), { code: "AUTH_REQUIRED" }));
+    await uploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    await flush();
+    expect(document.querySelector(".jhs-subtitles").textContent).toContain("115 登录态失效");
+    expect(document.querySelector(".jhs-subtitles").textContent).not.toContain("当前账号上传记录已读取");
+
+    h.dialog.close(4);
+    document.body.replaceChildren();
+
+    matching.resolveFolderPaths.mockRejectedValueOnce(Object.assign(new Error("用户取消"), { name: "AbortError" }));
+    await uploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    await flush();
+    expect(document.querySelector(".jhs-subtitles").textContent).toContain("用户取消");
+    expect(document.querySelector(".jhs-subtitles").textContent).not.toContain("当前账号上传记录已读取");
+
+    h.dialog.close(5);
+    document.body.replaceChildren();
+
+    // Retry cleanup retains resolved folderPath even when reconcile response omits folderPath
+    const retryUploads = {
+        ...uploads,
+        records: vi.fn(async () => [
+            { key: "r-keep", version: 2, state: "pending", cleanupState: "failed", folderId: secondFolderId, filename: "ABC-123.chs.srt", message: "清理失败" },
+        ]),
+        reconcile: vi.fn()
+            .mockResolvedValueOnce({ key: "r-keep", version: 2, state: "pending", cleanupState: "failed", folderId: secondFolderId, filename: "ABC-123.chs.srt", message: "仍待删旧" })
+            .mockResolvedValueOnce({ key: "r-keep", version: 2, state: "success", cleanupState: "done", folderId: secondFolderId, filename: "ABC-123.chs.srt", message: "已清理旧文件" }),
+    };
+    matching.resolveFolderPaths.mockResolvedValueOnce({ [secondFolderId]: "/AV/反查保留目录B" });
+    const retryUploader = new SubtitleUploadController({ ...h, document, settings, matching, uploads: retryUploads });
+    await retryUploader.openRecords({ movie: { carNum: "ABC-123" }, scope: h.scope, trigger: h.trigger });
+    await flush();
+    const retryRoot = document.querySelector(".jhs-subtitles");
+    expect(retryRoot.textContent).toContain("目录 /AV/反查保留目录B · ABC-123.chs.srt · 仍待删旧");
+    [...retryRoot.querySelectorAll("button")].find(b => b.textContent === "重试删旧").click();
+    await flush();
+    expect(retryRoot.textContent).toContain("目录 /AV/反查保留目录B · ABC-123.chs.srt · 已清理旧文件");
+    expect(retryRoot.textContent).not.toContain(secondFolderId);
+
+    h.scope.dispose();
+});
+
+it("formats bare 40-char hex hash subtitle names with sequential labels in unified workspace and filter", async () => {
+    const hashA = "a".repeat(40);
+    const hashB = "b".repeat(40);
+    const h = harness();
+    h.subtitle.searchAll.mockImplementation(async (_movie, options) => {
+        options.onSource({
+            providerId: "xunlei",
+            status: "success",
+            records: [
+                { providerId: "xunlei", name: hashA, extension: "srt", language: "zh", url: "https://subtitle.example/1.srt" },
+                { providerId: "xunlei", name: "ABC-123 官方字幕", extension: "ass", language: "zh", url: "https://subtitle.example/2.ass" },
+            ],
+        });
+        options.onSource({
+            providerId: "subtitlecat",
+            status: "success",
+            records: [
+                { providerId: "subtitlecat", name: `[简体] ${hashB}.chs.srt`, extension: "srt", language: "zh", url: "https://subtitlecat.com/3.srt" },
+            ],
+        });
+    });
+    const controller = new SubtitleWorkspaceController({ ...h, document });
+    const session = controller.open({ carNum: "ABC-123", trigger: h.trigger });
+    await flush();
+
+    const titles = [...session.root.querySelectorAll("article strong")].map(el => el.textContent);
+    expect(titles).toEqual(["ABC-123 字幕 #1", "ABC-123 官方字幕", "ABC-123 字幕 #2"]);
+    expect(session.root.textContent).not.toContain(hashA);
+    expect(session.root.textContent).not.toContain(hashB);
+
+    const filterInput = session.root.querySelector('input[type="search"]');
+    filterInput.value = "#2";
+    filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect([...session.root.querySelectorAll("article")].filter(el => !el.hidden).map(el => el.querySelector("strong").textContent)).toEqual(["ABC-123 字幕 #2"]);
+
+    filterInput.value = hashA;
+    filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect([...session.root.querySelectorAll("article")].filter(el => !el.hidden)).toHaveLength(0);
+
+    filterInput.value = "";
+    filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+    [...session.root.querySelectorAll("button")].find(b => b.textContent === "SubtitleCat").click();
+    expect([...session.root.querySelectorAll("article")].filter(el => !el.hidden).map(el => el.querySelector("strong").textContent)).toEqual(["ABC-123 字幕 #2"]);
+    [...session.root.querySelectorAll("button")].find(b => b.textContent === "全部来源").click();
+    expect([...session.root.querySelectorAll("article")].filter(el => !el.hidden).map(el => el.querySelector("strong").textContent)).toEqual(["ABC-123 字幕 #1", "ABC-123 官方字幕", "ABC-123 字幕 #2"]);
+
+    session.close();
     h.scope.dispose();
 });

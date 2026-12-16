@@ -2,6 +2,8 @@
 import { JhsSelect } from "../../core/ui-primitives.js";
 import { SUBTITLE_LANG_SUFFIXES } from "../../core/subtitle-asset.js";
 
+export const UNAVAILABLE_PATH_LABEL = "路径暂不可用";
+
 const LANG_LABELS = Object.freeze({
     "": "无（默认）",
     ".chs": ".chs（简体中文）",
@@ -37,8 +39,8 @@ export function createSubtitleUploadView({ document, scope, langSuffix = "", con
     const updateLockedBanner = (/** @type {string} */ folderPath) => {
         if (!lockedMatch) return;
         lockedTitle.textContent = `已锁定目标视频：${String(lockedMatch.name || "未命名视频")}`;
-        const location = folderPath || (lockedMatch.folderId ? `目录 ${lockedMatch.folderId}` : "");
-        lockedMeta.textContent = location ? `目标目录：${location}` : "";
+        const location = folderPath || UNAVAILABLE_PATH_LABEL;
+        lockedMeta.textContent = `目标目录：${location}`;
     };
     updateLockedBanner(String(lockedMatch?.folderPath || ""));
 
@@ -125,19 +127,29 @@ export function createSubtitleUploadView({ document, scope, langSuffix = "", con
         if (event.target instanceof HTMLInputElement && event.target.type === "checkbox") hasSelection = true;
     });
 
+    /** @param {any} target */
+    const videoSelectAriaLabel = (target) => `${target?.folderPath || target?.selectedVideo?.name || target?.name || "当前目录"} 目标视频`;
+
     /** @param {any} item */
     const renderEntryText = (item) => {
         const target = item.target;
         const base = target.isFallbackDir
             ? `默认目录 ${target.folderPath}（提交时延迟建夹）`
-            : `${target.selectedVideo?.name || target.name || "视频"} · 目录 ${target.folderId}`;
+            : `${target.selectedVideo?.name || target.name || "视频"}${target.folderPath ? ` · ${target.folderPath}` : ""}`;
         item.text.textContent = `${base}${item.state ? " · " + item.state : ""}`;
         item.pathMeta.textContent = target.isFallbackDir
             ? `将延迟创建并直传至：${target.folderPath}`
-            : `路径：${target.folderPath || `目录 ${target.folderId}`}`;
+            : `路径：${target.folderPath || UNAVAILABLE_PATH_LABEL}`;
         item.extBadge.hidden = !target.hasExternalSubtitle;
         item.hardBadge.hidden = !target.hasHardSubtitle;
         item.previewMeta.textContent = `落盘文件名：${item.previewFilename || target.suggestedFilename || ""}`;
+        if (item.videoSelect) {
+            const nextAriaLabel = videoSelectAriaLabel(target);
+            if (item.videoSelect.getAttribute("aria-label") !== nextAriaLabel) {
+                item.videoSelect.setAttribute("aria-label", nextAriaLabel);
+                JhsSelect.instances?.get(item.videoSelect)?.refresh();
+            }
+        }
     };
 
     /** @param {any[]} targetList */
@@ -202,7 +214,7 @@ export function createSubtitleUploadView({ document, scope, langSuffix = "", con
                 videoWrap.className = "jhs-form-field";
                 videoSelect = document.createElement("select");
                 videoSelect.className = "jhs-field jhs-select-source";
-                videoSelect.setAttribute("aria-label", `目录 ${target.folderId} 目标视频`);
+                videoSelect.setAttribute("aria-label", videoSelectAriaLabel(target));
                 for (const video of target.videos) {
                     const opt = document.createElement("option");
                     opt.value = String(video.fileId || video.name || "");
@@ -259,8 +271,8 @@ export function createSubtitleUploadView({ document, scope, langSuffix = "", con
             const info = infoMap[String(item.target.folderId || "")];
             if (!info) continue;
             if (info.folderPath) item.target.folderPath = info.folderPath;
-            item.target.hasExternalSubtitle = Boolean(info.hasExternalSubtitle);
-            item.target.hasHardSubtitle = Boolean(info.hasHardSubtitle);
+            if ("hasExternalSubtitle" in info) item.target.hasExternalSubtitle = Boolean(info.hasExternalSubtitle);
+            if ("hasHardSubtitle" in info) item.target.hasHardSubtitle = Boolean(info.hasHardSubtitle);
             renderEntryText(item);
             if (item.target.locked && info.folderPath) updateLockedBanner(info.folderPath);
         }
@@ -317,6 +329,7 @@ export function createSubtitleUploadView({ document, scope, langSuffix = "", con
         mark(target, state) {
             const item = directories.get(keyFor(target)) || [...directories.values()].find(entry => entry.target.folderId === target?.folderId && entry.target.accountId === target?.accountId);
             if (!item) return;
+            if (target?.folderPath) item.target.folderPath = target.folderPath;
             item.state = state;
             if (state) item.checkbox.checked = false;
             renderEntryText(item);

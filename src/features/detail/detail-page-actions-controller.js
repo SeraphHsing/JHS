@@ -6,6 +6,7 @@ import { createMovieContext } from "../../core/movie-context.js";
 import { extractWesternReleaseCode } from "../../core/movie-identity.js";
 import { renderStateView } from "../../core/ui-primitives.js";
 import { C, _, escapeHtml, normalizeCarNum } from "../../core/constants.js";
+import { formatSubtitleDisplayName, isBareHashSubtitleName, subtitleFilename } from "../../core/subtitle-asset.js";
 import { createJhsTable } from "../../ui/table/create-jhs-table.js";
 import { createLatestSettingWriter } from "../../ui/settings/setting-binding-controller.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
@@ -254,21 +255,40 @@ export class DetailPageActionsController {
                     index = layerIndex;
                     const root = _element?.nodeType === 1 ? _element : _element[0];
                     if (root.parentNode) scope.observe(root.parentNode, () => { if (!root.isConnected) scope.dispose(); }, { childList: true });
+                    const writableRows = results.map((/** @type {SubtitleRecord} */ item) => ({ ...item }));
+                    /** @type {WeakMap<object, number>} */
+                    const fallbackSeqByRow = new WeakMap();
+                    let fallbackSeq = 0;
+                    for (const row of writableRows) {
+                        const rawName = typeof row.name === "string" ? row.name : "";
+                        if (!rawName.trim() || isBareHashSubtitleName(rawName)) {
+                            fallbackSeqByRow.set(row, ++fallbackSeq);
+                        }
+                    }
                     table = createJhsTable(/** @type {any} */ (globalThis).Tabulator, root.querySelector("#xunlei-table-container"), {
-                        pagination: false, layout: "fitColumns", placeholder: "暂无数据", virtualDom: true, data: results.map((/** @type {SubtitleRecord} */ item) => ({ ...item })),
+                        pagination: false, layout: "fitColumns", placeholder: "暂无数据", virtualDom: true, data: writableRows,
                         responsiveLayout: "collapse", responsiveLayoutCollapse: true,
                         columnDefaults: { headerHozAlign: "center", hozAlign: "center" },
                         columns: [
-                            { title: "文件名", field: "name", headerSort: false, responsive: 0 },
+                            {
+                                title: "文件名", field: "name", headerSort: false, responsive: 0,
+                                formatter: (/** @type {any} */ cell) => {
+                                    const item = cell.getData();
+                                    const rawName = cell.getValue?.() ?? item?.name;
+                                    const seq = (item && fallbackSeqByRow.get(item)) || 0;
+                                    return escapeHtml(formatSubtitleDisplayName(rawName, { carNum, index: seq }));
+                                },
+                            },
                             { title: "类型", field: "extension", headerSort: false, responsive: 0 },
                             { title: "操作", responsive: 0, headerSort: false, formatter: (/** @type {any} */ cell, /** @type {any} */ _params, /** @type {(callback: () => void) => void} */ onRendered) => {
                                 const item = cell.getData();
+                                const downloadName = subtitleFilename(item.language ? `${carNum}.${item.language}` : carNum, item.extension);
                                 onRendered(() => {
                                     if (scope.disposed) return;
                                     const preview = cell.getElement().querySelector(".subtitle-preview-btn");
                                     const download = cell.getElement().querySelector(".subtitle-download-btn");
-                                    if (preview) scope.listen(preview, "click", () => void this.runSubtitle(item, `${carNum}.${item.extension}`, scope, preview, true));
-                                    if (download) scope.listen(download, "click", () => void this.runSubtitle(item, `${carNum}.${item.extension}`, scope, download, false));
+                                    if (preview) scope.listen(preview, "click", () => void this.runSubtitle(item, downloadName, scope, preview, true));
+                                    if (download) scope.listen(download, "click", () => void this.runSubtitle(item, downloadName, scope, download, false));
                                 });
                                 return '<button type="button" class="jhs-btn jhs-btn--secondary subtitle-preview-btn">预览</button> <button type="button" class="jhs-btn jhs-btn--secondary subtitle-download-btn">下载</button>';
                             } },
