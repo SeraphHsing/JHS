@@ -3,6 +3,7 @@ import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { normalizeCarNum, getMovieStateEligibility } from "../../core/movie-identity.js";
 import { normalizeStateFlags } from "../../core/state-model.js";
 import { assessMagnetQuality } from "../../core/magnet-quality.js";
+import { formatSubtitleDisplayName, isBareHashSubtitleName, parseSubtitleAsset, subtitleFilename } from "../../core/subtitle-asset.js";
 
 /** @param {string} tag @param {string} [text] @param {string} [className] @returns {any} */
 function el(tag, text, className) {
@@ -25,6 +26,17 @@ async function buildReceiptKey(resource) {
     const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(resource));
     const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     return `jhs_offline_receipt_v1:${hex}`;
+}
+
+/** @param {unknown} error */
+function formatSubtitleDownloadError(error) {
+    const raw = error instanceof Error ? error.message : String(error ?? "");
+    const sanitized = raw
+        .replace(/https?:\/\/\S+/gi, "")
+        .replace(/\b[0-9a-f]{32,64}\b/gi, "")
+        .trim();
+    if (!sanitized || !/[\u4e00-\u9fff]/.test(sanitized)) return "字幕下载失败，请稍后重试";
+    return sanitized;
 }
 
 /**
@@ -643,17 +655,66 @@ export class ExtensionMovieDrawer {
                 const sources = await services.subtitle.searchAll({ carNum }, { scope });
                 if (!isActive()) return;
                 extraResults.replaceChildren();
-                const items = sources.flatMap((/** @type {any} */ s) => s.records || []);
+                const items = sources.flatMap((/** @type {any} */ s) => (s.records || []).map((/** @type {any} */ record) => ({
+                    providerId: record?.providerId || s?.providerId || "xunlei",
+                    record,
+                })));
                 if (!items.length) extraResults.append(el("p", "未找到可用字幕", "jhs-ext-empty"));
-                for (const sub of items.slice(0, 20)) {
+                let hashSeq = 0;
+                for (const { providerId, record: sub } of items.slice(0, 20)) {
                     const row = el("div", undefined, "jhs-ext-sub-row");
-                    row.append(el("span", sub.title || sub.name || carNum), el("span", (sub.extension || sub.language || "").toUpperCase(), "jhs-badge jhs-badge--neutral"));
+                    const rawTitle = typeof sub.title === "string" && sub.title.trim()
+                        ? sub.title.trim()
+                        : (typeof sub.name === "string" ? sub.name.trim() : "");
+                    const index = !rawTitle || isBareHashSubtitleName(rawTitle) ? ++hashSeq : 0;
+                    const displayTitle = formatSubtitleDisplayName(rawTitle, { carNum, index });
+                    row.append(
+                        el("span", displayTitle),
+                        el("span", (sub.extension || sub.language || "").toUpperCase(), "jhs-badge jhs-badge--neutral"),
+                    );
                     if (sub.url) {
-                        const a = el("a", "下载", "jhs-btn jhs-btn--ghost jhs-btn--sm");
-                        a.href = sub.url;
-                        a.target = "_blank";
-                        a.rel = "noopener noreferrer";
-                        row.append(a);
+                        const downloadBtn = el("button", "下载", "jhs-btn jhs-btn--ghost jhs-btn--sm");
+                        downloadBtn.type = "button";
+                        scope.listen(downloadBtn, "click", async () => {
+                            if (!isActive() || downloadBtn.disabled) return;
+                            downloadBtn.disabled = true;
+                            downloadBtn.textContent = "下载中…";
+                            try {
+                                const rawAsset = await services.subtitle.fetchAsset(providerId, sub, { scope });
+                                if (!isActive()) return;
+                                const asset = rawAsset?.bytes
+                                    ? rawAsset
+                                    : parseSubtitleAsset(rawAsset?.data, {
+                                        extension: sub.extension,
+                                        headers: rawAsset?.responseHeaders,
+                                    });
+                                const filename = subtitleFilename(
+                                    `${carNum}.${sub.language || "sub"}`,
+                                    asset.extension || sub.extension || "srt",
+                                );
+                                const blob = new Blob([asset.bytes], { type: "text/plain;charset=utf-8" });
+                                const objectUrl = URL.createObjectURL(blob);
+                                const anchor = el("a");
+                                anchor.href = objectUrl;
+                                anchor.download = filename;
+                                document.body.append(anchor);
+                                anchor.click();
+                                anchor.remove();
+                                const revoke = scope.addCleanup(() => URL.revokeObjectURL(objectUrl));
+                                scope.ownTimeout(setTimeout(revoke, 10_000));
+                                this.onStatus?.(`已下载 ${filename}`);
+                            } catch (error) {
+                                if (!isActive()) return;
+                                if (error instanceof Error && error.name === "AbortError") return;
+                                this.onStatus?.(formatSubtitleDownloadError(error));
+                            } finally {
+                                if (isActive()) {
+                                    downloadBtn.disabled = false;
+                                    downloadBtn.textContent = "下载";
+                                }
+                            }
+                        });
+                        row.append(downloadBtn);
                     }
                     extraResults.append(row);
                 }
