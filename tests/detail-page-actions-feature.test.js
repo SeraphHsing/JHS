@@ -7,7 +7,7 @@ import { DetailPageActionsController } from "../src/features/detail/detail-page-
 const $ = jquery;
 afterEach(() => { document.body.innerHTML = ""; vi.restoreAllMocks(); });
 
-function createFixture({ carNum = "ABC123", mount = true, subtitleResults = [] } = {}) {
+function createFixture({ carNum = "ABC123", mount = true, subtitleResults = [], openMagnets, canOpenMagnets } = {}) {
     document.body.innerHTML = '<div id="detail"></div><div id="preview-video"></div>';
     let stateChanged = null;
     const scope = new LifecycleScope("test:detail-page-actions");
@@ -30,7 +30,10 @@ function createFixture({ carNum = "ABC123", mount = true, subtitleResults = [] }
             readMovieInfo: () => ({ carNum, url: "https://javdb.example/v/test", actress: "actress", actors: "actor", publishTime: "2026-01-01" }),
             mountDetailActions: (row) => { if (!mount) return false; document.querySelector("#detail").append(row); return true; },
         },
-        route: "detail", scope, readMagnetHub: () => magnetHub, settings: { snapshot: () => ({ enableMagnetsFilter: "no" }) },
+        route: "detail", scope, readMagnetHub: () => magnetHub,
+        ...(openMagnets ? { openMagnets } : {}),
+        ...(canOpenMagnets ? { canOpenMagnets } : {}),
+        settings: { snapshot: () => ({ enableMagnetsFilter: "no" }) },
         dialog, subtitle: { search: vi.fn(async () => subtitleResults), download: vi.fn() },
         ui, notifications, events: { on: vi.fn((_name, listener) => { stateChanged = listener; return () => { stateChanged = null; }; }) }, diagnostics,
     });
@@ -134,6 +137,31 @@ describe("Detail page actions Feature controller", () => {
         await vi.waitFor(() => expect(content.text()).toContain("磁力结果"));
         fixture.setMagnetHub(null);
         expect(fixture.dialog.close).toHaveBeenCalledExactlyOnceWith(7);
+        fixture.scope.dispose();
+    });
+
+    it("delegates magnet search to magnet.open command when registered and falls back to readMagnetHub when unavailable", async () => {
+        const openMagnets = vi.fn(async () => ({ close: vi.fn() }));
+        let commandAvailable = true;
+        const fixture = createFixture({ openMagnets, canOpenMagnets: () => commandAvailable });
+        const fallbackHub = { createMagnetHub: vi.fn(async () => $("<div>fallback</div>")) };
+        fixture.setMagnetHub(fallbackHub);
+        fixture.controller.start();
+
+        $("#magnetSearchBtn").trigger("click");
+        expect(openMagnets).toHaveBeenCalledWith(expect.objectContaining({
+            carNum: "ABC-123",
+            movieContext: expect.objectContaining({ carNum: "ABC-123", surface: "native-detail" }),
+            excludeNative: true,
+            root: document,
+            scope: fixture.scope,
+            trigger: document.querySelector("#magnetSearchBtn"),
+        }));
+        expect(fixture.dialog.open).not.toHaveBeenCalled();
+
+        commandAvailable = false;
+        $("#magnetSearchBtn").trigger("click");
+        expect(fixture.dialog.open).toHaveBeenCalledOnce();
         fixture.scope.dispose();
     });
 });

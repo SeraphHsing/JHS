@@ -3,127 +3,106 @@
 import { _ } from "../../core/constants.js";
 import { calcMagnetScore, getMagnetQualitySignals, magnetGrade } from "../../core/magnet-quality.js";
 
-export const DETAIL_MAGNET_FILTER_STYLES = `
-    .jhs-magnet-score{display:inline-flex;align-items:center;gap:var(--jhs-space-1);margin-left:var(--jhs-space-2);padding:var(--jhs-space-half) var(--jhs-space-2);border-radius:var(--jhs-radius-pill);font-size:var(--jhs-font-size-xs);font-weight:var(--jhs-font-weight-semibold);vertical-align:middle;cursor:help}
-    .jhs-magnet-filter-hidden{display:none!important}
-`;
+export const DETAIL_MAGNET_FILTER_STYLES = `.jhs-magnet-score{display:inline-flex;align-items:center;gap:var(--jhs-space-1);margin-left:var(--jhs-space-2);padding:var(--jhs-space-half) var(--jhs-space-2);border-radius:var(--jhs-radius-pill);font-size:var(--jhs-font-size-xs);font-weight:var(--jhs-font-weight-semibold);vertical-align:middle;cursor:help}.jhs-magnet-filter-hidden{display:none!important}`;
+
+const CLS_HI = "high-quality", CLS_HIDE = "jhs-magnet-filter-hidden", BTN_FLT = "#enable-magnets-filter";
 
 /** Owns native detail magnet filtering while exposing a narrow adapter to legacy UI surfaces. */
 export class MagnetFilterController {
-    /** @param {{document: Document, hostAdapter: any, settings: any, events: any, scope: import("../../core/lifecycle-scope.js").LifecycleScope}} options */
+    /** @param {{document: Document, hostAdapter: any, settings: any, events: any, scope: import("../../core/lifecycle-scope.js").LifecycleScope, shouldSuppress?: () => boolean}} options */
     constructor(options) {
-        this.document = options.document;
-        this.hostAdapter = options.hostAdapter;
-        this.settings = options.settings;
-        this.events = options.events;
-        this.scope = options.scope;
-        this.started = false;
-        this.touchedRows = new Set();
-        this.titleStyles = new WeakMap();
-        this.compatibilityAdapter = Object.freeze({
-            reconfigure: () => this.reconfigure(),
-            doFilterMagnet: () => this.doFilterMagnet(),
-            showAll: () => this.showAll(),
-        });
-    }
+        const { document: doc, hostAdapter: host, settings, events, scope } = options;
+        const suppress = options.shouldSuppress ?? (() => settings?.snapshot?.().magnetDisplayMode === "native-replace");
+        const touched = new Set(), styles = new WeakMap();
+        let started = false;
+        this.document = doc; this.hostAdapter = host; this.settings = settings;
+        this.events = events; this.scope = scope; this.touchedRows = touched; this.titleStyles = styles;
 
-    start() {
-        this.scope.assertActive();
-        if (this.started || this.hostAdapter.site !== "javdb" && this.hostAdapter.site !== "javbus") return false;
-        this.started = true;
-        this.scope.listen(this.settings, "settings.changed", (/** @type {Event} */ rawEvent) => {
-            const event = /** @type {CustomEvent<{names?: string[]}>} */ (rawEvent);
-            if (event.detail?.names?.includes("enableMagnetsFilter")) this.reconfigure();
-        });
-        this.scope.addCleanup(this.events.on("magnet-items-updated", () => this.reconfigure()));
-        this.scope.addCleanup(() => this.stop());
-        this.reconfigure();
-        return true;
-    }
-
-    reconfigure() {
-        if (this.scope.disposed) return;
-        const enabled = this.settings.snapshot().enableMagnetsFilter ?? _;
-        if (enabled === _) this.doFilterMagnet();
-        else this.showAll();
-        const button = this.document.querySelector("#enable-magnets-filter"), label = this.document.querySelector("#magnets-span");
-        if (label) label.textContent = enabled === _ ? "关闭磁力过滤" : "开启磁力过滤";
-        button?.setAttribute("aria-pressed", String(enabled === _));
-    }
-
-    doFilterMagnet() {
-        const boundary = this.hostAdapter.getDetailResourceBoundary?.();
-        if (!boundary) return this.updateFilterHint(false);
-        const rows = boundary.rows();
-        /** @type {Element[]} */ const validRows = [];
-        let hasMatch = false;
-        for (const row of rows) {
-            const titleTarget = boundary.getTitleTarget(row);
-            if (!titleTarget) continue;
-            this.touchedRows.add(row);
-            if (!this.titleStyles.has(titleTarget)) this.titleStyles.set(titleTarget, {
-                color: titleTarget.style.getPropertyValue("color"),
-                priority: titleTarget.style.getPropertyPriority("color"),
-            });
-            const title = titleTarget.textContent?.toLowerCase() ?? "";
-            const signals = getMagnetQualitySignals(title, boundary.hasSubtitleTag(row));
-            row.classList.remove("high-quality", "jhs-magnet-filter-hidden");
-            row.classList.add("magnet-row");
-            if (title.includes("4k")) titleTarget.style.setProperty("color", "var(--jhs-danger-text)");
-            if (signals.highQuality) {
-                hasMatch = true;
-                row.classList.add("high-quality");
+        const syncBtn = (/** @type {string} */ en) => {
+            const sp = doc.querySelector("#magnets-span"), on = en === _;
+            if (sp) sp.textContent = on ? "关闭磁力过滤" : "开启磁力过滤";
+            doc.querySelector(BTN_FLT)?.setAttribute("aria-pressed", String(on));
+        };
+        const setHint = (/** @type {boolean} */ hasMatch) => {
+            const b = doc.querySelector(BTN_FLT);
+            if (!b) return;
+            b.classList.remove("do-hide");
+            b.setAttribute("data-tip", hasMatch ? "仅显示识别到的高质量或字幕磁力" : "未识别到可过滤项，当前未隐藏磁力");
+        };
+        this.showAll = () => {
+            const bound = host.getDetailResourceBoundary?.();
+            for (const r of new Set([...touched, ...(bound?.rows() ?? [])])) {
+                r.classList.remove(CLS_HI, CLS_HIDE);
+                const t = bound?.getTitleTarget(r) ?? r.querySelector(".name, td:first-child a:first-child");
+                if (!t) continue;
+                t.querySelector(".jhs-magnet-score")?.remove();
+                const p = styles.get(t);
+                if (p?.color) t.style.setProperty("color", p.color, p.priority); else t.style.removeProperty("color");
+                styles.delete(t);
             }
-            this.injectScoreBadge(titleTarget, titleTarget.textContent ?? "");
-            validRows.push(row);
-        }
-        if (hasMatch) for (const row of validRows) if (!row.classList.contains("high-quality")) row.classList.add("jhs-magnet-filter-hidden");
-        this.updateFilterHint(hasMatch);
-    }
-
-    /** Adds a text-only quality badge to one host title. */
-    /** @param {Element} target @param {string} title */
-    injectScoreBadge(target, title) {
-        if (target.querySelector(".jhs-magnet-score")) return;
-        const score = calcMagnetScore({ title: title || "", seeders: 0 });
-        const label = magnetGrade(score.total);
-        const badge = this.document.createElement("span");
-        badge.className = "jhs-magnet-score";
-        badge.title = `分辨率:${score.resolution}/25 字幕:${score.subtitle}/20 做种:${score.seeders}/35 新鲜度:${score.freshness}/15`;
-        badge.style.color = label === "高" ? "var(--jhs-success-text)" : label === "中" ? "var(--jhs-warning-text)" : "var(--jhs-text-muted)";
-        badge.style.backgroundColor = label === "高" ? "var(--jhs-success-tint)" : label === "中" ? "var(--jhs-warning-tint)" : "var(--jhs-surface-2)";
-        badge.textContent = `${label} ${score.total}`;
-        target.append(badge);
-    }
-
-    /** @param {boolean} hasMatch */
-    updateFilterHint(hasMatch) {
-        const button = this.document.querySelector("#enable-magnets-filter");
-        if (!button) return;
-        button.classList.remove("do-hide");
-        if (hasMatch) button.setAttribute("data-tip", "仅显示识别到的高质量或字幕磁力");
-        else button.setAttribute("data-tip", "未识别到可过滤项，当前未隐藏磁力");
-    }
-
-    showAll() {
-        const boundary = this.hostAdapter.getDetailResourceBoundary?.();
-        for (const row of new Set([...this.touchedRows, ...(boundary?.rows() ?? [])])) {
-            row.classList.remove("high-quality", "jhs-magnet-filter-hidden");
-            const titleTarget = boundary?.getTitleTarget(row) ?? row.querySelector(".name, td:first-child a:first-child");
-            if (!titleTarget) continue;
-            titleTarget.querySelector(".jhs-magnet-score")?.remove();
-            const previous = this.titleStyles.get(titleTarget);
-            if (previous?.color) titleTarget.style.setProperty("color", previous.color, previous.priority);
-            else titleTarget.style.removeProperty("color");
-            this.titleStyles.delete(titleTarget);
-        }
-        this.touchedRows.clear();
-        const button = this.document.querySelector("#enable-magnets-filter");
-        button?.classList.remove("do-hide");
-        button?.removeAttribute("data-tip");
-    }
-
-    stop() {
-        this.showAll();
+            touched.clear();
+            const b = doc.querySelector(BTN_FLT);
+            b?.classList.remove("do-hide"); b?.removeAttribute("data-tip");
+        };
+        /** Adds a text-only quality badge to one host title. */
+        /** @param {Element} target @param {string} title @param {boolean | { hasSubtitleTag?: boolean, date?: string, seeders?: number | null }} [optionsOrSubtitle] */
+        this.injectScoreBadge = (target, title, optionsOrSubtitle = {}) => {
+            if (target.querySelector(".jhs-magnet-score")) return;
+            const o = typeof optionsOrSubtitle === "boolean" ? { hasSubtitleTag: optionsOrSubtitle } : (optionsOrSubtitle || {});
+            const s = calcMagnetScore({ title: title || "", seeders: o.seeders ?? null, ...(o.hasSubtitleTag !== undefined ? { hasSubtitleTag: Boolean(o.hasSubtitleTag) } : {}), ...(o.date ? { date: o.date } : {}) });
+            const label = magnetGrade(s.total), b = doc.createElement("span");
+            const [fg, bg] = label === "高" ? ["success-text", "success-tint"] : label === "中" ? ["warning-text", "warning-tint"] : ["text-muted", "surface-2"];
+            b.className = "jhs-magnet-score";
+            b.title = `分辨率:${s.resolution}/25 字幕:${s.subtitle}/20 做种:${s.seeders}/35 新鲜度:${s.freshness}/15 完整性:${s.completeness}/5`;
+            b.style.color = `var(--jhs-${fg})`; b.style.backgroundColor = `var(--jhs-${bg})`;
+            b.textContent = `${label} ${s.total}`;
+            target.append(b);
+        };
+        this.doFilterMagnet = () => {
+            if (suppress()) return this.showAll();
+            const b = host.getDetailResourceBoundary?.();
+            if (!b) return setHint(false);
+            const isBus = (b.site ?? host.site) === "javbus";
+            /** @type {Element[]} */ const valid = [];
+            let hasMatch = false;
+            for (const r of b.rows()) {
+                const t = b.getTitleTarget(r);
+                if (!t) continue;
+                touched.add(r);
+                if (!styles.has(t)) styles.set(t, { color: t.style.getPropertyValue("color"), priority: t.style.getPropertyPriority("color") });
+                const raw = t.textContent ?? "", lc = raw.toLowerCase(), hasSub = Boolean(b.hasSubtitleTag?.(r));
+                r.classList.remove(CLS_HI, CLS_HIDE); r.classList.add("magnet-row");
+                if (lc.includes("4k")) t.style.setProperty("color", "var(--jhs-danger-text)");
+                if (getMagnetQualitySignals(lc, hasSub).highQuality) { hasMatch = true; r.classList.add(CLS_HI); }
+                const date = (isBus ? r.querySelector("td:nth-child(3)") : r.querySelector(".date, .time"))?.textContent?.match(/\d{4}[-/]\d{1,2}[-/]\d{1,2}/)?.[0] || "";
+                const sn = r.querySelector(".seeders")?.textContent?.trim() ?? "", num = sn === "" ? null : Number(sn);
+                this.injectScoreBadge(t, raw, { hasSubtitleTag: hasSub, date, seeders: num !== null && Number.isSafeInteger(num) && num >= 0 ? num : null });
+                valid.push(r);
+            }
+            if (hasMatch) for (const r of valid) if (!r.classList.contains(CLS_HI)) r.classList.add(CLS_HIDE);
+            setHint(hasMatch);
+        };
+        this.reconfigure = () => {
+            if (scope.disposed) return;
+            const on = settings.snapshot().enableMagnetsFilter ?? _;
+            if (suppress()) { this.showAll(); return syncBtn(on); }
+            if (on === _) this.doFilterMagnet(); else this.showAll();
+            syncBtn(on);
+        };
+        this.start = () => {
+            scope.assertActive();
+            if (started || (host.site !== "javdb" && host.site !== "javbus")) return false;
+            started = true;
+            scope.listen(settings, "settings.changed", (/** @type {Event} */ r) => {
+                const n = /** @type {CustomEvent<{names?: string[]}>} */ (r).detail?.names ?? [];
+                if (n.includes("enableMagnetsFilter") || n.includes("magnetDisplayMode")) this.reconfigure();
+            });
+            scope.addCleanup(events.on("magnet-items-updated", () => this.reconfigure()));
+            scope.addCleanup(() => this.stop());
+            this.reconfigure();
+            return true;
+        };
+        this.stop = () => this.showAll();
+        this.compatibilityAdapter = Object.freeze({ reconfigure: () => this.reconfigure(), doFilterMagnet: () => this.doFilterMagnet(), showAll: () => this.showAll() });
     }
 }

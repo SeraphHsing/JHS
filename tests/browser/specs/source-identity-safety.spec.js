@@ -11,6 +11,7 @@ const settings = {
   needClosePage: "no", autoPage: "no", defaultQuickFilterTab: "all", mobileMode: "auto",
   enableLoadReview: "no", enableLoadRelatedList: "no", enableLoadOtherSite: "no", enableLoadActressInfo: "no",
   enableLoadScreenShot: "no", enableLoadPreviewVideo: "no", enableClog: "no", enableMagnetsFilter: "yes",
+  magnetDisplayMode: "native-dialog",
   autoRemoveNewVideoMarkAfterBrowse: "yes", detailShortcuts: shortcuts,
 };
 

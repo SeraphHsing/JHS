@@ -13,22 +13,22 @@ const injectRuntime = async (page, options) => {
   try { return await injectUserscriptRuntime(page, options); } finally { page.addScriptTag = original; }
 };
 
-async function boot(page, context, { hiddenVideo = false, iframe = false, disabledPlugins = [], realLayer = false, fixture = "javdb-detail-interactions.html" } = {}) {
+async function boot(page, context, { hiddenVideo = false, iframe = false, disabledPlugins = [], realLayer = false, fixture = "javdb-detail-interactions.html", settingOverrides = {} } = {}) {
   await fulfillHostFixtures(context);
   const base = await readFile(new URL(`../fixtures/${fixture}`, import.meta.url), "utf8");
   await context.route("https://javdb.com/v/**", route => route.fulfill({ contentType: "text/html", body: base }));
   await page.goto(iframe ? "https://javdb.com/" : "https://javdb.com/v/test-id");
-  await injectRuntime(page, { disabledPlugins, beforeUserscriptInjection: realLayer ? injectRealLayer : undefined, settingOverrides: { enableLoadPreviewVideo: "no", enableLoadReview: "no", enableMagnetsFilter: "no", needClosePage: "no" } });
+  await injectRuntime(page, { disabledPlugins, beforeUserscriptInjection: realLayer ? injectRealLayer : undefined, settingOverrides: { enableLoadPreviewVideo: "no", enableLoadReview: "no", enableMagnetsFilter: "no", needClosePage: "no", ...settingOverrides } });
   await page.waitForFunction(() => Boolean(window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]));
   if (!iframe) return page;
-  return openDetailFrame(page);
+  return openDetailFrame(page, settingOverrides);
 }
 
-async function openDetailFrame(page) {
+async function openDetailFrame(page, settingOverrides = {}) {
   const navigation = page.waitForEvent("framenavigated", { predicate: frame => frame !== page.mainFrame() && frame.url().includes("/v/") });
   await page.locator(".movie-list .video-title").click();
   const frame = await navigation;
-  await injectRuntime(frame, { settingOverrides: { enableLoadPreviewVideo: "no", enableLoadReview: "no", enableMagnetsFilter: "no", needClosePage: "no" } });
+  await injectRuntime(frame, { settingOverrides: { enableLoadPreviewVideo: "no", enableLoadReview: "no", enableMagnetsFilter: "no", needClosePage: "no", ...settingOverrides } });
   await frame.waitForFunction(() => Boolean(window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]));
   return frame;
 }
@@ -374,7 +374,7 @@ test("saved state reaches an already open preview in another tab", async ({page,
 });
 
 test("native magnet layout uses container width and keeps host operations after sorting", async ({ page, context }, testInfo) => {
-  const frame = await boot(page, context, { iframe: true });
+  const frame = await boot(page, context, { iframe: true, settingOverrides: { magnetDisplayMode: "native-dialog" } });
   await frame.addStyleTag({ path: new URL("../fixtures/javdb-magnet-host.css", import.meta.url).pathname.replace(/^\/(\w:)/, "$1") });
   await frame.evaluate(() => {
     const root = document.querySelector("#magnets-content"), row = root.firstElementChild;

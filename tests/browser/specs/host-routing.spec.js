@@ -37,7 +37,7 @@ test("JavBus native page actions are Feature-owned and retain the legacy disable
   await expect(page.locator("#bus-genre")).toHaveAttribute("target", "_blank");
   await expect(page.locator("h4")).toHaveCSS("display", "none");
   await expect(page.locator(".jhs-copy-car-number")).toHaveCount(1);
-  await page.getByRole("button", { name: "复制" }).click();
+  await page.getByRole("button", { name: "复制", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__copiedText)).toBe("ABC-123");
   await expect(page.locator(".jhs-copy-car-number")).toHaveText("已复制");
   const manager = await page.evaluate(() => ({
