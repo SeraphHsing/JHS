@@ -6,7 +6,7 @@ import { FullSettingsSession } from "../src/ui/settings/full-settings-session.js
 import { openOne115Subdialog } from "../src/ui/settings/one115-subdialogs.js";
 import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
 import { SettingPlugin } from "../src/features/settings/settings-controller.js";
-import { checkOneOneFiveLogin, loadResourceSettings, openRuleDialog, openSourceDialog, renderCloudSettings, renderResourceSettings, syncOneOneFiveLoginState } from "../src/features/settings/resource-settings-controller.js";
+import { checkOneOneFiveLogin, loadResourceSettings, openRuleDialog, openSourceDialog, renderCloudSettings, renderResourceSettings, syncOneOneFiveLoginState, testSource } from "../src/features/settings/resource-settings-controller.js";
 import * as templates from "../src/ui/settings/setting-templates.js";
 import { JhsError } from "../src/core/jhs-error.js";
 import { initializeRuntimeConstants } from "../src/core/constants.js";
@@ -723,5 +723,477 @@ describe("built-in magnet sources upgrade and mirror validation", () => {
         const allResolved = instance.getResolvedBuiltInSources({ includeNative: true });
         expect(allResolved).toHaveLength(9);
         expect(allResolved.map(s => s.id).slice(0, 2)).toEqual(["native-javdb", "native-javbus"]);
+    });
+});
+
+describe("built-in magnet sources UI, mirror editing and real parse probing", () => {
+    function setupDom() {
+        const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: "https://javdb.com/" });
+        const $ = jquery(dom.window);
+        vi.stubGlobal("$", $);
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+        vi.stubGlobal("HTMLElement", dom.window.HTMLElement);
+        initializeRuntimeConstants(new URL("https://javdb.com/"));
+        return { dom, $ };
+    }
+
+    async function createResourceUiHarness(dom, $, { initialSettings = {}, magnetImpl = {} } = {}) {
+        const { settings, values, instance } = await load(initialSettings);
+        const registry = new SettingsRegistry();
+        registerDefaultSettings(registry);
+        dom.window.document.body.innerHTML = templates.buildSettingDialogHtml("resources-panel", [], registry);
+        const root = $(dom.window.document.body);
+        templates.injectResourceSourcesPanel($, root);
+        const session = new FullSettingsSession(settings);
+        const resources = new ResourceSettingsService(session);
+        const notifications = { ok: vi.fn(), info: vi.fn(), error: vi.fn() };
+        const magnet = {
+            getBuiltInSources: () => [],
+            testSource: vi.fn(async () => ({ ok: true, status: 200, itemCount: 2, durationMs: 42, warning: "", error: "" })),
+            ...magnetImpl,
+        };
+        const plugin = new SettingPlugin({
+            runtimeServices: {
+                settings,
+                settingsRegistry: registry,
+                resourceSettings: instance,
+                offline: { getAccountIdentity: vi.fn(async () => ({ accountId: "" })), checkAccount: vi.fn(async () => ({ authenticated: false })) },
+                magnet,
+                host: {},
+                movie: {},
+                storage: {},
+                diagnostics: { recordError: vi.fn() },
+                scope: () => ({ disposed: false, addCleanup: vi.fn(() => () => {}) }),
+            },
+            jquery: $,
+            utilities: { isMobileMode: () => false, q: vi.fn() },
+            notifications,
+            logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn(), log: vi.fn(), lowZIndex: vi.fn() },
+            events: { on: vi.fn(() => () => {}), emit: vi.fn(async () => {}) },
+            domUi: {},
+            document: dom.window.document,
+            window: dom.window,
+            site: "javdb",
+            route: "list",
+        });
+        plugin._settingsDialog = {
+            panel: "resources-panel",
+            root,
+            id: 1,
+            generation: 1,
+            scope: { disposed: false, addCleanup: vi.fn(() => () => {}) },
+            formReady: true,
+            resourcesReady: true,
+            session,
+            resources,
+        };
+        plugin._settingsDialogGeneration = 1;
+        root.data("jhsSettingsGeneration", 1);
+        root.data("jhsActiveSettingGroup", "resources-panel");
+        return { plugin, root, session, resources, notifications, values, magnet };
+    }
+
+    it("renders all 7 built-in external sources with default enablement/slow labels, edits/validates baseUrl, and resets to default", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const { plugin, root, session, resources, notifications } = await createResourceUiHarness(dom, $);
+            await loadResourceSettings(plugin, root, 1);
+
+            const cards = root.find("#builtin-magnet-source-list .jhs-resource-card");
+            expect(cards).toHaveLength(9);
+
+            const renderedIds = cards.toArray().map(el => el.getAttribute("data-source-id"));
+            expect(renderedIds).toEqual(expect.arrayContaining([
+                "native-javdb", "native-javbus",
+                "javdb", "u9a9", "u3c3", "sukebei", "sokitty", "btsow", "omagnet",
+            ]));
+
+            // Native sources stay host-page without mirror editor; external sources expose mirror baseUrl + reset
+            expect(root.find('[data-source-id="native-javdb"] .jhs-source-baseurl')).toHaveLength(0);
+            expect(root.find('[data-source-id="native-javbus"] .jhs-source-baseurl')).toHaveLength(0);
+            for (const id of ["javdb", "u9a9", "u3c3", "sukebei", "sokitty", "btsow", "omagnet"]) {
+                const card = root.find(`[data-source-id="${id}"]`);
+                expect(card.find(".jhs-source-baseurl")).toHaveLength(1);
+                expect(card.find(".jhs-source-baseurl-reset")).toHaveLength(1);
+            }
+
+            // Default enablement & slow indicator
+            expect(root.find('[data-source-id="javdb"]').text()).toContain("默认开启");
+            expect(root.find('[data-source-id="btsow"]').text()).toContain("默认关闭");
+            const omagnetText = root.find('[data-source-id="omagnet"]').text();
+            expect(omagnetText).toContain("默认关闭");
+            expect(omagnetText).toContain("慢源");
+            expect(root.find('[data-source-id="btsow"] .jhs-source-toggle').prop("checked")).toBe(false);
+            expect(root.find('[data-source-id="omagnet"] .jhs-source-toggle').prop("checked")).toBe(false);
+            expect(root.find('[data-source-id="sokitty"] .jhs-source-toggle').prop("checked")).toBe(true);
+
+            // No static inline styles or numeric z-index in rendered HTML
+            const html = root.find("#builtin-magnet-source-list").html();
+            expect(html).not.toMatch(/\sstyle\s*=/i);
+
+            // Valid mirror baseUrl save updates service & domain metadata
+            const sokittyCard = root.find('[data-source-id="sokitty"]');
+            const sokittyInput = sokittyCard.find(".jhs-source-baseurl");
+            expect(sokittyInput.val()).toBe("https://w1.sokitty.me");
+            sokittyInput.val("https://mirror.sokitty.example/sub?q=1").trigger("change");
+            await vi.waitFor(() => {
+                expect(resources.getResolvedBuiltInSources().find(s => s.id === "sokitty")?.baseUrl).toBe("https://mirror.sokitty.example");
+                expect(sokittyInput.val()).toBe("https://mirror.sokitty.example");
+            });
+            expect(sokittyCard.find(".jhs-source-meta").text()).toContain("mirror.sokitty.example");
+            expect(sokittyInput.attr("aria-invalid")).toBeUndefined();
+
+            // Invalid mirror URL shows clear error and preserves stored value
+            sokittyInput.val("http://127.0.0.1:8080");
+            sokittyCard.find(".jhs-source-baseurl-save").trigger("click");
+            await vi.waitFor(() => {
+                expect(sokittyInput.attr("aria-invalid")).toBe("true");
+            });
+            expect(sokittyCard.find(".jhs-source-baseurl-error").prop("hidden")).toBe(false);
+            expect(sokittyCard.find(".jhs-source-baseurl-error").text().trim().length).toBeGreaterThan(0);
+            expect(notifications.error).toHaveBeenCalled();
+            expect(resources.getResolvedBuiltInSources().find(s => s.id === "sokitty")?.baseUrl).toBe("https://mirror.sokitty.example");
+
+            // Reset restores factory default URL and clears error state
+            sokittyCard.find(".jhs-source-baseurl-reset").trigger("click");
+            await vi.waitFor(() => {
+                expect(resources.getResolvedBuiltInSources().find(s => s.id === "sokitty")?.baseUrl).toBe("https://w1.sokitty.me");
+                expect(sokittyInput.val()).toBe("https://w1.sokitty.me");
+            });
+            expect(sokittyInput.attr("aria-invalid")).toBeUndefined();
+            expect(sokittyCard.find(".jhs-source-baseurl-error").prop("hidden")).toBe(true);
+            expect(sokittyCard.find(".jhs-source-meta").text()).toContain("w1.sokitty.me");
+
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("upgrades magnet source test button to MagnetService.testSource with 3 feedback states, error sanitization, and custom source support", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const customSource = buildCustomMagnetSource(form);
+            const testSourceMock = vi.fn();
+            const { plugin, root, session } = await createResourceUiHarness(dom, $, {
+                initialSettings: { customMagnetSources: JSON.stringify([customSource]) },
+                magnetImpl: { testSource: testSourceMock },
+            });
+            await loadResourceSettings(plugin, root, 1);
+
+            const sokittyCard = root.find('[data-source-id="sokitty"]');
+            const sokittyBtn = sokittyCard.find(".jhs-source-test");
+
+            // 1) Success with hits
+            testSourceMock.mockResolvedValueOnce({ ok: true, status: 200, itemCount: 5, durationMs: 123, warning: "", error: "" });
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => {
+                expect(sokittyBtn.prop("disabled")).toBe(false);
+                expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("ok");
+            });
+            expect(testSourceMock).toHaveBeenCalledWith(
+                expect.objectContaining({ id: "sokitty", baseUrl: "https://w1.sokitty.me" }),
+                expect.objectContaining({ scope: expect.objectContaining({ signal: expect.any(Object) }) }),
+            );
+            const okBadge = sokittyCard.find(".jhs-source-test-state");
+            expect(okBadge.hasClass("jhs-badge--success")).toBe(true);
+            expect(okBadge.text()).toContain("HTTP 200");
+            expect(okBadge.text()).toContain("解析 5 条");
+            expect(okBadge.text()).toContain("123ms");
+
+            // 2) HTTP 200 connected but 0 parsed items -> warning distinct from failure
+            testSourceMock.mockResolvedValueOnce({ ok: true, status: 200, itemCount: 0, durationMs: 89, warning: "HTTP 200 连通，但解析到 0 条结果", error: "" });
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => {
+                expect(sokittyBtn.prop("disabled")).toBe(false);
+                expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("warning");
+            });
+            const warnBadge = sokittyCard.find(".jhs-source-test-state");
+            expect(warnBadge.hasClass("jhs-badge--watch")).toBe(true);
+            expect(warnBadge.text()).toContain("HTTP 200 连通，但解析到 0 条");
+            expect(warnBadge.text()).toContain("89ms");
+
+            // 3) Failures with errorCode & sanitization
+            for (const [payload, expectedTokens] of [
+                [{ ok: false, status: 0, itemCount: 0, durationMs: 210, errorCode: "CF_BLOCKED", error: "被 Cloudflare 拦截" }, ["CF_BLOCKED", "Cloudflare", "210ms"]],
+                [{ ok: false, status: 0, itemCount: 0, durationMs: 5000, errorCode: "TIMEOUT", error: "请求超时" }, ["TIMEOUT", "5000ms"]],
+                [{ ok: false, status: 429, itemCount: 0, durationMs: 65, errorCode: "HTTP_429", error: "HTTP 429 请求限流" }, ["HTTP 429", "65ms"]],
+                [{ ok: false, status: 401, itemCount: 0, durationMs: 95, errorCode: "LOGIN_REQUIRED", error: "需要登录" }, ["LOGIN_REQUIRED", "95ms"]],
+                [{ ok: false, status: 0, itemCount: 0, durationMs: 40, errorCode: "ERROR", error: "请求 https://user:secret@mirror.example/search?token=abc 失败" }, ["https://mirror.example", "40ms"]],
+            ]) {
+                testSourceMock.mockResolvedValueOnce(payload);
+                sokittyBtn.trigger("click");
+                await vi.waitFor(() => {
+                    expect(sokittyBtn.prop("disabled")).toBe(false);
+                    expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("error");
+                });
+                const errBadge = sokittyCard.find(".jhs-source-test-state");
+                expect(errBadge.hasClass("jhs-badge--danger")).toBe(true);
+                for (const token of expectedTokens) {
+                    expect(errBadge.text()).toContain(token);
+                }
+                expect(errBadge.text()).not.toContain("secret");
+                expect(errBadge.text()).not.toContain("token=abc");
+            }
+
+            // 4) Custom magnet source uses MagnetService.testSource too
+            testSourceMock.mockResolvedValueOnce({ ok: true, status: 200, itemCount: 3, durationMs: 55, warning: "", error: "" });
+            const customCard = root.find("#custom-magnet-source-list .jhs-resource-card").first();
+            const customBtn = customCard.find(".jhs-source-test");
+            customBtn.trigger("click");
+            await vi.waitFor(() => {
+                expect(customBtn.prop("disabled")).toBe(false);
+                expect(customCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("ok");
+            });
+            expect(testSourceMock).toHaveBeenLastCalledWith(
+                expect.objectContaining({ id: customSource.id, searchUrlTemplate: customSource.searchUrlTemplate }),
+                expect.objectContaining({ scope: expect.any(Object) }),
+            );
+            expect(customCard.find(".jhs-source-test-state").text()).toContain("解析 3 条");
+
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("guards source test button against re-entrancy while loading and reliably restores state on finish or error", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            let resolveProbe;
+            let capturedScope;
+            const testSourceMock = vi.fn((_cfg, opts) => {
+                capturedScope = opts.scope;
+                return new Promise((resolve) => { resolveProbe = resolve; });
+            });
+            const { plugin, root, session } = await createResourceUiHarness(dom, $, {
+                magnetImpl: { testSource: testSourceMock },
+            });
+            await loadResourceSettings(plugin, root, 1);
+
+            const u9a9Card = root.find('[data-source-id="u9a9"]');
+            const btn = u9a9Card.find(".jhs-source-test");
+
+            // Click twice rapidly before first probe resolves
+            btn.trigger("click");
+            expect(btn.prop("disabled")).toBe(true);
+            expect(btn.attr("aria-busy")).toBe("true");
+            expect(btn.text()).toBe("测试中…");
+            expect(u9a9Card.find(".jhs-source-test-state").text()).toContain("检测中");
+
+            btn.trigger("click");
+            await testSource(plugin, btn[0], "https://u9a9.com", { kind: "magnet", source: { id: "u9a9", baseUrl: "https://u9a9.com" } });
+            await vi.waitFor(() => expect(testSourceMock).toHaveBeenCalledTimes(1));
+
+            resolveProbe({ ok: true, status: 200, itemCount: 1, durationMs: 30, warning: "", error: "" });
+            await vi.waitFor(() => expect(btn.prop("disabled")).toBe(false));
+            expect(btn.attr("aria-busy")).toBeUndefined();
+            expect(btn.text()).toBe("测试");
+            expect(u9a9Card.find(".jhs-source-test-state").attr("data-test-state")).toBe("ok");
+
+            // Rejecting probe still restores button reliably
+            testSourceMock.mockRejectedValueOnce(new Error("boom https://user:pw@bad.example/x?k=1"));
+            btn.trigger("click");
+            await vi.waitFor(() => expect(btn.prop("disabled")).toBe(false));
+            expect(btn.attr("aria-busy")).toBeUndefined();
+            expect(btn.text()).toBe("测试");
+            expect(u9a9Card.find(".jhs-source-test-state").attr("data-test-state")).toBe("error");
+            expect(u9a9Card.find(".jhs-source-test-state").text()).not.toContain("pw@");
+
+            // Re-rendering aborts in-flight probe cleanly
+            let resolveStale;
+            testSourceMock.mockImplementationOnce((_cfg, opts) => {
+                capturedScope = opts.scope;
+                return new Promise((resolve) => { resolveStale = resolve; });
+            });
+            btn.trigger("click");
+            await vi.waitFor(() => expect(capturedScope).toBeDefined());
+            renderResourceSettings(plugin, root);
+            expect(capturedScope.disposed).toBe(true);
+            resolveStale({ ok: true, status: 200, itemCount: 1, durationMs: 10, warning: "", error: "" });
+            await vi.waitFor(() => expect(plugin._resourceTestScopes.size).toBe(0));
+
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("keeps factory default badges after toggling, supports Enter/empty mirror save, clears error on input, and persists toggle/priority", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const { plugin, root, session, resources } = await createResourceUiHarness(dom, $, {
+                initialSettings: {
+                    magnetBuiltInSources: JSON.stringify([{ id: "btsow", enabled: true, priority: 50 }]),
+                },
+            });
+            await loadResourceSettings(plugin, root, 1);
+
+            // Persisted enabled=true on btsow still retains factory "默认关闭" hint
+            const btsowCard = root.find('[data-source-id="btsow"]');
+            expect(btsowCard.find(".jhs-source-toggle").prop("checked")).toBe(true);
+            expect(btsowCard.text()).toContain("默认关闭");
+
+            // Slow source meta explicitly annotates multi-step slow scraping
+            const omagnetCard = root.find('[data-source-id="omagnet"]');
+            expect(omagnetCard.find(".jhs-source-meta").text()).toContain("多步抓取较慢");
+
+            // Built-in rendered markup contains zero static inline styles or z-index declarations
+            const renderedHtml = root.find("#builtin-magnet-source-list").html();
+            expect(renderedHtml).not.toMatch(/\sstyle\s*=/i);
+            expect(renderedHtml).not.toMatch(/z-index\s*:/i);
+
+            // Invalid mirror -> input clears error -> Enter saves valid mirror -> empty string resets default
+            const sokittyCard = root.find('[data-source-id="sokitty"]');
+            const sokittyInput = sokittyCard.find(".jhs-source-baseurl");
+            sokittyInput.val("https://localhost:8443");
+            sokittyCard.find(".jhs-source-baseurl-save").trigger("click");
+            await vi.waitFor(() => expect(sokittyInput.attr("aria-invalid")).toBe("true"));
+            expect(sokittyCard.find(".jhs-source-baseurl-error").prop("hidden")).toBe(false);
+
+            sokittyInput.val("https://alt.sokitty.example").trigger("input");
+            expect(sokittyInput.attr("aria-invalid")).toBeUndefined();
+            expect(sokittyCard.find(".jhs-source-baseurl-error").prop("hidden")).toBe(true);
+
+            const enterEvent = $.Event("keydown", { key: "Enter" });
+            sokittyInput.trigger(enterEvent);
+            await vi.waitFor(() => {
+                expect(resources.getResolvedBuiltInSources().find(s => s.id === "sokitty")?.baseUrl).toBe("https://alt.sokitty.example");
+                expect(sokittyCard.find(".jhs-source-meta").text()).toContain("alt.sokitty.example");
+            });
+
+            sokittyInput.val("").trigger("change");
+            await vi.waitFor(() => {
+                expect(resources.getResolvedBuiltInSources().find(s => s.id === "sokitty")?.baseUrl).toBe("https://w1.sokitty.me");
+                expect(sokittyInput.val()).toBe("https://w1.sokitty.me");
+            });
+
+            // Toggle and priority persistence (with invalid priority rollback)
+            const javdbCard = root.find('[data-source-id="javdb"]');
+            javdbCard.find(".jhs-source-toggle").prop("checked", false).trigger("change");
+            await vi.waitFor(() => {
+                expect(resources.getResolvedBuiltInSources().find(s => s.id === "javdb")?.enabled).toBe(false);
+            });
+            const priorityInput = javdbCard.find(".jhs-source-priority");
+            priorityInput.val("0").trigger("change");
+            expect(priorityInput.val()).toBe("15");
+            priorityInput.val("5").trigger("change");
+            await vi.waitFor(() => {
+                expect(resources.getResolvedBuiltInSources().find(s => s.id === "javdb")?.priority).toBe(5);
+            });
+
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("passes unsaved draft baseUrl to MagnetService.testSource, sanitizes warning title, and keeps screenshot tests on http.request", async () => {
+        const { dom, $ } = setupDom();
+        try {
+            const testSourceMock = vi.fn();
+            const httpRequest = vi.fn(async () => ({ status: 200, data: "ok" }));
+            const { plugin, root, session } = await createResourceUiHarness(dom, $, {
+                magnetImpl: { testSource: testSourceMock },
+            });
+            plugin.runtimeServices.http = { request: httpRequest };
+            await loadResourceSettings(plugin, root, 1);
+
+            const sokittyCard = root.find('[data-source-id="sokitty"]');
+            const sokittyInput = sokittyCard.find(".jhs-source-baseurl");
+            const sokittyBtn = sokittyCard.find(".jhs-source-test");
+
+            // Unsaved draft mirror URL is forwarded into testSource
+            sokittyInput.val("https://draft.sokitty.example");
+            testSourceMock.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                itemCount: 2,
+                durationMs: 25,
+                warning: "镜像延迟 https://u:pw@a.example/s?t=1",
+                error: "",
+            });
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("ok"));
+            expect(testSourceMock).toHaveBeenCalledWith(
+                expect.objectContaining({ id: "sokitty", baseUrl: "https://draft.sokitty.example" }),
+                expect.objectContaining({ baseUrl: "https://draft.sokitty.example", scope: expect.any(Object) }),
+            );
+            expect(sokittyCard.find(".jhs-source-test-state").attr("title")).toBe("镜像延迟 https://a.example");
+
+            // Empty warning string still falls back to clear 0-item warning text
+            testSourceMock.mockResolvedValueOnce({ ok: true, status: 200, itemCount: 0, durationMs: 18, warning: "", error: "" });
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("warning"));
+            expect(sokittyCard.find(".jhs-source-test-state").text()).toBe("HTTP 200 连通，但解析到 0 条 · 18ms");
+
+            // Screenshot source test button stays on http.request rather than MagnetService.testSource
+            const screenshotCard = root.find("#screenshot-source-list .jhs-resource-card").first();
+            const screenshotBtn = screenshotCard.find(".jhs-source-test");
+            if (screenshotBtn.length) {
+                const callsBefore = testSourceMock.mock.calls.length;
+                screenshotBtn.trigger("click");
+                await vi.waitFor(() => expect(httpRequest).toHaveBeenCalledTimes(1));
+                expect(testSourceMock).toHaveBeenCalledTimes(callsBefore);
+                expect(screenshotCard.find(".jhs-source-test-state").text()).toContain("HTTP 200");
+            }
+
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
+    it("integrates with real MagnetService.testSource for parse hits, zero-item warning, and invalid draft rejection", async () => {
+        const { MagnetService } = await import("../src/services/magnet-service.js");
+        const { ExternalUrlPolicy } = await import("../src/services/external-url-policy.js");
+        const { dom, $ } = setupDom();
+        try {
+            const probeSource = vi.fn()
+                .mockResolvedValueOnce({ ok: true, status: 200, itemCount: 2, durationMs: 31, warning: "", error: "" })
+                .mockResolvedValueOnce({ ok: true, status: 200, itemCount: 0, durationMs: 22, warning: "", error: "" });
+            const integrations = {
+                list: vi.fn((cap) => cap === "magnet.search" ? [{ id: "torrent-sources" }] : []),
+                getAdapter: vi.fn((id) => id === "torrent-sources" ? { getSources: () => [], probeSource } : null),
+            };
+            const { settings } = await load();
+            const realMagnet = new MagnetService(integrations, { settings, urlPolicy: new ExternalUrlPolicy() });
+            const { plugin, root, session } = await createResourceUiHarness(dom, $, {
+                magnetImpl: {
+                    getBuiltInSources: () => realMagnet.getBuiltInSources(),
+                    testSource: (cfg, opts) => realMagnet.testSource(cfg, opts),
+                },
+            });
+            await loadResourceSettings(plugin, root, 1);
+
+            const sokittyCard = root.find('[data-source-id="sokitty"]');
+            const sokittyBtn = sokittyCard.find(".jhs-source-test");
+
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("ok"));
+            expect(sokittyCard.find(".jhs-source-test-state").text()).toBe("正常（HTTP 200 · 解析 2 条 · 31ms）");
+
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("warning"));
+            expect(sokittyCard.find(".jhs-source-test-state").text()).toBe("HTTP 200 连通，但解析到 0 条结果 · 22ms");
+
+            // Invalid draft baseUrl is rejected by real MagnetService.testSource before issuing adapter probe
+            sokittyCard.find(".jhs-source-baseurl").val("http://192.168.1.5");
+            sokittyBtn.trigger("click");
+            await vi.waitFor(() => expect(sokittyCard.find(".jhs-source-test-state").attr("data-test-state")).toBe("error"));
+            expect(sokittyBtn.prop("disabled")).toBe(false);
+            expect(probeSource).toHaveBeenCalledTimes(2);
+
+            session.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
     });
 });

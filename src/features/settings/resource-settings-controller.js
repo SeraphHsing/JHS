@@ -3,7 +3,7 @@
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 import { escapeHtml } from "../../core/constants.js";
 import { JhsSelect } from "../../core/ui-primitives.js";
-import { BUILT_IN_NATIVE_MAGNET_SOURCES, buildCustomMagnetSource, normalizeCloudSetting, validateRule } from "../../services/resource-settings-service.js";
+import { BUILT_IN_EXTERNAL_MAGNET_SOURCES, BUILT_IN_NATIVE_MAGNET_SOURCES, buildCustomMagnetSource, normalizeCloudSetting, validateRule } from "../../services/resource-settings-service.js";
 import { BUILT_IN_SCREENSHOT_SOURCES } from "../../services/screenshot-sources.js";
 import { ensureOne15OrganizeSubdialogRegistered } from "../../ui/settings/one115-organize-subdialog.js";
 import { createOne115SubdialogEntriesHost, ensureOne115SubdialogStyles, getRegisteredOne15SubdialogEntries, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
@@ -25,8 +25,17 @@ export async function loadResourceSettings(owner, /** @type {any} */ layerRoot =
     const custom = resources.getMagnetSources(), tags = resources.getMagnetTagRules(), filters = resources.getMagnetFilterRules();
     const builtInOverrides = resources.getBuiltInSources(), screenshot = resources.getScreenshotSettings(), cloud = resources.getCloudSettings();
     if (layerRoot && (!root[0]?.isConnected || generation !== owner._settingsDialogGeneration)) return;
-    const builtInCatalog = [...BUILT_IN_NATIVE_MAGNET_SOURCES, ...owner.getRuntimeService("magnet").getBuiltInSources()];
-    owner.resourceState = { custom, tags, filters, builtIn: builtInCatalog.map((source => ({ ...source, ...(builtInOverrides.find((item => item.id === source.id)) || {}) }))), screenshot: { mode: String(screenshot.mode), providers: BUILT_IN_SCREENSHOT_SOURCES.map((source => { const merged = { ...source, ...(screenshot.providers.find((item => item.id === source.id)) || {}) }; return false === source.implemented ? { ...merged, enabled: false } : merged; })) } };
+    const magnetService = owner.getRuntimeService?.("magnet");
+    const builtInCatalog = typeof resources.getResolvedBuiltInSources === "function"
+        ? resources.getResolvedBuiltInSources({ includeNative: true })
+        : [...BUILT_IN_NATIVE_MAGNET_SOURCES, ...BUILT_IN_EXTERNAL_MAGNET_SOURCES].map((source) => ({
+            ...source,
+            ...(builtInOverrides.find((item) => item.id === source.id) || {}),
+        }));
+    const extraBuiltIn = (magnetService?.getBuiltInSources?.() || [])
+        .filter((/** @type {ResourceRecord} */ source) => source?.id && !builtInCatalog.some((/** @type {ResourceRecord} */ item) => item.id === source.id))
+        .map((/** @type {ResourceRecord} */ source) => ({ ...source, ...(builtInOverrides.find((item) => item.id === source.id) || {}) }));
+    owner.resourceState = { custom, tags, filters, builtIn: [...builtInCatalog, ...extraBuiltIn], screenshot: { mode: String(screenshot.mode), providers: BUILT_IN_SCREENSHOT_SOURCES.map((source => { const merged = { ...source, ...(screenshot.providers.find((item => item.id === source.id)) || {}) }; return false === source.implemented ? { ...merged, enabled: false } : merged; })) } };
     owner.renderResourceSettings(root);
     owner.renderCloudSettings(root, cloud);
     root.find("#resource-sources-panel").off("change.jhsResource", 'input[name="screenshotMode"]').on("change.jhsResource", 'input[name="screenshotMode"]', ((/** @type {JQueryInputEvent} */ event) => {
@@ -221,6 +230,141 @@ export function renderCloudSettings(owner, root, cloud) {
     syncOneOneFiveLoginState(owner, root, { autoProbe: false });
 }
 
+/** @type {Map<string, ResourceRecord>} */
+const BUILT_IN_SOURCE_DEFAULTS = new Map(
+    [...BUILT_IN_NATIVE_MAGNET_SOURCES, ...BUILT_IN_EXTERNAL_MAGNET_SOURCES].map((source) => [source.id, /** @type {ResourceRecord} */ (source)])
+);
+
+/** @param {ResourceRecord} source */
+function resolveSourceDomain(source) {
+    if (source.domain) return String(source.domain);
+    const rawUrl = source.baseUrl || source.searchUrlTemplate;
+    if (rawUrl) {
+        try { return new URL(rawUrl).hostname; }
+        catch { return "未配置域名"; }
+    }
+    return "未配置域名";
+}
+
+/** @param {ResourceRecord} source @param {boolean} custom @param {"magnet" | "screenshot"} kind */
+function formatSourceMeta(source, custom, kind) {
+    const defaultType = "magnet" === kind ? "磁力来源" : "截图来源";
+    const defaults = !custom && "magnet" === kind ? BUILT_IN_SOURCE_DEFAULTS.get(source.id) : null;
+    const isSlow = Boolean(source.slow ?? defaults?.slow);
+    const parts = [source.type || defaultType, resolveSourceDomain(source)];
+    if (custom) parts.push(`优先级 ${source.priority}`);
+    else if ("magnet" === kind && isSlow) parts.push("多步抓取较慢");
+    return parts.join(" · ");
+}
+
+/** Mount built-in external magnet mirror baseUrl editor and reset controls.
+ * @param {{ owner: SettingPlugin, node: JQueryHandle, metaNode: JQueryHandle, source: ResourceRecord, resources: any, root: JQueryHandle, renderGeneration: number }} params
+ */
+function mountBuiltInMirrorControls({ owner, node, metaNode, source, resources, root, renderGeneration }) {
+    const safeId = String(source.id || "source").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const inputId = `jhs-source-baseurl-${safeId}`;
+    const errorId = `jhs-source-baseurl-error-${safeId}`;
+    const defaults = BUILT_IN_SOURCE_DEFAULTS.get(source.id);
+    const defaultBaseUrl = String(source.defaultBaseUrl || defaults?.defaultBaseUrl || defaults?.baseUrl || "");
+    const initialBaseUrl = String(source.baseUrl || defaultBaseUrl);
+
+    const mirrorRow = owner.jquery('<div class="jhs-setting-row jhs-setting-row--stacked jhs-source-mirror-row"></div>');
+    const label = owner.jquery('<label class="jhs-setting-row__label"></label>').attr("for", inputId).text("镜像域名");
+    const control = owner.jquery('<div class="jhs-setting-row__control"></div>');
+    const baseUrlInput = owner.jquery('<input type="url" class="jhs-field jhs-source-baseurl">')
+        .attr({ id: inputId, placeholder: defaultBaseUrl || "https://example.com", "aria-describedby": errorId })
+        .val(initialBaseUrl);
+    const saveBtn = owner.jquery('<button type="button" class="jhs-btn jhs-btn--secondary jhs-btn--sm jhs-source-baseurl-save">保存镜像</button>');
+    const resetBtn = owner.jquery('<button type="button" class="jhs-btn jhs-btn--ghost jhs-btn--sm jhs-source-baseurl-reset">恢复默认</button>');
+    const errorNode = owner.jquery('<p class="jhs-field-error jhs-source-baseurl-error" role="alert" hidden></p>').attr("id", errorId);
+
+    control.append(baseUrlInput, saveBtn, resetBtn);
+    mirrorRow.append(label, control, errorNode);
+    node.append(mirrorRow);
+
+    let mirrorBusy = false;
+    const isActive = () => Boolean(node[0]?.isConnected && renderGeneration === owner._sourceRenderGeneration);
+    const setBusy = (/** @type {boolean} */ busy) => {
+        mirrorBusy = busy;
+        saveBtn.prop("disabled", busy);
+        resetBtn.prop("disabled", busy);
+    };
+    const showError = (/** @type {string} */ message) => {
+        baseUrlInput.attr("aria-invalid", "true");
+        errorNode.text(message).prop("hidden", false);
+    };
+    const clearError = () => {
+        baseUrlInput.removeAttr("aria-invalid");
+        errorNode.text("").prop("hidden", true);
+    };
+    const applyMirrorResult = (/** @type {any} */ updatedList, /** @type {string} */ fallbackUrl) => {
+        const updated = Array.isArray(updatedList) ? updatedList.find((item) => item.id === source.id) : null;
+        const nextBaseUrl = String(updated?.baseUrl || fallbackUrl || "");
+        let nextDomain = String(updated?.domain || "");
+        if (!nextDomain && nextBaseUrl) {
+            try { nextDomain = new URL(nextBaseUrl).hostname; }
+            catch { nextDomain = ""; }
+        }
+        source.baseUrl = nextBaseUrl;
+        if (nextDomain) source.domain = nextDomain;
+        baseUrlInput.val(nextBaseUrl);
+        clearError();
+        metaNode.text(formatSourceMeta(source, false, "magnet"));
+        root.data("jhsSettingsDraft")?.refresh?.();
+    };
+
+    const persistBaseUrl = async (/** @type {unknown} */ rawValue) => {
+        if (mirrorBusy || typeof resources?.saveBuiltInSourceBaseUrl !== "function") return;
+        const raw = String(rawValue ?? "").trim();
+        if (raw === String(source.baseUrl || "") && errorNode.prop("hidden")) return;
+        setBusy(true);
+        try {
+            const updatedList = await resources.saveBuiltInSourceBaseUrl(source.id, raw);
+            if (!isActive()) return;
+            applyMirrorResult(updatedList, defaultBaseUrl);
+        } catch (error) {
+            if (!isActive()) return;
+            const message = error instanceof Error && error.message ? error.message : "镜像域名无效，请使用公网 HTTPS 地址";
+            showError(message);
+            owner.logger?.warn?.("保存内置源镜像地址失败", error);
+            owner.notifications?.error?.(message);
+        } finally {
+            if (isActive()) setBusy(false);
+        }
+    };
+
+    const resetBaseUrl = async () => {
+        if (mirrorBusy || typeof resources?.resetBuiltInSourceBaseUrl !== "function") return;
+        setBusy(true);
+        try {
+            const updatedList = await resources.resetBuiltInSourceBaseUrl(source.id);
+            if (!isActive()) return;
+            applyMirrorResult(updatedList, defaultBaseUrl);
+        } catch (error) {
+            if (!isActive()) return;
+            const message = error instanceof Error && error.message ? error.message : "恢复默认镜像失败";
+            showError(message);
+            owner.logger?.warn?.("恢复内置源默认镜像失败", error);
+            owner.notifications?.error?.(message);
+        } finally {
+            if (isActive()) setBusy(false);
+        }
+    };
+
+    baseUrlInput.on("input", () => {
+        if (!errorNode.prop("hidden")) clearError();
+    });
+    baseUrlInput.on("keydown", (/** @type {JQueryEvent} */ event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            void persistBaseUrl(baseUrlInput.val());
+        }
+    });
+    baseUrlInput.on("change", () => { void persistBaseUrl(baseUrlInput.val()); });
+    saveBtn.on("click", () => { void persistBaseUrl(baseUrlInput.val()); });
+    resetBtn.on("click", () => { void resetBaseUrl(); });
+}
+
 /** @param {SettingPlugin} owner */
 export function renderResourceSettings(owner, root = owner.jquery(owner.document)) {
     if (!root[0]?.isConnected || root.data("jhsSettingsGeneration") != null && root.data("jhsSettingsGeneration") !== owner._settingsDialogGeneration) return;
@@ -229,8 +373,19 @@ export function renderResourceSettings(owner, root = owner.jquery(owner.document
     const renderGeneration = ++owner._sourceRenderGeneration;
     const card = (/** @type {ResourceRecord} */ source, /** @type {boolean} */ custom, /** @type {"magnet" | "screenshot"} */ kind) => {
         const node = owner.jquery('<article class="jhs-card jhs-resource-card"></article>');
-        const defaultType = "magnet" === kind ? "磁力来源" : "截图来源";
-        node.append(owner.jquery('<div class="jhs-setting-row jhs-setting-row--action"></div>').append(owner.jquery('<div></div>').append(owner.jquery("<strong></strong>").text(source.name), source.experimental ? '<span class="jhs-badge">实验性</span>' : "", owner.jquery("<small></small>").text(`${source.type || defaultType} · ${source.domain || (() => { try { return new URL(source.searchUrlTemplate).hostname; } catch { return "未配置域名"; } })()}${custom ? " · 优先级 " + source.priority : ""}`)), owner.jquery('<input type="checkbox" class="jhs-switch jhs-source-toggle" role="switch">').prop("checked", source.enabled)));
+        if (source.id) node.attr("data-source-id", String(source.id));
+        const defaults = !custom && "magnet" === kind ? BUILT_IN_SOURCE_DEFAULTS.get(source.id) : null;
+        const defaultEnabled = defaults ? defaults.enabled !== false : source.enabled !== false;
+        const isSlow = !custom && "magnet" === kind && Boolean(source.slow ?? defaults?.slow);
+        const titleBox = owner.jquery("<div></div>").append(owner.jquery("<strong></strong>").text(source.name));
+        if (source.experimental) titleBox.append('<span class="jhs-badge">实验性</span>');
+        if (!custom && "magnet" === kind) {
+            titleBox.append(owner.jquery('<span class="jhs-badge jhs-badge--neutral"></span>').text(defaultEnabled ? "默认开启" : "默认关闭"));
+            if (isSlow) titleBox.append('<span class="jhs-badge jhs-badge--watch">慢源</span>');
+        }
+        const metaNode = owner.jquery('<small class="jhs-source-meta"></small>').text(formatSourceMeta(source, custom, kind));
+        titleBox.append(metaNode);
+        node.append(owner.jquery('<div class="jhs-setting-row jhs-setting-row--action"></div>').append(titleBox, owner.jquery('<input type="checkbox" class="jhs-switch jhs-source-toggle" role="switch">').prop("checked", source.enabled)));
         const actions = owner.jquery('<div class="jhs-toolbar"></div>');
         if (source.implemented !== false && source.testMode !== "host-page" && Boolean(source.testUrl || source.baseUrl || source.searchUrlTemplate)) {
             actions.append('<button type="button" class="jhs-btn jhs-btn--secondary jhs-source-test">测试</button>');
@@ -292,9 +447,14 @@ export function renderResourceSettings(owner, root = owner.jquery(owner.document
             }
         });
         node.on("click", ".jhs-source-test", (/** @type {JQueryEvent} */ event) => {
-            const url = source.testMode === "host-page" ? null : source.testUrl || source.baseUrl || source.searchUrlTemplate?.replace("{keyword}", "test");
-            void owner.testSource(event.currentTarget, url, { custom, source, renderGeneration });
+            const draftBaseUrl = !custom && "magnet" === kind ? String(node.find(".jhs-source-baseurl").val() || "").trim() : "";
+            const testConfig = draftBaseUrl ? { ...source, baseUrl: draftBaseUrl } : source;
+            const url = source.testMode === "host-page" ? null : source.testUrl || testConfig.baseUrl || source.searchUrlTemplate?.replace("{keyword}", "test");
+            void owner.testSource(event.currentTarget, url, { custom, kind, source: testConfig, renderGeneration, ...(draftBaseUrl ? { baseUrl: draftBaseUrl } : {}) });
         });
+        if (!custom && "magnet" === kind && source.testMode !== "host-page") {
+            mountBuiltInMirrorControls({ owner, node, metaNode, source, resources, root, renderGeneration });
+        }
         custom && node.on("click", ".jhs-source-edit", (() => owner.openSourceDialog(source, root))).on("click", ".jhs-source-delete", ((/** @type {JQueryEvent} */ event) => owner.utils.q(event, `删除来源“${escapeHtml(source.name)}”？`, (async () => {
             try {
                 await resources.updateArray("customMagnetSources", (list) => list.filter((item => item.id !== source.id)));
@@ -504,31 +664,129 @@ export function cancelResourceTests(owner) {
     owner._resourceTestScopes.clear();
 }
 
+/** Redact credentials, query strings, and control characters from source probe errors. @param {unknown} raw */
+function sanitizeSourceTestMessage(raw) {
+    const text = String(raw ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    const redacted = text.replace(/https?:\/\/[^\s]+/gi, (match) => {
+        try { return new URL(match).origin; }
+        catch { return "[URL]"; }
+    });
+    return redacted.length > 100 ? `${redacted.slice(0, 97)}...` : redacted;
+}
+
+/** @param {Record<string, any>} result */
+function formatMagnetProbeFailure(result) {
+    const code = String(result?.errorCode || "").trim();
+    const message = sanitizeSourceTestMessage(result?.error);
+    const durationMs = Math.max(0, Math.round(Number(result?.durationMs) || 0));
+    const displayCode = code === "HTTP_429" ? "HTTP 429" : code;
+    let reason = message || displayCode || "探测失败";
+    if (displayCode && displayCode !== "ERROR" && !reason.toUpperCase().includes(displayCode.toUpperCase())) {
+        reason = `${displayCode} · ${reason}`;
+    }
+    return `${reason} · ${durationMs}ms`;
+}
+
+/** @param {JQueryHandle} badge @param {Record<string, any>} result */
+function applyMagnetProbeBadge(badge, result) {
+    const durationMs = Math.max(0, Math.round(Number(result?.durationMs) || 0));
+    const itemCount = Number(result?.itemCount) || 0;
+    if (result?.ok && itemCount > 0) {
+        const status = Number(result.status) || 200;
+        badge.attr("class", "jhs-badge jhs-badge--success jhs-source-test-state")
+            .attr("data-test-state", "ok")
+            .text(`正常（HTTP ${status} · 解析 ${itemCount} 条 · ${durationMs}ms）`);
+        if (result.warning) badge.attr("title", sanitizeSourceTestMessage(result.warning));
+        else badge.removeAttr("title");
+        return;
+    }
+    if (result?.ok) {
+        const warningText = sanitizeSourceTestMessage(result.warning) || "HTTP 200 连通，但解析到 0 条";
+        badge.attr("class", "jhs-badge jhs-badge--watch jhs-source-test-state")
+            .attr("data-test-state", "warning")
+            .removeAttr("title")
+            .text(`${warningText} · ${durationMs}ms`);
+        return;
+    }
+    badge.attr("class", "jhs-badge jhs-badge--danger jhs-source-test-state")
+        .attr("data-test-state", "error")
+        .removeAttr("title")
+        .text(formatMagnetProbeFailure(result));
+}
+
 /** @param {SettingPlugin} owner */
-export async function testSource(owner, /** @type {any} */ button, /** @type {string} */ url, /** @type {{source?: ResourceRecord, renderGeneration?: number, custom?: boolean}} */ options = {}) {
-    if (!url) return owner.notifications.info(options.source?.testMode === "host-page" ? "此来源使用当前页面" : "请设置来源检测地址");
+export async function testSource(owner, /** @type {any} */ button, /** @type {string | null} */ url, /** @type {{source?: ResourceRecord, renderGeneration?: number, custom?: boolean, kind?: "magnet" | "screenshot", baseUrl?: string}} */ options = {}) {
+    const source = options.source;
+    const isMagnetTarget = options.kind === "magnet"
+        || Boolean(options.custom)
+        || Boolean(source?.searchUrlTemplate)
+        || Boolean(source?.id && BUILT_IN_SOURCE_DEFAULTS.has(source.id));
+    const magnetService = isMagnetTarget ? owner.getRuntimeService?.("magnet") : null;
+    const useMagnetProbe = Boolean(isMagnetTarget && typeof magnetService?.testSource === "function");
+
+    if (source?.testMode === "host-page" || (!url && !useMagnetProbe)) {
+        return owner.notifications.info(source?.testMode === "host-page" ? "此来源使用当前页面" : "请设置来源检测地址");
+    }
     const node = owner.jquery(button);
-    if (node.prop("disabled")) return;
+    if (!node.length || node.prop("disabled") || node.attr("aria-busy") === "true") return;
+
     const generation = owner._settingsDialogGeneration, renderGeneration = options.renderGeneration ?? owner._sourceRenderGeneration;
-    const badge = node.siblings(".jhs-source-test-state").length ? node.siblings(".jhs-source-test-state") : owner.jquery('<span class="jhs-badge jhs-source-test-state"></span>').insertAfter(node);
-    const parentScope = await owner.getRuntimeService("scope")?.();
-    const scope = new LifecycleScope(`settings-source-test-${options.source?.id || "unknown"}`);
-    const releaseParentScope = parentScope?.addCleanup?.(() => scope.dispose());
+    const badge = node.siblings(".jhs-source-test-state").length
+        ? node.siblings(".jhs-source-test-state")
+        : owner.jquery('<span class="jhs-badge jhs-source-test-state" role="status"></span>').insertAfter(node);
+
+    const scope = new LifecycleScope(`settings-source-test-${source?.id || "unknown"}`);
     owner._resourceTestScopes.add(scope);
-    const isCurrent = () => node[0]?.isConnected && generation === owner._settingsDialogGeneration && renderGeneration === owner._sourceRenderGeneration && !scope.disposed;
-    node.prop("disabled", true);
-    badge.text("检测中");
+    const isCurrent = () => Boolean(node[0]?.isConnected && generation === owner._settingsDialogGeneration && renderGeneration === owner._sourceRenderGeneration && !scope.disposed);
+
+    node.prop("disabled", true).attr("aria-busy", "true").text("测试中…");
+    badge.attr("class", "jhs-badge jhs-badge--neutral jhs-source-test-state").removeAttr("data-test-state").removeAttr("title").text("检测中…");
+
+    /** @type {(() => void) | undefined} */
+    let releaseParentScope;
     try {
-        const parsed = new URL(url);
+        const rawParentScope = owner.getRuntimeService?.("scope")?.();
+        const parentScope = rawParentScope && typeof rawParentScope.then === "function" ? await rawParentScope : rawParentScope;
+        if (!isCurrent()) return;
+        releaseParentScope = parentScope?.addCleanup?.(() => scope.dispose());
+        if (!isCurrent()) return;
+
+        if (useMagnetProbe) {
+            const probeBaseUrl = !options.custom ? String(options.baseUrl || source?.baseUrl || "").trim() : "";
+            const probeConfig = options.custom
+                ? source
+                : (source ? { ...source, ...(probeBaseUrl ? { baseUrl: probeBaseUrl } : {}) } : String(url || ""));
+            const probeOptions = {
+                scope,
+                ...(!options.custom && probeBaseUrl ? { baseUrl: probeBaseUrl } : {}),
+            };
+            const result = await magnetService.testSource(probeConfig, probeOptions);
+            if (!isCurrent()) return;
+            applyMagnetProbeBadge(badge, result);
+            return;
+        }
+
+        const parsed = new URL(String(url));
         const response = await owner.getRuntimeService("http").request({
-            providerId: `settings-source-${options.source?.id || "unknown"}`, method: "GET", url: parsed.href, responseType: "text", cacheScope: "none",
-            urlPolicy: options.custom ? { trustClass: "custom-public" } : { trustClass: "builtin-public", hosts: [options.source?.domain || parsed.hostname] },
+            providerId: `settings-source-${source?.id || "unknown"}`, method: "GET", url: parsed.href, responseType: "text", cacheScope: "none",
+            urlPolicy: options.custom ? { trustClass: "custom-public" } : { trustClass: "builtin-public", hosts: [source?.domain || parsed.hostname] },
         }, scope);
         if (!isCurrent()) return;
         const status = Number(response?.status) || 0, body = response?.data ?? response?.responseText ?? "";
         badge.text(status ? `HTTP ${status} · ${body ? "已响应（未验证解析）" : "空响应"}` : body ? "已响应（未验证解析）" : "空响应");
     } catch (error) {
-        if (!isCurrent()) return;
+        if (!isCurrent() || isAbortError(error)) return;
+        if (useMagnetProbe) {
+            const message = error instanceof Error ? error.message : String(error ?? "探测失败");
+            applyMagnetProbeBadge(badge, {
+                ok: false,
+                durationMs: 0,
+                errorCode: String(/** @type {{code?: string}} */ (error)?.code || ""),
+                error: message,
+            });
+            return;
+        }
         const status = Number(/** @type {{details?: {status?: number}}} */ (error)?.details?.status ?? /** @type {{status?: number}} */ (error)?.status) || 0;
         badge.text(status === 404 || /** @type {{code?: string}} */ (error)?.code === "NOT_FOUND" ? "404" : status === 429 || /** @type {{code?: string}} */ (error)?.code === "RATE_LIMITED" ? "限流" : [401, 403].includes(status) || /** @type {{code?: string}} */ (error)?.code === "AUTH_REQUIRED" ? "需要授权" : /** @type {{code?: string}} */ (error)?.code === "TIMEOUT" ? "超时" : "请求失败");
     } finally {
@@ -536,6 +794,6 @@ export async function testSource(owner, /** @type {any} */ button, /** @type {st
         owner._resourceTestScopes.delete(scope);
         releaseParentScope?.();
         scope.dispose();
-        if (restoreButton) node.prop("disabled", false).text("测试");
+        if (restoreButton) node.prop("disabled", false).removeAttr("aria-busy").text("测试");
     }
 }
