@@ -2,6 +2,7 @@
 
 import { normalizeCarNum } from "../core/constants.js";
 import { LifecycleScope } from "../core/lifecycle-scope.js";
+import { isAlreadyChineseTitle, templateUses115Variable } from "../core/one-one-five-file-identity.js";
 import {
     ONE115_ORGANIZE_MAX_DEPTH,
     ONE115_ORGANIZE_MAX_FOLDERS,
@@ -10,6 +11,7 @@ import {
     extractLocal115Code,
     is115Fc2Code,
     plan115OrganizeTree,
+    render115DirPath,
     render115Template,
     resolve115Fc2Layout,
 } from "../core/one-one-five-organize-rules.js";
@@ -56,6 +58,7 @@ const DEFAULT_FLATTEN_EMPTY_CHECK_INTERVAL_MS = 1200;
 const DEFAULT_LEADER_TTL_MS = 20_000;
 const DEFAULT_LEADER_RENEW_INTERVAL_MS = 6_000;
 const DEFAULT_LEADER_SETTLE_MS = 300;
+const DEFAULT_TITLE_ZH_TIMEOUT_MS = 5000;
 const MAX_DELETE_BATCH_SIZE = 60;
 const MAX_TERMINAL_JOBS = 50;
 const MAX_TOTAL_JOBS = 100;
@@ -88,6 +91,8 @@ const MAX_BEFORE_FOLDERS = 3;
  * @property {string} targetFolderId
  * @property {string} targetFolderPath
  * @property {string} pendingTargetDirPath
+ * @property {string} dirTemplate
+ * @property {boolean} pendingDirFromTemplate
  * @property {string[]} beforeIds
  * @property {BeforeFolderSnapshot[]} beforeFolderIds
  * @property {string} status
@@ -145,6 +150,8 @@ const MAX_BEFORE_FOLDERS = 3;
  * @property {number} [leaderTtlMs]
  * @property {number} [leaderRenewIntervalMs]
  * @property {number} [leaderSettleMs]
+ * @property {Pick<import("./translation-service.js").TranslationService, "peekCached" | "translate"> | null} [translation]
+ * @property {number} [titleZhTimeoutMs]
  */
 
 /** @template T @param {T} value @returns {T} */
@@ -407,6 +414,8 @@ function sanitizeJob(raw) {
         targetFolderId: String(record.targetFolderId ?? "0").trim() || "0",
         targetFolderPath: String(record.targetFolderPath ?? "").trim(),
         pendingTargetDirPath: normalizePendingTargetDirPath(record.pendingTargetDirPath),
+        dirTemplate: typeof record.dirTemplate === "string" ? record.dirTemplate : "",
+        pendingDirFromTemplate: Boolean(record.pendingDirFromTemplate),
         beforeIds: Array.isArray(record.beforeIds)
             ? [...new Set(record.beforeIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
             : [],
@@ -590,6 +599,10 @@ export class OneOneFiveOrganizeService {
         this.leaderTtlMs = Number(options.leaderTtlMs ?? DEFAULT_LEADER_TTL_MS);
         this.leaderRenewIntervalMs = Number(options.leaderRenewIntervalMs ?? DEFAULT_LEADER_RENEW_INTERVAL_MS);
         this.leaderSettleMs = Number(options.leaderSettleMs ?? DEFAULT_LEADER_SETTLE_MS);
+        this.translation = options.translation ?? null;
+        this.titleZhTimeoutMs = Number.isFinite(Number(options.titleZhTimeoutMs))
+            ? Math.max(0, Number(options.titleZhTimeoutMs))
+            : DEFAULT_TITLE_ZH_TIMEOUT_MS;
 
         this.ownerId = `${this.origin || "local"}:${Math.random().toString(36).slice(2)}:${this.now()}`;
         this.disposed = false;
@@ -887,6 +900,8 @@ export class OneOneFiveOrganizeService {
             targetFolderId: String(input?.targetFolderId ?? "0").trim() || "0",
             targetFolderPath: String(input?.targetFolderPath ?? "").trim(),
             pendingTargetDirPath: normalizePendingTargetDirPath(input?.pendingTargetDirPath),
+            dirTemplate: typeof input?.dirTemplate === "string" ? input.dirTemplate : "",
+            pendingDirFromTemplate: Boolean(input?.pendingDirFromTemplate),
             beforeIds: Array.isArray(input?.beforeIds)
                 ? [...new Set(input.beforeIds.map((/** @type {unknown} */ id) => String(id ?? "").trim()).filter(Boolean))]
                 : [],
@@ -1253,6 +1268,12 @@ export class OneOneFiveOrganizeService {
             if (!job.kind) {
                 const resolved = await this.resolveResultTarget(job, scope);
                 if (!resolved) return;
+                job = this.getJob(jobId);
+                if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            if (job.pendingTargetDirPath || !job.plan || job.status === ONE115_ORGANIZE_JOB_STATUS.Settling) {
+                await this.ensureJobTitleZh(job, scope);
                 job = this.getJob(jobId);
                 if (!job || TERMINAL_STATUSES.has(job.status)) return;
             }
@@ -1674,6 +1695,116 @@ export class OneOneFiveOrganizeService {
         if (!template || !seedName) return "";
         const fields = build115TemplateFields(seedName, { ...job.meta, code: job.carNum || job.meta?.code }, { verified: job.verified });
         return render115Template(template, fields, { verified: job.verified });
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async ensureJobTitleZh(job, scope) {
+        if (!job || TERMINAL_STATUSES.has(job.status) || this.disposed || scope?.disposed || !this.translation) return;
+        const existingTitleZh = String(job.meta?.titleZh ?? "").trim();
+        const rawTitle = String(job.meta?.title ?? "").trim();
+        if (existingTitleZh || !rawTitle || isAlreadyChineseTitle(rawTitle)) return;
+
+        const resolved = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+        if (!templateUses115Variable([job.dirTemplate, resolved.folderTemplate, resolved.renameTemplate], "titlezh")) {
+            return;
+        }
+
+        let translatedTitle = "";
+        try {
+            this.assertLeadershipActive(scope);
+            if (typeof this.translation.peekCached === "function") {
+                const cached = await this.translation.peekCached(rawTitle, {
+                    sourceLanguage: "ja",
+                    targetLanguage: "zh-CN",
+                    cacheAlias: job.carNum,
+                    scope,
+                });
+                translatedTitle = String(cached ?? "").trim();
+            }
+
+            if (!translatedTitle && typeof this.translation.translate === "function") {
+                const childScope = new LifecycleScope("organize-titlezh");
+                const onParentAbort = () => childScope.dispose();
+                scope?.signal?.addEventListener("abort", onParentAbort, { once: true });
+                /** @type {any} */
+                let timerId = null;
+                let raceSettled = false;
+                try {
+                    if (this.disposed || scope?.disposed || scope?.signal?.aborted) {
+                        childScope.dispose();
+                        return;
+                    }
+                    const translatePromise = Promise.resolve().then(() => this.translation?.translate(rawTitle, {
+                        sourceLanguage: "ja",
+                        targetLanguage: "zh-CN",
+                        cacheAlias: job.carNum,
+                        scope: childScope,
+                    })).catch((error) => {
+                        if (!raceSettled) throw error;
+                        if (!this.disposed && !scope?.disposed) {
+                            this.logger?.debug?.("[115-organize] 超时后忽略迟到的 titlezh 补翻异常", {
+                                jobId: job.id,
+                                reason: redactSensitiveText(errorMessage(error)),
+                            });
+                        }
+                        return "";
+                    });
+                    const timeoutPromise = new Promise((_, reject) => {
+                        timerId = this.timers.setTimeout(() => {
+                            childScope.dispose();
+                            reject(Object.assign(new Error("标题补翻超时"), { name: "TimeoutError", code: "TITLE_ZH_TIMEOUT" }));
+                        }, this.titleZhTimeoutMs);
+                    });
+                    const result = await Promise.race([translatePromise, timeoutPromise]);
+                    translatedTitle = String(result ?? "").trim();
+                } finally {
+                    raceSettled = true;
+                    if (timerId !== null) {
+                        this.timers.clearTimeout(timerId);
+                        timerId = null;
+                    }
+                    scope?.signal?.removeEventListener("abort", onParentAbort);
+                    childScope.dispose();
+                }
+            }
+
+            if (!translatedTitle || this.disposed || scope?.disposed) return;
+
+            await this.updateJob(job.id, (draft) => {
+                /** @type {Record<string, any>} */
+                const currentMeta = draft.meta && typeof draft.meta === "object" ? draft.meta : {};
+                if (String(currentMeta.titleZh ?? "").trim()) return;
+                /** @type {Record<string, any>} */
+                const nextMeta = { ...currentMeta, titleZh: translatedTitle };
+                draft.meta = nextMeta;
+                if (
+                    draft.pendingTargetDirPath
+                    && !TERMINAL_STATUSES.has(draft.status)
+                    && draft.pendingDirFromTemplate === true
+                    && templateUses115Variable(draft.dirTemplate, "titlezh")
+                ) {
+                    const fields = build115TemplateFields(
+                        "",
+                        { ...nextMeta, code: draft.carNum || nextMeta.code },
+                        { verified: draft.verified },
+                    );
+                    const recomputed = normalizePendingTargetDirPath(
+                        render115DirPath(draft.dirTemplate, fields, { verified: draft.verified }),
+                    );
+                    if (recomputed) {
+                        draft.pendingTargetDirPath = recomputed;
+                    }
+                }
+            }, scope);
+        } catch (error) {
+            if (isLeadershipLostError(error)) throw error;
+            if (this.disposed || scope?.disposed) return;
+            this.logger?.warn?.("[115-organize] 二次补翻 titlezh 失败，已降级使用原标题", {
+                jobId: job.id,
+                carNum: job.carNum,
+                reason: redactSensitiveText(errorMessage(error)),
+            });
+        }
     }
 
     /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @returns {Promise<boolean>} */
@@ -2381,7 +2512,11 @@ export class OneOneFiveOrganizeService {
                 const resolved = await this.resolveResultTarget(job, scope);
                 if (!resolved) return this.getJob(jobId);
             }
-            const afterResolve = this.getJob(jobId);
+            let afterResolve = this.getJob(jobId);
+            if (afterResolve && !TERMINAL_STATUSES.has(afterResolve.status)) {
+                await this.ensureJobTitleZh(afterResolve, scope);
+                afterResolve = this.getJob(jobId);
+            }
             if (afterResolve && afterResolve.pendingTargetDirPath && !TERMINAL_STATUSES.has(afterResolve.status)) {
                 const relocated = await this.relocatePendingTarget(afterResolve, scope);
                 if (!relocated) return this.getJob(jobId);

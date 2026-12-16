@@ -2316,4 +2316,885 @@ describe("OneOneFiveOrganizeService", () => {
             expect(done?.pendingTargetDirPath).toBe("");
         });
     });
+
+    describe("${titlezh} fallback translation & pending dir recomputation", () => {
+        it("skips peekCached and translate when no active template references ${titlezh}", async () => {
+            const translation = {
+                peekCached: vi.fn(async () => "不应触发"),
+                translate: vi.fn(async () => "不应触发"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-1", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-700", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-700", name: "SSIS-700.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-700",
+                taskId: "tz-1",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code}${suffix}",
+                folderTemplate: "${code}",
+                dirTemplate: "片库/${actor}",
+                meta: { code: "SSIS-700", title: "日本語タイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(translation.peekCached).not.toHaveBeenCalled();
+            expect(translation.translate).not.toHaveBeenCalled();
+        });
+
+        it("skips translation when job.meta.titleZh already exists", async () => {
+            const translation = {
+                peekCached: vi.fn(async () => "其他译文"),
+                translate: vi.fn(async () => "其他译文"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-2", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-701", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-701", name: "SSIS-701.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-701",
+                taskId: "tz-2",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-701", title: "日本語タイトル", titleZh: "已有中文标题" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(translation.peekCached).not.toHaveBeenCalled();
+            expect(translation.translate).not.toHaveBeenCalled();
+            const ready = h.service.getJob(job.id);
+            expect(ready?.folderTargetName).toBe("SSIS-701 已有中文标题");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-701 已有中文标题.mp4");
+        });
+
+        it("skips translation when original title is already Chinese without kana", async () => {
+            const translation = {
+                peekCached: vi.fn(async () => "不应触发"),
+                translate: vi.fn(async () => "不应触发"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-3", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-702", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-702", name: "SSIS-702.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-702",
+                taskId: "tz-3",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-702", title: "中文原标题测试" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(translation.peekCached).not.toHaveBeenCalled();
+            expect(translation.translate).not.toHaveBeenCalled();
+            const ready = h.service.getJob(job.id);
+            expect(ready?.folderTargetName).toBe("SSIS-702 中文原标题测试");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-702 中文原标题测试.mp4");
+        });
+
+        it("uses peekCached result without calling translate when cache hits", async () => {
+            const translation = {
+                peekCached: vi.fn(async () => "缓存命中的中文标题"),
+                translate: vi.fn(async () => "不应走网络"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-4", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-703", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-703", name: "SSIS-703.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-703",
+                taskId: "tz-4",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-703", title: "日本語のタイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(translation.peekCached).toHaveBeenCalledTimes(1);
+            expect(translation.peekCached).toHaveBeenCalledWith(
+                "日本語のタイトル",
+                expect.objectContaining({ sourceLanguage: "ja", targetLanguage: "zh-CN", cacheAlias: "SSIS-703" }),
+            );
+            expect(translation.translate).not.toHaveBeenCalled();
+            const ready = h.service.getJob(job.id);
+            expect(ready?.meta?.titleZh).toBe("缓存命中的中文标题");
+            expect(ready?.folderTargetName).toBe("SSIS-703 缓存命中的中文标题");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-703 缓存命中的中文标题.mp4");
+        });
+
+        it("translates on cache miss, persists meta.titleZh, and recomputes pendingTargetDirPath when pendingDirFromTemplate is true", async () => {
+            let movedToDest = false;
+            const ensuredPaths = [];
+            const translation = {
+                peekCached: vi.fn(async () => null),
+                translate: vi.fn(async () => "补翻得到的中文标题"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-5", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        ensuredPaths.push(path);
+                        return { folderId: "950", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "950" && ids.includes("200")) movedToDest = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: movedToDest ? [] : [{ folderId: "200", name: "SSIS-704", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "950") {
+                            return {
+                                items: movedToDest ? [{ folderId: "200", name: "SSIS-704", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "200") {
+                            return { items: [{ fileId: "v-704", name: "SSIS-704.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-704",
+                taskId: "tz-5",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/SSIS-704 日本語のタイトル",
+                dirTemplate: "片库/${code} ${titlezh}",
+                pendingDirFromTemplate: true,
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-704", title: "日本語のタイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(translation.peekCached).toHaveBeenCalledTimes(1);
+            expect(translation.translate).toHaveBeenCalledTimes(1);
+            expect(ensuredPaths).toEqual(["片库/SSIS-704 补翻得到的中文标题"]);
+            const ready = h.service.getJob(job.id);
+            expect(ready?.meta?.titleZh).toBe("补翻得到的中文标题");
+            expect(ready?.pendingTargetDirPath).toBe("");
+            expect(ready?.folderTargetName).toBe("SSIS-704 补翻得到的中文标题");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-704 补翻得到的中文标题.mp4");
+        });
+
+        it("never overwrites pendingTargetDirPath when pendingDirFromTemplate is false", async () => {
+            let movedToDest = false;
+            const ensuredPaths = [];
+            const translation = {
+                peekCached: vi.fn(async () => null),
+                translate: vi.fn(async () => "译文标题"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-6", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        ensuredPaths.push(path);
+                        return { folderId: "951", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "951" && ids.includes("200")) movedToDest = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: movedToDest ? [] : [{ folderId: "200", name: "SSIS-705", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "951") {
+                            return {
+                                items: movedToDest ? [{ folderId: "200", name: "SSIS-705", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "200") {
+                            return { items: [{ fileId: "v-705", name: "SSIS-705.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-705",
+                taskId: "tz-6",
+                targetFolderId: "100",
+                pendingTargetDirPath: "演员目录/三上悠亚",
+                dirTemplate: "片库/${code} ${titlezh}",
+                pendingDirFromTemplate: false,
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-705", title: "日本語のタイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(ensuredPaths).toEqual(["演员目录/三上悠亚"]);
+            const ready = h.service.getJob(job.id);
+            expect(ready?.meta?.titleZh).toBe("译文标题");
+            expect(ready?.folderTargetName).toBe("SSIS-705 译文标题");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-705 译文标题.mp4");
+        });
+
+        it("falls back silently to original title without leaking timers or secrets on translation timeout or error", async () => {
+            const activeTimers = new Set();
+            const trackedTimers = {
+                setTimeout: (fn, ms) => {
+                    const id = globalThis.setTimeout(() => {
+                        activeTimers.delete(id);
+                        fn();
+                    }, Math.min(ms, 20));
+                    activeTimers.add(id);
+                    return id;
+                },
+                clearTimeout: (id) => {
+                    activeTimers.delete(id);
+                    globalThis.clearTimeout(id);
+                },
+                setInterval: (fn, ms) => globalThis.setInterval(fn, Math.min(ms, 20)),
+                clearInterval: (id) => globalThis.clearInterval(id),
+            };
+            const warnLogs = [];
+            const logger = { warn: vi.fn((...args) => warnLogs.push(args)) };
+
+            // 1. Timeout path
+            let childScopeOnTimeout = null;
+            const hTimeout = createServiceHarness({
+                timers: trackedTimers,
+                serviceOptions: {
+                    logger,
+                    titleZhTimeoutMs: 15,
+                    translation: {
+                        peekCached: vi.fn(async () => null),
+                        translate: vi.fn((_text, opts) => {
+                            childScopeOnTimeout = opts.scope;
+                            return new Promise(() => {});
+                        }),
+                    },
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-7", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-706", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-706", name: "SSIS-706.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hTimeout.service);
+
+            const jTimeout = await hTimeout.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-706",
+                taskId: "tz-7",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-706", title: "日本語の原題" },
+            });
+
+            await waitUntil(() => hTimeout.service.getJob(jTimeout.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(childScopeOnTimeout?.disposed).toBe(true);
+            expect(activeTimers.size).toBe(0);
+            const timeoutReady = hTimeout.service.getJob(jTimeout.id);
+            expect(timeoutReady?.meta?.titleZh).toBeUndefined();
+            expect(timeoutReady?.folderTargetName).toBe("SSIS-706 日本語の原題");
+            expect(timeoutReady?.plan?.renames?.[0]?.targetName).toBe("SSIS-706 日本語の原題.mp4");
+
+            // 2. Error path with sensitive query/token in error message
+            const hError = createServiceHarness({
+                timers: trackedTimers,
+                serviceOptions: {
+                    logger,
+                    titleZhTimeoutMs: 500,
+                    translation: {
+                        peekCached: vi.fn(async () => null),
+                        translate: vi.fn(async () => {
+                            throw new Error("https://api.example.com/v1?token=SECRET_XYZ Bearer SECRET_BEARER");
+                        }),
+                    },
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-8", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-707", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-707", name: "SSIS-707.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hError.service);
+
+            const jError = await hError.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-707",
+                taskId: "tz-8",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-707", title: "日本語のエラー原題" },
+            });
+
+            await waitUntil(() => hError.service.getJob(jError.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(activeTimers.size).toBe(0);
+            const errorReady = hError.service.getJob(jError.id);
+            expect(errorReady?.plan?.renames?.[0]?.targetName).toBe("SSIS-707 日本語のエラー原題.mp4");
+            const serializedLogs = JSON.stringify(warnLogs);
+            expect(serializedLogs).not.toContain("SECRET_XYZ");
+            expect(serializedLogs).not.toContain("SECRET_BEARER");
+        });
+
+        it("disposes child translate scope when parent scope is cancelled mid-flight", async () => {
+            let capturedChildScope = null;
+            let resolveStarted;
+            const translateStarted = new Promise((resolve) => { resolveStarted = resolve; });
+            let abortObserved = false;
+            const h = createServiceHarness({
+                serviceOptions: {
+                    titleZhTimeoutMs: 5000,
+                    translation: {
+                        peekCached: vi.fn(async () => null),
+                        translate: vi.fn((_text, opts) => {
+                            capturedChildScope = opts.scope;
+                            resolveStarted();
+                            return new Promise((_resolve, reject) => {
+                                opts.scope.signal.addEventListener("abort", () => {
+                                    abortObserved = true;
+                                    reject(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORTED" }));
+                                }, { once: true });
+                            });
+                        }),
+                    },
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-9", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-708", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-708", name: "SSIS-708.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-708",
+                taskId: "tz-9",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-708", title: "日本語タイトル" },
+            });
+
+            await translateStarted;
+            expect(capturedChildScope).toBeTruthy();
+            expect(capturedChildScope.disposed).toBe(false);
+
+            const parentScope = h.service.runnerScope;
+            expect(capturedChildScope).not.toBe(parentScope);
+
+            h.service.dispose();
+            expect(parentScope?.disposed).toBe(true);
+            expect(capturedChildScope.disposed).toBe(true);
+            expect(capturedChildScope.signal.aborted).toBe(true);
+            expect(abortObserved).toBe(true);
+            expect(h.service.getJob(job.id)?.meta?.titleZh).toBeUndefined();
+        });
+
+        it("preserves backward compatibility for legacy jobs without dirTemplate/pendingDirFromTemplate and supports rescanJob", async () => {
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                    updatedAt: 100_000,
+                    jobs: [{
+                        id: "legacy-tz",
+                        accountId: "acc-1",
+                        carNum: "SSIS-709",
+                        targetFolderId: "100",
+                        kind: "folder",
+                        resultFolderId: "200",
+                        resultFolderName: "SSIS-709",
+                        status: ONE115_ORGANIZE_JOB_STATUS.PlanReady,
+                        renameTemplate: "${code} ${titlezh}",
+                        meta: { code: "SSIS-709", title: "日本語タイトル" },
+                    }],
+                },
+            });
+            const translation = {
+                peekCached: vi.fn(async () => "重扫补翻标题"),
+                translate: vi.fn(async () => "不应请求"),
+            };
+            const h = createServiceHarness({
+                storage,
+                serviceOptions: { translation },
+                offline: {
+                    listDirectory: vi.fn(async () => ({
+                        items: [{ fileId: "v-709", name: "SSIS-709.mp4", size: 2_000_000_000, isFolder: false }],
+                        nextOffset: 1,
+                        hasMore: false,
+                        total: 1,
+                    })),
+                },
+            });
+            activeServices.push(h.service);
+
+            const initial = h.service.getJob("legacy-tz");
+            expect(initial?.dirTemplate).toBe("");
+            expect(initial?.pendingDirFromTemplate).toBe(false);
+
+            const rescanned = await h.service.rescanJob("legacy-tz");
+            expect(translation.peekCached).toHaveBeenCalledTimes(1);
+            expect(translation.translate).not.toHaveBeenCalled();
+            expect(rescanned?.meta?.titleZh).toBe("重扫补翻标题");
+            expect(rescanned?.plan?.renames?.[0]?.targetName).toBe("SSIS-709 重扫补翻标题.mp4");
+        });
+
+        it("stays backward-compatible when translation option is omitted", async () => {
+            let movedToDest = false;
+            const ensuredPaths = [];
+            const h = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-10", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        ensuredPaths.push(path);
+                        return { folderId: "952", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "952" && ids.includes("200")) movedToDest = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: movedToDest ? [] : [{ folderId: "200", name: "SSIS-710", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "952") {
+                            return {
+                                items: movedToDest ? [{ folderId: "200", name: "SSIS-710", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "200") {
+                            return { items: [{ fileId: "v-710", name: "SSIS-710.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-710",
+                taskId: "tz-10",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/SSIS-710 日本語タイトル",
+                dirTemplate: "片库/${code} ${titlezh}",
+                pendingDirFromTemplate: true,
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-710", title: "日本語タイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(ensuredPaths).toEqual(["片库/SSIS-710 日本語タイトル"]);
+            const ready = h.service.getJob(job.id);
+            expect(ready?.meta?.titleZh).toBeUndefined();
+            expect(ready?.folderTargetName).toBe("SSIS-710 日本語タイトル");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-710 日本語タイトル.mp4");
+        });
+
+        it("triggers translation from global settings template even when job.meta.titleZh is whitespace-only", async () => {
+            const translation = {
+                peekCached: vi.fn(async () => "全局模板补翻标题"),
+                translate: vi.fn(async () => "不应请求"),
+            };
+            const h = createServiceHarness({
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: false,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveRenameTemplate: "${code} ${titlezh}",
+                        oneOneFiveOfflineFolderTemplate: "${code}",
+                    }),
+                },
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-11", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-711", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-711", name: "SSIS-711.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-711",
+                taskId: "tz-11",
+                targetFolderId: "100",
+                beforeIds: [],
+                meta: { code: "SSIS-711", title: "日本語のタイトル", titleZh: "   " },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(translation.peekCached).toHaveBeenCalledTimes(1);
+            expect(translation.translate).not.toHaveBeenCalled();
+            const ready = h.service.getJob(job.id);
+            expect(ready?.meta?.titleZh).toBe("全局模板补翻标题");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-711 全局模板补翻标题.mp4");
+        });
+
+        it("keeps pendingTargetDirPath untouched when pendingDirFromTemplate is true but dirTemplate omits ${titlezh}", async () => {
+            let movedToDest = false;
+            const ensuredPaths = [];
+            const translation = {
+                peekCached: vi.fn(async () => null),
+                translate: vi.fn(async () => "不改目录的译文"),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-12", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        ensuredPaths.push(path);
+                        return { folderId: "953", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "953" && ids.includes("200")) movedToDest = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: movedToDest ? [] : [{ folderId: "200", name: "SSIS-712", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "953") {
+                            return {
+                                items: movedToDest ? [{ folderId: "200", name: "SSIS-712", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "200") {
+                            return { items: [{ fileId: "v-712", name: "SSIS-712.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-712",
+                taskId: "tz-12",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/桥本有菜",
+                dirTemplate: "片库/${actor}",
+                pendingDirFromTemplate: true,
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code}",
+                meta: { code: "SSIS-712", actor: "桥本有菜", title: "日本語のタイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(ensuredPaths).toEqual(["片库/桥本有菜"]);
+            const ready = h.service.getJob(job.id);
+            expect(ready?.meta?.titleZh).toBe("不改目录的译文");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-712 不改目录的译文.mp4");
+        });
+
+        it("runs ensureJobTitleZh before relocatePendingTarget so flat deferred folder creation uses translated titleZh", async () => {
+            let fileLocation = "100";
+            const ensuredPaths = [];
+            const callOrder = [];
+            const translation = {
+                peekCached: vi.fn(async () => {
+                    callOrder.push("peekCached");
+                    return null;
+                }),
+                translate: vi.fn(async () => {
+                    callOrder.push("translate");
+                    return "扁平延迟建夹中文标题";
+                }),
+            };
+            const h = createServiceHarness({
+                serviceOptions: { translation },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-13", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        callOrder.push(`ensureFolderPath:${path}`);
+                        ensuredPaths.push(path);
+                        if (path === "片库/扁平延迟建夹中文标题") {
+                            return { folderId: "960", path: `/${path}`, created: true, exists: true };
+                        }
+                        return { folderId: "961", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "961" && ids.includes("f-713")) fileLocation = "961";
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: fileLocation === "100" ? [{ fileId: "f-713", name: "SSIS-713.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: fileLocation === "100" ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "961") {
+                            return {
+                                items: fileLocation === "961" ? [{ fileId: "f-713", name: "SSIS-713.mp4", size: 2_000_000_000, isFolder: false }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: fileLocation === "961" ? 1 : 0,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-713",
+                taskId: "tz-13",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/日本語タイトル",
+                dirTemplate: "片库/${titlezh}",
+                pendingDirFromTemplate: true,
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-713", title: "日本語タイトル" },
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(callOrder.indexOf("translate")).toBeLessThan(callOrder.indexOf("ensureFolderPath:片库/扁平延迟建夹中文标题"));
+            expect(ensuredPaths).toEqual([
+                "片库/扁平延迟建夹中文标题",
+                "/片库/扁平延迟建夹中文标题/SSIS-713 扁平延迟建夹中文标题",
+            ]);
+            const ready = h.service.getJob(job.id);
+            expect(ready?.kind).toBe("folder");
+            expect(ready?.resultFolderId).toBe("961");
+            expect(ready?.resultFolderName).toBe("SSIS-713 扁平延迟建夹中文标题");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-713 扁平延迟建夹中文标题.mp4");
+        });
+
+        it("falls back cleanly on blank translation and completes pending relocate on timeout without disposing parent scope", async () => {
+            const activeTimers = new Set();
+            const trackedTimers = {
+                setTimeout: (fn, ms) => {
+                    const id = globalThis.setTimeout(() => {
+                        activeTimers.delete(id);
+                        fn();
+                    }, Math.min(ms, 20));
+                    activeTimers.add(id);
+                    return id;
+                },
+                clearTimeout: (id) => {
+                    activeTimers.delete(id);
+                    globalThis.clearTimeout(id);
+                },
+                setInterval: (fn, ms) => globalThis.setInterval(fn, Math.min(ms, 20)),
+                clearInterval: (id) => globalThis.clearInterval(id),
+            };
+
+            // 1. Blank translation result
+            const hBlank = createServiceHarness({
+                timers: trackedTimers,
+                serviceOptions: {
+                    translation: {
+                        peekCached: vi.fn(async () => null),
+                        translate: vi.fn(async () => "   \n  "),
+                    },
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-14", status: 2 }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "200", name: "SSIS-714", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [{ fileId: "v-714", name: "SSIS-714.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hBlank.service);
+
+            const jBlank = await hBlank.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-714",
+                taskId: "tz-14",
+                targetFolderId: "100",
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-714", title: "日本語の空白戻り" },
+            });
+
+            await waitUntil(() => hBlank.service.getJob(jBlank.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hBlank.service.getJob(jBlank.id)?.meta?.titleZh).toBeUndefined();
+            expect(hBlank.service.getJob(jBlank.id)?.plan?.renames?.[0]?.targetName).toBe("SSIS-714 日本語の空白戻り.mp4");
+
+            // 2. Timeout with pendingTargetDirPath: parent scope remains active and relocate still lands
+            let movedToDest = false;
+            const ensuredPaths = [];
+            let childScope = null;
+            let parentScopeDuringRelocate = null;
+            const hTimeoutRelocate = createServiceHarness({
+                timers: trackedTimers,
+                serviceOptions: {
+                    titleZhTimeoutMs: 15,
+                    translation: {
+                        peekCached: vi.fn(async () => null),
+                        translate: vi.fn((_text, opts) => {
+                            childScope = opts.scope;
+                            return new Promise(() => {});
+                        }),
+                    },
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tz-15", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        parentScopeDuringRelocate = hTimeoutRelocate.service.runnerScope;
+                        ensuredPaths.push(path);
+                        return { folderId: "970", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "970" && ids.includes("200")) movedToDest = true;
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: movedToDest ? [] : [{ folderId: "200", name: "SSIS-715", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 0 : 1,
+                            };
+                        }
+                        if (folderId === "970") {
+                            return {
+                                items: movedToDest ? [{ folderId: "200", name: "SSIS-715", isFolder: true, size: 0 }] : [],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: movedToDest ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "200") {
+                            return { items: [{ fileId: "v-715", name: "SSIS-715.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hTimeoutRelocate.service);
+
+            const jTimeoutRelocate = await hTimeoutRelocate.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-715",
+                taskId: "tz-15",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/SSIS-715 日本語の原題",
+                dirTemplate: "片库/${code} ${titlezh}",
+                pendingDirFromTemplate: true,
+                beforeIds: [],
+                renameTemplate: "${code} ${titlezh}",
+                folderTemplate: "${code} ${titlezh}",
+                meta: { code: "SSIS-715", title: "日本語の原題" },
+            });
+
+            await waitUntil(() => hTimeoutRelocate.service.getJob(jTimeoutRelocate.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(childScope?.disposed).toBe(true);
+            expect(parentScopeDuringRelocate).toBeTruthy();
+            expect(parentScopeDuringRelocate).not.toBe(childScope);
+            expect(activeTimers.size).toBe(0);
+            expect(ensuredPaths).toEqual(["片库/SSIS-715 日本語の原題"]);
+            const ready = hTimeoutRelocate.service.getJob(jTimeoutRelocate.id);
+            expect(ready?.pendingTargetDirPath).toBe("");
+            expect(ready?.folderTargetName).toBe("SSIS-715 日本語の原題");
+            expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-715 日本語の原題.mp4");
+        });
+    });
 });
