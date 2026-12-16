@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { createJavDbAdapter } from "../../src/integrations/javdb/manifest.js";
+import { parseJavDbWebMagnets } from "../../src/integrations/javdb/web-magnets.js";
 import { HttpService } from "../../src/services/http-service.js";
 import { CacheService } from "../../src/services/cache-service.js";
 import { ExternalUrlPolicy } from "../../src/services/external-url-policy.js";
@@ -207,4 +208,128 @@ it("reports an expired saved login as authentication required without caching it
     await expect(adapter.getDetail({ movieId: "fixture-id" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
     expect(request.mock.calls[0][0].headers.authorization).toBe("Bearer expired-fixture-token");
     expect(request.mock.calls[0][0].cacheAccept({ data: { success: 0, message: "請重新登入" } })).toBe(false);
+});
+
+it("resolves movie references via ordered search aliases when the primary code misses", async () => {
+    const request = vi.fn(async (opts) => {
+        if (opts.url.includes("q=118ABF-123")) return { data: { data: { movies: [] } } };
+        if (opts.url.includes("q=ABF-123")) return { data: { data: { movies: [{ id: "m-abf", number: "ABF-123" }] } } };
+        throw new Error(`unexpected url ${opts.url}`);
+    });
+    const adapter = createJavDbAdapter({ request }, () => "signature");
+    await expect(adapter.resolveMovie({ carNum: "118ABF-123" })).resolves.toEqual({
+        carNum: "ABF-123",
+        movieId: "m-abf",
+        providerId: "javdb",
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("parses #magnets-content with both magnet: and ed2k:// entries, tags, file counts, and falls back from failed API", async () => {
+    const detailHtml = `
+        <div id="navbar-menu-user"><a href="/login">登录</a></div>
+        <div id="magnets-content" class="magnet-links">
+            <div class="item odd">
+                <div class="magnet-name">
+                    <a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">
+                        <span class="name">ABC-123 中文字幕高清</span>
+                        <span class="tag">字幕</span>
+                        <span class="tag">高清</span>
+                    </a>
+                    <div class="meta">4.20GB, 12个文件</div>
+                </div>
+                <div class="date"><span class="time">2026-10-05</span></div>
+                <div class="buttons"><button class="copy-to-clipboard" data-clipboard-text="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">复制</button></div>
+            </div>
+            <div class="item">
+                <div class="magnet-name">
+                    <a href="ed2k://|file|ABC-123.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/">
+                        <span class="name">ABC-123.mp4</span>
+                    </a>
+                </div>
+                <div class="date">2026-10-04</div>
+            </div>
+        </div>`;
+
+    const parsed = parseJavDbWebMagnets(detailHtml, { baseOrigin: "https://javdb.com", detailUrl: "https://javdb.com/v/m1" });
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
+        protocol: "magnet",
+        magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        title: "ABC-123 中文字幕高清",
+        size: "4.20GB",
+        fileCount: 12,
+        date: "2026-10-05",
+        hasHdTag: true,
+        hasSubtitleTag: true,
+        seeders: null,
+        source: "javdb",
+    });
+    expect(parsed[1]).toMatchObject({
+        protocol: "ed2k",
+        magnet: "ed2k://|file|ABC-123.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/",
+        sizeBytes: 2147483648,
+        date: "2026-10-04",
+        seeders: null,
+        source: "javdb",
+    });
+
+    const searchHtml = `<div class="movie-list"><div class="item"><a class="box" href="/v/m99"><div class="video-title"><strong>ABC-123</strong> Title</div></a></div></div>`;
+    const request = vi.fn(async (opts) => {
+        if (opts.url.includes("jdforrepam.com")) {
+            return { data: { success: 0, message: "請登錄帳號" } };
+        }
+        if (opts.url.includes("/search?q=ABC-123")) {
+            return { status: 200, finalUrl: opts.url, data: searchHtml };
+        }
+        if (opts.url.includes("/v/m99")) {
+            return { status: 200, finalUrl: opts.url, data: detailHtml };
+        }
+        throw new Error(`unexpected url ${opts.url}`);
+    });
+    const adapter = createJavDbAdapter({ request }, () => "signature");
+    const items = await adapter.searchMagnets({ carNum: "ABC-123", baseUrl: "https://javdb521.com" }, { scope: "scope" });
+    expect(items).toHaveLength(2);
+    expect(request.mock.calls.some((c) => c[0].url === "https://javdb521.com/v/m99" && c[0].urlPolicy?.trustClass === "custom-public" && c[0].urlPolicy?.expectedOrigin === "https://javdb521.com")).toBe(true);
+});
+
+it("prefers JavDB API magnets when available without triggering web fallback", async () => {
+    const request = vi.fn(async (opts) => {
+        if (opts.url.includes("/api/v2/search")) return { data: { data: { movies: [{ id: "m1", number: "ABC-123" }] } } };
+        if (opts.url.includes("/api/v1/movies/m1/magnets")) return { data: { data: { magnets: [{ hash: "0123456789abcdef0123456789abcdef01234567", name: "ABC-123 API", hd: true, cnsub: true, size: 1024, seeders: 25, files_count: 3, created_at: "2026-10-01" }] } } };
+        throw new Error(`unexpected fallback ${opts.url}`);
+    });
+    const adapter = createJavDbAdapter({ request }, () => "signature");
+    const items = await adapter.searchMagnets({ carNum: "ABC-123" });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+        magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        seeders: 25,
+        fileCount: 3,
+        hasHdTag: true,
+        hasSubtitleTag: true,
+        source: "javdb",
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("falls back to web magnets when JavDB API returns empty results and rethrows aborts without fallback", async () => {
+    expect(parseJavDbWebMagnets('<div class="movie-panel-info">暫無磁力</div>')).toEqual([]);
+
+    const emptyApiRequest = vi.fn(async (opts) => {
+        if (opts.url.includes("/api/v2/search")) return { data: { data: { movies: [] } } };
+        if (opts.url.includes("/search?q=118ABF-123")) return { status: 200, finalUrl: opts.url, data: '<div class="movie-list"></div>' };
+        if (opts.url.includes("/search?q=ABF-123")) return { status: 200, finalUrl: opts.url, data: '<div class="movie-list"><div class="item"><a class="box" href="/v/m2"><div class="video-title"><strong>ABF-123</strong></div></a></div></div>' };
+        if (opts.url.includes("/v/m2")) return { status: 200, finalUrl: opts.url, data: '<div id="magnets-content"><div class="item"><div class="magnet-name"><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"><span class="name">ABF-123 WEB</span></a></div></div></div>' };
+        throw new Error(`unexpected url ${opts.url}`);
+    });
+    const fallbackAdapter = createJavDbAdapter({ request: emptyApiRequest }, () => "signature");
+    await expect(fallbackAdapter.searchMagnets({ carNum: "118ABF-123" })).resolves.toEqual([
+        expect.objectContaining({ title: "ABF-123 WEB", source: "javdb" }),
+    ]);
+
+    const abortRequest = vi.fn(async () => { throw new DOMException("Aborted", "AbortError"); });
+    const abortAdapter = createJavDbAdapter({ request: abortRequest }, () => "signature");
+    await expect(abortAdapter.searchMagnets({ carNum: "ABC-123" })).rejects.toMatchObject({ name: "AbortError" });
+    expect(abortRequest).toHaveBeenCalledTimes(1);
 });

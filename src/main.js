@@ -54,6 +54,9 @@
 // @connect      u3c3.com
 // @connect      u9a9.com
 // @connect      sukebei.nyaa.si
+// @connect      so2.btsow.top
+// @connect      w1.sokitty.me
+// @connect      xn--mag-zna.net
 // @connect      javstore.net
 // @connect      missav.live
 // @connect      jable.tv

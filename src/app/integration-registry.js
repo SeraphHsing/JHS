@@ -20,6 +20,9 @@ export function resolveIntegrationCachePolicy(manifest, capability, options = {}
     if (declared === "source-configured" && options.cacheScope === "none") return Object.freeze({ cacheScope: "none", ttlMs: 0 });
     if (policy.getOnly && String(options.method || "GET").toUpperCase() !== "GET") return Object.freeze({ cacheScope: "none", ttlMs: 0 });
     delete policy.getOnly;
+    if (declared === "source-configured" && Number.isFinite(options.ttlMs) && options.ttlMs > 0 && options.ttlMs < policy.ttlMs) {
+        policy.ttlMs = Math.trunc(options.ttlMs);
+    }
     if (declared === "session-configured") /** @type {any} */ (policy).sessionScopeId = String(options.sessionScopeId || `${manifest.id}-session`);
     return Object.freeze(policy);
 }
