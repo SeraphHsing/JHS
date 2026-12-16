@@ -1237,3 +1237,54 @@ test("115 list rename preserves card metadata, validates input/Enter, skips 2nd 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
 });
+
+test("115 match chooser single rename resolves ${titlezh} on demand with busy state and DI translation service", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "desktop-wide covers 115 match ${titlezh} on-demand translation E2E");
+    const { assertZeroErrors } = await boot(page, context, "detail", [
+        { name: "start_657-C.mp4", fileId: "tz-c", videoId: "pick-tz", folderId: "10" },
+    ], true);
+
+    const hasInjectedTranslation = await page.evaluate(async () => {
+        window.__tzRenameCalls = [];
+        const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        const hasTranslation = Boolean(owner.translation);
+        document.querySelector(".column-video-info h1").textContent = "START-657 秘密の残業レッスン";
+        document.querySelectorAll(".translated-title").forEach((n) => n.remove());
+        owner.translation = {
+            peekCached: async () => null,
+            translate: () => new Promise((resolve) => {
+                window.__resolveTzTranslate = resolve;
+            }),
+        };
+        owner.offline.listDirectory = async () => ({ items: [{ fileId: "tz-c", name: "start_657-C.mp4", isFolder: false }], hasMore: false });
+        owner.offline.renameFile = async (provider, fileId, name) => {
+            window.__tzRenameCalls.push({ provider, fileId, name });
+            return { success: true };
+        };
+        await owner.getRuntimeService("settings").set("oneOneFiveRenameTemplate", "${code} ${titlezh}${suffix}");
+        return hasTranslation;
+    });
+    expect(hasInjectedTranslation).toBe(true);
+
+    await page.locator(".jhs-115-manage-all").click();
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (1)" });
+    await expect(chooser).toBeVisible();
+
+    const renameBtn = chooser.locator(".jhs-115-chooser__rename").first();
+    await renameBtn.click();
+    await expect(renameBtn).toBeDisabled();
+    await expect(renameBtn).toHaveAttribute("aria-busy", "true");
+    await page.waitForFunction(() => typeof window.__resolveTzTranslate === "function");
+    await page.evaluate(() => window.__resolveTzTranslate("秘密加班课程"));
+
+    const renameDlg = page.getByRole("dialog", { name: "重命名 115 文件" });
+    await expect(renameDlg).toBeVisible();
+    await expect(renameBtn).toBeEnabled();
+    await expect(renameDlg.locator("input")).toHaveValue("START-657 秘密加班课程-C.mp4");
+    await renameDlg.getByRole("button", { name: "确认改名" }).click();
+    await expect(chooser.locator(".jhs-115-match-filename").first()).toHaveText("START-657 秘密加班课程-C.mp4");
+    expect(await page.evaluate(() => window.__tzRenameCalls)).toEqual([
+        { provider: "one115", fileId: "tz-c", name: "START-657 秘密加班课程-C.mp4" },
+    ]);
+    assertZeroErrors();
+});

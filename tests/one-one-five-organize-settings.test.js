@@ -83,10 +83,12 @@ describe("115 offline organize settings catalog and sync validation", () => {
         for (const variable of [
             "${code}", "${prefix}", "${c}", "${crack}", "${ltx}", "${leak}",
             "${vr}", "${res}", "${fps}", "${disc}", "${tags}", "${suffix}",
-            "${title}", "${actor}", "${actors}", "${maker}", "${series}", "${date}", "${year}",
+            "${title}", "${titlezh}", "${actor}", "${actors}", "${maker}", "${series}", "${date}", "${year}",
         ]) {
             expect(renameDescriptor.description).toContain(variable);
         }
+        expect(renameDescriptor.description).toContain("原标题");
+        expect(renameDescriptor.description).toContain("中文标题");
     });
 
     it("normalizes and validates organize templates, booleans, and minSizeMb boundaries", () => {
@@ -353,7 +355,7 @@ describe("115 offline organize subdialog UI-02(1)", () => {
         }
     });
 
-    it("supports 19 variable chips with disabled-field fallback, blocks invalid minSizeMb, stays XSS-safe, and rolls back on Esc/discard", async () => {
+    it("supports 20 variable chips with disabled-field fallback, live preview updates, blocks invalid minSizeMb, stays XSS-safe, and rolls back on Esc/discard", async () => {
         ensureOne15OrganizeSubdialogRegistered();
         const { settings, storage, resources } = await loadService({
             enable115OfflineOrganize: false,
@@ -394,18 +396,28 @@ describe("115 offline organize subdialog UI-02(1)", () => {
 
             const shell = dom.window.document.querySelector("[data-jhs-115-subdialog-shell]");
             const chips = [...shell.querySelectorAll(".jhs-115-organize-var-chip")];
-            expect(chips).toHaveLength(19);
+            expect(chips).toHaveLength(20);
             expect(chips.map((c) => c.querySelector("code")?.textContent)).toEqual([
                 "${code}", "${prefix}", "${c}", "${crack}", "${ltx}", "${leak}",
                 "${vr}", "${res}", "${fps}", "${disc}", "${tags}", "${suffix}",
-                "${title}", "${actor}", "${actors}", "${maker}", "${series}", "${date}", "${year}",
+                "${title}", "${titlezh}", "${actor}", "${actors}", "${maker}", "${series}", "${date}", "${year}",
             ]);
+            expect(chips[12].querySelector("span")?.textContent).toBe("原标题");
+            expect(chips[13].querySelector("span")?.textContent).toBe("中文标题");
 
             const masterToggle = shell.querySelector('[data-jhs-organize-field="enable115OfflineOrganize"]');
             const flattenToggle = shell.querySelector('[data-jhs-organize-field="enable115OfflineFlatten"]');
             const dirInput = shell.querySelector('[data-jhs-organize-field="oneOneFiveOfflineDirTemplate"]');
             const folderInput = shell.querySelector('[data-jhs-organize-field="oneOneFiveOfflineFolderTemplate"]');
             const renameInput = shell.querySelector('[data-jhs-organize-field="oneOneFiveRenameTemplate"]');
+            const previewDir = shell.querySelector('[data-jhs-organize-preview="dir"]');
+            const previewFolder = shell.querySelector('[data-jhs-organize-preview="folder"]');
+            const previewFile = shell.querySelector('[data-jhs-organize-preview="file"]');
+            expect(previewDir).toBeTruthy();
+            expect(previewFolder).toBeTruthy();
+            expect(previewFile).toBeTruthy();
+            expect(previewFolder.textContent).toBe("START-657-C-4K");
+            expect(previewFile.textContent).toBe("START-657.mp4");
 
             masterToggle.checked = true;
             masterToggle.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
@@ -415,16 +427,35 @@ describe("115 offline organize subdialog UI-02(1)", () => {
             dirInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
             dirInput.focus();
             dirInput.setSelectionRange(3, 3);
-            chips[13].click(); // ${actor}
+            chips[14].click(); // ${actor}
             expect(dirInput.value).toBe("归档/${actor}");
+            expect(previewDir.textContent).toContain("归档/");
+
+            // Insert ${titlezh} into renameInput and check live preview updates
+            renameInput.focus();
+            renameInput.value = "${code} ";
+            renameInput.setSelectionRange(8, 8);
+            chips[13].click(); // ${titlezh}
+            expect(renameInput.value).toBe("${code} ${titlezh}");
+            expect(previewFile.textContent).toBe("START-657 秘密加班课程.mp4");
+            expect(previewFile.textContent).not.toContain("START-657-C-4K.mp4");
+
+            // Update folderInput and verify live folder preview
+            folderInput.value = "${code} ${titlezh}";
+            folderInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+            expect(previewFolder.textContent).toMatch(/^START-657 .+/);
 
             // Focus folderInput then disable it via flatten -> chip click falls back to renameInput
+            renameInput.value = "${code}";
+            renameInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
             folderInput.focus();
             flattenToggle.checked = true;
             flattenToggle.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
             expect(folderInput.disabled).toBe(true);
+            expect(previewFolder.textContent).toContain("不建外层夹");
             chips[11].click(); // ${suffix}
             expect(renameInput.value).toBe("${code}${suffix}");
+            expect(previewFile.textContent).toBe("START-657-C-4K.mp4");
 
             // Apply after chip clicks must preserve chip-inserted template values in draft
             shell.querySelector("[data-jhs-115-subdialog-apply]").click();

@@ -315,3 +315,39 @@ test("mobile organize panel: compact bottom-left pill avoids FAB, opens drawer w
 
     assertZeroErrors();
 });
+
+test("organize subdialog exposes ${titlezh} chip, inserts into focused field, and updates live example preview", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers organize subdialog chips and preview");
+    const { assertZeroErrors } = await bootOrganizePage(page, context, {
+        theme: "light",
+        jobs: [],
+        realLayer: true,
+    });
+
+    await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog("cloud-panel"));
+    const dialog = page.locator(".layui-layer").filter({ has: page.locator("#saveBtn") });
+    await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
+
+    await dialog.locator('[data-jhs-115-subdialog="organize"]').click();
+    const subdialog = page.locator("[data-jhs-115-subdialog-shell]");
+    await expect(subdialog).toBeVisible();
+
+    const chips = subdialog.locator(".jhs-115-organize-var-chip");
+    await expect(chips).toHaveCount(20);
+    await expect(chips.nth(12)).toContainText("${title}");
+    await expect(chips.nth(12)).toContainText("原标题");
+    await expect(chips.nth(13)).toContainText("${titlezh}");
+    await expect(chips.nth(13)).toContainText("中文标题");
+
+    const renameField = subdialog.locator('[data-jhs-organize-field="oneOneFiveRenameTemplate"]');
+    await renameField.click();
+    await renameField.fill("${code} ");
+    await chips.nth(13).click();
+    await expect(renameField).toHaveValue("${code} ${titlezh}");
+    await expect(subdialog.locator('[data-jhs-organize-preview="file"]')).toHaveText("START-657 秘密加班课程.mp4");
+
+    await subdialog.locator("[data-jhs-115-subdialog-apply]").click();
+    await expect(subdialog).toHaveCount(0);
+    await expect(dialog.locator("#oneOneFiveRenameTemplate")).toHaveValue("${code} ${titlezh}");
+    assertZeroErrors();
+});

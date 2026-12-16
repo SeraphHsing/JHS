@@ -14,7 +14,7 @@ import { format115Size, matches115FileName, normalize115Keyword, preview115Renam
 
 const mixedMatches = normalize115SearchResults(JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/integrations/one115/mixed-matches.json"), "utf8")));
 
-function createController({ enabled = false, route = "detail", carNum = "ABC-123", playerMode = "official", mobileMode = "auto", searchFiles = vi.fn(async () => []) } = {}) {
+function createController({ enabled = false, route = "detail", carNum = "ABC-123", playerMode = "official", mobileMode = "auto", searchFiles = vi.fn(async () => []), translation = null } = {}) {
     if (!window.IntersectionObserver) {
         window.IntersectionObserver = class {
             constructor(callback) { this.callback = callback; }
@@ -114,10 +114,10 @@ function createController({ enabled = false, route = "detail", carNum = "ABC-123
         deleteFiles: vi.fn(async () => ({ success: true, deleted: 1, batches: 1 })),
     };
     const controller = new OneOneFiveMatchController({
-        document, window, route, host, offline, settings, events, dialog, ui, notifications, clipboard, openSubtitle, scope,
+        document, window, route, host, offline, settings, events, dialog, ui, notifications, clipboard, openSubtitle, translation, scope,
         diagnostics: { recordError: vi.fn() },
     });
-    return { controller, scope, settings, events, root, summary, offline, dialog, ui, notifications, clipboard, openSubtitle, activeLayers };
+    return { controller, scope, settings, events, root, summary, host, offline, dialog, ui, notifications, clipboard, openSubtitle, activeLayers };
 }
 
 describe("115 domain", () => {
@@ -2154,6 +2154,238 @@ describe("115 C1.25 viewport pool, session summary restore, transient brake, and
             expect(card1.querySelector(".jhs-115-badge")?.title).toContain("BAT-100 New Title.mp4");
             expect(card2.querySelector(".jhs-115-badge")?.title).toContain("BAT-100 New Title.mp4");
             expect(h.controller.match.readSessionBadgeSummary("BAT-100", { accountId: "1" })?.status).toBe("matched");
+        } finally {
+            h.scope.dispose();
+        }
+    });
+});
+
+describe("115 ${titlezh} three-tier resolution and 3 rename entrypoints", () => {
+    it("reads rendered .translated-title while ignoring loading/error placeholders, hits peekCached, and falls back to on-demand translate", async () => {
+        const translation = {
+            peekCached: vi.fn(async () => null),
+            translate: vi.fn(async () => "ABC-123 中文实况译文"),
+        };
+        const h = createController({ enabled: true, route: "detail", carNum: "ABC-123", translation });
+        h.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveRenameTemplate: "${code} ${titlezh}${suffix}",
+        });
+        h.host.readMovieInfo = () => ({ title: "ABC-123 日本語のタイトル", actress: "Actor" });
+        const trigger = document.createElement("button");
+        h.summary.append(trigger);
+
+        try {
+            // 1) Valid .translated-title in detail DOM skips peekCached and translate
+            const titleEl = document.createElement("h2");
+            titleEl.textContent = "ABC-123 日本語のタイトル";
+            const translatedEl = document.createElement("div");
+            translatedEl.className = "translated-title";
+            translatedEl.textContent = "页面已渲染中文标题";
+            h.summary.append(titleEl, translatedEl);
+
+            const fromPage = await h.controller.resolveRenameOptions(trigger, { carNum: "ABC-123", scope: h.scope });
+            expect(fromPage).toEqual({ template: "${code} ${titlezh}${suffix}", title: "ABC-123 日本語のタイトル", actors: "Actor", titleZh: "页面已渲染中文标题" });
+            expect(preview115Rename("abc-123-C.mp4", "ABC-123", fromPage)).toBe("ABC-123 页面已渲染中文标题-C.mp4");
+            expect(translation.peekCached).not.toHaveBeenCalled();
+            expect(translation.translate).not.toHaveBeenCalled();
+
+            // 2) Ignores "翻译中…" and .is-error -> hits peekCached
+            translatedEl.textContent = "翻译中…";
+            translation.peekCached.mockResolvedValueOnce("缓存命中译文");
+            const fromCache = await h.controller.resolveRenameOptions(trigger, { carNum: "ABC-123", scope: h.scope });
+            expect(fromCache.titleZh).toBe("缓存命中译文");
+            expect(translation.peekCached).toHaveBeenCalledWith("ABC-123 日本語のタイトル", expect.objectContaining({
+                sourceLanguage: "ja",
+                targetLanguage: "zh-CN",
+                cacheAlias: "ABC-123",
+            }));
+            expect(translation.translate).not.toHaveBeenCalled();
+
+            // 3) .is-error and cache miss -> triggers on-demand translate with child scope
+            translatedEl.className = "translated-title is-error";
+            translatedEl.textContent = "翻译失败，请重试";
+            translation.peekCached.mockResolvedValueOnce(null);
+            const fromTranslate = await h.controller.resolveRenameOptions(trigger, { carNum: "ABC-123", scope: h.scope });
+            expect(fromTranslate.titleZh).toBe("ABC-123 中文实况译文");
+            expect(translation.translate).toHaveBeenCalledWith("ABC-123 日本語のタイトル", expect.objectContaining({
+                sourceLanguage: "ja",
+                targetLanguage: "zh-CN",
+                cacheAlias: "ABC-123",
+            }));
+            expect(preview115Rename("abc-123-C.mp4", "ABC-123", fromTranslate)).toBe("ABC-123 中文实况译文-C.mp4");
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("skips translation for pure Chinese titles, still translates mixed kana titles, and falls back to ${title} on 5s timeout with late rejection", async () => {
+        vi.useFakeTimers();
+        let rejectLate;
+        const translation = {
+            peekCached: vi.fn(async () => null),
+            translate: vi.fn(() => new Promise((_, reject) => { rejectLate = reject; })),
+        };
+        const h = createController({ enabled: true, route: "detail", carNum: "CHN-001", translation });
+        h.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveRenameTemplate: "${code} ${titlezh}",
+        });
+        const trigger = document.createElement("button");
+        h.summary.append(trigger);
+
+        try {
+            // Pure Chinese title skips peekCached and translate
+            h.host.readMovieInfo = () => ({ title: "CHN-001 纯中文标题无需翻译", actress: "" });
+            const pureZh = await h.controller.resolveRenameOptions(trigger, { carNum: "CHN-001", scope: h.scope });
+            expect(pureZh.titleZh).toBe("CHN-001 纯中文标题无需翻译");
+            expect(translation.peekCached).not.toHaveBeenCalled();
+            expect(translation.translate).not.toHaveBeenCalled();
+            expect(preview115Rename("chn-001.mp4", "CHN-001", pureZh)).toBe("CHN-001 纯中文标题无需翻译.mp4");
+
+            // Mixed kana + kanji title triggers translate and falls back to ${title} on 5s timeout
+            h.host.readMovieInfo = () => ({ title: "CHN-001 漢字とひらがな", actress: "" });
+            const pending = h.controller.resolveRenameOptions(trigger, { carNum: "CHN-001", scope: h.scope });
+            await vi.advanceTimersByTimeAsync(5000);
+            const timedOut = await pending;
+            expect(translation.translate).toHaveBeenCalledTimes(1);
+            expect(timedOut.titleZh).toBeUndefined();
+            expect(preview115Rename("chn-001.mp4", "CHN-001", timedOut)).toBe("CHN-001 漢字とひらがな.mp4");
+
+            // Late rejection after timeout must be safely swallowed without UnhandledRejection
+            rejectLate(new Error("late network failure"));
+            await Promise.resolve();
+        } finally {
+            vi.useRealTimers();
+            h.scope.dispose();
+        }
+    });
+
+    it("preserves original ${title} via data-jhs-original-title and only trusts list-card translation when data-jhs-translation-key is set", async () => {
+        const translation = { peekCached: vi.fn(async () => null), translate: vi.fn(async () => "兜底译文") };
+        const h = createController({ enabled: true, route: "list", translation });
+        h.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveRenameTemplate: "${code} ${title} | ${titlezh}",
+        });
+
+        h.root.innerHTML = [
+            '<div class="item" data-jhs-original-title="元のタイトルA" data-jhs-translation-key="LST-001"><a title="中文标题A" href="/v/lst1"><div class="video-title" title="中文标题A"><strong>LST-001</strong> 中文标题A</div></a></div>',
+            '<div class="item" data-jhs-original-title="元のタイトルB"><a title="未经译键文本" href="/v/lst2"><div class="video-title"><strong>LST-002</strong> 未经译键文本</div></a></div>',
+            '<div class="item" data-jhs-original-title="元のタイトルC" data-jhs-translation-key="LST-003"><a href="/v/lst3"><div class="video-title">JavBus译文C</div></a></div>',
+        ].join("");
+        const [card1, card2, card3] = [...h.root.children];
+
+        try {
+            const meta1 = h.controller.collectMovieMeta(card1);
+            expect(meta1.title).toBe("元のタイトルA");
+            const opt1 = await h.controller.resolveRenameOptions(card1, { carNum: "LST-001", movieMeta: meta1, scope: h.scope });
+            expect(opt1.title).toBe("元のタイトルA");
+            expect(opt1.titleZh).toBe("中文标题A");
+            expect(translation.translate).not.toHaveBeenCalled();
+
+            // Card without data-jhs-translation-key must NOT treat .video-title as translated titleZh
+            const meta2 = h.controller.collectMovieMeta(card2);
+            expect(meta2.title).toBe("元のタイトルB");
+            const opt2 = await h.controller.resolveRenameOptions(card2, { carNum: "LST-002", movieMeta: meta2, scope: h.scope });
+            expect(opt2.titleZh).toBe("兜底译文");
+            expect(translation.translate).toHaveBeenCalledTimes(1);
+
+            // JavBus list card (no <strong>, no title attr on .video-title) reads textContent
+            const meta3 = h.controller.collectMovieMeta(card3);
+            expect(meta3.title).toBe("元のタイトルC");
+            const opt3 = await h.controller.resolveRenameOptions(card3, { carNum: "LST-003", movieMeta: meta3, scope: h.scope });
+            expect(opt3.titleZh).toBe("JavBus译文C");
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("guards renameWithPreview with busy state against concurrent clicks and aborts cleanly when scope disposes, while supporting chooser & batch rename with ${titlezh}", async () => {
+        let resolveTranslate;
+        const translation = {
+            peekCached: vi.fn(async () => null),
+            translate: vi.fn(() => new Promise((resolve) => { resolveTranslate = resolve; })),
+        };
+        const h = createController({ enabled: true, route: "detail", carNum: "MOD-100", translation });
+        h.settings.snapshot = () => ({
+            enable115Match: true,
+            oneOneFiveRenameTemplate: "${code} ${titlezh}${suffix}",
+            oneOneFiveCacheMinutes: 60,
+        });
+        h.host.readMovieInfo = () => ({ title: "MOD-100 原題テスト", actress: "Actress" });
+        const trigger = document.createElement("button");
+        h.summary.append(trigger);
+        const match = { fileId: "m1", accountId: "1", name: "mod-100-C.mp4", folderId: "10", size: 1024 };
+
+        try {
+            // 1) Busy guard prevents concurrent re-entry and restores button after confirmation
+            h.controller.renameWithPreview(trigger, match, "MOD-100", h.scope);
+            expect(trigger.disabled).toBe(true);
+            expect(trigger.getAttribute("aria-busy")).toBe("true");
+            h.controller.renameWithPreview(trigger, match, "MOD-100", h.scope);
+            await vi.waitFor(() => expect(translation.translate).toHaveBeenCalledTimes(1));
+            h.controller.renameWithPreview(trigger, match, "MOD-100", h.scope);
+            expect(translation.peekCached).toHaveBeenCalledTimes(1);
+            expect(translation.translate).toHaveBeenCalledTimes(1);
+
+            resolveTranslate("中文模式测试");
+            await vi.waitFor(() => expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "m1", "MOD-100 中文模式测试-C.mp4", expect.any(Object)));
+            expect(trigger.disabled).toBe(false);
+            expect(trigger.hasAttribute("aria-busy")).toBe(false);
+
+            // 2) Scope disposal during translation aborts without opening dialog.confirm
+            const h2 = createController({
+                enabled: true,
+                route: "detail",
+                carNum: "MOD-200",
+                translation: {
+                    peekCached: vi.fn(async () => null),
+                    translate: vi.fn(() => new Promise(() => {})),
+                },
+            });
+            h2.settings.snapshot = () => ({ enable115Match: true, oneOneFiveRenameTemplate: "${code} ${titlezh}" });
+            h2.host.readMovieInfo = () => ({ title: "MOD-200 原題" });
+            const btn2 = document.createElement("button");
+            h2.summary.append(btn2);
+            h2.controller.renameWithPreview(btn2, { fileId: "m2", accountId: "1", name: "mod-200.mp4" }, "MOD-200", h2.scope);
+            expect(btn2.disabled).toBe(true);
+            h2.scope.dispose();
+            await vi.waitFor(() => expect(btn2.disabled).toBe(false));
+            expect(h2.dialog.confirm).not.toHaveBeenCalled();
+
+            // 3) runChooserSingleRename & openRenamePreview apply ${titlezh} and prevent renameScope race
+            const h3 = createController({
+                enabled: true,
+                route: "detail",
+                carNum: "MOD-300",
+                searchFiles: vi.fn(async () => [{ name: "mod-300-C.mp4", fileId: "m3", videoId: "pc3", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 }]),
+                translation: {
+                    peekCached: vi.fn(async () => "弹窗复用译文"),
+                    translate: vi.fn(async () => "不应触发"),
+                },
+            });
+            h3.settings.snapshot = () => ({ enable115Match: true, oneOneFiveRenameTemplate: "${code} ${titlezh}${suffix}", oneOneFiveCacheMinutes: 60 });
+            h3.host.readMovieInfo = () => ({ title: "MOD-300 テスト" });
+            try {
+                h3.controller.start();
+                await vi.waitFor(() => expect(h3.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+                h3.summary.querySelector(".jhs-115-manage-all").click();
+                await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+                document.querySelector(".jhs-115-chooser__rename").click();
+                await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-rename")).not.toBeNull());
+                expect(document.querySelector(".jhs-115-chooser-rename input").value).toBe("MOD-300 弹窗复用译文-C.mp4");
+                document.querySelector(".jhs-115-chooser-rename button:not(.jhs-btn--primary)").click();
+
+                const batchBtn = document.querySelector(".jhs-115-chooser__toolbar button:nth-child(3)");
+                batchBtn.click();
+                batchBtn.click();
+                await vi.waitFor(() => expect(document.querySelector(".jhs-115-rename-preview")).not.toBeNull());
+                expect(document.querySelector(".jhs-115-rename-preview").textContent).toContain("MOD-300 弹窗复用译文-C.mp4");
+            } finally {
+                h3.scope.dispose();
+            }
         } finally {
             h.scope.dispose();
         }

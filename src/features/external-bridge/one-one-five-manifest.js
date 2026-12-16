@@ -8,6 +8,7 @@ import { ONE115_CHOOSER_STYLES } from "../../ui/detail/one115-chooser.js";
 export default Object.assign(defineFeature({
     id: "one-one-five", kind: "feature", disableable: true, sites: ["javdb", "javbus"], routes: ["list", "detail", "owned-detail"], startup: "idle",
     requires: [PORT.host, PORT.style, SERVICE.dialog, SERVICE.settings, SERVICE.events, SERVICE.offline, SERVICE.state, SERVICE.subtitle, SERVICE.notifications, SERVICE.domUi, SERVICE.clipboard],
+    optionalRequires: [SERVICE.translation],
     contributionRoutes: ["list", "detail", "owned-detail"],
     contributes: ["external-bridge.115-match"], providesCommands: [],
     activate: async (/** @type {any} */ deps, /** @type {any} */ runtime) => {
@@ -24,6 +25,7 @@ export default Object.assign(defineFeature({
                 offlineTasks: deps[SERVICE.offline].tasks, state: deps[SERVICE.state], subtitleUpload: deps[SERVICE.subtitle]?.upload,
                 settings: deps[SERVICE.settings], events: deps[SERVICE.events], dialog: deps[SERVICE.dialog],
                 ui: deps[SERVICE.domUi], notifications: deps[SERVICE.notifications], clipboard: deps[SERVICE.clipboard],
+                translation: deps[SERVICE.translation] ?? null,
                 openSubtitle: (/** @type {any} */ payload) => runtime.isCommandAvailable?.("subtitle.open")
                     ? runtime.executeCommand("subtitle.open", payload)
                     : Promise.resolve(null),

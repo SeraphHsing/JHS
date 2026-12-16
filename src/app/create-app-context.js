@@ -226,6 +226,7 @@ export function createAppContext(runtime) {
         storage,
         settings,
         diagnostics,
+        translation,
         onMovieMutated: ({ carNum }) => { if (carNum) one115Match.invalidateMovies([carNum]); },
         logger: feedback.clog,
     });

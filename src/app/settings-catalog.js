@@ -237,7 +237,7 @@ export function registerDefaultSettings(registry) {
     });
     registry.register({
         key: "oneOneFiveRenameTemplate", owner: "OfflineFeature", label: "重命名模板",
-        description: "留空沿用原规则。支持 ${code}、${prefix}、${c}、${crack}、${ltx}、${leak}、${vr}、${res}、${fps}、${disc}、${tags}、${suffix}、${title}、${actor}、${actors}、${maker}、${series}、${date}、${year}，自动保留扩展名。",
+        description: "留空沿用原规则。支持 ${code}、${prefix}、${c}、${crack}、${ltx}、${leak}、${vr}、${res}、${fps}、${disc}、${tags}、${suffix}、${title}（原标题）、${titlezh}（中文标题，自动取译文/按需翻译，失败回退 ${title}）、${actor}、${actors}、${maker}、${series}、${date}、${year}，自动保留扩展名。",
         type: "text", defaultValue: "", section: "cloud", effect: "live", surfaces: ["full"],
     });
     registry.register({

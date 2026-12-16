@@ -21,8 +21,9 @@ import { readCardNames, readListItem } from "../../core/list-item-reader.js";
 import { parseBooleanSetting } from "../../core/feature-helpers.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { normalizeCarNum } from "../../core/movie-identity.js";
-import { extract115BadgeMeta } from "../../core/one-one-five-file-identity.js";
+import { extract115BadgeMeta, templateUses115Variable } from "../../core/one-one-five-file-identity.js";
 import { format115Size, normalize115Keyword, preview115Rename, rank115Candidates } from "./one-one-five-utils.js";
+import { readOriginalCardTitle, resolveTitleZhThreeTier } from "./one-one-five-title-zh.js";
 
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
 const FILTER_LABELS = Object.freeze({
@@ -85,7 +86,7 @@ function buildBadgeTooltip(matches, meta, hasSub) {
 
 /** Own optional 115 file matching on supported list and detail surfaces. */
 export class OneOneFiveMatchController {
-    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, offlineTasks?: any, state?: any, subtitleUpload?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
+    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, offlineTasks?: any, state?: any, subtitleUpload?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, translation?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
     constructor(options) {
         this.document = options.document;
         this.window = options.window;
@@ -102,6 +103,7 @@ export class OneOneFiveMatchController {
         this.ui = options.ui;
         this.notifications = options.notifications;
         this.clipboard = options.clipboard;
+        this.translation = options.translation ?? null;
         this.openSubtitle = options.openSubtitle;
         this.scope = options.scope;
         this.diagnostics = options.diagnostics;
@@ -1068,7 +1070,7 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, movieMeta?: {title: string, actors: string}, onRenamed: (nextName: string, siblingCount: number, failedSiblings?: any[]) => void}} options */
+    /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, movieMeta?: {title: string, actors: string, titleZh?: string, listItem?: Element, fc2Root?: Element}, onRenamed: (nextName: string, siblingCount: number, failedSiblings?: any[]) => void}} options */
     async runChooserSingleRename({ carNum, match, row, trigger, chooserScope, movieMeta, onRenamed }) {
         if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
         const releaseBusy = acquireButtonBusy(trigger);
@@ -1076,8 +1078,11 @@ export class OneOneFiveMatchController {
         /** @type {{subtitles?: any[], covers?: any[], all: any[]}} */
         let siblings = { subtitles: [], covers: [], all: [] };
         let siblingsLoaded = false;
+        let renameOptions = {};
+        const siblingsPromise = this.match.findMatchSiblings(match, { scope: chooserScope });
+        const optionsPromise = this.resolveRenameOptions(trigger, { carNum, movieMeta, scope: chooserScope });
         try {
-            siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+            siblings = await siblingsPromise;
             siblingsLoaded = true;
             if (!chooserScope.disposed && (siblings.subtitles?.length ?? 0) > 0) {
                 this.match.recordCarSubtitleState?.(match?.accountId || this.match.accountId || "", carNum, true);
@@ -1088,14 +1093,19 @@ export class OneOneFiveMatchController {
                 });
             }
         } catch (error) {
-            if (chooserScope.disposed) { releaseBusy(); return; }
+            if (chooserScope.disposed) {
+                await optionsPromise;
+                releaseBusy();
+                return;
+            }
             this.report("读取同目录关联文件失败", error);
         } finally {
+            renameOptions = await optionsPromise;
             releaseBusy();
         }
         if (chooserScope.disposed) return;
 
-        const suggestedName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger, movieMeta));
+        const suggestedName = preview115Rename(match.name, carNum, renameOptions);
         const subScope = new LifecycleScope("115-chooser-rename");
         const releaseParent = chooserScope.addCleanup(() => subScope.dispose());
         subScope.addCleanup(releaseParent);
@@ -2237,14 +2247,42 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent @param {(renamedByFileId?: Map<string, string>) => void} [onComplete] @param {{title: string, actors: string}} [movieMeta] */
+    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} parent @param {(renamedByFileId?: Map<string, string>) => void} [onComplete] @param {{title: string, actors: string, titleZh?: string, listItem?: Element, fc2Root?: Element}} [movieMeta] */
     openRenamePreview(matches, carNum, trigger, parent, onComplete, movieMeta) {
         if (this.renameScope || parent.disposed || !this.isCurrent(this.lifecycleScope)) return;
+        const template = this.settings.snapshot().oneOneFiveRenameTemplate;
+        if (!templateUses115Variable(template, "titlezh")) {
+            const scope = this.renameScope = new LifecycleScope("115-rename-preview");
+            scope.addCleanup(() => { this.renameScope = null; });
+            const release = parent.addCleanup(() => scope.dispose());
+            scope.addCleanup(release);
+            this.renderRenamePreviewDialog(matches, carNum, trigger, scope, this.getRenameOptions(trigger, movieMeta), onComplete);
+            return;
+        }
+        const releaseBusy = trigger ? acquireButtonBusy(trigger) : () => {};
+        if (trigger && !releaseBusy) return;
         const scope = this.renameScope = new LifecycleScope("115-rename-preview");
         scope.addCleanup(() => { this.renameScope = null; });
         const release = parent.addCleanup(() => scope.dispose());
         scope.addCleanup(release);
-        const options = this.getRenameOptions(trigger, movieMeta);
+        void (async () => {
+            /** @type {Record<string, any>} */
+            let options = {};
+            try {
+                options = await this.resolveRenameOptions(trigger, { carNum, movieMeta, scope });
+            } finally {
+                releaseBusy?.();
+            }
+            if (scope.disposed || parent.disposed || !this.isCurrent(this.lifecycleScope)) {
+                scope.dispose();
+                return;
+            }
+            this.renderRenamePreviewDialog(matches, carNum, trigger, scope, options, onComplete);
+        })();
+    }
+
+    /** @param {any[]} matches @param {string} carNum @param {HTMLElement} trigger @param {LifecycleScope} scope @param {Record<string, any>} options @param {(renamedByFileId?: Map<string, string>) => void} [onComplete] */
+    renderRenamePreviewDialog(matches, carNum, trigger, scope, options, onComplete) {
         const view = create115RenamePreview({ document: this.document, records: matches.map(match => ({ ...match, nextName: preview115Rename(match.name, carNum, options) })) });
         let running = false;
         /** @type {Map<string, string>} */
@@ -2410,13 +2448,18 @@ export class OneOneFiveMatchController {
             return {
                 title: cleanMovieTitle(rawTitle),
                 actors: [...fc2.querySelectorAll(".jhs-fc2-actor")].map(actor => String(actor.textContent ?? "").trim()).filter(Boolean).join(" "),
+                fc2Root: fc2,
             };
         }
         const card = source?.closest?.(".item");
         if (card) {
-            let title = "";
-            try { title = cleanMovieTitle(readListItem(card, this.ui.jquery)?.title); } catch { title = ""; }
-            return { title, actors: readCardNames(card) };
+            let fallbackTitle = "";
+            try { fallbackTitle = readListItem(card, this.ui.jquery)?.title ?? ""; } catch { fallbackTitle = ""; }
+            return {
+                title: cleanMovieTitle(readOriginalCardTitle(card, fallbackTitle)),
+                actors: readCardNames(card),
+                listItem: card,
+            };
         }
         if (this.route === "list") return { title: "", actors: "" };
         const movie = this.host.readMovieInfo?.();
@@ -2426,19 +2469,93 @@ export class OneOneFiveMatchController {
         };
     }
 
-    /** @param {HTMLElement} trigger @param {{title?: string, actors?: string}} [movieMeta] */
+    /** @param {HTMLElement} trigger @param {{title?: string, actors?: string, titleZh?: string, titlezh?: string, listItem?: Element, fc2Root?: Element}} [movieMeta] */
     getRenameOptions(trigger, movieMeta) {
         const template = this.settings.snapshot().oneOneFiveRenameTemplate;
         if (!template || template === "${code}${suffix}") return {};
         const meta = movieMeta
-            ? { title: cleanMovieTitle(movieMeta.title), actors: String(movieMeta.actors ?? "").trim() }
-            : this.collectMovieMeta(trigger);
-        return { template, title: meta.title, actors: meta.actors };
+            ? {
+                title: cleanMovieTitle(movieMeta.title),
+                actors: String(movieMeta.actors ?? "").trim(),
+                titleZh: cleanMovieTitle(movieMeta.titleZh ?? movieMeta.titlezh),
+            }
+            : { ...this.collectMovieMeta(trigger), titleZh: "" };
+        return {
+            template,
+            title: meta.title,
+            actors: meta.actors,
+            ...(meta.titleZh ? { titleZh: meta.titleZh } : {}),
+        };
     }
 
-    /** @param {HTMLElement} trigger @param {any} match @param {string} carNum @param {LifecycleScope} scope @param {{title?: string, actors?: string}} [movieMeta] */
+    /** @param {HTMLElement | null | undefined} trigger @param {{carNum?: string, movieMeta?: {title?: string, actors?: string, titleZh?: string, titlezh?: string, listItem?: Element, fc2Root?: Element}, scope?: LifecycleScope, timeoutMs?: number}} [options] */
+    async resolveRenameOptions(trigger, options = {}) {
+        const template = this.settings.snapshot().oneOneFiveRenameTemplate;
+        if (!template || template === "${code}${suffix}") return {};
+        const domMeta = trigger ? this.collectMovieMeta(trigger) : null;
+        const baseMeta = options.movieMeta
+            ? {
+                title: cleanMovieTitle(options.movieMeta.title),
+                actors: String(options.movieMeta.actors ?? "").trim(),
+                titleZh: cleanMovieTitle(options.movieMeta.titleZh ?? options.movieMeta.titlezh),
+                listItem: options.movieMeta.listItem ?? domMeta?.listItem,
+                fc2Root: options.movieMeta.fc2Root ?? domMeta?.fc2Root,
+            }
+            : (domMeta ?? { title: "", actors: "" });
+        if (!templateUses115Variable(template, "titlezh")) {
+            return { template, title: baseMeta.title, actors: baseMeta.actors };
+        }
+        let titleZh = cleanMovieTitle(/** @type {any} */ (baseMeta).titleZh);
+        if (!titleZh) {
+            const resolved = await resolveTitleZhThreeTier({
+                templates: template,
+                title: baseMeta.title,
+                carNum: options.carNum ?? "",
+                document: this.document,
+                trigger,
+                listItem: /** @type {any} */ (baseMeta).listItem,
+                fc2Root: /** @type {any} */ (baseMeta).fc2Root,
+                translation: this.translation,
+                scope: options.scope ?? this.lifecycleScope ?? this.scope,
+                timeoutMs: options.timeoutMs ?? 5000,
+                onError: (error) => this.notifications?.debug?.("115 重命名标题翻译失败", error),
+            });
+            titleZh = cleanMovieTitle(resolved.titleZh);
+        }
+        return {
+            template,
+            title: baseMeta.title,
+            actors: baseMeta.actors,
+            ...(titleZh ? { titleZh } : {}),
+        };
+    }
+
+    /** @param {HTMLElement} trigger @param {any} match @param {string} carNum @param {LifecycleScope} scope @param {{title?: string, actors?: string, titleZh?: string, listItem?: Element, fc2Root?: Element}} [movieMeta] */
     renameWithPreview(trigger, match, carNum, scope, movieMeta) {
-        const nextName = preview115Rename(match.name, carNum, this.getRenameOptions(trigger, movieMeta));
+        const template = this.settings.snapshot().oneOneFiveRenameTemplate;
+        if (!templateUses115Variable(template, "titlezh")) {
+            this.openRenameWithPreviewDialog(trigger, match, carNum, scope, this.getRenameOptions(trigger, movieMeta));
+            return;
+        }
+        if (scope.disposed || this.activeFileRenames.has(match.fileId)) return;
+        const releasePrepBusy = acquireButtonBusy(trigger);
+        if (!releasePrepBusy) return;
+        void (async () => {
+            /** @type {Record<string, any>} */
+            let options = {};
+            try {
+                options = await this.resolveRenameOptions(trigger, { carNum, movieMeta, scope });
+            } finally {
+                releasePrepBusy();
+            }
+            if (scope.disposed || !trigger.isConnected || this.activeFileRenames.has(match.fileId)) return;
+            this.openRenameWithPreviewDialog(trigger, match, carNum, scope, options);
+        })();
+    }
+
+    /** @param {HTMLElement} trigger @param {any} match @param {string} carNum @param {LifecycleScope} scope @param {Record<string, any>} options */
+    openRenameWithPreviewDialog(trigger, match, carNum, scope, options) {
+        const nextName = preview115Rename(match.name, carNum, options);
         if (nextName === match.name) return void this.notifications.info("名称已规范，无需修改");
         if (scope.disposed || this.activeFileRenames.has(match.fileId)) return;
         const releaseButton = acquireButtonBusy(trigger);

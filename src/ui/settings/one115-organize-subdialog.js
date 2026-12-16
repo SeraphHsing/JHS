@@ -1,6 +1,7 @@
 // @ts-check
 
 import { parseBooleanSetting } from "../../core/feature-helpers.js";
+import { build115TemplateFields, render115DirPath, render115Template } from "../../core/one-one-five-organize-rules.js";
 import { getRegisteredOne15SubdialogEntries, registerOne115SubdialogEntry } from "./one115-subdialogs.js";
 
 export const ONE115_ORGANIZE_SUBDIALOG_ID = "organize";
@@ -8,6 +9,19 @@ export const ONE115_ORGANIZE_SUBDIALOG_STYLE_ID = "jhs-115-organize-subdialog-st
 
 const ONE115_ORGANIZE_DIR_DEFAULT = "云下载/${actor}";
 const ONE115_ORGANIZE_FOLDER_DEFAULT = "${code}${suffix}";
+const ONE115_ORGANIZE_RENAME_DEFAULT = "${code}${suffix}";
+const ONE115_ORGANIZE_PREVIEW_SAMPLE = Object.freeze({
+    fileName: "start-657-4K-C.mp4",
+    meta: Object.freeze({
+        code: "START-657",
+        title: "START-657 秘密の残業レッスン",
+        titleZh: "秘密加班课程",
+        actors: ["小湊よつ葉"],
+        maker: "SOD Create",
+        series: "STARTER",
+        date: "2026-01-15",
+    }),
+});
 const ONE115_ORGANIZE_MIN_SIZE_DEFAULT = 150;
 const ONE115_ORGANIZE_MIN_SIZE_MAX = 100000;
 const ONE115_ORGANIZE_PATH_MAX_LENGTH = 240;
@@ -37,7 +51,8 @@ export const ONE115_RENAME_TEMPLATE_VARIABLES = Object.freeze([
     Object.freeze({ token: "${disc}", label: "分碟/分段" }),
     Object.freeze({ token: "${tags}", label: "属性标签串" }),
     Object.freeze({ token: "${suffix}", label: "完整后缀" }),
-    Object.freeze({ token: "${title}", label: "标题" }),
+    Object.freeze({ token: "${title}", label: "原标题" }),
+    Object.freeze({ token: "${titlezh}", label: "中文标题" }),
     Object.freeze({ token: "${actor}", label: "主演员" }),
     Object.freeze({ token: "${actors}", label: "全部演员" }),
     Object.freeze({ token: "${maker}", label: "片商" }),
@@ -153,6 +168,41 @@ export const ONE115_ORGANIZE_SUBDIALOG_STYLES = `
 .jhs-115-organize-var-chip code {
     font-family: var(--jhs-font-mono);
     font-size: var(--jhs-font-size-xs);
+}
+.jhs-115-organize-preview {
+    display: grid;
+    gap: var(--jhs-space-1);
+    padding: var(--jhs-space-2);
+    border: 1px solid var(--jhs-border);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface);
+}
+.jhs-115-organize-preview__title {
+    margin: 0;
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    font-weight: var(--jhs-font-weight-semibold);
+    line-height: var(--jhs-line-height-tight);
+}
+.jhs-115-organize-preview__rows {
+    display: grid;
+    gap: var(--jhs-space-half);
+}
+.jhs-115-organize-preview__row {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr);
+    align-items: baseline;
+    gap: var(--jhs-space-2);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
+.jhs-115-organize-preview__key {
+    color: var(--jhs-text-muted);
+}
+.jhs-115-organize-preview__val {
+    color: var(--jhs-text);
+    font-family: var(--jhs-font-mono);
+    overflow-wrap: anywhere;
 }
 @media (max-width:767px), (max-height:480px) and (pointer:coarse) {
     .jhs-115-organize-row__number {
@@ -327,7 +377,34 @@ function renderOrganizeSubdialogBody({ document: doc, body, draft, scope }) {
     flattenHint.setAttribute("data-jhs-organize-flatten-hint", "");
     flattenHint.textContent = "已启用「视频并入离线目录」，外层文件夹模板暂不生效。";
     const renameRow = buildFormRow(doc, "oneOneFiveRenameTemplate", "重命名模板（联动主面板）", "自动保留扩展名，修改后同步更新云盘主面板重命名模板草稿", renameInput, true);
-    templateSection.append(templateTitle, dirRow, folderRow, flattenHint, renameRow);
+
+    const previewBox = doc.createElement("div");
+    previewBox.className = "jhs-115-organize-preview";
+    previewBox.setAttribute("data-jhs-organize-preview-box", "");
+    const previewTitle = doc.createElement("p");
+    previewTitle.className = "jhs-115-organize-preview__title";
+    previewTitle.textContent = "实时示例预览（示例：START-657 · 秘密の残業レッスン → 秘密加班课程）";
+    const previewRows = doc.createElement("div");
+    previewRows.className = "jhs-115-organize-preview__rows";
+    const buildPreviewLine = (/** @type {string} */ key, /** @type {string} */ labelText) => {
+        const line = doc.createElement("div");
+        line.className = "jhs-115-organize-preview__row";
+        const keyEl = doc.createElement("span");
+        keyEl.className = "jhs-115-organize-preview__key";
+        keyEl.textContent = labelText;
+        const valEl = doc.createElement("code");
+        valEl.className = "jhs-115-organize-preview__val";
+        valEl.setAttribute("data-jhs-organize-preview", key);
+        line.append(keyEl, valEl);
+        previewRows.append(line);
+        return valEl;
+    };
+    const previewDirVal = buildPreviewLine("dir", "离线目录");
+    const previewFolderVal = buildPreviewLine("folder", "外层夹");
+    const previewFileVal = buildPreviewLine("file", "文件名");
+    previewBox.append(previewTitle, previewRows);
+
+    templateSection.append(templateTitle, dirRow, folderRow, flattenHint, renameRow, previewBox);
 
     const varsBox = doc.createElement("section");
     varsBox.className = "jhs-115-organize-vars";
@@ -376,6 +453,19 @@ function renderOrganizeSubdialogBody({ document: doc, body, draft, scope }) {
         oneOneFiveOfflineMinSizeMb: minSizeInput.value,
     };
 
+    const sampleFields = build115TemplateFields(ONE115_ORGANIZE_PREVIEW_SAMPLE.fileName, ONE115_ORGANIZE_PREVIEW_SAMPLE.meta);
+    const sampleExt = ONE115_ORGANIZE_PREVIEW_SAMPLE.fileName.match(/\.[^.]+$/)?.[0] || ".mp4";
+    const syncPreview = () => {
+        const dirTemplate = dirInput.value.trim() || ONE115_ORGANIZE_DIR_DEFAULT;
+        const folderTemplate = folderInput.value.trim() || ONE115_ORGANIZE_FOLDER_DEFAULT;
+        const renameTemplate = renameInput.value.trim() || ONE115_ORGANIZE_RENAME_DEFAULT;
+        previewDirVal.textContent = render115DirPath(dirTemplate, sampleFields, { fallbackDir: "云下载" }) || "云下载";
+        previewFolderVal.textContent = flattenSwitch.checked
+            ? "（已并入离线目录，不建外层夹）"
+            : (render115Template(folderTemplate, sampleFields) || "START-657-4K-C");
+        previewFileVal.textContent = render115Template(renameTemplate, sampleFields, { ext: sampleExt }) || ONE115_ORGANIZE_PREVIEW_SAMPLE.fileName;
+    };
+
     const syncControlStates = () => {
         const organizeEnabled = Boolean(draft.enable115OfflineOrganize);
         const flattenEnabled = Boolean(draft.enable115OfflineFlatten);
@@ -394,6 +484,7 @@ function renderOrganizeSubdialogBody({ document: doc, body, draft, scope }) {
         folderInput.disabled = folderDisabled;
         folderRow.classList.toggle("is-disabled", folderDisabled);
         flattenHint.hidden = !(organizeEnabled && flattenEnabled);
+        syncPreview();
     };
 
     scope.listen(masterSwitch, "change", () => {
@@ -410,13 +501,16 @@ function renderOrganizeSubdialogBody({ document: doc, body, draft, scope }) {
     scope.listen(dirInput, "input", () => {
         rawInputs.oneOneFiveOfflineDirTemplate = dirInput.value;
         draft.oneOneFiveOfflineDirTemplate = dirInput.value.trim();
+        syncPreview();
     });
     scope.listen(folderInput, "input", () => {
         rawInputs.oneOneFiveOfflineFolderTemplate = folderInput.value;
         draft.oneOneFiveOfflineFolderTemplate = folderInput.value.trim();
+        syncPreview();
     });
     scope.listen(renameInput, "input", () => {
         draft.oneOneFiveRenameTemplate = renameInput.value.trim();
+        syncPreview();
     });
     scope.listen(minSizeInput, "input", () => {
         rawInputs.oneOneFiveOfflineMinSizeMb = minSizeInput.value;
