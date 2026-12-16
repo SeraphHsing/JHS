@@ -100,6 +100,7 @@ describe("stripCodeFromTitle and 18+ variable template engine", () => {
             tags: "C-4K-VR-60FPS-破解-流出-cd2",
             suffix: "-C-4K-VR-60FPS-破解-流出-cd2",
             title: "作品标题",
+            titlezh: "作品标题",
             actor: "演员甲",
             actors: "演员甲、演员乙",
             maker: "S1 NO.1 STYLE",
@@ -1084,5 +1085,88 @@ describe("C2.2 plan115OrganizeTree recursive planning, folding, safety lock, and
             moves: [],
             removeSourceFolder: false,
         });
+    });
+});
+
+describe("titlezh template support across organize rules", () => {
+    it("populates titlezh in build115TemplateFields and renders rename, folder, and dir-path templates", () => {
+        const fieldsWithZh = build115TemplateFields("SSIS-402-4K.mp4", {
+            code: "SSIS-402",
+            title: "SSIS-402 日本語タイトル",
+            titleZh: "[SSIS-402] 中文译文:\n第二行",
+            actor: "演员甲",
+        });
+        expect(fieldsWithZh.titlezh).toBe("中文译文 第二行");
+        expect(fieldsWithZh.title).toBe("日本語タイトル");
+
+        expect(resolve115FileRename("SSIS-402-4K.mp4", {
+            code: "SSIS-402",
+            title: "日本語タイトル",
+            titleZh: "SSIS-402 中文译文",
+        }, { template: "${code}-${titlezh}${suffix}" })).toEqual({
+            rename: true,
+            skipped: false,
+            reason: "",
+            targetName: "SSIS-402-中文译文-4K.mp4",
+            code: "SSIS-402",
+        });
+
+        expect(render115Template("${code} - ${titlezh}", fieldsWithZh)).toBe("SSIS-402 - 中文译文 第二行");
+        expect(render115DirPath("云下载/${actor}/${code}-${titlezh}", fieldsWithZh)).toBe("云下载/演员甲/SSIS-402-中文译文 第二行");
+    });
+
+    it("falls back to cleaned original title, truncates at 60 code points, and absorbs separators when both are empty", () => {
+        const longZh = `SSIS-402 ${"译".repeat(70)}`;
+        const longFields = build115TemplateFields("SSIS-402.mp4", {
+            code: "SSIS-402",
+            title: "原".repeat(70),
+            titleZh: longZh,
+        });
+        expect(longFields.titlezh).toBe("译".repeat(60));
+        expect(longFields.title).toBe("原".repeat(70));
+        expect(render115Template("${code}-${titlezh}", longFields)).toBe(`SSIS-402-${"译".repeat(60)}`);
+        expect(render115DirPath("云下载/${code}-${titlezh}", longFields)).toBe(`云下载/SSIS-402-${"译".repeat(60)}`);
+
+        const fallbackFields = build115TemplateFields("SSIS-402.mp4", {
+            code: "SSIS-402",
+            title: `SSIS-402 ${"原".repeat(65)}`,
+            titleZh: "",
+        });
+        expect(fallbackFields.titlezh).toBe("原".repeat(60));
+        expect(resolve115FileRename("SSIS-402.mp4", {
+            code: "SSIS-402",
+            title: `SSIS-402 ${"原".repeat(65)}`,
+        }, { template: "${code}-${titlezh}" }).targetName).toBe(`SSIS-402-${"原".repeat(60)}.mp4`);
+
+        const emptyFields = build115TemplateFields("SSIS-402.mp4", { code: "SSIS-402", title: "", titleZh: "" });
+        expect(emptyFields.titlezh).toBe("");
+        expect(resolve115FileRename("SSIS-402.mp4", { code: "SSIS-402" }, { template: "${code}-${titlezh}" }).targetName).toBe("SSIS-402.mp4");
+        expect(render115Template("${code}-${titlezh}", emptyFields)).toBe("SSIS-402");
+        expect(render115DirPath("云下载/中文/${titlezh}/${code}", emptyFields)).toBe("云下载/SSIS-402");
+        expect(render115DirPath("云下载/精选-${titlezh}/${code}", emptyFields)).toBe("云下载/SSIS-402");
+        expect(render115DirPath("云下载/${code}-${titlezh}/正片", emptyFields)).toBe("云下载/SSIS-402/正片");
+
+        const lowercaseFields = build115TemplateFields("SSIS-402.mp4", {
+            code: "SSIS-402",
+            title: "原題",
+            titlezh: "SSIS-402 小写字段译文",
+        });
+        expect(lowercaseFields.titlezh).toBe("小写字段译文");
+
+        const surrogateFields = build115TemplateFields("SSIS-402.mp4", {
+            code: "SSIS-402",
+            titleZh: `${"译".repeat(59)}𠮷多余`,
+        });
+        expect(surrogateFields.titlezh).toBe(`${"译".repeat(59)}𠮷`);
+        expect(surrogateFields.titlezh.isWellFormed()).toBe(true);
+        expect(render115Template("${code}-${titlezh}", surrogateFields)).toBe(`SSIS-402-${"译".repeat(59)}𠮷`);
+        expect(render115DirPath("云下载/${code}-${titlezh}", surrogateFields)).toBe(`云下载/SSIS-402-${"译".repeat(59)}𠮷`);
+
+        const dirtyZhFallback = build115TemplateFields("SSIS-402.mp4", {
+            code: "SSIS-402",
+            titleZh: "SSIS-402 ...:::",
+            title: "SSIS-402\r\n原题*回退",
+        });
+        expect(dirtyZhFallback.titlezh).toBe("原题 回退");
     });
 });

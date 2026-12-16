@@ -617,6 +617,7 @@ function extractRenameTags(compactSuffix, restStem) {
 const ILLEGAL_FILENAME_CHARS = /[/\\:*?"<>|\x00-\x1f]/g;
 const LEGACY_TEMPLATE_VARS = new Set(["code", "title", "actors", "suffix"]);
 const EXTENDED_PREVIEW_OPTION_KEYS = [
+    "titleZh", "titlezh",
     "actor", "maker", "series", "date", "year", "prefix", "c", "crack", "ltx", "leak", "vr",
     "res", "fps", "disc", "tags", "meta", "stripCodeFromTitle", "absorbSeparator", "verified",
 ];
@@ -699,6 +700,58 @@ export function strip115CodeFromTitle(title, code) {
         .trim();
 }
 
+/** Check whether any template string references `${varName}` verbatim.
+ * @param {unknown} templates
+ * @param {unknown} varName
+ * @returns {boolean}
+ */
+export function templateUses115Variable(templates, varName) {
+    const name = typeof varName === "string" ? varName.trim() : "";
+    if (!name) return false;
+    const pattern = new RegExp(`\\$\\{${escapeRegex(name)}\\}`);
+    const list = Array.isArray(templates) ? templates : [templates];
+    return list.some((item) => typeof item === "string" && pattern.test(item));
+}
+
+/** Check whether a title already contains Chinese characters without Japanese kana.
+ * @param {unknown} title
+ * @returns {boolean}
+ */
+export function isAlreadyChineseTitle(title) {
+    const text = String(title ?? "").trim();
+    if (!text) return false;
+    if (/[\u3040-\u30ff\u31f0-\u31ff\uff65-\uff9f\u{1aff0}-\u{1b16f}]/u.test(text)) return false;
+    return /[\u4e00-\u9fff]/.test(text);
+}
+
+/** Truncate a string by Unicode code points without splitting surrogate pairs, stripping trailing spaces and dots.
+ * @param {unknown} value
+ * @param {number} [maxCodePoints]
+ * @returns {string}
+ */
+export function truncate115UnicodeCodePoints(value, maxCodePoints = 60) {
+    const str = String(value ?? "");
+    const limit = Number.isFinite(maxCodePoints) && maxCodePoints > 0 ? Math.trunc(maxCodePoints) : 60;
+    return Array.from(str).slice(0, limit).join("").replace(/[\s.]+$/, "");
+}
+
+/** Resolve cleaned, code-stripped, 60-code-point `${titlezh}` field with fallback to cleaned original title.
+ * @param {{titleZh?: unknown, title?: unknown, code?: unknown, maxCodePoints?: number}} [input]
+ * @returns {string}
+ */
+export function resolve115TitleZhField(input = {}) {
+    const { titleZh = "", title = "", code = "", maxCodePoints = 60 } = input && typeof input === "object" ? input : {};
+    const cleanCandidate = (/** @type {unknown} */ raw) => {
+        const singleLine = String(raw ?? "").replace(/[\r\n]+/g, " ");
+        const stripped = strip115CodeFromTitle(singleLine, code);
+        const sanitized = sanitize115Segment(stripped);
+        return truncate115UnicodeCodePoints(sanitized, maxCodePoints);
+    };
+    const resolvedZh = cleanCandidate(titleZh);
+    if (resolvedZh) return resolvedZh;
+    return cleanCandidate(title);
+}
+
 /** Render a filename template with leading separator absorption, empty bracket cleanup, illegal char stripping, and extension preservation.
  * @param {unknown} template
  * @param {Record<string, unknown> | null | undefined} fields
@@ -756,6 +809,8 @@ function shouldUseExtendedPreviewMode(template, options) {
  * @property {number} [maxLength]
  * @property {string} [template]
  * @property {string} [title]
+ * @property {string} [titleZh]
+ * @property {string} [titlezh]
  * @property {string} [actors]
  * @property {string} [actor]
  * @property {string} [maker]
@@ -837,6 +892,11 @@ export function preview115Rename(fileName, carNum, options = {}) {
             tags: String(options.tags ?? meta.tags ?? combinedTags.join("-")),
             suffix: discSuffix + tagSuffix,
             title,
+            titlezh: resolve115TitleZhField({
+                titleZh: options.titleZh ?? options.titlezh ?? meta.titleZh ?? meta.titlezh ?? "",
+                title: rawTitle,
+                code,
+            }),
             actor: String(options.actor ?? meta.actor ?? dedupedActors[0] ?? "").trim(),
             actors: normalizePreviewActors(dedupedActors.join("、") || String(options.actors ?? meta.actors ?? "")),
             maker: String(options.maker ?? meta.maker ?? "").trim(),

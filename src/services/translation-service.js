@@ -209,6 +209,66 @@ export class TranslationService extends EventTarget {
         this.hydrationPromise = Promise.resolve();
     }
     async inspectCache() { return await this.hydrate(), this.prune(), { version: 2, size: this.memoryCache.size, entries: Object.fromEntries(this.memoryCache) }; }
+    /** @param {string} key @param {string} oldKey @param {boolean} google */
+    findCachedEntry(key, oldKey, google) {
+        const entry = this.memoryCache.get(key) || (google ? this.memoryCache.get(oldKey) : null);
+        if (!entry || entry.expiresAt <= Date.now()) return null;
+        return entry;
+    }
+    /** @param {string} text @param {{sourceLanguage?: string, targetLanguage?: string, cacheAlias?: string}} options @param {(requestGeneration: number) => boolean} shouldContinue */
+    async lookupCachedTranslation(text, options, shouldContinue) {
+        const sourceLanguage = options.sourceLanguage ?? "ja";
+        const targetLanguage = options.targetLanguage ?? "zh-CN";
+        const prompt = this.prompt();
+        const configuration = this.configuration;
+        const profiles = [GOOGLE_TRANSLATION_PROFILE, ...configuration.profiles];
+        const chain = [configuration.primary, ...configuration.fallbacks].map(id => profiles.find(profile => profile.id === id));
+        const google = configuration.primary === "google" && prompt === DEFAULT_TRANSLATION_PROMPT;
+        const oldKey = this.cacheKey(text, sourceLanguage, targetLanguage);
+        const generation = this.cacheGeneration;
+        const requestGeneration = this.requestGeneration;
+        const legacy = google && options.cacheAlias && sourceLanguage === "ja" && targetLanguage === "zh-CN"
+            ? this.readLegacyCache()[options.cacheAlias]
+            : null;
+        if (typeof legacy === "string" && legacy) {
+            return { hit: true, legacy: true, text: legacy, entry: null, key: "", oldKey, chain, prompt, sourceLanguage, targetLanguage, generation };
+        }
+        const serializedChain = this._serializedChain ??= JSON.stringify(chain);
+        const digest = await sha256Hex(`[${serializedChain},${JSON.stringify(prompt)},${JSON.stringify(sourceLanguage)},${JSON.stringify(targetLanguage)},${JSON.stringify(text)}]`);
+        if (!shouldContinue(requestGeneration)) return null;
+        const key = `translation:v3:${digest}`;
+        let entry = this.findCachedEntry(key, oldKey, google);
+        if (entry) {
+            return { hit: true, legacy: false, text: entry.value, entry, key, oldKey, chain, prompt, sourceLanguage, targetLanguage, generation };
+        }
+        await this.hydrate();
+        if (!shouldContinue(requestGeneration)) return null;
+        entry = this.findCachedEntry(key, oldKey, google);
+        if (entry) {
+            return { hit: true, legacy: false, text: entry.value, entry, key, oldKey, chain, prompt, sourceLanguage, targetLanguage, generation };
+        }
+        return { hit: false, legacy: false, text: "", entry: null, key, oldKey, chain, prompt, sourceLanguage, targetLanguage, generation };
+    }
+    /** Read cached translation without scheduling network requests or mutating cache persistence.
+     * @param {string} text
+     * @param {{sourceLanguage?: string, targetLanguage?: string, cacheAlias?: string, scope?: LifecycleScope}} [options]
+     * @returns {Promise<string | null>}
+     */
+    async peekCached(text, options = {}) {
+        if (!String(text || "").trim() || !this.enabled || this.disposed || options.scope?.disposed) return null;
+        try {
+            await this.initializeConfiguration();
+        } catch {
+            return null;
+        }
+        if (!this.enabled || this.disposed || options.scope?.disposed || this.configurationError) return null;
+        const cached = await this.lookupCachedTranslation(
+            text,
+            options,
+            (requestGeneration) => this.enabled && !this.disposed && !options.scope?.disposed && requestGeneration === this.requestGeneration,
+        );
+        return cached?.hit ? cached.text : null;
+    }
     /** @param {string} text @param {{sourceLanguage?: string, targetLanguage?: string, cacheAlias?: string, scope?: LifecycleScope, automatic?:boolean, canDispatch?:()=>boolean}} [options] */
     async translate(text, options = {}) { return (await this.translateDetailed(text,options)).text; }
     /** @param {string} text @param {{sourceLanguage?: string, targetLanguage?: string, cacheAlias?: string, scope?: LifecycleScope, automatic?:boolean, canDispatch?:()=>boolean}} [options] */
@@ -219,32 +279,18 @@ export class TranslationService extends EventTarget {
         await this.initializeConfiguration();
         options.scope?.assertActive();
         if (this.configurationError) throw new JhsError("UNSUPPORTED",this.configurationError);
-        const sourceLanguage = options.sourceLanguage ?? "ja", targetLanguage = options.targetLanguage ?? "zh-CN", prompt = this.prompt();
-        const configuration = this.configuration;
-        const profiles = [GOOGLE_TRANSLATION_PROFILE,...this.configuration.profiles];
-        const chain = [configuration.primary,...configuration.fallbacks].map(id => profiles.find(profile => profile.id === id));
-        const google = configuration.primary === "google" && prompt === DEFAULT_TRANSLATION_PROMPT;
-        const oldKey = this.cacheKey(text,sourceLanguage,targetLanguage), generation = this.cacheGeneration, requestGeneration = this.requestGeneration;
-        const legacy = google && options.cacheAlias && sourceLanguage === "ja" && targetLanguage === "zh-CN" ? this.readLegacyCache()[options.cacheAlias] : null;
-        if (typeof legacy === "string" && legacy) return this.cachedResult(this.remember(oldKey,legacy,generation));
-        const serializedChain = this._serializedChain ??= JSON.stringify(chain);
-        const digest = await sha256Hex(`[${serializedChain},${JSON.stringify(prompt)},${JSON.stringify(sourceLanguage)},${JSON.stringify(targetLanguage)},${JSON.stringify(text)}]`);
-        options.scope?.assertActive();
-        if (!this.enabled || requestGeneration !== this.requestGeneration) throw new JhsError("ABORTED","翻译配置已变化");
-        const key = `translation:v3:${digest}`;
-        const readCached = () => {
-            const entry = this.memoryCache.get(key) || (google ? this.memoryCache.get(oldKey) : null);
-            if (!entry || entry.expiresAt <= Date.now()) return null;
-            entry.lastUsed = Date.now();
-            return this.cachedResult(entry.value,entry.details);
-        };
-        let cached = readCached();
-        if (cached) return cached;
-        await this.hydrate();
-        options.scope?.assertActive();
-        if (!this.enabled || requestGeneration !== this.requestGeneration) throw new JhsError("ABORTED","翻译配置已变化");
-        cached = readCached();
-        if (cached) return cached;
+        const cached = await this.lookupCachedTranslation(text, options, (requestGeneration) => {
+            options.scope?.assertActive();
+            if (!this.enabled || requestGeneration !== this.requestGeneration) throw new JhsError("ABORTED", "翻译配置已变化");
+            return true;
+        });
+        if (!cached) throw new JhsError("ABORTED", "翻译配置已变化");
+        if (cached.hit) {
+            if (cached.legacy) return this.cachedResult(this.remember(cached.oldKey, cached.text, cached.generation));
+            cached.entry.lastUsed = Date.now();
+            return this.cachedResult(cached.entry.value, cached.entry.details);
+        }
+        const { key, chain, prompt, sourceLanguage, targetLanguage, generation } = cached;
         let entry = this.inflight.get(key);
         if (entry?.scope.disposed) { this.inflight.delete(key); entry = null; }
         if (!entry) {

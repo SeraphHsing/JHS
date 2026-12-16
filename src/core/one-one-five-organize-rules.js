@@ -9,6 +9,7 @@ import {
     ONE115_VIDEO_EXTENSIONS,
     extract115CodePrefix,
     render115TemplateString,
+    resolve115TitleZhField,
     sanitize115Segment,
     strip115CodeFromTitle,
     strip115WatermarkNoise,
@@ -398,6 +399,7 @@ function normalizeActorList(rawActors, rawSingleActor) {
  * @property {string} tags
  * @property {string} suffix
  * @property {string} title
+ * @property {string} titlezh
  * @property {string} actor
  * @property {string} actors
  * @property {string} maker
@@ -450,6 +452,11 @@ export function build115TemplateFields(fileName, meta = {}, options = {}) {
         tags: allTags.join("-"),
         suffix: allTags.map((tag) => `-${tag}`).join(""),
         title: strip115CodeFromTitle(safeMeta.title ?? "", code),
+        titlezh: resolve115TitleZhField({
+            titleZh: safeMeta.titleZh ?? safeMeta.titlezh ?? "",
+            title: safeMeta.title ?? "",
+            code,
+        }),
         actor: actorList[0] || "",
         actors: actorList.join("、"),
         maker: sanitize115Segment(safeMeta.maker ?? ""),

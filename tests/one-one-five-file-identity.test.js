@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
     build115MatchKeywords,
     build115SearchVariants,
+    isAlreadyChineseTitle,
     preview115Rename,
+    resolve115TitleZhField,
+    templateUses115Variable,
+    truncate115UnicodeCodePoints,
 } from "../src/core/one-one-five-file-identity.js";
 
 describe("115 match keywords convergence", () => {
@@ -119,5 +123,133 @@ describe("preview115Rename disc and suffix preservation", () => {
             actors: "ActorA",
         })).toBe("SSIS-402-[ActorA]-4K.mp4");
         expect(preview115Rename("FC2-5019077-CD2-C.mp4", "FC2-5019077", { keepSuffix: false })).toBe("FC2-5019077-CD2.mp4");
+    });
+});
+
+describe("titlezh pure helpers and preview115Rename integration", () => {
+    it("templateUses115Variable matches exact variable names across single strings and arrays without cross-matching", () => {
+        expect(templateUses115Variable("${code}-${titlezh}", "titlezh")).toBe(true);
+        expect(templateUses115Variable("${code}-${title}", "titlezh")).toBe(false);
+        expect(templateUses115Variable("${code}-${titlezh}", "title")).toBe(false);
+        expect(templateUses115Variable(["${code}", null, 123, "目录/${titlezh}"], "titlezh")).toBe(true);
+        expect(templateUses115Variable([undefined, "${code}-${title}"], "titlezh")).toBe(false);
+        expect(templateUses115Variable(null, "titlezh")).toBe(false);
+        expect(templateUses115Variable("${titlezh}", "")).toBe(false);
+        expect(templateUses115Variable("${titlezh}", "title.*")).toBe(false);
+        expect(templateUses115Variable("${a+b}-${titlezh}", "a+b")).toBe(true);
+        expect(templateUses115Variable("${aaab}", "a+b")).toBe(false);
+        expect(templateUses115Variable("${titlezh}", null)).toBe(false);
+        expect(templateUses115Variable("${titlezh}", 123)).toBe(false);
+        expect(templateUses115Variable(123, "titlezh")).toBe(false);
+        expect(templateUses115Variable({}, "titlezh")).toBe(false);
+    });
+
+    it("isAlreadyChineseTitle detects pure simplified/traditional Chinese titles and rejects kana, English, or empty strings", () => {
+        expect(isAlreadyChineseTitle("纯中文标题 2026")).toBe(true);
+        expect(isAlreadyChineseTitle("  繁體中文標題  ")).toBe(true);
+        expect(isAlreadyChineseTitle("纯中文（第一弹）- 2026！")).toBe(true);
+        expect(isAlreadyChineseTitle("日本語のタイトル")).toBe(false);
+        expect(isAlreadyChineseTitle("漢字とひらがな")).toBe(false);
+        expect(isAlreadyChineseTitle("中文カタカナ")).toBe(false);
+        expect(isAlreadyChineseTitle("中文 ｶﾀｶﾅ")).toBe(false);
+        expect(isAlreadyChineseTitle("新作ｱｲｳｴｵ")).toBe(false);
+        expect(isAlreadyChineseTitle("中文ㇰㇱ")).toBe(false);
+        expect(isAlreadyChineseTitle("中文𛀁")).toBe(false);
+        expect(isAlreadyChineseTitle("English Title")).toBe(false);
+        expect(isAlreadyChineseTitle("123456")).toBe(false);
+        expect(isAlreadyChineseTitle("")).toBe(false);
+        expect(isAlreadyChineseTitle("   ")).toBe(false);
+        expect(isAlreadyChineseTitle(null)).toBe(false);
+    });
+
+    it("truncate115UnicodeCodePoints preserves surrogate pairs across the 60 code-point boundary and trims trailing spaces/dots", () => {
+        const exact60 = "字".repeat(60);
+        expect(truncate115UnicodeCodePoints(exact60)).toBe(exact60);
+        expect(Array.from(truncate115UnicodeCodePoints(`${"字".repeat(65)}`))).toHaveLength(60);
+
+        const emojiAt60 = `${"a".repeat(59)}😀tail`;
+        const truncatedAt60 = truncate115UnicodeCodePoints(emojiAt60);
+        expect(truncatedAt60).toBe(`${"a".repeat(59)}😀`);
+        expect(Array.from(truncatedAt60)).toHaveLength(60);
+        expect(truncatedAt60.isWellFormed()).toBe(true);
+
+        const extKanjiAt60 = `${"字".repeat(59)}𠮷尾`;
+        const truncatedExtKanji = truncate115UnicodeCodePoints(extKanjiAt60);
+        expect(truncatedExtKanji).toBe(`${"字".repeat(59)}𠮷`);
+        expect(Array.from(truncatedExtKanji)).toHaveLength(60);
+        expect(truncatedExtKanji.isWellFormed()).toBe(true);
+
+        const emojiPast60 = `${"a".repeat(60)}😀`;
+        expect(truncate115UnicodeCodePoints(emojiPast60)).toBe("a".repeat(60));
+
+        expect(truncate115UnicodeCodePoints(`${"文".repeat(57)} . .extra`)).toBe("文".repeat(57));
+        expect(truncate115UnicodeCodePoints(`${"汉".repeat(59)}.extra`)).toBe("汉".repeat(59));
+        expect(truncate115UnicodeCodePoints("  . . ")).toBe("");
+        expect(truncate115UnicodeCodePoints(null)).toBe("");
+    });
+
+    it("resolve115TitleZhField and preview115Rename clean, fallback, absorb empty separators, and keep ${title} untruncated", () => {
+        expect(resolve115TitleZhField({
+            titleZh: "[SSIS-402] 第一行:\n第二行*测试",
+            title: "SSIS-402 原題",
+            code: "SSIS-402",
+        })).toBe("第一行 第二行 测试");
+
+        const longOriginal = `SSIS-402 ${"原".repeat(75)}`;
+        expect(resolve115TitleZhField({
+            titleZh: "",
+            title: longOriginal,
+            code: "SSIS-402",
+        })).toBe("原".repeat(60));
+
+        expect(resolve115TitleZhField({
+            titleZh: "SSIS-402",
+            title: "SSIS-402 中文兜底标题",
+            code: "SSIS-402",
+        })).toBe("中文兜底标题");
+
+        expect(resolve115TitleZhField({
+            titleZh: "SSIS-402 ... :::***",
+            title: "SSIS-402\n回退:原题/测试",
+            code: "SSIS-402",
+        })).toBe("回退 原题 测试");
+
+        expect(resolve115TitleZhField({ titleZh: "", title: "", code: "SSIS-402" })).toBe("");
+
+        expect(preview115Rename("SSIS-402-4K.mp4", "SSIS-402", {
+            template: "${code}-${titlezh}${suffix}",
+            titleZh: "SSIS-402\r\n中文:译文",
+            title: "原題",
+        })).toBe("SSIS-402-中文 译文-4K.mp4");
+
+        expect(preview115Rename("SSIS-402.mp4", "SSIS-402", {
+            template: "${code}-${titlezh}",
+            titlezh: "小写别名译文",
+        })).toBe("SSIS-402-小写别名译文.mp4");
+
+        expect(preview115Rename("SSIS-402.mp4", "SSIS-402", {
+            template: "${code}-${titlezh}",
+            meta: { titleZh: "元数据译文" },
+        })).toBe("SSIS-402-元数据译文.mp4");
+
+        expect(preview115Rename("SSIS-402-4K.mp4", "SSIS-402", {
+            template: "${code}-${titlezh}${suffix}",
+            titleZh: "",
+            title: "",
+        })).toBe("SSIS-402-4K.mp4");
+
+        expect(preview115Rename("SSIS-402-4K.mp4", "SSIS-402", {
+            template: "${titlezh}-${code}_[${titlezh}]${suffix}",
+            titleZh: "",
+            title: "",
+        })).toBe("SSIS-402-4K.mp4");
+
+        const title70 = "原".repeat(70);
+        const zh70 = "译".repeat(70);
+        expect(preview115Rename("SSIS-402.mp4", "SSIS-402", {
+            template: "${code}-${titlezh}-${title}",
+            titleZh: zh70,
+            title: title70,
+        })).toBe(`SSIS-402-${"译".repeat(60)}-${title70}.mp4`);
     });
 });

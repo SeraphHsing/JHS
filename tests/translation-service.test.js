@@ -109,3 +109,157 @@ describe("translation service", () => {
         expect(service.memoryCache.has("key-0")).toBe(false);
     });
 });
+
+describe("translation service peekCached", () => {
+    it("reads memory, persistent v2/v1, and legacy alias caches without calling providers or writing persistence", async () => {
+        const records = new Map([
+            ["translation:v1:ja:zh-CN:旧版键", { value: "旧版缓存译文", expiresAt: Date.now() + 60_000 }],
+            ["translation_cache_v2", { version: 2, entries: { "translation:v1:ja:zh-CN:新版键": { value: "新版缓存译文", expiresAt: Date.now() + 60_000, lastUsed: Date.now() } } }],
+        ]);
+        const storage = {
+            get: vi.fn(async key => records.get(key)),
+            set: vi.fn(async (key, value) => records.set(key, value)),
+            remove: vi.fn(async key => records.delete(key)),
+            keys: vi.fn(async () => [...records.keys()]),
+            getLocal: vi.fn(() => JSON.stringify({ "ABC-123": "本地旧缓存译文" })),
+        };
+        const translate = vi.fn(async () => "不应触发网络请求");
+        const integrations = { list: vi.fn(() => [{ id: "google-translate" }]), getAdapter: vi.fn(() => ({ translate })) };
+        const service = new TranslationService(integrations, storage);
+
+        await expect(service.peekCached("任意原文", { cacheAlias: "ABC-123" })).resolves.toBe("本地旧缓存译文");
+        expect(storage.set).not.toHaveBeenCalled();
+
+        await expect(service.peekCached("旧版键")).resolves.toBe("旧版缓存译文");
+        await expect(service.peekCached("新版键")).resolves.toBe("新版缓存译文");
+
+        await expect(service.translate("内存键")).resolves.toBe("不应触发网络请求");
+        expect(translate).toHaveBeenCalledTimes(1);
+        await expect(service.peekCached("内存键")).resolves.toBe("不应触发网络请求");
+        expect(translate).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns null on cache miss, empty text, or expired entries without invoking providers or caching misses", async () => {
+        const storage = {
+            get: vi.fn(async key => key === "translation_cache_v2"
+                ? { version: 2, entries: { "translation:v1:ja:zh-CN:已过期": { value: "过期译文", expiresAt: Date.now() - 10 } } }
+                : null),
+            set: vi.fn(),
+            remove: vi.fn(),
+            keys: vi.fn(async () => []),
+        };
+        const translate = vi.fn(async () => "网络译文");
+        const integrations = { list: vi.fn(() => [{ id: "google-translate" }]), getAdapter: vi.fn(() => ({ translate })) };
+        const service = new TranslationService(integrations, storage);
+
+        await expect(service.peekCached("")).resolves.toBeNull();
+        await expect(service.peekCached("   ")).resolves.toBeNull();
+        await expect(service.peekCached("未命中原文")).resolves.toBeNull();
+        await expect(service.peekCached("已过期")).resolves.toBeNull();
+
+        expect(translate).not.toHaveBeenCalled();
+        expect(integrations.getAdapter).not.toHaveBeenCalled();
+        expect(service.memoryCache.size).toBe(0);
+    });
+
+    it("returns null safely without throwing or calling providers when scope is disposed", async () => {
+        const storage = {
+            get: vi.fn(async () => ({ version: 2, entries: { "translation:v1:ja:zh-CN:原題": { value: "译文", expiresAt: Date.now() + 60_000 } } })),
+            set: vi.fn(),
+            remove: vi.fn(),
+            keys: vi.fn(async () => []),
+        };
+        const translate = vi.fn();
+        const integrations = { list: vi.fn(() => [{ id: "google-translate" }]), getAdapter: vi.fn(() => ({ translate })) };
+        const service = new TranslationService(integrations, storage);
+
+        const disposedScope = new LifecycleScope("disposed-scope");
+        disposedScope.dispose();
+        await expect(service.peekCached("原題", { scope: disposedScope })).resolves.toBeNull();
+
+        const abortingScope = new LifecycleScope("aborting-scope");
+        let releaseGet;
+        storage.get.mockImplementationOnce(() => new Promise(resolve => { releaseGet = resolve; }));
+        const pending = service.peekCached("原題", { scope: abortingScope });
+        await vi.waitFor(() => expect(releaseGet).toBeTypeOf("function"));
+        abortingScope.dispose();
+        releaseGet({ version: 2, entries: { "translation:v1:ja:zh-CN:原題": { value: "译文", expiresAt: Date.now() + 60_000 } } });
+        await expect(pending).resolves.toBeNull();
+        expect(translate).not.toHaveBeenCalled();
+    });
+
+    it("supports v3 configured cache keys, rejects stale profile/legacy matches, and never sends when disabled/disposed/errored", async () => {
+        const records = new Map();
+        const storage = {
+            get: vi.fn(async key => records.get(key)),
+            set: vi.fn(async (key, value) => records.set(key, structuredClone(value))),
+            remove: vi.fn(async key => records.delete(key)),
+            keys: vi.fn(async () => [...records.keys()]),
+            getLocal: vi.fn(() => JSON.stringify({ "ABC-123": "Google 旧本地缓存" })),
+        };
+        let activeConfig = {
+            schema: 1,
+            profiles: [{
+                id: "custom-1",
+                name: "Custom 1",
+                type: "custom-chat",
+                endpoint: "https://custom.example/v1/chat",
+                model: "model-a",
+                apiKey: "secret-a",
+                enabled: true,
+            }],
+            primary: "custom-1",
+            fallbacks: [],
+        };
+        const credential = new EventTarget();
+        credential.readEntry = vi.fn(async () => ({ value: JSON.stringify(activeConfig), revision: "rev-1" }));
+        const translateDetailed = vi.fn(async () => ({ text: "自定义 v3 译文", usage: {} }));
+        const translate = vi.fn();
+        const integrations = {
+            list: vi.fn(() => [{ id: "google-translate" }]),
+            getAdapter: vi.fn(id => id === "google-translate" ? { translate } : { translateDetailed }),
+        };
+        const service = new TranslationService(integrations, storage, { credential });
+
+        await expect(service.translate("原題", { cacheAlias: "ABC-123" })).resolves.toBe("自定义 v3 译文");
+        await service.persistNow();
+        expect(translateDetailed).toHaveBeenCalledTimes(1);
+        expect(translate).not.toHaveBeenCalled();
+
+        const peerService = new TranslationService(integrations, storage, { credential });
+        const lastUsedBefore = [...peerService.memoryCache.values()][0]?.lastUsed;
+        await expect(peerService.peekCached("原題", { cacheAlias: "ABC-123" })).resolves.toBe("自定义 v3 译文");
+        await expect(peerService.peekCached("未命中但有别名", { cacheAlias: "ABC-123" })).resolves.toBeNull();
+        expect(translateDetailed).toHaveBeenCalledTimes(1);
+        expect(translate).not.toHaveBeenCalled();
+        expect(peerService.queue).toHaveLength(0);
+        expect(peerService.inflight.size).toBe(0);
+
+        const memEntry = [...service.memoryCache.values()][0];
+        const prevLastUsed = memEntry.lastUsed;
+        await expect(service.peekCached("原題")).resolves.toBe("自定义 v3 译文");
+        expect(memEntry.lastUsed).toBe(prevLastUsed);
+        expect(lastUsedBefore).toBeUndefined();
+
+        activeConfig = {
+            ...activeConfig,
+            profiles: [{ ...activeConfig.profiles[0], model: "model-b" }],
+        };
+        await peerService.reloadConfiguration();
+        await expect(peerService.peekCached("原題", { cacheAlias: "ABC-123" })).resolves.toBeNull();
+        expect(translateDetailed).toHaveBeenCalledTimes(1);
+
+        service.setEnabled(false);
+        await expect(service.peekCached("原題")).resolves.toBeNull();
+        service.setEnabled(true);
+
+        credential.readEntry.mockResolvedValueOnce({ value: JSON.stringify({ schema: 99, profiles: [] }), revision: "bad" });
+        await expect(peerService.reloadConfiguration()).rejects.toMatchObject({ code: "UNSUPPORTED" });
+        await expect(peerService.peekCached("原題")).resolves.toBeNull();
+
+        service.dispose();
+        await expect(service.peekCached("原題")).resolves.toBeNull();
+        expect(translateDetailed).toHaveBeenCalledTimes(1);
+        expect(translate).not.toHaveBeenCalled();
+    });
+});
