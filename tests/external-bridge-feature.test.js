@@ -30,7 +30,14 @@ describe("external bridge Feature ownership", () => {
         });
 
         expect(result.activeContributions).toEqual(["detail.external-magnets"]);
-        expect(style.register).toHaveBeenCalledWith("jhs-detail-external-magnets-feature", expect.stringContaining(".magnet-container"));
+        expect(style.register).toHaveBeenCalledOnce();
+        expect(style.register).toHaveBeenCalledWith("jhs-detail-external-magnets-feature", expect.stringContaining(".jhs-magnet-dialog"));
+        const registeredCss = style.register.mock.calls[0][1];
+        expect(registeredCss).toContain(".magnet-container");
+        expect(registeredCss).toContain(".jhs-magnet-view .magnet-result__body");
+        expect(registeredCss).toContain(".jhs-magnet-view .magnet-copy .jhs-btn");
+        expect(registeredCss).toContain(".jhs-magnet-ws__header");
+        expect(registeredCss).toContain(".jhs-magnet-ws__sort-bar");
         expect(compatibilityBean).toMatchObject({ managedByFeature: true, runtimeStatus: "managed-feature" });
         expect(capabilities.get("detail.external-magnets")).toBe(compatibilityBean);
         expect(diagnostics.recordError).not.toHaveBeenCalled();

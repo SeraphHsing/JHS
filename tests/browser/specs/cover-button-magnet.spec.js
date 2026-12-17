@@ -79,6 +79,74 @@ async function readDiagnosticErrors(page) {
   return page.evaluate(() => window.__jhsBrowserDiagnostics?.diagnostics?.exportSnapshot?.()?.errors ?? []);
 }
 
+async function assertDialogMagnetUi(magnetDialog, projectName) {
+  const header = magnetDialog.locator(".jhs-magnet-ws__header");
+  await expect(header).toBeVisible();
+  await expect(magnetDialog.locator(".jhs-magnet-ws__sort-bar button[data-sort]")).toHaveCount(5);
+
+  const headerStyle = await header.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return {
+      position: style.position,
+      top: style.top,
+      display: style.display,
+      backgroundColor: style.backgroundColor,
+      borderTopWidth: style.borderTopWidth,
+    };
+  });
+  expect(headerStyle.position).toBe("sticky");
+  expect(headerStyle.top).toBe("0px");
+  expect(headerStyle.display).toBe("grid");
+  expect(headerStyle.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+  expect(headerStyle.borderTopWidth).not.toBe("0px");
+
+  const row = magnetDialog.locator(".magnet-result").first();
+  await expect(row).toBeVisible();
+  await expect(row.locator(".jhs-magnet-sources")).toBeHidden();
+
+  const rowBox = await row.boundingBox();
+  const titleBox = await row.locator(".magnet-title").boundingBox();
+  const copyBox = await row.locator(".magnet-copy").boundingBox();
+  expect(rowBox).not.toBeNull();
+  expect(titleBox).not.toBeNull();
+  expect(copyBox).not.toBeNull();
+
+  if (projectName === "desktop-wide") {
+    expect(copyBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 2);
+    expect(copyBox.x + copyBox.width).toBeGreaterThanOrEqual(rowBox.x + rowBox.width - 24);
+  }
+
+  if (projectName === "mobile") {
+    const overflow = await magnetDialog.evaluate((dialog) => {
+      const container = dialog.querySelector(".magnet-container");
+      return {
+        dialogOverflow: dialog.scrollWidth > dialog.clientWidth + 1,
+        containerOverflow: container ? container.scrollWidth > container.clientWidth + 1 : true,
+        docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      };
+    });
+    expect(overflow).toEqual({
+      dialogOverflow: false,
+      containerOverflow: false,
+      docOverflow: false,
+    });
+  }
+
+  const buttons = row.locator(".magnet-copy .jhs-btn:visible");
+  const btnCount = await buttons.count();
+  expect(btnCount).toBeGreaterThanOrEqual(2);
+  const boxes = [];
+  for (let i = 0; i < btnCount; i++) {
+    const box = await buttons.nth(i).boundingBox();
+    expect(box).not.toBeNull();
+    boxes.push(box);
+  }
+  const baseHeight = boxes[0].height;
+  for (const box of boxes) {
+    expect(Math.abs(box.height - baseHeight)).toBeLessThanOrEqual(1);
+  }
+}
+
 for (const theme of ["light", "dark"]) {
   test(`JavDB list card renders magnet and subtitle buttons cleanly in ${theme} theme`, async ({ context, page }, testInfo) => {
     test.skip(!["desktop-wide", "mobile"].includes(testInfo.project.name), "covers desktop-wide and mobile viewports");
@@ -248,6 +316,7 @@ test("clicking JavBus list card magnet and subtitle buttons opens dialogs with m
   await expect(magnetDialog.locator(".magnet-container")).toBeVisible();
   await expect(magnetDialog.locator(".jhs-offline-btn")).toHaveCount(1);
   await expect(magnetDialog.locator('[data-engine="native-javbus"]')).toHaveCount(0);
+  await assertDialogMagnetUi(magnetDialog, testInfo.project.name);
 
   const contextInfo = await magnetDialog.evaluate((root) => ({
     dialogCarNum: root.__jhsMovieContext?.carNum,
@@ -315,6 +384,7 @@ test("clicking magnet and subtitle buttons opens dialogs with movie context and 
   await expect(magnetDialog.locator(".magnet-container")).toBeVisible();
   await expect(magnetDialog.locator(".jhs-offline-btn")).toHaveCount(1);
   await expect(magnetDialog.locator('[data-engine="native-javdb"]')).toHaveCount(0);
+  await assertDialogMagnetUi(magnetDialog, testInfo.project.name);
 
   const contextInfo = await magnetDialog.evaluate((root) => ({
     dialogCarNum: root.__jhsMovieContext?.carNum,

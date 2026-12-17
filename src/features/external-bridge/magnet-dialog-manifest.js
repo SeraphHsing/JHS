@@ -3,6 +3,8 @@ import { defineFeature } from "../../contracts/manifests.js";
 import { PORT, SERVICE } from "../../contracts/tokens.js";
 import { ResourceSettingsService } from "../../services/resource-settings-service.js";
 import { MAGNET_HUB_STYLES, MagnetHubController } from "./magnet-hub-controller.js";
+import { MAGNET_RESULTS_STYLES } from "../../ui/detail/magnet-results.js";
+import { MAGNET_WORKSPACE_STYLES } from "../../ui/detail/magnet-workspace.js";
 
 export default defineFeature({
     id: "magnet-dialog",
@@ -16,7 +18,8 @@ export default defineFeature({
     contributes: [],
     providesCommands: ["magnet.open"],
     activate: async (/** @type {any} */ deps, /** @type {any} */ runtime) => {
-        runtime.scope.addCleanup(deps[PORT.style].register("jhs-magnet-dialog-feature", MAGNET_HUB_STYLES));
+        const magnetStyles = [MAGNET_HUB_STYLES, MAGNET_RESULTS_STYLES, MAGNET_WORKSPACE_STYLES].join("\n");
+        runtime.scope.addCleanup(deps[PORT.style].register("jhs-magnet-dialog-feature", magnetStyles));
         const controller = new MagnetHubController({
             storage: deps[SERVICE.storage],
             http: deps[SERVICE.http],

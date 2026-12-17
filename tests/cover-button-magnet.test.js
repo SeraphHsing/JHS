@@ -403,8 +403,10 @@ describe("list card magnet and subtitle quick buttons", () => {
             const settings = createSettings({ enable115Offline: false, enable123Offline: false });
             const dialog = createDialogPort(document);
             const notifications = { info: vi.fn(), error: vi.fn(), ok: vi.fn() };
+            const styleAdapter = new BrowserStyleAdapter(document);
+            const styleRegisterSpy = vi.spyOn(styleAdapter, "register");
             const container = new DependencyContainer()
-                .register(PORT.style, new BrowserStyleAdapter(document))
+                .register(PORT.style, styleAdapter)
                 .register(SERVICE.clog, { debug: vi.fn(), warn: vi.fn(), error: vi.fn() })
                 .register(SERVICE.storage, { getLocal: () => null, setLocal: vi.fn() })
                 .register(SERVICE.http, { request: vi.fn() })
@@ -427,7 +429,7 @@ describe("list card magnet and subtitle quick buttons", () => {
             const runtime = new FeatureRuntime({ container, commands, diagnostics, disabled, site: "javdb", route: "list" });
             runtime.register(externalBridgeManifest);
             runtime.register(magnetDialogManifest);
-            return { runtime, commands, dialog, notifications };
+            return { runtime, commands, dialog, notifications, styleRegisterSpy };
         };
 
         const disabledCase = buildRuntime(["detail.external-magnets"]);
@@ -450,9 +452,23 @@ describe("list card magnet and subtitle quick buttons", () => {
         });
         expect(document.querySelectorAll("#jhs-magnet-dialog-feature")).toHaveLength(1);
         expect(document.querySelectorAll("#jhs-detail-external-magnets-feature")).toHaveLength(1);
+        const registerKeys = enabledCase.styleRegisterSpy.mock.calls.map(([key]) => key);
+        expect(registerKeys.filter((key) => key === "jhs-detail-external-magnets-feature")).toHaveLength(1);
+        expect(registerKeys.filter((key) => key === "jhs-magnet-dialog-feature")).toHaveLength(1);
+        for (const styleId of ["#jhs-detail-external-magnets-feature", "#jhs-magnet-dialog-feature"]) {
+            const cssText = document.querySelector(styleId)?.textContent ?? "";
+            expect(cssText).toContain(".jhs-magnet-dialog");
+            expect(cssText).toContain(".magnet-container");
+            expect(cssText).toContain(".jhs-magnet-view .magnet-result__body");
+            expect(cssText).toContain(".jhs-magnet-view .magnet-copy .jhs-btn");
+            expect(cssText).toContain(".jhs-magnet-ws__header");
+            expect(cssText).toContain(".jhs-magnet-ws__sort-bar");
+        }
         await vi.waitFor(() => expect(searchSource).toHaveBeenCalledWith("ext-src", "BLACKED.2025.01.02", expect.any(Object)));
         (await enabledCase.runtime.activate("external-bridge")).dispose();
         (await enabledCase.runtime.activate("magnet-dialog")).dispose();
+        expect(document.querySelectorAll("#jhs-detail-external-magnets-feature")).toHaveLength(0);
+        expect(document.querySelectorAll("#jhs-magnet-dialog-feature")).toHaveLength(0);
         document.head.innerHTML = "";
         document.body.innerHTML = "";
 

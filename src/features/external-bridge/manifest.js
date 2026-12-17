@@ -76,7 +76,15 @@ export default defineFeature({
             let releaseStyle = () => {};
             let unregisterCompatibilityBean = () => {};
             try {
-                const { MAGNET_HUB_STYLES, MagnetHubController } = await import("./magnet-hub-controller.js");
+                const [
+                    { MAGNET_HUB_STYLES, MagnetHubController },
+                    { MAGNET_RESULTS_STYLES },
+                    { MAGNET_WORKSPACE_STYLES },
+                ] = await Promise.all([
+                    import("./magnet-hub-controller.js"),
+                    import("../../ui/detail/magnet-results.js"),
+                    import("../../ui/detail/magnet-workspace.js"),
+                ]);
                 const controller = new MagnetHubController({
                     storage: deps[SERVICE.storage], http: deps[SERVICE.http], magnet: deps[SERVICE.magnet],
                     scope: runtime.scope, site: runtime.site, jquery: deps[SERVICE.domUi].jquery,
@@ -84,7 +92,8 @@ export default defineFeature({
                     submissionReceipts: deps[SERVICE.offline]?.receipts ?? null, events: deps[SERVICE.events] ?? null,
                     resourceSettings: new ResourceSettingsService(deps[SERVICE.settings]),
                 });
-                const removeStyle = deps[PORT.style].register("jhs-detail-external-magnets-feature", MAGNET_HUB_STYLES);
+                const magnetStyles = [MAGNET_HUB_STYLES, MAGNET_RESULTS_STYLES, MAGNET_WORKSPACE_STYLES].join("\n");
+                const removeStyle = deps[PORT.style].register("jhs-detail-external-magnets-feature", magnetStyles);
                 let styleRemoved = false;
                 releaseStyle = () => { if (styleRemoved) return; styleRemoved = true; removeStyle(); };
                 runtime.scope.addCleanup(releaseStyle);
