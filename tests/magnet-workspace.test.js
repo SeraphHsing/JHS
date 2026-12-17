@@ -247,11 +247,15 @@ describe("MagnetResultsView & selectMagnetResults", () => {
         const first = rows[0];
         expect(first.querySelector(".magnet-title a").textContent).toBe("TEST-001 4K 中字 破解");
         expect(first.querySelector(".magnet-title a").getAttribute("title")).toBe("TEST-001 4K 中字 破解 [promo.xyz]");
+        expect(first.querySelector(".magnet-result__body > .magnet-result__meta")).not.toBeNull();
+        expect(first.querySelector(".magnet-result__body > .magnet-copy")).not.toBeNull();
+        expect(first.querySelector(".magnet-copy .copy-btn").classList.contains("jhs-btn--sm")).toBe(true);
         expect(first.querySelector(".magnet-score").getAttribute("title")).toContain("15/35");
         expect(first.querySelector(".magnet-score").getAttribute("title")).toContain("未知基准");
         expect(first.querySelector(".magnet-score").getAttribute("title")).toContain("25/25");
         expect(first.querySelector(".magnet-score").getAttribute("title")).toContain("20/20");
         expect(first.querySelector(".magnet-score").getAttribute("title")).toContain("5/5");
+        expect(container.querySelector(".magnet-query-status").hidden).toBe(true);
 
         const badgesText = first.querySelector(".jhs-magnet-badges").textContent;
         expect(badgesText).toContain("4K");
@@ -267,6 +271,7 @@ describe("MagnetResultsView & selectMagnetResults", () => {
 
         const details = first.querySelector("details.jhs-magnet-sources");
         expect(details).not.toBeNull();
+        expect(details.hidden).toBe(false);
         expect(details.textContent).toContain("JavDB");
         expect(details.textContent).toContain("U9A9");
         const extLinks = [...details.querySelectorAll("a[href]")];
@@ -284,6 +289,7 @@ describe("MagnetResultsView & selectMagnetResults", () => {
         expect(onOffline).toHaveBeenLastCalledWith(expect.objectContaining({ magnet: `magnet:?xt=urn:btih:${hash}` }), expect.objectContaining({ provider: "115", bypassOrganize: true }));
 
         const second = rows[1];
+        expect(second.querySelector("details.jhs-magnet-sources").hidden).toBe(true);
         expect(second.querySelector(".jhs-magnet-badges").textContent).toContain("ED2K");
         expect(second.querySelector(".jhs-magnet-badges").textContent).toContain("1080P");
         expect(second.querySelector(".magnet-info").textContent).toContain("死种");
@@ -291,6 +297,49 @@ describe("MagnetResultsView & selectMagnetResults", () => {
         expect(second.querySelector(".test-whatslink-btn")).toBeNull();
         expect(second.querySelector('.jhs-offline-btn[data-provider="123"]').disabled).toBe(true);
         expect(extraCalls).toHaveLength(2);
+    });
+
+    it("unifies jhs-btn--sm on single offline button and toggles single/multi-source details on row updates", () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const hash = "a".repeat(40);
+        const view = new MagnetResultsView(container, jqueryFactory, {
+            showControls: false,
+        });
+        view.update([{
+            key: `btih:${hash}`,
+            title: "SINGLE-001",
+            magnet: `magnet:?xt=urn:btih:${hash}`,
+            sources: [{ sourceKey: "u9a9", label: "U9A9", src: "https://u9a9.com/item/1", files: ["a.mp4"] }],
+        }], true);
+        const offlineBtn = container.querySelector(".jhs-offline-btn");
+        expect(offlineBtn.classList.contains("jhs-btn--sm")).toBe(true);
+        const details = container.querySelector("details.jhs-magnet-sources");
+        expect(details.hidden).toBe(true);
+
+        // Same row updated with >=2 sources reveals details; dropping back to 1 hides and clears them
+        view.update([{
+            key: `btih:${hash}`,
+            title: "SINGLE-001",
+            magnet: `magnet:?xt=urn:btih:${hash}`,
+            sources: [
+                { sourceKey: "u9a9", label: "U9A9", src: "https://u9a9.com/item/1" },
+                { sourceKey: "u3c3", label: "U3C3", src: "https://u3c3.com/item/2" },
+            ],
+        }], true);
+        expect(details.hidden).toBe(false);
+        expect(details.querySelector("summary").textContent).toBe("来源明细 (2)");
+        expect(details.querySelectorAll(".jhs-magnet-sources__item")).toHaveLength(2);
+
+        view.update([{
+            key: `btih:${hash}`,
+            title: "SINGLE-001",
+            magnet: `magnet:?xt=urn:btih:${hash}`,
+            sources: [{ sourceKey: "u9a9", label: "U9A9" }],
+        }], true);
+        expect(details.hidden).toBe(true);
+        expect(details.querySelectorAll(".jhs-magnet-sources__item")).toHaveLength(0);
+        view.dispose();
     });
 
     it("supports all 7 sort modes and multi-dimension filters in selectMagnetResults", () => {
@@ -444,11 +493,21 @@ describe("MagnetWorkspace", () => {
 
         await ws.whenReady();
 
-        // Stats line
+        // Sticky light-surface 2-row header & compact stats
+        const header = container.querySelector(".jhs-magnet-ws__header");
+        expect(header).not.toBeNull();
+        expect(header.querySelector(".jhs-magnet-ws__toolbar")).not.toBeNull();
+        expect(header.querySelector(".jhs-magnet-ws__secondary")).not.toBeNull();
         const stats = container.querySelector(".jhs-magnet-ws__stats").textContent;
-        expect(stats).toContain("5/5 站已返回");
-        expect(stats).toContain("去重后 2 条");
-        expect(stats).toContain("多站 1");
+        expect(stats).toContain("2 条");
+        expect(stats).toContain("5/5 站");
+        expect(container.querySelector('[data-action="toggle-hidden"]').hidden).toBe(true);
+        expect(container.querySelector('[data-action="retry-failed"]').hidden).toBe(false);
+
+        // Zero-result source chip (sokitty) is hidden while active/failed sources render
+        expect(container.querySelector('.jhs-magnet-source-chip[data-source-id="sokitty"]')).toBeNull();
+        expect(container.querySelector('.jhs-magnet-source-chip[data-source-id="u9a9"]')).not.toBeNull();
+        expect(container.querySelector('.jhs-magnet-source-chip[data-source-id="u3c3"]')).not.toBeNull();
 
         // Error bar for U3C3 with direct link
         const errorBox = container.querySelector(".jhs-magnet-ws__source-errors");
@@ -469,9 +528,25 @@ describe("MagnetWorkspace", () => {
         u9a9Chip.click();
         expect(container.querySelectorAll(".magnet-result")).toHaveLength(2);
 
-        // Sort change callback
+        // 5-segment sort capsule + date/size direction toggle on repeat clicks
+        expect(container.querySelectorAll(".jhs-magnet-ws__sort-bar button[data-sort]")).toHaveLength(5);
         container.querySelector('button[data-sort="sources"]').click();
         expect(onSortChange).toHaveBeenCalledWith("sources");
+        const dateBtn = container.querySelector('button[data-sort-group="date"]');
+        dateBtn.click();
+        expect(onSortChange).toHaveBeenLastCalledWith("date-desc");
+        expect(dateBtn.textContent).toBe("日期 ↓");
+        expect(dateBtn.getAttribute("data-sort")).toBe("date-desc");
+        dateBtn.click();
+        expect(onSortChange).toHaveBeenLastCalledWith("date-asc");
+        expect(dateBtn.textContent).toBe("日期 ↑");
+        expect(dateBtn.getAttribute("data-sort")).toBe("date-asc");
+        const sizeBtn = container.querySelector('button[data-sort-group="size"]');
+        sizeBtn.click();
+        expect(onSortChange).toHaveBeenLastCalledWith("size-desc");
+        sizeBtn.click();
+        expect(onSortChange).toHaveBeenLastCalledWith("size-asc");
+        expect(sizeBtn.textContent).toBe("大小 ↑");
 
         // Keyword + filter chip filtering
         const kwInput = container.querySelector('[data-role="keyword-filter"]');
@@ -482,13 +557,14 @@ describe("MagnetWorkspace", () => {
         kwInput.dispatchEvent(new Event("input", { bubbles: true }));
         expect(container.querySelectorAll(".magnet-result")).toHaveLength(2);
 
-        // Retry failed sources only (only u3c3 runs)
+        // Retry failed sources only (only u3c3 runs) & button hides once no failures remain
         const retrySpy = vi.spyOn(service, "retryFailedSources");
         container.querySelector('[data-action="retry-failed"]').click();
         await ws.whenReady();
         expect(retrySpy).toHaveBeenCalledTimes(1);
         expect(container.querySelectorAll(".magnet-result")).toHaveLength(3);
         expect(container.querySelector(".jhs-magnet-ws__source-errors").hidden).toBe(true);
+        expect(container.querySelector('[data-action="retry-failed"]').hidden).toBe(true);
 
         // Site picker includes default-off BTSOW & slow OMagnet; checking BTSOW triggers query
         const pickerTrigger = container.querySelector('[data-role="source-picker-trigger"]');
@@ -873,6 +949,141 @@ describe("MagnetWorkspace", () => {
         expect(newRowInfo).not.toContain("2 个文件");
         expect(newRowInfo).not.toContain("3.73 GiB");
         ws.dispose();
+    });
+
+    it("manages async nativeState lifecycle (loading -> empty auto-switch, error/auth-required stay on native) and clears dead source filter", async () => {
+        const hashExt = "c".repeat(40);
+        let u9a9ReturnsEmpty = false;
+        const { service } = createMockMagnetService({
+            search: async (id) => {
+                if (id === "u9a9" && !u9a9ReturnsEmpty) {
+                    return [{ title: "ASYNC-001 4K", magnet: `magnet:?xt=urn:btih:${hashExt}`, seeders: 20 }];
+                }
+                return [];
+            },
+        });
+        const aggSpy = vi.spyOn(service, "aggregate");
+
+        // 1. loading -> stays on native tab, aggregate tab manually clickable; ready with 0 items auto-switches
+        const c1 = document.createElement("div");
+        document.body.append(c1);
+        const ws1 = createMagnetWorkspace({
+            container: c1,
+            magnetService: service,
+            carNum: "ASYNC-001",
+            mode: "tabs",
+            defaultTab: "native",
+            nativeState: { status: "loading", message: "正在抓取站内磁力" },
+            nativeItems: [],
+        });
+        expect(ws1.activeTab).toBe("native");
+        expect(c1.querySelector('[data-jhs-role="native-magnets"]')).not.toBeNull();
+        expect(c1.querySelector(".jhs-magnet-ws__native-state").hidden).toBe(false);
+        expect(c1.querySelector(".jhs-magnet-ws__native-state").textContent).toContain("正在加载站内磁力");
+        expect(c1.querySelector('[data-tab="aggregate"]').disabled).toBe(false);
+        expect(aggSpy).not.toHaveBeenCalled();
+
+        ws1.setNativeItems([], { status: "ready" });
+        await ws1.whenReady();
+        expect(c1.querySelector('[data-tab="native"]').textContent).toBe("站内磁力 (0)");
+        expect(ws1.activeTab).toBe("aggregate");
+        expect(aggSpy).toHaveBeenCalledTimes(1);
+
+        // If activeSourceFilter's source drops to 0 results on refresh, activeSourceFilter auto-clears to avoid deadlock
+        c1.querySelector('.jhs-magnet-source-chip[data-source-id="u9a9"]').click();
+        expect(ws1.activeSourceFilter).toBe("u9a9");
+        u9a9ReturnsEmpty = true;
+        await ws1.loadAggregate({ refreshCache: true });
+        expect(ws1.activeSourceFilter).toBe("");
+        expect(c1.querySelector('.jhs-magnet-source-chip[data-source-id="u9a9"]')).toBeNull();
+        ws1.dispose();
+
+        // 2. Manual tab click during loading prevents later auto-switch override
+        aggSpy.mockClear();
+        u9a9ReturnsEmpty = false;
+        const c2 = document.createElement("div");
+        document.body.append(c2);
+        const ws2 = createMagnetWorkspace({
+            container: c2,
+            magnetService: service,
+            carNum: "ASYNC-002",
+            mode: "tabs",
+            nativeState: { status: "loading" },
+            nativeItems: [],
+        });
+        c2.querySelector('[data-tab="aggregate"]').click();
+        await ws2.whenReady();
+        c2.querySelector('[data-tab="native"]').click();
+        expect(ws2.activeTab).toBe("native");
+        ws2.setNativeItems([], { status: "ready" });
+        expect(ws2.activeTab).toBe("native");
+        ws2.dispose();
+
+        // 3. error & auth-required never auto-switch away, show reason + action button, and allow manual switch to aggregate
+        aggSpy.mockClear();
+        const retryNative = vi.fn();
+        const loginJavdb = vi.fn();
+        const c3 = document.createElement("div");
+        document.body.append(c3);
+        const ws3 = createMagnetWorkspace({
+            container: c3,
+            magnetService: service,
+            carNum: "ASYNC-003",
+            mode: "tabs",
+            sortMode: "date-asc",
+            nativeState: { status: "error", message: "HTTP 502", actionLabel: "重试", onAction: retryNative },
+            nativeItems: [],
+        });
+        expect(ws3.activeTab).toBe("native");
+        expect(aggSpy).not.toHaveBeenCalled();
+        expect(c3.querySelector(".jhs-magnet-ws__native-state").textContent).toContain("HTTP 502");
+        expect(c3.querySelector('button[data-sort-group="date"]').textContent).toBe("日期 ↑");
+        expect(c3.querySelector('button[data-sort-group="date"]').getAttribute("aria-pressed")).toBe("true");
+        c3.querySelector('[data-action="native-state-action"]').click();
+        expect(retryNative).toHaveBeenCalledTimes(1);
+
+        ws3.setNativeState({ status: "auth-required", message: "请先登录账号", actionLabel: "登录 JavDB", onAction: loginJavdb });
+        expect(ws3.activeTab).toBe("native");
+        expect(c3.querySelector(".jhs-magnet-ws__native-state").textContent).toContain("请先登录账号");
+        c3.querySelector('[data-action="native-state-action"]').click();
+        expect(loginJavdb).toHaveBeenCalledTimes(1);
+
+        c3.querySelector('[data-tab="aggregate"]').click();
+        await ws3.whenReady();
+        expect(ws3.activeTab).toBe("aggregate");
+        expect(aggSpy).toHaveBeenCalledTimes(1);
+        ws3.dispose();
+
+        // 4. Legacy sortMode "date" & "size-asc" echo on 5-segment sort capsule, and autoSwitchOnEmpty: false stays on native
+        aggSpy.mockClear();
+        const c4 = document.createElement("div");
+        document.body.append(c4);
+        const ws4 = createMagnetWorkspace({
+            container: c4,
+            magnetService: service,
+            carNum: "ASYNC-004",
+            mode: "tabs",
+            sortMode: "date",
+            nativeState: { status: "loading" },
+            nativeItems: [],
+        });
+        const legacyDateBtn = c4.querySelector('button[data-sort-group="date"]');
+        expect(legacyDateBtn.textContent).toBe("日期 ↓");
+        expect(legacyDateBtn.getAttribute("data-sort")).toBe("date-desc");
+        expect(legacyDateBtn.getAttribute("aria-pressed")).toBe("true");
+        legacyDateBtn.click();
+        expect(ws4.sortMode).toBe("date-asc");
+        expect(legacyDateBtn.textContent).toBe("日期 ↑");
+
+        ws4.sortMode = "size-asc";
+        const sizeBtn = c4.querySelector('button[data-sort-group="size"]');
+        expect(sizeBtn.textContent).toBe("大小 ↑");
+        expect(sizeBtn.getAttribute("aria-pressed")).toBe("true");
+
+        ws4.setNativeItems([], { status: "ready", autoSwitchOnEmpty: false });
+        expect(ws4.activeTab).toBe("native");
+        expect(aggSpy).not.toHaveBeenCalled();
+        ws4.dispose();
     });
 });
 

@@ -13,10 +13,10 @@ import { calcMagnetScore, getMagnetQualitySignals, magnetGrade } from "../../cor
 export const MAGNET_RESULTS_STYLES = `
 .jhs-magnet-view{display:grid;gap:var(--jhs-space-2);min-width:0;color:var(--jhs-text)}
 .jhs-magnet-items{display:grid;min-width:0;border:1px solid var(--jhs-border);border-radius:var(--jhs-radius-md);background:var(--jhs-surface);overflow:hidden}
-.jhs-magnet-view .magnet-result{display:grid;gap:var(--jhs-space-1);min-width:0;padding:var(--jhs-space-3) var(--jhs-space-4);border-bottom:1px solid var(--jhs-border)}
+.jhs-magnet-view .magnet-result{display:grid;gap:var(--jhs-space-2);min-width:0;padding:var(--jhs-space-3) var(--jhs-space-4);border-bottom:1px solid var(--jhs-border)}
 .jhs-magnet-view .magnet-result:last-child{border-bottom:0}
 .jhs-magnet-view .magnet-result:hover{background:var(--jhs-surface-hover)}
-.jhs-magnet-view .magnet-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--jhs-space-1) var(--jhs-space-2);margin:0;min-width:0;font-weight:var(--jhs-font-weight-semibold)}
+.jhs-magnet-view .magnet-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--jhs-space-1) var(--jhs-space-2);width:100%;margin:0;min-width:0;font-weight:var(--jhs-font-weight-semibold)}
 .jhs-magnet-view .magnet-title a{min-width:0;max-width:100%;color:var(--jhs-text);text-decoration:none;overflow-wrap:anywhere}
 .jhs-magnet-view .magnet-title a:hover{color:var(--jhs-accent);text-decoration:underline}
 .jhs-magnet-badges{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1)}
@@ -24,6 +24,8 @@ export const MAGNET_RESULTS_STYLES = `
 .jhs-magnet-score--high{background:var(--jhs-success-tint);color:var(--jhs-success-text)}
 .jhs-magnet-score--mid{background:var(--jhs-warning-tint);color:var(--jhs-warning-text)}
 .jhs-magnet-score--low{background:var(--jhs-surface-2);color:var(--jhs-text-muted)}
+.jhs-magnet-view .magnet-result__body{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:var(--jhs-space-2) var(--jhs-space-3);min-width:0}
+.jhs-magnet-view .magnet-result__meta{display:grid;gap:var(--jhs-space-1);min-width:0}
 .jhs-magnet-view .magnet-info{display:flex;flex-wrap:wrap;gap:var(--jhs-space-1) var(--jhs-space-3);color:var(--jhs-text-muted);font-size:var(--jhs-font-size-xs);overflow-wrap:anywhere}
 .jhs-magnet-view .magnet-tags{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1)}
 .jhs-magnet-view .magnet-tags:empty{display:none}
@@ -31,11 +33,17 @@ export const MAGNET_RESULTS_STYLES = `
 .jhs-magnet-sources>summary{cursor:pointer;user-select:none;color:var(--jhs-accent-text)}
 .jhs-magnet-sources__list{display:grid;gap:var(--jhs-space-1);margin:var(--jhs-space-1) 0 0;padding-left:var(--jhs-space-4)}
 .jhs-magnet-sources__item{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1) var(--jhs-space-2)}
-.jhs-magnet-view .magnet-copy{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-2);margin-top:var(--jhs-space-1)}
+.jhs-magnet-view .magnet-copy{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--jhs-space-2);margin-top:0}
+.jhs-magnet-view .magnet-copy .jhs-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;height:var(--jhs-control-height-sm);min-height:var(--jhs-control-height-sm);padding:0 var(--jhs-space-2);margin:0;font-size:var(--jhs-font-size-xs);line-height:1;vertical-align:middle;white-space:nowrap}
 .jhs-magnet-extra-slot{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1)}
 .jhs-magnet-extra-slot:empty{display:none}
 .jhs-magnet-view--compact .magnet-result{padding:var(--jhs-space-2) var(--jhs-space-3)}
-.jhs-magnet-view--compact .magnet-copy{gap:var(--jhs-space-1)}
+.jhs-magnet-view--compact .magnet-result__body{grid-template-columns:minmax(0,1fr)}
+.jhs-magnet-view--compact .magnet-copy{justify-content:flex-start;gap:var(--jhs-space-1)}
+@media (max-width:640px){
+.jhs-magnet-view .magnet-result__body{grid-template-columns:minmax(0,1fr)}
+.jhs-magnet-view .magnet-copy{justify-content:flex-start}
+}
 `;
 
 const UNCENSORED_PATTERN = /无码|無碼|破解|uncensored|(?:-|\b)u(?:c)?\b/i;
@@ -265,6 +273,7 @@ export class MagnetResultsView {
         this.onCopy = typeof cfg.onCopy === "function" ? cfg.onCopy : undefined;
         this.emptyText = typeof cfg.emptyText === "string" ? cfg.emptyText : "";
         this.showControls = cfg.showControls !== false;
+        this.showSummary = Boolean(cfg.showSummary);
         this.disposed = false;
         /** @type {Set<ReturnType<typeof setTimeout>>} */ this.copyTimers = new Set();
 
@@ -501,12 +510,16 @@ export class MagnetResultsView {
             offline123Btn.setAttribute("data-provider", "123");
             copyBar.append(offline115Btn, offline123Btn);
         } else {
-            offlineBtn = /** @type {HTMLButtonElement} */ (makeEl(this.doc, "button", "jhs-btn jhs-btn--secondary magnet-hub-btn jhs-offline-btn", "离线"));
+            offlineBtn = /** @type {HTMLButtonElement} */ (makeEl(this.doc, "button", "jhs-btn jhs-btn--secondary jhs-btn--sm magnet-hub-btn jhs-offline-btn", "离线"));
             offlineBtn.type = "button";
             copyBar.append(offlineBtn);
         }
 
-        row.append(titleWrap, infoEl, sourcesEl, tagsEl, copyBar);
+        const bodyEl = makeEl(this.doc, "div", "magnet-result__body");
+        const metaEl = makeEl(this.doc, "div", "magnet-result__meta");
+        metaEl.append(infoEl, tagsEl, sourcesEl);
+        bodyEl.append(metaEl, copyBar);
+        row.append(titleWrap, bodyEl);
         return {
             row,
             record: /** @type {Record<string, any>} */ ({}),
@@ -565,7 +578,7 @@ export class MagnetResultsView {
         refs.infoEl.textContent = infoParts.join(" · ");
 
         const sourceEntries = normalizeSourceEntries(record);
-        const showDetails = sourceEntries.length >= 2 || (sourceEntries.length === 1 && Boolean(sourceEntries[0].src || sourceEntries[0].files.length));
+        const showDetails = sourceEntries.length >= 2;
         refs.sourcesEl.hidden = !showDetails;
         if (showDetails) {
             refs.sourcesSummary.textContent = `来源明细 (${sourceEntries.length})`;
@@ -650,9 +663,16 @@ export class MagnetResultsView {
             }
         }
         this.listEl.hidden = selected.length === 0;
-        this.summaryEl.textContent = selected.length
-            ? `显示 ${selected.length} 条资源`
-            : (this.emptyText || "当前筛选无匹配资源");
+        if (selected.length === 0) {
+            this.summaryEl.hidden = false;
+            this.summaryEl.textContent = this.emptyText || "当前筛选无匹配资源";
+        } else if (this.showSummary) {
+            this.summaryEl.hidden = false;
+            this.summaryEl.textContent = `显示 ${selected.length} 条资源`;
+        } else {
+            this.summaryEl.hidden = true;
+            this.summaryEl.textContent = "";
+        }
         if (focused && typeof /** @type {any} */ (focused).focus === "function" && focused.isConnected && this.doc.activeElement !== focused) {
             /** @type {HTMLElement} */ (focused).focus({ preventScroll: true });
         }

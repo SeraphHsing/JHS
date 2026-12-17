@@ -201,8 +201,14 @@ button[aria-pressed="true"].jhs-extension-button { border-color: var(--jhs-accen
 .jhs-ext-extra-results { display: grid; gap: var(--jhs-space-2); }
 .jhs-ext-drawer .jhs-magnet-ws,
 .jhs-ext-inline-detail .jhs-magnet-ws { min-width: 0; max-width: 100%; }
+.jhs-ext-drawer .jhs-magnet-ws__header,
+.jhs-ext-inline-detail .jhs-magnet-ws__header { min-width: 0; max-width: 100%; padding: var(--jhs-space-2); }
 .jhs-ext-drawer .jhs-magnet-ws__toolbar,
 .jhs-ext-inline-detail .jhs-magnet-ws__toolbar,
+.jhs-ext-drawer .jhs-magnet-ws__controls-left,
+.jhs-ext-inline-detail .jhs-magnet-ws__controls-left,
+.jhs-ext-drawer .jhs-magnet-ws__secondary,
+.jhs-ext-inline-detail .jhs-magnet-ws__secondary,
 .jhs-ext-drawer .jhs-magnet-ws__sort-bar,
 .jhs-ext-inline-detail .jhs-magnet-ws__sort-bar,
 .jhs-ext-drawer .jhs-magnet-ws__filter-bar,
@@ -228,8 +234,10 @@ button[aria-pressed="true"].jhs-extension-button { border-color: var(--jhs-accen
 .jhs-ext-inline-detail .jhs-ext-drawer__body { padding: var(--jhs-space-3); gap: var(--jhs-space-3); }
 .jhs-ext-inline-detail .jhs-magnet-ws--compact .jhs-btn--sm,
 .jhs-ext-inline-detail .jhs-magnet-ws--compact .jhs-chip { min-height: 26px; padding: var(--jhs-space-half) var(--jhs-space-2); font-size: var(--jhs-font-size-xs); }
+.jhs-ext-inline-detail .jhs-magnet-ws--compact .jhs-magnet-ws__sort-bar .jhs-segmented__item { min-height: 26px; padding: 0 var(--jhs-space-2); font-size: var(--jhs-font-size-xs); }
 .jhs-ext-inline-detail .jhs-magnet-view--compact .magnet-result { padding: var(--jhs-space-2); }
 .jhs-ext-inline-detail .jhs-magnet-view--compact .magnet-copy { gap: var(--jhs-space-1); }
+.jhs-ext-inline-detail .jhs-magnet-view--compact .magnet-copy .jhs-btn { height: 26px; min-height: 26px; padding: 0 var(--jhs-space-2); line-height: 1; }
 .jhs-ext-gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-top: 10px; }
 .jhs-ext-gallery-item { padding: 0; border: 1px solid var(--jhs-border); border-radius: var(--jhs-radius-xs); overflow: hidden; background: var(--jhs-surface-2); cursor: pointer; aspect-ratio: 16 / 10; }
 .jhs-ext-gallery-item img { width: 100%; height: 100%; object-fit: cover; display: block; }

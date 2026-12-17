@@ -123,7 +123,37 @@ function trackErrors(page) {
   return { consoleErrors, pageErrors };
 }
 
-test("default native-replace dual tabs: zero initial requests, ed2k & offline receipt, lazy aggregate, chip filter, retry-failed only, and mode restore", async ({ page, context }) => {
+async function assertMagnetCardGeometry(pane, projectName) {
+  const row = pane.locator(".magnet-result").first();
+  await expect(row).toBeVisible();
+  const rowBox = await row.boundingBox();
+  const titleBox = await row.locator(".magnet-title").boundingBox();
+  const copyBox = await row.locator(".magnet-copy").boundingBox();
+  expect(rowBox).not.toBeNull();
+  expect(titleBox).not.toBeNull();
+  expect(copyBox).not.toBeNull();
+
+  if (projectName === "desktop-wide") {
+    expect(copyBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 2);
+    expect(copyBox.x + copyBox.width).toBeGreaterThanOrEqual(rowBox.x + rowBox.width - 24);
+  }
+
+  const buttons = row.locator(".magnet-copy .jhs-btn:visible");
+  const btnCount = await buttons.count();
+  expect(btnCount).toBeGreaterThanOrEqual(2);
+  const boxes = [];
+  for (let i = 0; i < btnCount; i++) {
+    const box = await buttons.nth(i).boundingBox();
+    expect(box).not.toBeNull();
+    boxes.push(box);
+  }
+  const baseHeight = boxes[0].height;
+  for (const box of boxes) {
+    expect(Math.abs(box.height - baseHeight)).toBeLessThanOrEqual(1);
+  }
+}
+
+test("default native-replace dual tabs: zero initial requests, ed2k & offline receipt, lazy aggregate, chip filter, retry-failed only, and mode restore", async ({ page, context }, testInfo) => {
   const { consoleErrors, pageErrors } = trackErrors(page);
 
   await fulfillHostFixtures(context);
@@ -154,35 +184,59 @@ test("default native-replace dual tabs: zero initial requests, ed2k & offline re
   await expect(ws.locator('[data-tab="native"]')).toContainText("站内磁力 (2)");
   expect(await page.evaluate(() => window.__jhsBrowserDiagnostics.requests)).toEqual([]);
 
-  // 2. Native tab shows ED2K badge and persisted "已离线" receipt badge
+  // 2. Native tab shows ED2K badge, persisted "已离线" receipt badge, hides single-source details & checks card geometry
   const nativePane = ws.locator(".jhs-magnet-ws__native-pane");
   await expect(nativePane.locator(".magnet-result")).toHaveCount(2);
   await expect(nativePane).toContainText("ED2K");
   await expect(nativePane.locator(".jhs-magnet-receipt")).toContainText("已离线");
+  await expect(nativePane.locator(".magnet-query-status")).toBeHidden();
+  await expect(nativePane.locator("details.jhs-magnet-sources")).toHaveCount(2);
+  for (let i = 0; i < 2; i++) {
+    await expect(nativePane.locator("details.jhs-magnet-sources").nth(i)).toBeHidden();
+  }
+  await assertMagnetCardGeometry(nativePane, testInfo.project.name);
   await assertNoHorizontalOverflow(page);
 
-  // 3. Switch to aggregate tab -> lazy loads sources, shows multi-source merge & U3C3 CF_BLOCKED error
+  // 3. Switch to aggregate tab -> lazy loads sources, shows 2-row sticky header, 5 sort capsules, multi-source merge & U3C3 error
   await ws.locator('[data-tab="aggregate"]').click();
   const aggPane = ws.locator(".jhs-magnet-ws__agg-pane");
+  await expect(aggPane.locator(".jhs-magnet-ws__header")).toBeVisible();
+  await expect(aggPane.locator(".jhs-magnet-ws__sort-bar button[data-sort]")).toHaveCount(5);
+  await expect(aggPane.locator('[data-action="toggle-hidden"]')).toBeHidden();
+  await expect(aggPane.locator('[data-action="retry-failed"]')).toBeVisible();
   await expect(aggPane.locator(".magnet-result")).toHaveCount(3);
+  await expect(aggPane.locator(".magnet-query-status")).toBeHidden();
   await expect(aggPane).toContainText("多站 2");
   await expect(aggPane.locator(".jhs-magnet-ws__source-errors")).toContainText("U3C3");
   await expect(aggPane.locator(".jhs-magnet-ws__source-errors")).toContainText("CF_BLOCKED");
+  await assertMagnetCardGeometry(aggPane, testInfo.project.name);
   await assertNoHorizontalOverflow(page);
 
-  // 4. Local source chip instant filter (zero new requests)
+  // 4. Zero-result source chip (sukebei) is hidden; active source chip (u9a9) filters locally with zero new requests
+  await expect(aggPane.locator('.jhs-magnet-source-chip[data-source-id="sukebei"]')).toHaveCount(0);
   const requestsBeforeChip = await page.evaluate(() => window.__jhsBrowserDiagnostics.requests.length);
-  await aggPane.locator('.jhs-magnet-source-chip[data-source-id="sukebei"]').click();
-  await expect(aggPane.locator(".magnet-result")).toHaveCount(0);
-  await aggPane.locator('.jhs-magnet-source-chip[data-source-id="sukebei"]').click();
+  await aggPane.locator('.jhs-magnet-source-chip[data-source-id="u9a9"]').click();
+  await expect(aggPane.locator(".magnet-result")).toHaveCount(1);
+  await expect(aggPane.locator(".magnet-result").first().locator("details.jhs-magnet-sources")).toBeVisible();
+  await aggPane.locator('.jhs-magnet-source-chip[data-source-id="u9a9"]').click();
   await expect(aggPane.locator(".magnet-result")).toHaveCount(3);
   expect(await page.evaluate(() => window.__jhsBrowserDiagnostics.requests.length)).toBe(requestsBeforeChip);
 
-  // 5. Retry failed sources only -> only U3C3 re-queries and succeeds
+  // 4b. 5-segment sort capsule toggles date direction on repeat click
+  const dateSortBtn = aggPane.locator('button[data-sort-group="date"]');
+  await dateSortBtn.click();
+  await expect(dateSortBtn).toHaveAttribute("data-sort", "date-desc");
+  await expect(dateSortBtn).toContainText("日期 ↓");
+  await dateSortBtn.click();
+  await expect(dateSortBtn).toHaveAttribute("data-sort", "date-asc");
+  await expect(dateSortBtn).toContainText("日期 ↑");
+
+  // 5. Retry failed sources only -> only U3C3 re-queries and succeeds, retry button hides afterward
   const requestsBeforeRetry = await page.evaluate(() => window.__jhsBrowserDiagnostics.requests.length);
   await aggPane.locator('[data-action="retry-failed"]').click();
   await expect(aggPane.locator(".magnet-result")).toHaveCount(4);
   await expect(aggPane.locator(".jhs-magnet-ws__source-errors")).toBeHidden();
+  await expect(aggPane.locator('[data-action="retry-failed"]')).toBeHidden();
   const newRequests = await page.evaluate((from) => window.__jhsBrowserDiagnostics.requests.slice(from).map((r) => r.url), requestsBeforeRetry);
   expect(newRequests.length).toBeGreaterThanOrEqual(1);
   expect(newRequests.every((url) => url.startsWith("https://u3c3.com/"))).toBe(true);

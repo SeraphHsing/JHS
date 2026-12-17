@@ -12,34 +12,45 @@ export const MAGNET_WORKSPACE_STYLES = `
 .jhs-magnet-ws__tabs-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--jhs-space-2)}
 .jhs-magnet-ws__default-tab{display:inline-flex;align-items:center;gap:var(--jhs-space-2);font-size:var(--jhs-font-size-xs);color:var(--jhs-text-muted)}
 .jhs-magnet-ws__default-tab select{min-height:var(--jhs-control-height-sm);padding:var(--jhs-space-1) var(--jhs-space-2);font-size:var(--jhs-font-size-xs)}
-.jhs-magnet-ws__toolbar,.jhs-magnet-ws__sort-bar,.jhs-magnet-ws__filter-bar,.jhs-magnet-ws__source-chips,.jhs-magnet-ws__actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1)}
-.jhs-magnet-ws__toolbar{justify-content:space-between;gap:var(--jhs-space-2)}
-.jhs-magnet-ws__source-picker{position:relative;display:inline-flex}
+.jhs-magnet-ws__agg-pane{display:grid;gap:var(--jhs-space-2);min-width:0}
+.jhs-magnet-ws__header{position:sticky;top:0;z-index:var(--jhs-z-content);display:grid;gap:var(--jhs-space-2);padding:var(--jhs-space-2) var(--jhs-space-3);border:1px solid var(--jhs-border);border-radius:var(--jhs-radius-md);background:var(--jhs-surface-2)}
+.jhs-magnet-ws__toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--jhs-space-2);min-width:0}
+.jhs-magnet-ws__controls-left{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-2);flex:1 1 360px;min-width:0}
+.jhs-magnet-ws__secondary{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1) var(--jhs-space-2);min-width:0}
+.jhs-magnet-ws__sort-bar{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-half);padding:var(--jhs-space-half);border:1px solid var(--jhs-border);border-radius:var(--jhs-radius-md);background:var(--jhs-surface)}
+.jhs-magnet-ws__sort-bar .jhs-segmented__item{min-height:28px;padding:0 var(--jhs-space-2);font-size:var(--jhs-font-size-xs);white-space:nowrap}
+.jhs-magnet-ws__sort-bar .jhs-segmented__item[aria-pressed="true"]{background:var(--jhs-accent-tint);color:var(--jhs-accent-text);box-shadow:inset 0 -2px 0 var(--jhs-accent)}
+.jhs-magnet-ws__filter-bar,.jhs-magnet-ws__source-chips,.jhs-magnet-ws__actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-1);min-width:0}
+.jhs-magnet-ws__source-chips:empty{display:none}
+.jhs-magnet-ws__source-picker{position:relative;display:inline-flex;flex-shrink:0}
 .jhs-magnet-ws__source-menu{left:0;right:auto;min-width:220px;max-height:260px;overflow-y:auto}
 .jhs-magnet-ws__source-item{justify-content:space-between}
 .jhs-magnet-ws__source-slow{font-size:var(--jhs-font-size-xs);color:var(--jhs-warning-text)}
-.jhs-magnet-ws__keyword{min-width:150px;flex:1 1 160px;min-height:var(--jhs-control-height-sm);padding:var(--jhs-space-1) var(--jhs-space-2);font-size:var(--jhs-font-size-xs)}
-.jhs-magnet-ws__sort-bar .jhs-btn[aria-pressed="true"],.jhs-magnet-ws__filter-bar .jhs-chip[aria-pressed="true"],.jhs-magnet-source-chip[aria-pressed="true"]{border-color:var(--jhs-accent);background:var(--jhs-accent-tint);color:var(--jhs-accent-text)}
+.jhs-magnet-ws__keyword{min-width:130px;flex:1 1 150px;min-height:var(--jhs-control-height-sm);padding:var(--jhs-space-1) var(--jhs-space-2);font-size:var(--jhs-font-size-xs);background:var(--jhs-surface)}
+.jhs-magnet-ws__filter-bar .jhs-chip[aria-pressed="true"],.jhs-magnet-source-chip[aria-pressed="true"]{border-color:var(--jhs-accent);background:var(--jhs-accent-tint);color:var(--jhs-accent-text)}
 .jhs-magnet-source-chip{cursor:pointer}
 .jhs-magnet-source-chip.is-error,.jhs-magnet-source-chip.is-timeout{border-color:var(--jhs-danger);background:var(--jhs-danger-tint);color:var(--jhs-danger-text)}
 .jhs-magnet-source-chip.is-partial{border-color:var(--jhs-warning);background:var(--jhs-warning-tint);color:var(--jhs-warning-text)}
-.jhs-magnet-source-chip.is-ok{border-color:var(--jhs-border);background:var(--jhs-surface-2);color:var(--jhs-text)}
-.jhs-magnet-ws__stats{font-size:var(--jhs-font-size-xs);color:var(--jhs-text-muted)}
+.jhs-magnet-source-chip.is-ok{border-color:var(--jhs-border);background:var(--jhs-surface);color:var(--jhs-text)}
+.jhs-magnet-ws__stats{font-size:var(--jhs-font-size-xs);color:var(--jhs-text-muted);white-space:nowrap}
+.jhs-magnet-ws__stats:empty{display:none}
 .jhs-magnet-ws__source-errors,.jhs-magnet-ws__native-filter{display:flex;flex-wrap:wrap;align-items:center;gap:var(--jhs-space-2);padding:var(--jhs-space-2) var(--jhs-space-3);border:1px solid var(--jhs-border);border-radius:var(--jhs-radius-sm);background:var(--jhs-surface-2);font-size:var(--jhs-font-size-xs);color:var(--jhs-text-muted)}
 .jhs-magnet-ws__source-errors{border-color:var(--jhs-danger);background:var(--jhs-danger-tint);color:var(--jhs-danger-text)}
 .jhs-magnet-ws__error-item{display:inline-flex;align-items:center;gap:var(--jhs-space-1)}
+.jhs-magnet-ws__filters-fold{min-width:0;max-width:100%}
 .jhs-magnet-ws__filters-fold>summary{cursor:pointer;font-size:var(--jhs-font-size-xs);color:var(--jhs-text-muted);margin-bottom:var(--jhs-space-1)}
+.jhs-magnet-ws__native-state{min-height:96px;padding:var(--jhs-space-4)}
 .jhs-magnet-ws--compact{gap:var(--jhs-space-2)}
+.jhs-magnet-ws--compact .jhs-magnet-ws__header{padding:var(--jhs-space-2)}
+.jhs-magnet-ws--compact .jhs-magnet-ws__controls-left{flex:1 1 100%}
 `;
 
-const SORT_OPTIONS = Object.freeze([
-    ["quality", "综合质量"],
-    ["sources", "多站优先"],
-    ["seeders", "做种"],
-    ["date-desc", "最新"],
-    ["date-asc", "最早"],
-    ["size-desc", "大小降"],
-    ["size-asc", "大小升"],
+const SORT_ITEMS = Object.freeze([
+    { key: "quality", label: "综合", defaultSort: "quality" },
+    { key: "sources", label: "多站", defaultSort: "sources" },
+    { key: "seeders", label: "做种", defaultSort: "seeders" },
+    { key: "date", label: "日期 ↓", descSort: "date-desc", ascSort: "date-asc", descLabel: "日期 ↓", ascLabel: "日期 ↑" },
+    { key: "size", label: "大小 ↓", descSort: "size-desc", ascSort: "size-asc", descLabel: "大小 ↓", ascLabel: "大小 ↑" },
 ]);
 
 const FILTER_OPTIONS = Object.freeze([
@@ -115,18 +126,21 @@ export class MagnetWorkspace {
         /** @type {"native" | "aggregate"} */
         this.defaultTab = options.defaultTab === "aggregate" ? "aggregate" : "native";
         this.compact = Boolean(options.compact);
-        this.sortMode = String(options.sortMode || "quality");
+        this._sortMode = String(options.sortMode || "quality");
         /** @type {Set<string>} */ this.activeFilters = new Set(Array.isArray(options.filters) ? options.filters : []);
         this.keywordFilter = "";
         this.activeSourceFilter = "";
         this.showHidden = Boolean(options.showHidden);
         this.hideLowQuality = parseBooleanSetting(options.hideLowQuality ?? options.enableMagnetsFilter, false);
         this.nativeFilterRestored = false;
+        this.autoSwitchOnEmpty = options.autoSwitchOnEmpty !== false;
+        this.userSelectedTab = false;
 
         this.carNum = String(options.carNum || options.movieContext?.carNum || "").trim();
         this.searchKeyword = String(options.keyword || this.carNum || "").trim();
         this.movieContext = options.movieContext ?? (this.carNum ? { carNum: this.carNum } : null);
         this.nativeItems = Array.isArray(options.nativeItems) ? [...options.nativeItems] : [];
+        this.nativeState = this._normalizeNativeState(options.nativeState);
 
         if (this.carNum && this.nativeItems.length && typeof this.magnetService.seedNativeRows === "function") {
             this.magnetService.seedNativeRows(this.carNum, this.nativeItems);
@@ -162,8 +176,11 @@ export class MagnetWorkspace {
         this.nativePane = dom.nativePane;
         this.nativeFilterBar = dom.nativeFilterBar;
         this.nativeFilterText = dom.nativeFilterText;
+        this.nativeStateEl = dom.nativeStateEl;
+        this.nativeHost = dom.nativeHost;
         this.nativeView = dom.nativeView;
         this.aggPane = dom.aggPane;
+        this.aggHeader = dom.aggHeader;
         this.pickerTrigger = dom.pickerTrigger;
         this.pickerMenu = dom.pickerMenu;
         this.refreshBtn = dom.refreshBtn;
@@ -178,16 +195,86 @@ export class MagnetWorkspace {
         this.aggregateView = dom.aggregateView;
 
         this._renderSourcePicker();
+        this._syncSortBar();
 
         if (this.mode === "tabs") {
-            /** @type {"native" | "aggregate"} */
-            const initialTab = this.nativeItems.length === 0 ? "aggregate" : this.defaultTab;
+            this._syncNativeTabLabel();
             this._renderNative();
-            this.setActiveTab(initialTab, { autoLoad: options.autoStart !== false });
+            const shouldAutoSwitch = this.nativeState.status === "ready"
+                && this.nativeItems.length === 0
+                && this.autoSwitchOnEmpty
+                && this._hasAvailableAggregateSources();
+            /** @type {"native" | "aggregate"} */
+            const initialTab = shouldAutoSwitch ? "aggregate" : this.defaultTab;
+            this.setActiveTab(initialTab, { autoLoad: options.autoStart !== false, userInitiated: false });
         } else if (options.autoStart !== false && this.searchKeyword) {
             this.activeTab = "aggregate";
             void this.loadAggregate();
         }
+    }
+
+    get sortMode() {
+        return this._sortMode;
+    }
+
+    set sortMode(value) {
+        this._sortMode = String(value || "quality");
+        if (this.sortBar) this._syncSortBar();
+    }
+
+    /** @param {any} state */
+    _normalizeNativeState(state) {
+        if (!state || typeof state !== "object" || !state.status) {
+            return { status: "ready", message: "", actionLabel: "", onAction: undefined };
+        }
+        const status = ["idle", "loading", "ready", "error", "auth-required"].includes(state.status)
+            ? state.status
+            : "ready";
+        return {
+            status,
+            message: typeof state.message === "string" ? state.message : "",
+            actionLabel: typeof state.actionLabel === "string" ? state.actionLabel : "",
+            onAction: typeof state.onAction === "function" ? state.onAction : undefined,
+        };
+    }
+
+    _hasAvailableAggregateSources() {
+        if (!this.searchKeyword) return false;
+        return this.selectedSourceIds.size > 0 || this.availableSources.some((src) => src.enabled !== false);
+    }
+
+    _syncNativeTabLabel() {
+        if (!this.nativeTabBtn) return;
+        if (this.nativeState.status === "loading" && this.nativeItems.length === 0) {
+            this.nativeTabBtn.textContent = "站内磁力 (加载中)";
+            return;
+        }
+        this.nativeTabBtn.textContent = `站内磁力 (${this.nativeItems.length})`;
+    }
+
+    _syncSortBar() {
+        if (!this.sortBar) return;
+        for (const btn of this.sortBar.querySelectorAll("button[data-sort-group]")) {
+            const group = btn.getAttribute("data-sort-group");
+            const item = SORT_ITEMS.find((entry) => entry.key === group);
+            if (!item) continue;
+            if (item.descSort && item.ascSort) {
+                const isAsc = this._sortMode === item.ascSort;
+                const isDesc = this._sortMode === item.descSort || (item.key === "date" && this._sortMode === "date");
+                btn.setAttribute("data-sort", isAsc ? item.ascSort : item.descSort);
+                btn.textContent = isAsc ? item.ascLabel : item.descLabel;
+                btn.setAttribute("aria-pressed", String(isAsc || isDesc));
+            } else {
+                btn.setAttribute("aria-pressed", String(this._sortMode === item.defaultSort));
+            }
+        }
+    }
+
+    /** @param {Record<string, any> | null | undefined} st */
+    _shouldShowSourceChip(st) {
+        if (!st) return false;
+        if (st.status === "pending" || ["error", "timeout", "partial"].includes(st.status)) return true;
+        return st.status === "ok" && Number(st.count) > 0;
     }
 
     _resolveAvailableSources() {
@@ -226,6 +313,8 @@ export class MagnetWorkspace {
         /** @type {HTMLElement | null} */ let nativePane = null;
         /** @type {HTMLElement | null} */ let nativeFilterBar = null;
         /** @type {HTMLElement | null} */ let nativeFilterText = null;
+        /** @type {HTMLElement | null} */ let nativeStateEl = null;
+        /** @type {HTMLElement | null} */ let nativeHost = null;
         /** @type {MagnetResultsView | null} */ let nativeView = null;
 
         if (this.mode === "tabs") {
@@ -262,8 +351,8 @@ export class MagnetWorkspace {
             tabsBar.append(tabList, defaultWrap);
             this.root.append(tabsBar);
 
-            this.scope.listen(nativeTabBtn, "click", () => this.setActiveTab("native"));
-            this.scope.listen(aggTabBtn, "click", () => this.setActiveTab("aggregate"));
+            this.scope.listen(nativeTabBtn, "click", () => this.setActiveTab("native", { userInitiated: true }));
+            this.scope.listen(aggTabBtn, "click", () => this.setActiveTab("aggregate", { userInitiated: true }));
             this.scope.listen(selectEl, "change", () => {
                 const next = selectEl.value === "aggregate" ? "aggregate" : "native";
                 this.defaultTab = next;
@@ -271,6 +360,7 @@ export class MagnetWorkspace {
             });
 
             nativePane = createEl(doc, "div", "jhs-magnet-ws__native-pane");
+            nativePane.setAttribute("data-jhs-role", "native-magnets");
             nativeFilterBar = createEl(doc, "div", "jhs-magnet-ws__native-filter");
             nativeFilterBar.hidden = true;
             nativeFilterText = createEl(doc, "span");
@@ -284,8 +374,10 @@ export class MagnetWorkspace {
                 this.options.onFilterLowQualityToggle?.(false);
             });
 
-            const nativeHost = createEl(doc, "div");
-            nativePane.append(nativeFilterBar, nativeHost);
+            nativeStateEl = createEl(doc, "div", "jhs-state jhs-magnet-ws__native-state");
+            nativeStateEl.hidden = true;
+            nativeHost = createEl(doc, "div");
+            nativePane.append(nativeFilterBar, nativeStateEl, nativeHost);
             nativeView = new MagnetResultsView(nativeHost, this.jquery, {
                 ...this._sharedResultOptions(),
                 sort: this.sortMode,
@@ -297,8 +389,10 @@ export class MagnetWorkspace {
         const aggPane = createEl(doc, "div", "jhs-magnet-ws__agg-pane");
         this.root.append(aggPane);
 
-        // Top toolbar: Site picker + Action buttons
+        // Sticky light-surface header (2 compact rows)
+        const aggHeader = createEl(doc, "div", "jhs-magnet-ws__header");
         const toolbar = createEl(doc, "div", "jhs-magnet-ws__toolbar");
+        const controlsLeft = createEl(doc, "div", "jhs-magnet-ws__controls-left");
         const pickerWrap = createEl(doc, "div", "jhs-magnet-ws__source-picker");
         const pickerTrigger = /** @type {HTMLButtonElement} */ (createEl(doc, "button", "jhs-btn jhs-btn--secondary jhs-btn--sm"));
         pickerTrigger.type = "button";
@@ -325,6 +419,8 @@ export class MagnetWorkspace {
             }
         });
 
+        const statsEl = createEl(doc, "span", "jhs-magnet-ws__stats");
+        statsEl.setAttribute("role", "status");
         const actions = createEl(doc, "div", "jhs-magnet-ws__actions");
         const refreshBtn = /** @type {HTMLButtonElement} */ (createEl(doc, "button", "jhs-btn jhs-btn--secondary jhs-btn--sm", "刷新"));
         refreshBtn.type = "button";
@@ -333,11 +429,13 @@ export class MagnetWorkspace {
         retryFailedBtn.type = "button";
         retryFailedBtn.setAttribute("data-action", "retry-failed");
         retryFailedBtn.disabled = true;
+        retryFailedBtn.hidden = true;
         const toggleHiddenBtn = /** @type {HTMLButtonElement} */ (createEl(doc, "button", "jhs-btn jhs-btn--ghost jhs-btn--sm", "显示被过滤项"));
         toggleHiddenBtn.type = "button";
         toggleHiddenBtn.setAttribute("data-action", "toggle-hidden");
         toggleHiddenBtn.setAttribute("aria-pressed", String(this.showHidden));
-        actions.append(refreshBtn, retryFailedBtn, toggleHiddenBtn);
+        toggleHiddenBtn.hidden = !this.showHidden;
+        actions.append(statsEl, refreshBtn, retryFailedBtn, toggleHiddenBtn);
 
         this.scope.listen(refreshBtn, "click", () => { void this.loadAggregate({ refreshCache: true }); });
         this.scope.listen(retryFailedBtn, "click", () => { void this.retryFailed(); });
@@ -347,32 +445,49 @@ export class MagnetWorkspace {
             this._syncVisibleResults();
         });
 
-        toolbar.append(pickerWrap, actions);
-
-        // Sort bar (7 modes)
-        const sortBar = createEl(doc, "div", "jhs-magnet-ws__sort-bar");
+        // 5-segment compact sort capsule
+        const sortBar = createEl(doc, "div", "jhs-segmented jhs-magnet-ws__sort-bar");
         sortBar.setAttribute("role", "group");
         sortBar.setAttribute("aria-label", "排序方式");
-        for (const [mode, label] of SORT_OPTIONS) {
-            const btn = /** @type {HTMLButtonElement} */ (createEl(doc, "button", "jhs-btn jhs-btn--secondary jhs-btn--sm", label));
+        for (const item of SORT_ITEMS) {
+            const btn = /** @type {HTMLButtonElement} */ (createEl(doc, "button", "jhs-segmented__item", item.label));
             btn.type = "button";
-            btn.setAttribute("data-sort", mode);
-            btn.setAttribute("aria-pressed", String(mode === this.sortMode));
+            btn.setAttribute("data-sort-group", item.key);
+            btn.setAttribute("data-sort", item.descSort ?? item.defaultSort ?? "quality");
+            btn.setAttribute("aria-pressed", "false");
             sortBar.append(btn);
         }
         this.scope.listen(sortBar, "click", (event) => {
             const btn = /** @type {HTMLElement | null} */ (event.target)?.closest?.("button[data-sort]");
             if (!btn) return;
-            const nextSort = btn.getAttribute("data-sort") || "quality";
-            this.sortMode = nextSort;
-            for (const item of sortBar.querySelectorAll("button[data-sort]")) {
-                item.setAttribute("aria-pressed", String(item === btn));
+            const group = btn.getAttribute("data-sort-group") || "";
+            const item = SORT_ITEMS.find((entry) => entry.key === group);
+            let nextSort = btn.getAttribute("data-sort") || "quality";
+            if (item?.descSort && item?.ascSort) {
+                const isDesc = this._sortMode === item.descSort || (item.key === "date" && this._sortMode === "date");
+                const isAsc = this._sortMode === item.ascSort;
+                nextSort = isDesc ? item.ascSort : isAsc ? item.descSort : item.descSort;
             }
+            this.sortMode = nextSort;
             this.aggregateView.setState({ sort: nextSort });
             this.options.onSortChange?.(nextSort);
         });
 
-        // Filter bar + keyword input (collapsible in compact mode)
+        const keywordInput = /** @type {HTMLInputElement} */ (createEl(doc, "input", "jhs-field jhs-magnet-ws__keyword"));
+        keywordInput.type = "search";
+        keywordInput.placeholder = "过滤标题/文件名…";
+        keywordInput.setAttribute("data-role", "keyword-filter");
+        keywordInput.setAttribute("aria-label", "关键词过滤");
+        this.scope.listen(keywordInput, "input", () => {
+            this.keywordFilter = keywordInput.value;
+            this.aggregateView.setState({ keyword: this.keywordFilter });
+        });
+
+        controlsLeft.append(pickerWrap, sortBar, keywordInput);
+        toolbar.append(controlsLeft, actions);
+
+        // Row 2: 6 filter chips + active/failed source chips
+        const secondaryRow = createEl(doc, "div", "jhs-magnet-ws__secondary");
         const filterBar = createEl(doc, "div", "jhs-magnet-ws__filter-bar");
         for (const [key, label] of FILTER_OPTIONS) {
             const chip = /** @type {HTMLButtonElement} */ (createEl(doc, "button", "jhs-chip", label));
@@ -381,12 +496,6 @@ export class MagnetWorkspace {
             chip.setAttribute("aria-pressed", String(this.activeFilters.has(key)));
             filterBar.append(chip);
         }
-        const keywordInput = /** @type {HTMLInputElement} */ (createEl(doc, "input", "jhs-field jhs-magnet-ws__keyword"));
-        keywordInput.type = "search";
-        keywordInput.placeholder = "过滤标题/文件名…";
-        keywordInput.setAttribute("data-role", "keyword-filter");
-        keywordInput.setAttribute("aria-label", "关键词过滤");
-        filterBar.append(keywordInput);
 
         this.scope.listen(filterBar, "click", (event) => {
             const chip = /** @type {HTMLElement | null} */ (event.target)?.closest?.("button[data-filter]");
@@ -398,10 +507,6 @@ export class MagnetWorkspace {
             chip.setAttribute("aria-pressed", String(this.activeFilters.has(key)));
             this.aggregateView.setState({ filters: [...this.activeFilters] });
         });
-        this.scope.listen(keywordInput, "input", () => {
-            this.keywordFilter = keywordInput.value;
-            this.aggregateView.setState({ keyword: this.keywordFilter });
-        });
 
         /** @type {HTMLElement} */
         let filterContainer = filterBar;
@@ -412,9 +517,6 @@ export class MagnetWorkspace {
             filterContainer = fold;
         }
 
-        // Stats & clickable per-source chips & error bar
-        const statsEl = createEl(doc, "div", "jhs-magnet-ws__stats");
-        statsEl.setAttribute("role", "status");
         const sourceChipsEl = createEl(doc, "div", "jhs-magnet-ws__source-chips");
         const sourceErrorsEl = createEl(doc, "div", "jhs-magnet-ws__source-errors");
         sourceErrorsEl.hidden = true;
@@ -428,6 +530,9 @@ export class MagnetWorkspace {
             this.aggregateView.setState({ sourceId: this.activeSourceFilter });
         });
 
+        secondaryRow.append(filterContainer, sourceChipsEl);
+        aggHeader.append(toolbar, secondaryRow);
+
         const aggListHost = createEl(doc, "div", "jhs-magnet-ws__results");
         const aggregateView = new MagnetResultsView(aggListHost, this.jquery, {
             ...this._sharedResultOptions(),
@@ -436,10 +541,10 @@ export class MagnetWorkspace {
             emptyText: "暂无磁力结果",
         });
 
-        aggPane.append(toolbar, sortBar, filterContainer, statsEl, sourceChipsEl, sourceErrorsEl, aggListHost);
+        aggPane.append(aggHeader, sourceErrorsEl, aggListHost);
         return {
-            nativeTabBtn, aggTabBtn, defaultTabSelect, nativePane, nativeFilterBar, nativeFilterText, nativeView,
-            aggPane, pickerTrigger, pickerMenu, refreshBtn, retryFailedBtn, toggleHiddenBtn,
+            nativeTabBtn, aggTabBtn, defaultTabSelect, nativePane, nativeFilterBar, nativeFilterText, nativeStateEl, nativeHost, nativeView,
+            aggPane, aggHeader, pickerTrigger, pickerMenu, refreshBtn, retryFailedBtn, toggleHiddenBtn,
             sortBar, filterBar, keywordInput, statsEl, sourceChipsEl, sourceErrorsEl, aggregateView,
         };
     }
@@ -492,9 +597,10 @@ export class MagnetWorkspace {
         }
     }
 
-    /** @param {"native" | "aggregate"} tab @param {{ autoLoad?: boolean }} [opts] */
+    /** @param {"native" | "aggregate"} tab @param {{ autoLoad?: boolean, userInitiated?: boolean }} [opts] */
     setActiveTab(tab, opts = {}) {
         if (this.disposed || this.mode !== "tabs") return;
+        if (opts.userInitiated !== false) this.userSelectedTab = true;
         this.activeTab = tab;
         const isNative = tab === "native";
         this.nativeTabBtn?.setAttribute("aria-selected", String(isNative));
@@ -506,6 +612,46 @@ export class MagnetWorkspace {
         }
     }
 
+    /** @param {{ status: "idle" | "loading" | "ready" | "error" | "auth-required", message?: string, actionLabel?: string, onAction?: () => void }} state */
+    setNativeState(state) {
+        if (this.disposed) return;
+        this.nativeState = this._normalizeNativeState(state);
+        this._syncNativeTabLabel();
+        this._renderNative();
+        if (this.nativeState.status === "ready" && this.nativeItems.length === 0) {
+            this._maybeAutoSwitchOnEmpty(this.autoSwitchOnEmpty);
+        }
+    }
+
+    /** @param {Record<string, any>[]} items @param {{ status?: "idle" | "loading" | "ready" | "error" | "auth-required", message?: string, actionLabel?: string, onAction?: () => void, autoSwitchOnEmpty?: boolean }} [options] */
+    setNativeItems(items, options = {}) {
+        if (this.disposed) return;
+        this.nativeItems = Array.isArray(items) ? [...items] : [];
+        if (this.carNum && this.nativeItems.length && typeof this.magnetService.seedNativeRows === "function") {
+            this.magnetService.seedNativeRows(this.carNum, this.nativeItems);
+        }
+        const status = options.status || "ready";
+        this.nativeState = this._normalizeNativeState({ ...options, status });
+        this._syncNativeTabLabel();
+        this._renderNative();
+        const allowAutoSwitch = options.autoSwitchOnEmpty !== undefined
+            ? options.autoSwitchOnEmpty !== false
+            : this.autoSwitchOnEmpty;
+        if (this.nativeState.status === "ready" && this.nativeItems.length === 0) {
+            this._maybeAutoSwitchOnEmpty(allowAutoSwitch);
+        }
+    }
+
+    /** @param {boolean} [allowAutoSwitch] */
+    _maybeAutoSwitchOnEmpty(allowAutoSwitch = this.autoSwitchOnEmpty) {
+        if (this.disposed || this.mode !== "tabs") return false;
+        if (this.userSelectedTab || !allowAutoSwitch) return false;
+        if (this.nativeState.status !== "ready" || this.nativeItems.length > 0) return false;
+        if (!this._hasAvailableAggregateSources()) return false;
+        this.setActiveTab("aggregate", { autoLoad: this.options.autoStart !== false, userInitiated: false });
+        return true;
+    }
+
     /** @param {boolean | string} enabled */
     setHideLowQuality(enabled) {
         this.hideLowQuality = parseBooleanSetting(enabled, false);
@@ -513,8 +659,51 @@ export class MagnetWorkspace {
         this._renderNative();
     }
 
+    _renderNativeState() {
+        if (!this.nativeStateEl) return false;
+        const { status, message, actionLabel, onAction } = this.nativeState;
+        const hasState = status === "loading" || status === "error" || status === "auth-required";
+        if (!hasState) {
+            this.nativeStateEl.hidden = true;
+            this.nativeStateEl.className = "jhs-state jhs-magnet-ws__native-state";
+            this.nativeStateEl.replaceChildren();
+            return false;
+        }
+        this.nativeStateEl.hidden = false;
+        this.nativeStateEl.className = `jhs-state jhs-magnet-ws__native-state${status === "error" ? " jhs-state--error" : ""}`;
+        const content = createEl(this.doc, "div", "jhs-state__content");
+        const titleText = status === "loading"
+            ? "正在加载站内磁力…"
+            : status === "auth-required"
+                ? "需要登录以获取站内磁力"
+                : "站内磁力加载失败";
+        content.append(createEl(this.doc, "p", "jhs-state__title", titleText));
+        if (message) content.append(createEl(this.doc, "p", "jhs-state__description", message));
+        if (status !== "loading" && (actionLabel || onAction)) {
+            const btn = /** @type {HTMLButtonElement} */ (createEl(
+                this.doc,
+                "button",
+                "jhs-btn jhs-btn--secondary jhs-btn--sm",
+                actionLabel || (status === "auth-required" ? "登录 JavDB" : "重试"),
+            ));
+            btn.type = "button";
+            btn.setAttribute("data-action", "native-state-action");
+            if (onAction) btn.addEventListener("click", () => onAction());
+            content.append(btn);
+        }
+        this.nativeStateEl.replaceChildren(content);
+        return this.nativeItems.length === 0;
+    }
+
     _renderNative() {
         if (!this.nativeView) return;
+        const hideListForState = this._renderNativeState();
+        if (hideListForState) {
+            if (this.nativeFilterBar) this.nativeFilterBar.hidden = true;
+            if (this.nativeHost) this.nativeHost.hidden = true;
+            return;
+        }
+        if (this.nativeHost) this.nativeHost.hidden = false;
         const ruled = typeof this.magnetService.applyRules === "function"
             ? this.magnetService.applyRules(this.nativeItems, { settings: this.options.settings })
             : this.nativeItems;
@@ -536,7 +725,7 @@ export class MagnetWorkspace {
         this.nativeView.update(displayItems, { offlineEnabled: this.options.offlineEnabled !== false });
     }
 
-    /** @param {{ refreshCache?: boolean, carNum?: string, keyword?: string, movieContext?: Record<string, any> | null, nativeItems?: Record<string, any>[] }} [options] */
+    /** @param {{ refreshCache?: boolean, carNum?: string, keyword?: string, movieContext?: Record<string, any> | null, nativeItems?: Record<string, any>[], nativeState?: Record<string, any> }} [options] */
     async loadAggregate(options = {}) {
         if (this.disposed) return null;
         const nextCarNum = options.carNum !== undefined ? String(options.carNum || "").trim() : this.carNum;
@@ -555,14 +744,16 @@ export class MagnetWorkspace {
         }
         if (Array.isArray(options.nativeItems)) {
             this.nativeItems = [...options.nativeItems];
+            this.nativeState = this._normalizeNativeState(options.nativeState);
             if (this.carNum && this.nativeItems.length && typeof this.magnetService.seedNativeRows === "function") {
                 this.magnetService.seedNativeRows(this.carNum, this.nativeItems);
             }
-            if (this.nativeTabBtn) this.nativeTabBtn.textContent = `站内磁力 (${this.nativeItems.length})`;
+            this._syncNativeTabLabel();
             this._renderNative();
         } else if (carChanged) {
             this.nativeItems = [];
-            if (this.nativeTabBtn) this.nativeTabBtn.textContent = "站内磁力 (0)";
+            this.nativeState = this._normalizeNativeState(options.nativeState);
+            this._syncNativeTabLabel();
             this._renderNative();
         }
         if (!this.searchKeyword) return null;
@@ -760,7 +951,7 @@ export class MagnetWorkspace {
         if (this.disposed) return;
         const resolved = options.replayPatches === false ? snap : this._replayMetadataPatches(snap);
         this.snapshot = resolved;
-        if (this.activeSourceFilter && resolved.sourceStates && !resolved.sourceStates[this.activeSourceFilter]) {
+        if (this.activeSourceFilter && !this._shouldShowSourceChip(resolved.sourceStates?.[this.activeSourceFilter])) {
             this.activeSourceFilter = "";
         }
         this._syncStatsAndErrors(resolved);
@@ -774,6 +965,7 @@ export class MagnetWorkspace {
             ? this.snapshot.allItems
             : (Array.isArray(this.snapshot.items) ? this.snapshot.items : []);
         const hiddenCount = Number(this.snapshot.hiddenCount) || 0;
+        this.toggleHiddenBtn.hidden = hiddenCount === 0 && !this.showHidden;
         this.toggleHiddenBtn.setAttribute("aria-pressed", String(this.showHidden));
         this.toggleHiddenBtn.textContent = this.showHidden
             ? "恢复规则过滤"
@@ -797,11 +989,13 @@ export class MagnetWorkspace {
         const completed = Number(snap.completedCount) || 0;
         const total = Number(snap.totalCount) || 0;
         const hiddenCount = Number(snap.hiddenCount) || 0;
-        const suffix = !this.showHidden && hiddenCount > 0 ? `（已过滤 ${hiddenCount} 条）` : "";
-        this.statsEl.textContent = `${completed}/${total} 站已返回 · 去重后 ${items.length} 条 · 多站 ${multiCount}${suffix}`;
+        const suffix = !this.showHidden && hiddenCount > 0 ? ` · 过滤 ${hiddenCount}` : "";
+        this.statsEl.textContent = `${items.length} 条 · ${completed}/${total} 站${suffix}`;
+        this.statsEl.setAttribute("title", `${completed}/${total} 站已返回 · 去重后 ${items.length} 条 · 多站 ${multiCount}${!this.showHidden && hiddenCount > 0 ? ` · 已过滤 ${hiddenCount} 条` : ""}`);
 
         const states = Object.values(snap.sourceStates || {});
         const failedStates = states.filter((st) => st && ["error", "timeout", "partial"].includes(st.status));
+        this.retryFailedBtn.hidden = failedStates.length === 0;
         this.retryFailedBtn.disabled = failedStates.length === 0 || this.queryPending;
         this.sourceErrorsEl.hidden = failedStates.length === 0;
         this.sourceErrorsEl.replaceChildren();
@@ -830,7 +1024,7 @@ export class MagnetWorkspace {
         }
         const seen = new Set();
         for (const st of states) {
-            if (!st) continue;
+            if (!this._shouldShowSourceChip(st)) continue;
             seen.add(st.id);
             const statusText = st.status === "pending"
                 ? `${st.name} 查询中`

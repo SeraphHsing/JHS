@@ -100,6 +100,8 @@ describe("magnet source results and recovery", () => {
         await settled(hub);
 
         expect(hub.find(".magnet-result")).toHaveLength(1);
+        expect(hub.find('[data-action="toggle-hidden"]').prop("hidden")).toBe(true);
+        expect(hub.find('[data-action="retry-failed"]').prop("hidden")).toBe(false);
         expect(hub.find(".jhs-magnet-ws__source-errors").text()).toContain("Sukebei");
         hub.find('[data-action="retry-failed"]').trigger("click");
         await settled(hub);
@@ -108,6 +110,7 @@ describe("magnet source results and recovery", () => {
         expect(failed).toHaveBeenCalledTimes(2);
         expect(hub.find(".magnet-result")).toHaveLength(2);
         expect(hub.find(".jhs-magnet-ws__source-errors").prop("hidden")).toBe(true);
+        expect(hub.find('[data-action="retry-failed"]').prop("hidden")).toBe(true);
     });
 
     it("distinguishes complete failure from partial empty results", async () => {
@@ -116,12 +119,16 @@ describe("magnet source results and recovery", () => {
         await settled(complete);
         expect(complete.find(".jhs-magnet-ws__source-errors").text()).toContain("Sukebei");
         expect(complete.find(".jhs-magnet-ws__source-errors").text()).toContain("U9A9");
-        expect(complete.find(".jhs-magnet-ws__stats").text()).toContain("去重后 0 条");
+        expect(complete.find(".jhs-magnet-ws__stats").text()).toContain("0 条");
+        expect(complete.find(".jhs-magnet-ws__stats").text()).toContain("2/2 站");
 
         const partial = await setup({ sukebei: failed, u9a9: async () => [] }).open();
         await settled(partial);
         expect(partial.find(".jhs-magnet-ws__source-errors").text()).toContain("Sukebei");
-        expect(partial.find('.jhs-magnet-source-chip[data-source-id="u9a9"]').text()).toContain("U9A9 0");
+        expect(partial.find('.jhs-magnet-source-chip[data-source-id="sukebei"]')).toHaveLength(1);
+        // Q3: zero-result source chip is hidden while still available in source picker
+        expect(partial.find('.jhs-magnet-source-chip[data-source-id="u9a9"]')).toHaveLength(0);
+        expect(partial.find('[data-role="source-picker-menu"] input[value="u9a9"]')).toHaveLength(1);
     });
 
     it("shows empty and rule-filtered states separately and allows revealing filtered rows", async () => {
@@ -129,6 +136,7 @@ describe("magnet source results and recovery", () => {
         await settled(empty);
         expect(empty.text()).toContain("未找到匹配磁力资源");
         expect(empty.find(".jhs-magnet-ws__source-errors").prop("hidden")).toBe(true);
+        expect(empty.find('[data-action="toggle-hidden"]').prop("hidden")).toBe(true);
 
         const filtered = await setup(
             { sukebei: async () => [magnet()] },
@@ -136,6 +144,7 @@ describe("magnet source results and recovery", () => {
         ).open();
         await settled(filtered);
         expect(filtered.find(".magnet-result")).toHaveLength(0);
+        expect(filtered.find('[data-action="toggle-hidden"]').prop("hidden")).toBe(false);
         expect(filtered.find('[data-action="toggle-hidden"]').text()).toContain("显示被过滤项 (1)");
         filtered.find('[data-action="toggle-hidden"]').trigger("click");
         expect(filtered.find(".magnet-result")).toHaveLength(1);
@@ -249,6 +258,10 @@ describe("magnet source results and recovery", () => {
         expect(hub.find('[data-sort="date-desc"]').attr("aria-pressed")).toBe("true");
         expect(hub.find('[data-filter="4k"]').attr("aria-pressed")).toBe("true");
         expect(hub.find(".magnet-result")).toHaveLength(1);
+
+        hub.find('[data-sort-group="date"]').trigger("click");
+        expect(hub.find('[data-sort="date-asc"]').attr("aria-pressed")).toBe("true");
+        expect(hub.find('[data-sort-group="date"]').text()).toBe("日期 ↑");
     });
 
     it("keeps independent reports for multiple panels", async () => {

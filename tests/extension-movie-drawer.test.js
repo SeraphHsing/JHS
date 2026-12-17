@@ -872,11 +872,23 @@ describe("ExtensionMovieDrawer unified MagnetService integration", () => {
         setup.harness.container.querySelector('[data-role="source-picker-trigger"]').click();
         expect(pickerMenu?.hidden).toBe(false);
 
-        // 7 sort modes + persistence
+        // 5-segment sort capsule (covers all 7 sort modes) + persistence
         const sortBtns = [...setup.harness.container.querySelectorAll(".jhs-magnet-ws__sort-bar button[data-sort]")];
         expect(sortBtns.map((b) => b.getAttribute("data-sort"))).toEqual([
-            "quality", "sources", "seeders", "date-desc", "date-asc", "size-desc", "size-asc",
+            "quality", "sources", "seeders", "date-desc", "size-desc",
         ]);
+        const dateBtn = sortBtns.find((b) => b.getAttribute("data-sort-group") === "date");
+        dateBtn.click();
+        expect(setup.settings.set).toHaveBeenLastCalledWith("magnetSortMode", "date-desc");
+        dateBtn.click();
+        expect(dateBtn.getAttribute("data-sort")).toBe("date-asc");
+        expect(setup.settings.set).toHaveBeenLastCalledWith("magnetSortMode", "date-asc");
+        const sizeBtn = sortBtns.find((b) => b.getAttribute("data-sort-group") === "size");
+        sizeBtn.click();
+        expect(setup.settings.set).toHaveBeenLastCalledWith("magnetSortMode", "size-desc");
+        sizeBtn.click();
+        expect(sizeBtn.getAttribute("data-sort")).toBe("size-asc");
+        expect(setup.settings.set).toHaveBeenLastCalledWith("magnetSortMode", "size-asc");
         sortBtns.find((b) => b.getAttribute("data-sort") === "sources").click();
         expect(setup.settings.set).toHaveBeenCalledWith("magnetSortMode", "sources");
 
