@@ -135,9 +135,16 @@ export class JavDbHostAdapter {
     getWebAccountContext() {
         const current = new URL(this.location.href);
         const links = [...this.document.querySelectorAll("#navbar-menu-user a[href],.navbar-menu-user a[href]")];
-        const account = links.map(link => { try { return new URL(link.getAttribute("href") || "", current); } catch { return null; } })
-            .find(url => url?.origin === current.origin && /^\/users\/(?:edit|settings|account|profile)\/?$/.test(url.pathname));
-        return { origin: current.origin, accountUrl: `${current.origin}${(account || current).pathname}` };
+        const urls = links.map(link => { try { return new URL(link.getAttribute("href") || "", current); } catch { return null; } })
+            .filter(url => url?.origin === current.origin);
+        const priorities = ["/users/settings", "/users/edit", "/users/account", "/users/profile"];
+        const matched = priorities.map(path => urls.find(url => url && url.pathname.replace(/\/+$/, "") === path)).find(Boolean);
+        if (matched) return { origin: current.origin, accountUrl: `${current.origin}${matched.pathname}` };
+        return {
+            origin: current.origin,
+            accountUrl: `${current.origin}/users/settings`,
+            fallbackAccountUrls: [`${current.origin}/users/profile`, `${current.origin}/users/edit`],
+        };
     }
     /** @param {string} route */
     getTitleKeywordSelector(route) { return route === "detail" ? ".video-detail h1,.video-detail h2,.title strong,.current-title" : ".video-title,.jhs-fc2-title"; }

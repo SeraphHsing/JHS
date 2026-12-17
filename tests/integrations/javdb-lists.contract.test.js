@@ -74,4 +74,45 @@ describe("JavDB webpage list protocol", () => {
         request.mockResolvedValueOnce({ status: 200, data: account });
         await expect(adapter.readWebAccount(origin, profile)).resolves.toMatchObject({ identity: "id:fixture-user-17" });
     });
+
+    it("parses authenticated settings and profile HTML even when a modal login form is present", () => {
+        const settingsHtml = [
+            '<meta name="csrf-token" content="settings-csrf">',
+            '<nav id="navbar-menu-user"><a href="/users/profile">alice</a><a href="/users/sign_out">退出</a></nav>',
+            '<div class="modal"><form action="/login" method="post"></form></div>',
+            '<form action="/users/settings" method="post"><input name="user[email]" value="alice@example.test"></form>',
+        ].join("");
+        expect(parseJavDbWebAccount(settingsHtml, origin)).toEqual({
+            identity: "email:alice@example.test",
+            label: "a***@example.test",
+            csrf: "settings-csrf",
+        });
+
+        const profileHtml = [
+            '<meta name="csrf-token" content="profile-csrf">',
+            '<nav id="navbar-menu-user"><a href="/users/profile">bob_99</a><a href="/logout">登出</a></nav>',
+            '<div class="modal"><form action="/login"></form></div>',
+        ].join("");
+        expect(parseJavDbWebAccount(profileHtml, origin)).toEqual({
+            identity: "name:bob_99",
+            label: "bob_99",
+            csrf: "profile-csrf",
+        });
+
+        expect(parseJavDbWebAccount('<meta name="csrf-token" content="anon"><form action="/login"></form>', origin)).toBeNull();
+    });
+
+    it("treats opaqueredirect, 3xx login redirects, and login finalUrl as unauthenticated null", async () => {
+        const request = vi.fn()
+            .mockResolvedValueOnce({ status: 0, data: "", responseType: "opaqueredirect", opaqueRedirect: true, finalUrl: origin + "/users/settings" })
+            .mockResolvedValueOnce({ status: 302, data: "", responseHeaders: `Location: ${origin}/users/sign_in\r\n` })
+            .mockResolvedValueOnce({ status: 200, data: account, finalUrl: origin + "/users/sign_in" });
+        const adapter = createJavDbAdapter({ request });
+        await expect(adapter.readWebAccount(origin, origin + "/users/settings")).resolves.toBeNull();
+        expect(request).toHaveBeenNthCalledWith(1, expect.objectContaining({
+            requestOptions: { redirect: "manual", cache: "no-store" },
+        }), undefined);
+        await expect(adapter.readWebAccount(origin, origin + "/users/settings")).resolves.toBeNull();
+        await expect(adapter.readWebAccount(origin, origin + "/users/edit")).resolves.toBeNull();
+    });
 });

@@ -1,5 +1,6 @@
 // @ts-check
 import { JhsError } from "../core/jhs-error.js";
+import { sha256Hex } from "../core/serialized-data.js";
 
 /** @typedef {import("../integrations/javdb/web-review.js").ReviewMovie} ReviewMovie */
 /** @typedef {import("../integrations/javdb/web-review.js").ReviewAction} ReviewAction */
@@ -35,17 +36,29 @@ export class JavDbWebReviewService {
             adapter.readWebReview(origin, movie, scope),
         ]);
         scope.assertActive();
-        if (review.status === "rejected" && review.reason?.code === "AUTH_REQUIRED") throw review.reason;
-        if (account.status === "rejected") throw account.reason;
-        if (!account.value.account) throw new JhsError("AUTH_REQUIRED", "请登录 JavDB 网页账号");
         if (review.status === "rejected") throw review.reason;
-        const latest = await this.lists.access(scope);
-        scope.assertActive();
-        if (origin !== account.value.origin || origin !== latest.origin || account.value.account.fingerprint !== latest.account?.fingerprint) {
-            throw new JhsError("INVALID_RESPONSE", "JavDB 网页账号已变化，请刷新状态");
+        const resolvedReview = /** @type {WebReview} */ (review.value);
+        if (account.status === "fulfilled" && account.value.account) {
+            const latest = await this.lists.access(scope);
+            scope.assertActive();
+            if (origin !== account.value.origin || origin !== latest.origin || account.value.account.fingerprint !== latest.account?.fingerprint) {
+                throw new JhsError("INVALID_RESPONSE", "JavDB 网页账号已变化，请刷新状态");
+            }
+            return { session: { origin, account: account.value.account }, review: resolvedReview };
         }
-        const session = { origin, account: account.value.account };
-        return { session, review: /** @type {WebReview} */ (review.value) };
+        if (account.status === "rejected" && (account.reason?.code === "ABORTED" || account.reason?.name === "AbortError")) {
+            throw account.reason;
+        }
+        const fallbackAccount = resolvedReview.accountIdentity
+            ? {
+                fingerprint: await sha256Hex(`${origin}\u0000${resolvedReview.accountIdentity.identity}`),
+                label: resolvedReview.accountIdentity.label,
+            }
+            : {
+                fingerprint: `web-session:${origin}`,
+                label: "网页当前会话",
+            };
+        return { session: { origin, account: fallbackAccount }, review: resolvedReview };
     }
 
     /** @param {WebReview} review */

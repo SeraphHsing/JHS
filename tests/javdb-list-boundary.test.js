@@ -133,3 +133,26 @@ describe("supplementary card ownership", () => {
   }finally{scope.dispose();dom.window.close();}
  });
 });
+
+describe("JavDB web account context priority", () => {
+ it("prioritizes settings over edit, account, and profile in navbar links and falls back cleanly", () => {
+  const { dom, host } = setup('<nav id="navbar-menu-user"><a href="/users/profile">资料</a><a href="/users/edit">编辑</a><a href="/users/settings">设置</a></nav>');
+  expect(host.getWebAccountContext()).toEqual({
+   origin: "https://javdb.com",
+   accountUrl: "https://javdb.com/users/settings",
+  });
+  dom.window.close();
+
+  const noNavDom = new JSDOM("<main>detail</main>", { url: "https://javdb.com/v/abc123" });
+  const noNavHost = new JavDbHostAdapter(noNavDom.window.document, noNavDom.window.location);
+  expect(noNavHost.getWebAccountContext()).toEqual({
+   origin: "https://javdb.com",
+   accountUrl: "https://javdb.com/users/settings",
+   fallbackAccountUrls: [
+    "https://javdb.com/users/profile",
+    "https://javdb.com/users/edit",
+   ],
+  });
+  noNavDom.window.close();
+ });
+});

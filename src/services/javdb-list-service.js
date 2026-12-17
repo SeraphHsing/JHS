@@ -22,6 +22,7 @@ export class JavDbListService extends EventTarget {
         this.context = options.context;
         this.locks = options.locks === undefined ? globalThis.navigator?.locks : options.locks;
         /** @type {Map<string, any>} */ this.runs = new Map();
+        /** @type {Map<string, string>} */ this.resolvedAccountUrls = new Map();
         this.disposed = false;
     }
     adapter() { return this.integrations.getAdapter("javdb"); }
@@ -32,15 +33,63 @@ export class JavDbListService extends EventTarget {
         if (origin.protocol !== "https:" || !detectSite(origin).isJavDB || account.origin !== origin.origin || account.username || account.password) throw failure("LIST_READ_ONLY", "网页账号来源无法核对，清单保持只读");
         account.search = "";
         account.hash = "";
-        return { origin: origin.origin, accountUrl: account.href };
+        const seen = new Set([account.href]);
+        /** @type {string[]} */
+        const fallbackAccountUrls = [];
+        for (const raw of Array.isArray(context.fallbackAccountUrls) ? context.fallbackAccountUrls : []) {
+            try {
+                const candidate = new URL(raw, origin);
+                if (candidate.origin !== origin.origin || candidate.username || candidate.password) continue;
+                candidate.search = "";
+                candidate.hash = "";
+                if (!seen.has(candidate.href)) {
+                    seen.add(candidate.href);
+                    fallbackAccountUrls.push(candidate.href);
+                }
+            } catch { /* Ignore invalid fallback URLs. */ }
+        }
+        return {
+            origin: origin.origin,
+            accountUrl: account.href,
+            ...(fallbackAccountUrls.length ? { fallbackAccountUrls } : {}),
+        };
     }
     /** @param {any} context @param {any} [scope] */
     async readAccount(context, scope) {
         const current = this.currentContext();
         if (current.origin !== context.origin) throw failure("LIST_ACCOUNT_CHANGED", "站点来源已变化，任务已暂停");
-        const account = await this.adapter().readWebAccount(context.origin, context.accountUrl, { scope });
-        if (!account?.identity || !account.csrf) return null;
-        return { fingerprint: await sha256Hex(`${context.origin}\u0000${account.identity}`), label: account.label, csrf: account.csrf };
+        const rawCandidates = [context.accountUrl, ...(Array.isArray(context.fallbackAccountUrls) ? context.fallbackAccountUrls : [])];
+        const deduped = [...new Set(rawCandidates.filter(Boolean))];
+        const cachedUrl = this.resolvedAccountUrls.get(context.origin);
+        const candidates = cachedUrl && deduped.includes(cachedUrl)
+            ? [cachedUrl, ...deduped.filter(url => url !== cachedUrl)]
+            : deduped;
+        let sawNull = false;
+        /** @type {unknown} */
+        let lastError = null;
+        for (const accountUrl of candidates) {
+            try {
+                const account = await this.adapter().readWebAccount(context.origin, accountUrl, { scope });
+                if (!account?.identity || !account.csrf) {
+                    sawNull = true;
+                    continue;
+                }
+                this.resolvedAccountUrls.set(context.origin, accountUrl);
+                return {
+                    fingerprint: await sha256Hex(`${context.origin}\u0000${account.identity}`),
+                    label: account.label,
+                    csrf: account.csrf,
+                    accountUrl,
+                };
+            } catch (error) {
+                scope?.assertActive();
+                if (/** @type {any} */ (error)?.code === "ABORTED" || /** @type {any} */ (error)?.name === "AbortError") throw error;
+                lastError = error;
+            }
+        }
+        this.resolvedAccountUrls.delete(context.origin);
+        if (!sawNull && lastError) throw lastError;
+        return null;
     }
     /** Fresh webpage evidence is required for every mutation and verification. @param {any} task @param {any} scope */
     async assertAccount(task, scope) {
@@ -51,9 +100,13 @@ export class JavDbListService extends EventTarget {
     /** @param {any} [scope] */
     async access(scope) {
         const context = this.currentContext(), account = await this.readAccount(context, scope);
-        return { ...context, account: account ? { fingerprint: account.fingerprint, label: account.label } : null,
+        return {
+            origin: context.origin,
+            accountUrl: account?.accountUrl || context.accountUrl,
+            account: account ? { fingerprint: account.fingerprint, label: account.label } : null,
             writable: !!account && typeof this.locks?.request === "function",
-            reason: !account ? "未取得可靠网页账号标识，清单保持只读" : !this.locks?.request ? "当前环境不支持跨标签互斥，清单保持只读" : "" };
+            reason: !account ? "未取得可靠网页账号标识，清单保持只读" : !this.locks?.request ? "当前环境不支持跨标签互斥，清单保持只读" : "",
+        };
     }
     /** @param {any} context @param {string | null} videoId @param {any} [scope] */
     async directory(context, videoId, scope) {

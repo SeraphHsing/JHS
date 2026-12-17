@@ -2,6 +2,7 @@
 import { JhsError } from "../../core/jhs-error.js";
 import { matchesMovieCodeEvidence, movieCodeKey } from "../../core/movie-code-evidence.js";
 import { detectSite } from "../../core/site-context.js";
+import { readJavDbWebAccountIdentity } from "./web-lists.js";
 
 const INVALID = "无法核对 JavDB 原站的观影状态";
 const MOVIE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -13,7 +14,7 @@ const CONTENT = "video_review[content]";
 /** @typedef {"want" | "watch" | "unwatch"} ReviewAction */
 /** @typedef {"unmarked" | "want_watch" | "watched"} ReviewStatus */
 /** @typedef {{url: URL, token: string, method: "POST" | "DELETE", fields: URLSearchParams}} ReviewRequest */
-/** @typedef {{status: ReviewStatus, reviewId: string | null, score: number | null, comment: string, scoreRequired: boolean, actions: Partial<Record<ReviewAction, ReviewRequest>>}} WebReview */
+/** @typedef {{status: ReviewStatus, reviewId: string | null, score: number | null, comment: string, scoreRequired: boolean, actions: Partial<Record<ReviewAction, ReviewRequest>>, accountIdentity?: {identity: string, label: string} | null}} WebReview */
 
 /** @param {Element | null} element @param {"action" | "href"} attribute @param {URL} base */
 function advertisedUrl(element, attribute, base) {
@@ -52,9 +53,13 @@ function verifyMovieCode(doc, carNum) {
 
 /** @param {Document} doc @param {URL} base @param {string} carNum @returns {WebReview} */
 export function parseJavDbWebReview(doc, base, carNum) {
-    if (doc.querySelector('form[action="/login"], #navbar-menu-user a[href="/login"], .navbar-menu-user a[href="/login"]')) {
+    const hasNavLogin = Boolean(doc.querySelector('#navbar-menu-user a[href="/login"], .navbar-menu-user a[href="/login"], #navbar-menu-user a[href="/users/sign_in"], .navbar-menu-user a[href="/users/sign_in"]'));
+    const hasReviewForm = Boolean(doc.querySelector('.movie-panel-info > .review-buttons form[action*="/reviews"], #modal-review-watched #new_review, #modal-review-edit #edit_review'));
+    const hasAuthSignal = hasReviewForm || Boolean(doc.querySelector('#navbar-menu-user a[href*="/users/"], .navbar-menu-user a[href*="/users/"], a[href="/logout"], a[href="/users/sign_out"]'));
+    if (hasNavLogin || (!hasAuthSignal && doc.querySelector('form[action="/login"], form[action="/users/sign_in"]'))) {
         throw new JhsError("AUTH_REQUIRED", "请登录 JavDB 网页账号");
     }
+    const accountIdentity = readJavDbWebAccountIdentity(doc, base.origin);
     verifyMovieCode(doc, carNum);
     const reviewPath = base.pathname + "/reviews";
     const groups = doc.querySelectorAll(".movie-panel-info > .review-buttons");
@@ -76,7 +81,7 @@ export function parseJavDbWebReview(doc, base, carNum) {
         actions.want = post(want[0], base, reviewPath + "/want_to_watch", new URLSearchParams());
         actions.watch = post(form, base, reviewPath, new URLSearchParams({ [STATUS]: value, [CONTENT]: "" }));
         if (!actions.want || !actions.watch) throw new JhsError("INVALID_RESPONSE", INVALID);
-        return { status: "unmarked", reviewId: null, score: null, comment: "", actions, scoreRequired: !!form.querySelector('[name="' + SCORE + '"][required]') };
+        return { status: "unmarked", reviewId: null, score: null, comment: "", actions, scoreRequired: !!form.querySelector('[name="' + SCORE + '"][required]'), accountIdentity };
     }
 
     const status = titlePath === "/users/watched_videos" ? "watched" : titlePath === "/users/want_watch_videos" ? "want_watch" : null;
@@ -105,7 +110,7 @@ export function parseJavDbWebReview(doc, base, carNum) {
         const token = doc.querySelector('meta[name="csrf-token"]')?.getAttribute("content") || "";
         if (links.length === 1 && editUrl && validToken(token)) actions.unwatch = { url: editUrl, token, method: "DELETE", fields: new URLSearchParams() };
     }
-    return { status, reviewId: id, score, comment, actions, scoreRequired: !!form.querySelector('[name="' + SCORE + '"][required]') };
+    return { status, reviewId: id, score, comment, actions, scoreRequired: !!form.querySelector('[name="' + SCORE + '"][required]'), accountIdentity };
 }
 
 /** @param {Pick<import("../../services/http-service.js").HttpService, "request">} http */

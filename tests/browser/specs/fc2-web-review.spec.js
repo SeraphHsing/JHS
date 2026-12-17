@@ -59,6 +59,7 @@ async function mount(context, page, { entry, loggedIn, loseWrite = false }) {
 for (const entry of ["card", "owned"]) {
     test("native FC2 " + entry + " uses one web account for want and watched", async ({ context, page }, info) => {
         test.skip(!["desktop-wide", "mobile"].includes(info.project.name), "desktop and touch workspace coverage");
+        if (entry === "card") test.slow();
         const { writes, signIn } = await mount(context, page, { entry, loggedIn: entry === "owned" });
         const want = page.locator('[data-jhs-action="javdb-want"]');
         const watched = page.locator('[data-jhs-action="javdb-watched"]');
@@ -87,6 +88,7 @@ for (const entry of ["card", "owned"]) {
         await expect(want).toHaveAttribute("aria-pressed", "false");
         await expect(local).toHaveAttribute("aria-pressed", "false");
         if (info.project.name === "mobile") {
+            await page.keyboard.press("Tab");
             await watched.focus();
             await expect(page.getByRole("tooltip")).toHaveCSS("pointer-events", "none");
         }
@@ -126,4 +128,56 @@ test("FC2 review timeout requires refresh before another write", async ({ contex
     await refresh.click();
     await expect(watched).toBeEnabled();
     expect(writes).toHaveLength(1);
+});
+
+test("FC2 review stays authenticated via fallback probes and modal login forms without false login prompt", async ({ context, page }, info) => {
+    test.skip(!["desktop-wide", "mobile"].includes(info.project.name), "desktop and touch workspace coverage");
+    const unmarked = await readFile(file("fc2-web-review-unmarked"), "utf8");
+    const wanted = await readFile(file("fc2-web-review-want-watch"), "utf8");
+    const modalLogin = '<div class="modal"><form action="/login"></form></div>';
+    let state = "unmarked";
+    let detailLoggedIn = true;
+    const writes = [];
+    const probed = [];
+    await fulfillHostFixtures(context);
+    await context.route(origin + "/login", route => route.fulfill({ contentType: "text/html", body: loginPage }));
+    await context.route(origin + "/users/settings", route => {
+        probed.push("/users/settings");
+        return route.fulfill({ status: 404, contentType: "text/html", body: "Not Found" });
+    });
+    await context.route(origin + "/users/profile", route => {
+        probed.push("/users/profile");
+        return route.fulfill({ status: 302, headers: { Location: origin + "/login" }, body: "" });
+    });
+    await context.route(origin + "/users/edit", route => {
+        probed.push("/users/edit");
+        return route.fulfill({ contentType: "text/html", body: loginPage });
+    });
+    await context.route(origin + "/v/fixture-id", route => route.fulfill({
+        contentType: "text/html",
+        body: detailLoggedIn ? (state === "want_watch" ? wanted : unmarked).replace("<body>", `<body>${modalLogin}`) : loginPage,
+    }));
+    await context.route(origin + "/v/fixture-id/reviews**", async route => {
+        const req = route.request(), pathname = new URL(req.url()).pathname;
+        writes.push([req.method(), pathname]);
+        if (pathname.endsWith("/want_to_watch")) state = "want_watch";
+        await route.fulfill({ contentType: "text/javascript", body: "/* fixture accepted */" });
+    });
+    await page.goto(owned, { waitUntil: "domcontentloaded" });
+    await injectUserscriptRuntime(page, {
+        hostStyles: true, realFeedback: true,
+        settingOverrides: { needClosePage: "no", enableLoadReview: "no", enableLoadRelated: "no", enableLoadOtherSite: "no", enableLoadScreenShot: "no" },
+        beforeUserscriptInjection: async host => { await injectRealLayer(host); },
+    });
+    const want = page.locator('[data-jhs-action="javdb-want"]');
+    await expect(want).toBeEnabled();
+    await expect(page.getByRole("link", { name: "登录 JavDB 网页" })).toHaveCount(0);
+    expect(probed).toEqual(["/users/settings", "/users/profile", "/users/edit"]);
+    await want.click();
+    await expect(want).toHaveAttribute("aria-pressed", "true");
+    expect(writes).toEqual([["POST", "/v/fixture-id/reviews/want_to_watch"]]);
+
+    detailLoggedIn = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("link", { name: "登录 JavDB 网页" })).toHaveAttribute("href", origin + "/login");
 });

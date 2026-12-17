@@ -2,6 +2,13 @@
 import { detectSite } from "../../core/site-context.js";
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const LOGIN_PATH_RE = /^\/(?:login|users\/sign_in)\/?$/;
+const ACCOUNT_PATH_RE = /^\/users(?:\/(?:settings|profile|edit|update|account))?\/?$/;
+const NAV_LOGIN_SELECTOR = '#navbar-menu-user a[href="/login"],.navbar-menu-user a[href="/login"],#navbar-menu-user a[href="/users/sign_in"],.navbar-menu-user a[href="/users/sign_in"]';
+const LOGOUT_SELECTOR = 'a[href="/logout"],a[href="/users/sign_out"],form[action="/logout"],form[action="/users/sign_out"]';
+const LOGIN_SIGNAL_SELECTOR = 'form[action="/login"],form[action="/users/sign_in"],a[href="/login"],a[href="/users/sign_in"]';
+const GENERIC_NAV_LABELS = new Set(["个人资料", "個人資料", "个人中心", "個人中心", "账号设置", "帳號設置", "账户设置", "帳戶設置", "设置", "設置", "我的", "profile", "settings", "account", "user", "users"]);
 /** @param {string} html @param {string} _url */
 const browserDocument = (html, _url) => new DOMParser().parseFromString(html, "text/html");
 /** @param {string} origin */
@@ -11,32 +18,102 @@ function webOrigin(origin) {
     return url.origin;
 }
 
-/** @param {string} html @param {string} origin */
-export function parseJavDbWebAccount(html, origin, documentFrom = browserDocument) {
-    const base = webOrigin(origin), doc = documentFrom(html, base);
-    if (doc.querySelector('#navbar-menu-user a[href="/login"],.navbar-menu-user a[href="/login"],form[action="/login"]')) return null;
-    const ids = new Set([...doc.querySelectorAll('meta[name="current-user-id"],[data-current-user-id],#navbar-menu-user [data-user-id]')]
-        .map(node => node.getAttribute("content") || node.getAttribute("data-current-user-id") || node.getAttribute("data-user-id") || "")
-        .filter(value => ID.test(value)));
-    const csrf = doc.querySelector('meta[name="csrf-token"]')?.getAttribute("content") || "";
-    if (!csrf || /[\r\n]/.test(csrf) || csrf.length > 4096 || ids.size > 1) return null;
-    if (ids.size === 1) {
-        const value = [...ids][0];
-        const label = doc.querySelector('#navbar-menu-user [data-user-id],[data-current-user-name]')?.textContent?.trim() || `网页账号 ${value}`;
-        return { identity: `id:${value}`, label, csrf };
-    }
-    const identities = [];
+/** @param {string} email */
+function maskEmail(email) {
+    return `${email.slice(0, 1)}***@${email.split("@")[1]}`;
+}
+
+/** @param {Document} doc @param {string} base */
+function readNavbarAccountLinks(doc, base) {
+    return [...doc.querySelectorAll("#navbar-menu-user a[href],.navbar-menu-user a[href]")]
+        .filter(link => {
+            try {
+                const target = new URL(link.getAttribute("href") || "", base);
+                return target.origin === base && /^\/users\/(?:settings|profile|edit|account)\/?$/.test(target.pathname);
+            } catch { return false; }
+        });
+}
+
+/** @param {Document} doc @param {string} base */
+function readAccountForms(doc, base) {
+    const forms = [];
     for (const form of doc.querySelectorAll("form[action]")) {
         let action;
         try { action = new URL(form.getAttribute("action") || "", base); } catch { continue; }
-        const method = form.querySelector('input[name="_method"]')?.getAttribute("value")?.toLowerCase();
-        if (action.origin !== base || !/^\/users(?:\/(?:update|account))?\/?$/.test(action.pathname) || !["patch", "put"].includes(method || "")) continue;
-        const id = form.querySelector('input[name="user[id]"]')?.getAttribute("value");
-        const email = form.querySelector('input[name="user[email]"]')?.getAttribute("value")?.trim();
-        if (id && ID.test(id)) identities.push({ identity: `id:${id}`, label: `网页账号 ${id}`, csrf });
-        else if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) identities.push({ identity: `email:${email}`, label: `${email.slice(0, 1)}***@${email.split("@")[1]}`, csrf });
+        const method = form.querySelector('input[name="_method"]')?.getAttribute("value")?.toLowerCase() || "";
+        const path = action.pathname.replace(/\/+$/, "");
+        if (action.origin !== base || !ACCOUNT_PATH_RE.test(action.pathname)) continue;
+        if (path === "/users" && !["patch", "put"].includes(method)) continue;
+        forms.push(form);
     }
-    return identities.length === 1 ? identities[0] : null;
+    return forms;
+}
+
+/** Extract stable account identity from an authenticated JavDB HTML document.
+ * @param {Document} doc @param {string} origin
+ * @returns {{identity: string, label: string} | null}
+ */
+export function readJavDbWebAccountIdentity(doc, origin) {
+    const base = webOrigin(origin);
+    if (doc.querySelector(NAV_LOGIN_SELECTOR)) return null;
+    const ids = new Set([...doc.querySelectorAll('meta[name="current-user-id"],[data-current-user-id],#navbar-menu-user [data-user-id],.navbar-menu-user [data-user-id]')]
+        .map(node => node.getAttribute("content") || node.getAttribute("data-current-user-id") || node.getAttribute("data-user-id") || "")
+        .filter(value => ID.test(value)));
+    if (ids.size > 1) return null;
+
+    const navbarLinks = readNavbarAccountLinks(doc, base);
+    const accountForms = readAccountForms(doc, base);
+    const hasExplicitMarker = ids.size === 1 || Boolean(doc.querySelector('meta[name="current-user-email"],[data-current-user-email],[data-current-user-name]'));
+    const authenticated = navbarLinks.length > 0 || Boolean(doc.querySelector(LOGOUT_SELECTOR)) || accountForms.length > 0 || hasExplicitMarker;
+    if (!authenticated && doc.querySelector(LOGIN_SIGNAL_SELECTOR)) return null;
+
+    if (ids.size === 1) {
+        const value = [...ids][0];
+        const label = doc.querySelector('#navbar-menu-user [data-user-id],.navbar-menu-user [data-user-id],[data-current-user-name]')?.textContent?.trim() || `网页账号 ${value}`;
+        return { identity: `id:${value}`, label };
+    }
+
+    /** @type {{identity: string, label: string}[]} */
+    const identities = [];
+    for (const form of accountForms) {
+        const id = form.querySelector('input[name="user[id]"]')?.getAttribute("value");
+        const email = form.querySelector('input[name="user[email]"],input[name="email"]')?.getAttribute("value")?.trim();
+        const username = form.querySelector('input[name="user[username]"],input[name="user[name]"],input[name="user[nickname]"],input[name="username"]')?.getAttribute("value")?.trim();
+        if (id && ID.test(id)) identities.push({ identity: `id:${id}`, label: `网页账号 ${id}` });
+        else if (email && EMAIL.test(email)) identities.push({ identity: `email:${email}`, label: maskEmail(email) });
+        else if (username && username.length <= 128 && !GENERIC_NAV_LABELS.has(username.toLowerCase())) identities.push({ identity: `name:${username}`, label: username });
+    }
+    if (identities.length === 1) return identities[0];
+    if (identities.length > 1) return null;
+    if (!authenticated) return null;
+
+    const emails = new Set([...doc.querySelectorAll('meta[name="current-user-email"],[data-current-user-email]')]
+        .map(node => (node.getAttribute("content") || node.getAttribute("data-current-user-email") || "").trim())
+        .filter(value => EMAIL.test(value)));
+    if (emails.size === 1) {
+        const email = [...emails][0];
+        return { identity: `email:${email}`, label: maskEmail(email) };
+    }
+    if (emails.size > 1) return null;
+
+    const names = new Set([
+        ...[...doc.querySelectorAll('[data-current-user-name]')].map(node => (node.getAttribute("data-current-user-name") || node.textContent || "").trim()),
+        ...navbarLinks.map(link => (link.textContent || "").replace(/\s+/g, " ").trim()),
+    ].filter(value => value && value.length <= 128 && !GENERIC_NAV_LABELS.has(value.toLowerCase())));
+    if (names.size === 1) {
+        const name = [...names][0];
+        return { identity: `name:${name}`, label: name };
+    }
+    return null;
+}
+
+/** @param {string} html @param {string} origin */
+export function parseJavDbWebAccount(html, origin, documentFrom = browserDocument) {
+    const base = webOrigin(origin), doc = documentFrom(html, base);
+    const csrf = doc.querySelector('meta[name="csrf-token"]')?.getAttribute("content") || "";
+    if (!csrf || /[\r\n]/.test(csrf) || csrf.length > 4096) return null;
+    const identity = readJavDbWebAccountIdentity(doc, base);
+    return identity ? { ...identity, csrf } : null;
 }
 
 /** @param {any} payload @param {string} currentUrl @param {string | null} videoId */
@@ -94,15 +171,28 @@ export function createJavDbWebLists(http, documentFrom = browserDocument) {
     return {
         /** @param {string} origin @param {string} accountUrl @param {{scope?: any}} [options] */
         async readWebAccount(origin, accountUrl, options = {}) {
-            const url = new URL(accountUrl), profile = url.pathname === "/users/profile";
+            const url = new URL(accountUrl);
+            const path = url.pathname.replace(/\/+$/, "");
+            const manualRedirect = path === "/users/profile" || path === "/users/settings" || path === "/users/account";
             const response = await request(origin, url, {
                 responseType: "text", headers: { Accept: "text/html" },
-                ...(profile && { requestOptions: { redirect: "manual", cache: "no-store" } }),
+                ...(manualRedirect && { requestOptions: { redirect: "manual", cache: "no-store" } }),
             }, options.scope);
-            if (profile && (response.status < 200 || response.status >= 300)) {
-                const location = String(response.responseHeaders || "").match(/^location:[ \t]*([^\r\n]+)/im)?.[1].trim();
-                const target = location && URL.canParse(location, url) ? new URL(location, url) : null;
-                if (response.status === 302 && target?.origin === url.origin && target.pathname === "/login" && !target.username && !target.password) return null;
+            if (response.opaqueRedirect === true || response.responseType === "opaqueredirect") return null;
+            if (response.finalUrl && URL.canParse(response.finalUrl, url)) {
+                const finalUrl = new URL(response.finalUrl, url);
+                if (finalUrl.origin === url.origin && LOGIN_PATH_RE.test(finalUrl.pathname)) return null;
+            }
+            if (typeof response.status === "number" && (response.status < 200 || response.status >= 300)) {
+                if (response.status >= 300 && response.status < 400) {
+                    const location = String(response.responseHeaders || "").match(/^location:[ \t]*([^\r\n]+)/im)?.[1].trim();
+                    if (!location) return null;
+                    const target = URL.canParse(location, url) ? new URL(location, url) : null;
+                    if (!target || target.origin !== url.origin || target.username || target.password) {
+                        throw new Error("无法核对 JavDB 账号页的跳转");
+                    }
+                    return null;
+                }
                 throw new Error("无法核对 JavDB 账号页的跳转");
             }
             if (typeof response.data !== "string") throw new Error("网页账号响应无效");

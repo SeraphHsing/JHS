@@ -187,4 +187,55 @@ describe("UserscriptHttpAdapter", () => {
         await expect(pending).rejects.toMatchObject({ code: "ABORTED" });
         expect(request).not.toHaveBeenCalled();
     });
+
+    it("passes redirect manual on native-fetch and exposes opaqueredirect metadata without failing", async () => {
+        const request = vi.fn();
+        const nativeFetch = vi.fn(async () => ({
+            type: "opaqueredirect",
+            status: 0,
+            ok: false,
+            url: "",
+            headers: new Headers(),
+            text: async () => "",
+        }));
+        const adapter = new UserscriptHttpAdapter(request, nativeFetch);
+        const response = await adapter.request({
+            url: "https://javdb.com/users/profile",
+            transport: "native-fetch",
+            nativeFallback: false,
+            responseType: "text",
+            requestOptions: { redirect: "manual", cache: "no-store" },
+        });
+        expect(nativeFetch).toHaveBeenCalledWith("https://javdb.com/users/profile", expect.objectContaining({
+            credentials: "same-origin",
+            redirect: "manual",
+            cache: "no-store",
+        }));
+        expect(response).toMatchObject({
+            status: 0,
+            data: "",
+            responseText: "",
+            finalUrl: "https://javdb.com/users/profile",
+            responseType: "opaqueredirect",
+            opaqueRedirect: true,
+            transportUsed: "native-fetch",
+        });
+        expect(request).not.toHaveBeenCalled();
+
+        nativeFetch.mockResolvedValueOnce({
+            type: "basic",
+            status: 200,
+            ok: true,
+            url: "https://javdb.com/users/settings",
+            headers: new Headers(),
+            text: async () => "ok",
+        });
+        const fallbackRedirect = await adapter.request({
+            url: "https://javdb.com/users/settings",
+            transport: "native-fetch",
+            requestOptions: { redirect: "unexpected" },
+        });
+        expect(nativeFetch).toHaveBeenLastCalledWith("https://javdb.com/users/settings", expect.objectContaining({ redirect: "follow" }));
+        expect(fallbackRedirect).toMatchObject({ responseType: "basic", opaqueRedirect: false });
+    });
 });

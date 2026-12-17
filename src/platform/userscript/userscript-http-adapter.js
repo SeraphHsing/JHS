@@ -34,13 +34,17 @@ export class UserscriptHttpAdapter {
         options.signal?.addEventListener("abort", onAbort, { once: true });
         try {
             if (typeof permit === "function") permit();
+            const rawRedirect = options.requestOptions?.redirect;
+            /** @type {RequestRedirect} */
+            const redirect = rawRedirect === "error" || rawRedirect === "manual" ? rawRedirect : "follow";
             const response = await /** @type {typeof fetch} */ (this.fetchImplementation)(options.url, {
                 method: options.method ?? "GET", headers: options.headers, body: /** @type {BodyInit | null | undefined} */ (options.body), signal: controller.signal,
                 credentials: "same-origin",
-                redirect: options.requestOptions?.redirect === "error" ? "error" : "follow",
+                redirect,
                 cache: options.requestOptions?.cache === "no-store" ? "no-store" : "default",
             });
-            const responseText = await response.text();
+            const opaqueRedirect = response.type === "opaqueredirect";
+            const responseText = opaqueRedirect && typeof response.text !== "function" ? "" : await response.text();
             let data = responseText;
             if ("json" === options.responseType) {
                 if (response.ok) {
@@ -54,6 +58,8 @@ export class UserscriptHttpAdapter {
             return {
                 status: response.status, data, responseText, finalUrl: response.url || options.url,
                 responseHeaders: [ ...response.headers.entries() ].map((entry => entry.join(": "))).join("\r\n"),
+                responseType: response.type,
+                opaqueRedirect,
                 transportUsed: "native-fetch",
             };
         } catch (cause) {

@@ -125,4 +125,66 @@ describe("JavDB webpage account mutations", () => {
         await expect(service.update(movie, { action: "watch", expected, score: 3 }, { scope })).resolves.toMatchObject({ outcome: "confirmed" });
         expect(new URLSearchParams(writes[0].body).get("video_review[score]")).toBe("3");
     });
+
+    it("does not throw AUTH_REQUIRED when detail review form succeeds despite lists.access returning null, and falls back to detail identity or web-session", async () => {
+        const modalLogin = '<div class="modal"><form action="/login"></form></div>';
+        let status = "unmarked", detailUserId = "detail-user-a";
+        const writes = [];
+        const request = vi.fn(async options => {
+            if (options.method === "POST" || options.method === "DELETE") {
+                writes.push(options);
+                status = options.url.endsWith("/want_to_watch") ? "want_watch" : "watched";
+            }
+            const html = fixtures[status]
+                .replace("<body>", `<body>${modalLogin}<meta name="current-user-id" content="${detailUserId}">`);
+            return { data: html, finalUrl: options.url, status: 200 };
+        });
+        const adapter = createJavDbWebReview({ request });
+        const service = new JavDbWebReviewService({
+            integrations: { getAdapter: () => adapter },
+            lists: { currentContext: () => ({ origin }), access: async () => ({ origin, account: null }) },
+            locks: null,
+        });
+        const scope = new LifecycleScope("fc2-web-review-fallback");
+        const expected = await service.read(movie, { scope });
+        expect(expected.status).toBe("unmarked");
+
+        detailUserId = "detail-user-b";
+        await expect(service.update(movie, { action: "want", expected }, { scope })).resolves.toMatchObject({ outcome: "changed" });
+        expect(writes).toHaveLength(0);
+
+        const anonDetailService = new JavDbWebReviewService({
+            integrations: { getAdapter: () => createJavDbWebReview({ request: async opts => {
+                if (opts.method === "POST") { writes.push(opts); status = "want_watch"; }
+                return { data: fixtures[status].replace("<body>", `<body>${modalLogin}`), finalUrl: opts.url, status: 200 };
+            } }) },
+            lists: { currentContext: () => ({ origin }), access: async () => ({ origin, account: null }) },
+            locks: null,
+        });
+        status = "unmarked";
+        const anonExpected = await anonDetailService.read(movie, { scope });
+        await expect(anonDetailService.update(movie, { action: "want", expected: anonExpected }, { scope })).resolves.toMatchObject({ outcome: "confirmed", state: { status: "want_watch" } });
+        expect(writes).toHaveLength(1);
+
+        const rejectedAccessService = new JavDbWebReviewService({
+            integrations: { getAdapter: () => createJavDbWebReview({ request: async opts => ({ data: fixtures.unmarked, finalUrl: opts.url, status: 200 }) }) },
+            lists: { currentContext: () => ({ origin }), access: async () => { throw new Error("account endpoint unavailable"); } },
+            locks: null,
+        });
+        await expect(rejectedAccessService.read(movie, { scope })).resolves.toMatchObject({ status: "unmarked" });
+
+        const unauthenticatedDetailService = new JavDbWebReviewService({
+            integrations: { getAdapter: () => createJavDbWebReview({ request: async () => ({ data: '<form action="/login"></form>', finalUrl: origin + "/login", status: 200 }) }) },
+            lists: { currentContext: () => ({ origin }), access: async () => ({ origin, account: { fingerprint: "a", label: "a" } }) },
+            locks: null,
+        });
+        await expect(unauthenticatedDetailService.read(movie, { scope })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+
+        const abortedAccessService = new JavDbWebReviewService({
+            integrations: { getAdapter: () => createJavDbWebReview({ request: async opts => ({ data: fixtures.unmarked, finalUrl: opts.url, status: 200 }) }) },
+            lists: { currentContext: () => ({ origin }), access: async () => { throw new JhsError("ABORTED", "aborted"); } },
+            locks: null,
+        });
+        await expect(abortedAccessService.read(movie, { scope })).rejects.toMatchObject({ code: "ABORTED" });
+    });
 });

@@ -212,4 +212,41 @@ describe("recoverable JavDB list membership tasks", () => {
         f.state.origin = "https://javdb999.com";
         await expect(f.service.resume(task.id)).rejects.toMatchObject({ code: "LIST_READ_ONLY" });
     });
+
+    it("probes deduplicated fallback account URLs in order, caches the first hit, and returns null if all miss", async () => {
+        const storage = { get: vi.fn(), set: vi.fn(), keys: async () => [] };
+        const readWebAccount = vi.fn(async (_origin, accountUrl) => {
+            if (accountUrl.endsWith("/users/settings")) throw Object.assign(new Error("HTTP 404"), { code: "NOT_FOUND" });
+            if (accountUrl.endsWith("/users/profile")) return { identity: "id:u-profile", label: "u-profile", csrf: "csrf-1" };
+            return null;
+        });
+        const service = new JavDbListService({
+            storage,
+            integrations: { getAdapter: () => ({ readWebAccount }) },
+            context: () => ({
+                origin,
+                accountUrl: `${origin}/users/settings`,
+                fallbackAccountUrls: [`${origin}/users/profile`, `${origin}/users/edit`, `${origin}/users/profile`],
+            }),
+            locks: locks(),
+        });
+        const first = await service.access();
+        expect(first.account).toMatchObject({ label: "u-profile" });
+        expect(first.accountUrl).toBe(`${origin}/users/profile`);
+        expect(readWebAccount.mock.calls.map(([, url]) => url)).toEqual([`${origin}/users/settings`, `${origin}/users/profile`]);
+
+        readWebAccount.mockClear();
+        const second = await service.access();
+        expect(second.account).toMatchObject({ label: "u-profile" });
+        expect(readWebAccount.mock.calls.map(([, url]) => url)).toEqual([`${origin}/users/profile`]);
+
+        readWebAccount.mockReset().mockResolvedValue(null);
+        const third = await service.access();
+        expect(third.account).toBeNull();
+        expect(readWebAccount.mock.calls.map(([, url]) => url)).toEqual([
+            `${origin}/users/profile`,
+            `${origin}/users/settings`,
+            `${origin}/users/edit`,
+        ]);
+    });
 });
