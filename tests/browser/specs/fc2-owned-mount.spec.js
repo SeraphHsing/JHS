@@ -21,6 +21,9 @@ test("owned FC2 mounts in the main content while preserving and restoring host n
   const workspace = page.locator(`${hostSelector} > .jhs-fc2-workspace`);
   await expect(workspace).toHaveCount(1);
   await expect(workspace).toBeVisible();
+  await expect(workspace.locator(".jhs-fc2-resource-stack .jhs-magnet-ws")).toHaveCount(1);
+  await expect(workspace.locator('.jhs-magnet-ws [data-tab="native"]')).toBeVisible();
+  await expect(workspace.locator('.jhs-magnet-ws [data-tab="aggregate"]')).toBeVisible();
   await expect(page.locator(".modal .jhs-fc2-workspace")).toHaveCount(0);
   expect(await page.evaluate(() => {
     const probe = window.__ownedMountProbe;

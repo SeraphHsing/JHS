@@ -10,6 +10,7 @@ import { DetailBrowseLifecycleController } from "./detail-browse-lifecycle-contr
 import { DetailStateController } from "../../core/detail-state-controller.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { normalizeHttpUrl, normalizeBtihHash, parseBooleanSetting } from "../../core/feature-helpers.js";
+import { canonicalSubmissionResource, normalizeMagnetKey } from "../../core/magnet-model.js";
 import { extractJavDbMovieId } from "../../core/movie-identity.js";
 import { getJavDbWantWatchState, markJavDbWantWatch } from "../../core/javdb-api.js";
 import { openJavDbLoginDialog } from "./javdb-login-dialog.js";
@@ -17,6 +18,7 @@ import { mountFc2WebReview } from "./fc2-web-review-controller.js";
 import { findTranslationTitle, renderTranslatedTitle } from "../../ui/translation/title-translation.js";
 import { renderScreenshotPanel } from "../../ui/detail/screenshot-panel.js";
 import { createFc2SourceLinks, renderFc2Gallery, renderFc2State, renderFc2SummaryState } from "../../ui/detail/fc2-workspace-view.js";
+import { createMagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
 import { RelatedPanel } from "../../ui/detail/related-panel.js";
 import { ReviewPanel } from "../../ui/detail/review-panel.js";
 import { createFc2DetailContext, createFc2DetailShell } from "../../ui/detail/fc2-detail-workspace.js";
@@ -61,6 +63,11 @@ import { createLatestSettingWriter } from "../../ui/settings/setting-binding-con
  * @property {number | undefined} otherSiteGeneration
  * @property {((external?: boolean) => Promise<void>) | undefined} openMagnetHub
  * @property {(() => void) | undefined} syncMagnetHub
+ * @property {import("../../ui/detail/magnet-workspace.js").MagnetWorkspace | null} [magnetWorkspace]
+ * @property {LifecycleScope | null} [magnetWorkspaceScope]
+ * @property {() => void} [refreshMagnetReceipts]
+ * @property {(mode?: string) => void} [reconcileMagnetMode]
+ * @property {string | null} [lastNativeMovieId]
  */
 /** @typedef {{ id: string, name: string, gender?: number }} MovieActor */
 /** @typedef {{ title?: string, originalTitle?: string, coverUrl?: string | null, carNum?: string, releaseDate?: string, score?: number | string, duration?: number | string, actors?: MovieActor[], imageUrls?: string[] }} Fc2Movie */
@@ -68,6 +75,104 @@ import { createLatestSettingWriter } from "../../ui/settings/setting-binding-con
 /** @typedef {{ highQuality: boolean, grade: string, score: { total: number } }} MagnetAssessment */
 /** @typedef {{ movieId?: string | null, carNum: string, url: string, source: string, mode: string, layerIndex?: number, initialMovie?: Fc2Movie }} Fc2MountOptions */
 /** @typedef {{ fc2Source?: string, url?: string }} Fc2SourceRecord */
+
+const RECEIPT_TTL_MS = 86_400_000;
+const RECEIPT_PREFIX = "jhs_offline_receipt_v1:";
+
+/** @param {Record<string, any> | null | undefined} settings */
+function isDualTabMode(settings) {
+    return settings?.magnetDisplayMode !== "native-dialog";
+}
+
+/** @param {Record<string, any> | null | undefined} settings */
+function isOfflineEnabled(settings) {
+    return parseBooleanSetting(settings?.enable123Offline, true) || parseBooleanSetting(settings?.enable115Offline, false);
+}
+
+/** @param {unknown} raw @returns {any[]} */
+function parseCustomMagnetSources(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
+}
+
+/** @param {unknown} error */
+function isUpgradeRequiredError(error) {
+    if (!error || typeof error !== "object") return false;
+    const item = /** @type {Record<string, any>} */ (error);
+    if (item.details?.reason === "UPGRADE_REQUIRED") return true;
+    return /UpgradeRequired|UPGRADE_REQUIRED/i.test(`${item.code || ""} ${item.action || ""} ${item.message || ""}`);
+}
+
+/** @param {any} item @returns {Record<string, any> | null} */
+function toNativeMagnetRecord(item) {
+    const hash = normalizeBtihHash(item?.hash);
+    const rawResource = String(item?.magnet || item?.resource || (hash ? `magnet:?xt=urn:btih:${hash}` : "")).trim();
+    if (!rawResource) return null;
+    const sizeMb = Number(item?.sizeMb);
+    const sizeBytes = Number.isFinite(sizeMb) && sizeMb > 0 ? Math.round(sizeMb * 1024 * 1024) : null;
+    const size = String(item?.size || "").trim() || (sizeBytes ? `${(sizeMb / 1024).toFixed(2)} GB` : "");
+    const fileCount = Number(item?.fileCount) > 0 ? Number(item.fileCount) : null;
+    const date = String(item?.createdAt || item?.date || "");
+    const nativeTags = [];
+    if (item?.hasHdTag) nativeTags.push("高清");
+    if (item?.hasSubtitleTag) nativeTags.push("字幕");
+    return {
+        key: normalizeMagnetKey(rawResource) || rawResource,
+        magnet: rawResource,
+        resource: rawResource,
+        title: String(item?.title || rawResource),
+        size,
+        ...(sizeBytes !== null ? { sizeBytes } : {}),
+        ...(fileCount !== null ? { fileCount, fileCountSource: "JavDB 本站" } : {}),
+        date,
+        seeders: item?.seeders ?? null,
+        hasHdTag: Boolean(item?.hasHdTag),
+        hasSubtitleTag: Boolean(item?.hasSubtitleTag),
+        nativeTags,
+        source: "native-javdb",
+        sourceKey: "native-javdb",
+        sourceLabel: "JavDB 本站",
+    };
+}
+
+/** @param {any} receipts @param {Window | null | undefined} win @param {readonly any[]} records */
+async function collectReceipts(receipts, win, records) {
+    const out = new Set();
+    const subtle = win?.crypto?.subtle ?? globalThis.crypto?.subtle;
+    const Encoder = /** @type {any} */ (win)?.TextEncoder ?? globalThis.TextEncoder;
+    if (!subtle || typeof Encoder !== "function" || typeof receipts?.read !== "function") return out;
+    const enc = new Encoder();
+    const seen = new Set();
+    for (const record of records) {
+        const raw = String(record?.magnet || record?.resource || "").trim();
+        if (!raw || seen.has(raw)) continue;
+        seen.add(raw);
+        const canonical = canonicalSubmissionResource(raw);
+        const normKey = normalizeMagnetKey(raw);
+        const candidates = canonical && canonical !== raw ? [canonical, raw] : [raw];
+        for (const sub of candidates) {
+            try {
+                const digest = await subtle.digest("SHA-256", enc.encode(sub));
+                const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+                if (await receipts.read(RECEIPT_PREFIX + hex, RECEIPT_TTL_MS)) {
+                    for (const key of [raw, canonical, normKey]) {
+                        if (key) out.add(key);
+                    }
+                    break;
+                }
+            } catch {
+                /* Best-effort receipt lookup */
+            }
+        }
+    }
+    return out;
+}
 
 /** Returns an id only for an explicit JavDB detail route. */
 export function parseExplicitJavDbMovieId(/** @type {string} */ value) {
@@ -117,7 +222,10 @@ export class Fc2WorkspaceService {
             const workspace = $(element), context = /** @type {Fc2DetailContext | undefined} */ (workspace.data("jhsFc2Context"));
             if (!context?.isAlive()) return;
             const resources = context.getSlot("resources");
-            let sitesGroup = resources.find('[data-jhs-role="other-sites"]').closest(".jhs-fc2-resource-group");
+            const stack = resources.find(".jhs-fc2-resource-stack").first();
+            const targetContainer = stack.length ? stack : resources;
+            let sitesGroup = targetContainer.find('[data-jhs-role="other-sites"]').closest(".jhs-fc2-resource-group");
+            if (!sitesGroup.length) sitesGroup = resources.find('[data-jhs-role="other-sites"]').closest(".jhs-fc2-resource-group");
             if (!adapter) {
                 this.unmountFc2OtherSites(context, sitesGroup);
                 sitesGroup.remove();
@@ -125,12 +233,21 @@ export class Fc2WorkspaceService {
             }
             if (!sitesGroup.length) {
                 sitesGroup = this.createResourceGroup("第三方站点", "other-sites");
-                const hubGroup = resources.find('[data-jhs-role="magnet-hub"]').closest(".jhs-fc2-resource-group");
-                if (hubGroup.length) sitesGroup.insertBefore(hubGroup);
-                else resources.append(sitesGroup);
+                this._insertSitesGroup(targetContainer, sitesGroup);
+            } else if (stack.length && sitesGroup.parent()[0] !== stack[0]) {
+                this._insertSitesGroup(stack, sitesGroup);
             }
             this.mountFc2OtherSites(context, sitesGroup, adapter);
         });
+    }
+    /** Anchor third-party sites inside `.jhs-fc2-resource-stack` ahead of `hubGroup` and `.jhs-115-match`. */
+    /** @param {JQueryHandle} stack @param {JQueryHandle} sitesGroup */
+    _insertSitesGroup(stack, sitesGroup) {
+        const hubGroup = stack.find('[data-jhs-role="magnet-hub"]').closest(".jhs-fc2-resource-group");
+        if (hubGroup.length) return void sitesGroup.insertBefore(hubGroup);
+        const matchBlock = stack.children(".jhs-115-match").first();
+        if (matchBlock.length) return void sitesGroup.insertBefore(matchBlock);
+        stack.append(sitesGroup);
     }
     /** Exposes the narrow FC2 surface needed by the list-card controller. @returns {{resolveMovieIdForRecord: (carNum: string, url: string) => Promise<any>, resolveFc2Source: (record: Fc2SourceRecord) => Promise<any>, openFc2Page: (movieId: any, carNum: string, url: string, navigation: any, options: any) => Promise<any>, openFc2Dialog: (movieId: any, carNum: string, url: string, options: any) => any, openNativeFallback: (url: string, carNum: string, options: {event: any, newTab: boolean}) => void}} */
     getListNavigationCapability() {
@@ -225,11 +342,229 @@ export class Fc2WorkspaceService {
             this.renderSummary(context, context.initialMovie);
             renderFc2Gallery(context, [], context.initialMovie.coverUrl);
         }
-        const resources = $('<div class="jhs-fc2-resource-stack"></div>'), nativeGroup = this.createResourceGroup("站内磁力", "native-magnets"), sitesGroup = this.createResourceGroup("第三方站点", "other-sites"), hubGroup = this.createResourceGroup("更多磁力来源", "magnet-hub"), hubButton = $('<button type="button" class="jhs-btn jhs-btn--secondary" data-jhs-action="magnet-hub" aria-expanded="false">展开磁力搜索</button>');
+        const resources = $('<div class="jhs-fc2-resource-stack"></div>');
+        const magnetSlotGroup = this.createResourceGroup("磁力资源", "magnet-workspace");
+        const sitesGroup = this.createResourceGroup("第三方站点", "other-sites");
+        const hubGroup = this.createResourceGroup("更多磁力来源", "magnet-hub");
+        const hubButton = $('<button type="button" class="jhs-btn jhs-btn--secondary" data-jhs-action="magnet-hub" aria-expanded="false">展开磁力搜索</button>');
         let magnetHubPromise = null;
         /** @type {any} */ let mountedMagnetHub = null;
-        hubGroup.find('[data-jhs-role="magnet-hub"]').append(hubButton, '<div data-jhs-role="magnet-hub-content"></div>'), resources.append(nativeGroup, sitesGroup, hubGroup), context.getSlot("resources").append(resources);
-        toolbar.on(`click${context.namespace}`, '[data-jhs-action="subtitles"]', ((/** @type {MouseEvent} */ event) => {
+        hubGroup.find('[data-jhs-role="magnet-hub"]').append(hubButton, '<div data-jhs-role="magnet-hub-content"></div>');
+        resources.append(magnetSlotGroup, sitesGroup);
+        context.getSlot("resources").append(resources);
+        const persistSetting = (/** @type {string} */ key, /** @type {unknown} */ value) => Promise.resolve(
+            settings?.set ? settings.set(key, value) : settings?.update?.((/** @type {any} */ draft) => { draft[key] = value; }),
+        ).catch((/** @type {unknown} */ error) => this.logger.error(`FC2 磁力设置保存失败: ${key}`, error));
+
+        const setupMagnetSurface = () => {
+            const snap = settings?.snapshot?.() ?? {};
+            const dualTab = isDualTabMode(snap);
+            context.magnetWorkspaceScope?.dispose();
+            context.magnetWorkspaceScope = null;
+            context.magnetWorkspace = null;
+            const sectionActions = context.getSection("resources").find(".jhs-fc2-section__actions");
+            sectionActions.find('[data-jhs-action="magnet-hub"], [data-jhs-action="filter-native-magnets"]').remove();
+
+            if (!dualTab) {
+                magnetSlotGroup.find("h3").text("站内磁力");
+                magnetSlotGroup.children("div").attr("data-jhs-role", "native-magnets").empty();
+                context.syncMagnetHub = () => {
+                    if (this.readMagnetHub()) {
+                        if (!hubGroup[0].isConnected) {
+                            const matchBlock = resources.children(".jhs-115-match").first();
+                            if (matchBlock.length) hubGroup.insertBefore(matchBlock);
+                            else resources.append(hubGroup);
+                        }
+                    } else {
+                        hubGroup.detach().find('[data-jhs-role="magnet-hub-content"]').empty();
+                        hubButton.attr("aria-expanded", "false").text("展开磁力搜索");
+                        magnetHubPromise = null;
+                        mountedMagnetHub = null;
+                    }
+                };
+                context.syncMagnetHub();
+                context.openMagnetHub = async (external = false) => {
+                    const magnetHub = this.readMagnetHub();
+                    if (!magnetHub || !context.isAlive()) return;
+                    if (!hubGroup[0].isConnected) {
+                        const matchBlock = resources.children(".jhs-115-match").first();
+                        if (matchBlock.length) hubGroup.insertBefore(matchBlock);
+                        else resources.append(hubGroup);
+                    }
+                    const box = hubGroup.find('[data-jhs-role="magnet-hub-content"]'), expanded = "true" === hubButton.attr("aria-expanded");
+                    if (expanded && !external) return hubGroup.addClass("is-collapsed"), void hubButton.attr("aria-expanded", "false").text("展开磁力搜索");
+                    if (mountedMagnetHub !== magnetHub) {
+                        mountedMagnetHub = magnetHub;
+                        magnetHubPromise = null;
+                        box.empty();
+                    }
+                    try {
+                        magnetHubPromise ||= magnetHub.createMagnetHub({ movieContext: context.movieContext, root: context.root }, {
+                            initialEngineId: external ? "all" : undefined,
+                            requireExternal: external,
+                            scope: this.wantScopeFor(context),
+                            isActive: () => context.isAlive() && this.readMagnetHub() === magnetHub,
+                        });
+                        const hub = await magnetHubPromise;
+                        if (!context.isAlive() || this.readMagnetHub() !== magnetHub) return;
+                        if (!box.children().length) box.append(hub);
+                        if (external) hub.data("jhsOpenExternalMagnets")?.();
+                        hubGroup.removeClass("is-collapsed"), hubButton.attr("aria-expanded", "true").text("收起磁力搜索"), box[0]?.scrollIntoView?.({ block: "nearest" });
+                    } catch (error) {
+                        if (!context.isAlive() || this.readMagnetHub() !== magnetHub) return;
+                        magnetHubPromise = null;
+                        renderFc2State(box, "磁力搜索初始化失败", () => void context.openMagnetHub?.(true));
+                        hubButton.attr("aria-expanded", "false");
+                        this.logger.error("FC2 磁力搜索初始化失败", error);
+                    }
+                };
+                hubButton.off(`click${context.namespace}`).on(`click${context.namespace}`, () => void context.openMagnetHub?.());
+                return;
+            }
+
+            hubGroup.detach().find('[data-jhs-role="magnet-hub-content"]').empty();
+            hubButton.attr("aria-expanded", "false").text("展开磁力搜索");
+            magnetHubPromise = null;
+            mountedMagnetHub = null;
+
+            magnetSlotGroup.find("h3").text("磁力资源");
+            const wsHost = magnetSlotGroup.children("div").attr("data-jhs-role", "magnet-workspace").empty();
+            const quickAggBtn = $('<button type="button" class="jhs-btn jhs-btn--ghost jhs-btn--sm" data-jhs-action="magnet-hub">聚合搜索</button>');
+            sectionActions.append(quickAggBtn);
+
+            const doc = context.root[0].ownerDocument;
+            const win = doc?.defaultView ?? globalThis.window;
+            const wsScope = context.magnetWorkspaceScope = new LifecycleScope("fc2-magnet-workspace");
+            context.addObserver({ disconnect: () => wsScope.dispose() });
+
+            const receipts = this.runtimeServices.offline?.receipts ?? null;
+            const receiptSet = new Set();
+            let scanSeq = 0;
+            const baseMagnetService = this.getRuntimeService("magnet");
+
+            const refreshReceipts = async (/** @type {readonly any[]} */ extraRecords = []) => {
+                const ws = context.magnetWorkspace;
+                if (!receipts || !ws || ws.disposed || wsScope.disposed || !context.isAlive()) return;
+                const seq = ++scanSeq;
+                const sn = ws.snapshot;
+                const records = [...(ws.nativeItems || []), ...(sn?.items || []), ...(sn?.allItems || []), ...extraRecords];
+                const found = await collectReceipts(receipts, win, records);
+                if (seq !== scanSeq || ws.disposed || wsScope.disposed || !context.isAlive() || context.magnetWorkspace !== ws) return;
+                receiptSet.clear();
+                for (const key of found) receiptSet.add(key);
+                ws.nativeView?.setState({ receiptSet: new Set(receiptSet) });
+                ws.aggregateView?.setState({ receiptSet: new Set(receiptSet) });
+            };
+            context.refreshMagnetReceipts = () => { void refreshReceipts(); };
+
+            const proxyMagnetService = Object.create(baseMagnetService);
+            if (typeof baseMagnetService.aggregate === "function") {
+                proxyMagnetService.aggregate = async (/** @type {any} */ input, /** @type {any} */ opts = {}) => {
+                    const result = await baseMagnetService.aggregate(input, {
+                        ...opts,
+                        onUpdate: (/** @type {any} */ snapItem) => {
+                            opts.onUpdate?.(snapItem);
+                            void refreshReceipts([...(snapItem?.items || []), ...(snapItem?.allItems || [])]);
+                        },
+                    });
+                    void refreshReceipts([...(result?.items || []), ...(result?.allItems || [])]);
+                    return result;
+                };
+            }
+            if (typeof baseMagnetService.retryFailedSources === "function") {
+                proxyMagnetService.retryFailedSources = async (/** @type {any} */ stateSnap, /** @type {any} */ failedIds, /** @type {any} */ opts = {}) => {
+                    const result = await baseMagnetService.retryFailedSources(stateSnap, failedIds, {
+                        ...opts,
+                        onUpdate: (/** @type {any} */ snapItem) => {
+                            opts.onUpdate?.(snapItem);
+                            void refreshReceipts([...(snapItem?.items || []), ...(snapItem?.allItems || [])]);
+                        },
+                    });
+                    void refreshReceipts([...(result?.items || []), ...(result?.allItems || [])]);
+                    return result;
+                };
+            }
+
+            const ws = context.magnetWorkspace = createMagnetWorkspace({
+                container: wsHost[0],
+                scope: wsScope,
+                jquery: this.runtimeServices.ui?.jquery ?? (typeof $ === "function" ? $ : undefined),
+                document: doc,
+                window: win,
+                magnetService: proxyMagnetService,
+                settings,
+                clipboard: this.runtimeServices.clipboard,
+                carNum: context.carNum,
+                keyword: context.carNum,
+                movieContext: context.movieContext,
+                mode: "tabs",
+                defaultTab: snap.nativeMagnetDefaultTab === "aggregate" ? "aggregate" : "native",
+                sortMode: String(snap.magnetSortMode || "quality"),
+                enableMagnetsFilter: snap.enableMagnetsFilter ?? _,
+                offlineEnabled: isOfflineEnabled(snap),
+                receiptSet,
+                customSources: parseCustomMagnetSources(snap.customMagnetSources),
+                nativeState: { status: "loading" },
+                autoStart: true,
+                onDefaultTabChange: (/** @type {string} */ tab) => void persistSetting("nativeMagnetDefaultTab", tab),
+                onSortChange: (/** @type {string} */ sort) => void persistSetting("magnetSortMode", sort),
+                onFilterLowQualityToggle: (/** @type {boolean} */ on) => void persistSetting("enableMagnetsFilter", on ? _ : "no"),
+            });
+            wsScope.addCleanup(() => {
+                if (context.magnetWorkspace === ws) context.magnetWorkspace = null;
+                if (context.magnetWorkspaceScope === wsScope) context.magnetWorkspaceScope = null;
+            });
+
+            wsScope.listen(wsHost[0], "click", (/** @type {Event} */ event) => {
+                if (!/** @type {HTMLElement | null} */ (event.target)?.closest?.(".jhs-offline-btn")) return;
+                const timer = win.setTimeout(() => void refreshReceipts(), 250);
+                wsScope.addCleanup(() => win.clearTimeout(timer));
+            });
+            const events = this.runtimeServices.events;
+            if (typeof events?.on === "function") {
+                const offReceipt = events.on("offline-receipt-updated", (/** @type {any} */ payload) => {
+                    if (ws.disposed || wsScope.disposed || !payload) return;
+                    let added = false;
+                    for (const rawVal of [payload.resource, payload.rawResource, payload.normalizedKey]) {
+                        const trimmed = String(rawVal ?? "").trim();
+                        if (!trimmed) continue;
+                        for (const key of [trimmed, canonicalSubmissionResource(trimmed), normalizeMagnetKey(trimmed)]) {
+                            if (key && !receiptSet.has(key)) { receiptSet.add(key); added = true; }
+                        }
+                    }
+                    if (added) {
+                        ws.nativeView?.setState({ receiptSet: new Set(receiptSet) });
+                        ws.aggregateView?.setState({ receiptSet: new Set(receiptSet) });
+                    }
+                });
+                if (typeof offReceipt === "function") wsScope.addCleanup(offReceipt);
+                const offCar = events.on("car-state-changed", () => void refreshReceipts());
+                if (typeof offCar === "function") wsScope.addCleanup(offCar);
+            }
+            if (typeof win?.addEventListener === "function") {
+                wsScope.listen(win, "storage", (/** @type {Event} */ event) => {
+                    const key = /** @type {StorageEvent} */ (event).key;
+                    if (!key || key.startsWith(RECEIPT_PREFIX)) void refreshReceipts();
+                });
+            }
+
+            context.syncMagnetHub = () => {};
+            context.openMagnetHub = async () => {
+                if (!context.isAlive() || ws.disposed) return;
+                ws.setActiveTab("aggregate", { userInitiated: true });
+                ws.root?.scrollIntoView?.({ block: "nearest" });
+            };
+            quickAggBtn.on(`click${context.namespace}`, () => void context.openMagnetHub?.(true));
+        };
+
+        setupMagnetSurface();
+        context.reconcileMagnetMode = () => {
+            if (!context.isAlive()) return;
+            setupMagnetSurface();
+            if (context.source === "123av") void this.load123AvMagnets(context);
+            else void this.fetchAndRenderNativeMagnets(context, context.lastNativeMovieId ?? context.movieId);
+        };
+        const subtitleHook = toolbar.on(`click${context.namespace}`, '[data-jhs-action="subtitles"]', ((/** @type {MouseEvent} */ event) => {
             const open = this.runtimeServices.openSubtitles;
             if (!open) return this.getRuntimeService("notifications").info("统一字幕面板已关闭，可在完整设置的功能管理中开启");
             void open({ carNum: context.carNum, owner: context.root[0], trigger: event.currentTarget }).then((/** @type {unknown} */ result) => {
@@ -239,50 +574,7 @@ export class Fc2WorkspaceService {
                 this.logger.error("字幕打开失败", error);
             });
         }));
-        context.syncMagnetHub = () => {
-            if (this.readMagnetHub()) {
-                if (!hubGroup[0].isConnected) resources.append(hubGroup);
-            } else {
-                hubGroup.detach().find('[data-jhs-role="magnet-hub-content"]').empty();
-                hubButton.attr("aria-expanded", "false").text("展开磁力搜索");
-                magnetHubPromise = null;
-                mountedMagnetHub = null;
-            }
-        };
-        context.syncMagnetHub();
-        context.openMagnetHub = async (external = false) => {
-            const magnetHub = this.readMagnetHub();
-            if (!magnetHub) return;
-            if (!context.isAlive()) return;
-            if (!hubGroup[0].isConnected) resources.append(hubGroup);
-            const box = hubGroup.find('[data-jhs-role="magnet-hub-content"]'), expanded = "true" === hubButton.attr("aria-expanded");
-            if (expanded && !external) return hubGroup.addClass("is-collapsed"), void hubButton.attr("aria-expanded", "false").text("展开磁力搜索");
-            if (mountedMagnetHub !== magnetHub) {
-                mountedMagnetHub = magnetHub;
-                magnetHubPromise = null;
-                box.empty();
-            }
-            try {
-                magnetHubPromise ||= magnetHub.createMagnetHub({ movieContext: context.movieContext, root: context.root }, {
-                    initialEngineId: external ? "all" : undefined,
-                    requireExternal: external,
-                    scope: this.wantScopeFor(context),
-                    isActive: () => context.isAlive() && this.readMagnetHub() === magnetHub,
-                });
-                const hub = await magnetHubPromise;
-                if (!context.isAlive() || this.readMagnetHub() !== magnetHub) return;
-                if (!box.children().length) box.append(hub);
-                if (external) hub.data("jhsOpenExternalMagnets")?.();
-                hubGroup.removeClass("is-collapsed"), hubButton.attr("aria-expanded", "true").text("收起磁力搜索"), box[0]?.scrollIntoView?.({ block: "nearest" });
-            } catch (error) {
-                if (!context.isAlive() || this.readMagnetHub() !== magnetHub) return;
-                magnetHubPromise = null;
-                renderFc2State(box, "磁力搜索初始化失败", () => void context.openMagnetHub?.(true));
-                hubButton.attr("aria-expanded", "false");
-                this.logger.error("FC2 磁力搜索初始化失败", error);
-            }
-        };
-        hubButton.on(`click${context.namespace}`, () => void context.openMagnetHub?.());
+        void subtitleHook;
         const getRecord = () => ({ carNum: context.carNum, url: context.url, fc2Source: context.source, names: context.root.find('[data-jhs-role="actress-data"]').text(), publishTime: context.root.find('[data-jhs-role="publish-time"]').text() });
         const stateController = this.getDetailStateController();
         stateController.bind({ root: context.root, layerIndex: context.layerIndex ?? null, carNum: context.carNum, activityType: "fc2-state", isActive: () => context.isAlive(), getRecord });
@@ -319,12 +611,34 @@ export class Fc2WorkspaceService {
                     this.revertFc2Translation(context);
                 }
             }
+            if (names.includes("magnetDisplayMode")) {
+                context.reconcileMagnetMode?.();
+            }
+            const ws = context.magnetWorkspace;
             if (names.includes("enable123Offline") || names.includes("enable115Offline")) {
                 const current = settings.snapshot();
-                context.root.find('[data-jhs-offline-owner="fc2"]').prop("hidden", !parseBooleanSetting(current.enable123Offline, true) && !parseBooleanSetting(current.enable115Offline, false));
+                const offlineEnabled = isOfflineEnabled(current);
+                if (ws && !ws.disposed) ws.setOfflineEnabled(offlineEnabled);
+                context.root.find('[data-jhs-offline-owner="fc2"]').prop("hidden", !offlineEnabled);
             }
             if (names.includes("enableMagnetsFilter")) {
-                context.magnetFilterApply?.((settings.snapshot().enableMagnetsFilter ?? _) === _);
+                const filterOn = (settings.snapshot().enableMagnetsFilter ?? _) === _;
+                if (ws && !ws.disposed) ws.setHideLowQuality(filterOn);
+                context.magnetFilterApply?.(filterOn);
+            }
+            if (ws && !ws.disposed) {
+                const current = settings.snapshot();
+                if (names.includes("nativeMagnetDefaultTab")) {
+                    const nextTab = current.nativeMagnetDefaultTab === "aggregate" ? "aggregate" : "native";
+                    ws.defaultTab = nextTab;
+                    if (ws.defaultTabSelect) ws.defaultTabSelect.value = nextTab;
+                }
+                if (names.includes("magnetSortMode")) {
+                    const sort = String(current.magnetSortMode || "quality");
+                    ws.sortMode = sort;
+                    ws.nativeView?.setState({ sort });
+                    ws.aggregateView?.setState({ sort });
+                }
             }
             if (names.includes("enableLoadOtherSite")) {
                 const sitesGroup = context.getSection("resources").find('[data-jhs-role="other-sites"]').closest(".jhs-fc2-resource-group");
@@ -499,7 +813,19 @@ export class Fc2WorkspaceService {
         void this.configureJavDbWantButton(context, movieIdPromise), void this.mountPanels(context, movieIdPromise), void movieIdPromise.then((movieId => {
             if (context.isAlive()) return this.fetchAndRenderNativeMagnets(context, movieId);
         })).catch((error => {
-            context.isAlive() && renderFc2State(context.root.find('[data-jhs-role="native-magnets"]'), "站内磁力关联失败", (() => void this.load123AvMagnets(context))), this.logger.error("123AV 磁力关联失败", error);
+            if (!context.isAlive()) return;
+            const ws = context.magnetWorkspace;
+            if (ws && !ws.disposed) {
+                ws.setNativeState({
+                    status: "error",
+                    message: "站内磁力关联失败",
+                    actionLabel: "重试",
+                    onAction: () => void this.load123AvMagnets(context),
+                });
+            } else {
+                renderFc2State(context.root.find('[data-jhs-role="native-magnets"]'), "站内磁力关联失败", (() => void this.load123AvMagnets(context)));
+            }
+            this.logger.error("123AV 磁力关联失败", error);
         }));
         await source.loadDetail(context, context.url);
         // 初始 123AV 摘要翻译走统一入口。
@@ -611,13 +937,13 @@ export class Fc2WorkspaceService {
             if (context.isAlive()) button.removeData("jhsBusy").removeAttr("aria-busy");
         }
     }
-    /** @param {Fc2DetailContext} context @param {JQueryHandle} host @param {"detail" | "magnets"} panel @param {number} revision @param {string} message @param {() => Promise<void>} reload */
+    /** @param {Fc2DetailContext} context @param {any} host @param {"detail" | "magnets"} panel @param {number} revision @param {string} message @param {() => Promise<void>} reload */
     async renderNativeLoginRequired(context, host, panel, revision, message, reload) {
         // An anonymous request may finish after another panel has completed login.
         if (revision !== (context.nativeLoginRevision ?? 0)) return reload();
         const retries = context.nativeAuthRetries ??= new Map();
         retries.set(panel, reload);
-        renderFc2State(host, message, () => {
+        const triggerLogin = () => {
             if (!context.isAlive()) return;
             openJavDbLoginDialog({
                 dialog: this.getRuntimeService("dialog"), account: this.getRuntimeService("account"),
@@ -631,7 +957,12 @@ export class Fc2WorkspaceService {
                     await Promise.allSettled(reloads.map(retry => retry()));
                 },
             });
-        }, "登录 JavDB");
+        };
+        if (host && typeof host.setNativeState === "function") {
+            host.setNativeState({ status: "auth-required", message, actionLabel: "登录 JavDB", onAction: triggerLogin });
+            return;
+        }
+        renderFc2State(host, message, triggerLogin, "登录 JavDB");
     }
     /** @param {Fc2DetailContext} context */
     async fetchAndRenderNativeDetail(context) {
@@ -687,17 +1018,35 @@ export class Fc2WorkspaceService {
     }
     /** @param {Fc2DetailContext} context @param {string | null | undefined} [movieId] */
     async fetchAndRenderNativeMagnets(context, movieId = context.movieId) {
+        context.lastNativeMovieId = movieId ?? null;
         const scope = this.wantScopeFor(context), revision = context.nativeLoginRevision ?? 0;
         const generation = context.nativeMagnetGeneration = (context.nativeMagnetGeneration ?? 0) + 1;
         const isCurrent = () => context.isAlive() && !scope.disposed && context.nativeMagnetGeneration === generation;
         context.nativeAuthRetries?.delete("magnets");
+        const ws = context.magnetWorkspace && !context.magnetWorkspace.disposed ? context.magnetWorkspace : null;
         const host = context.root.find('[data-jhs-role="native-magnets"]');
         host.removeData("jhsNativeEmptyMessage");
-        renderFc2State(host, "加载中…");
+        if (ws) ws.setNativeState({ status: "loading" });
+        else renderFc2State(host, "加载中…");
         try {
-            if (!movieId) return this.renderNativeMagnetEmpty(context, `${PRODUCT_NAMES.javdb} 暂无对应影片`);
+            if (!movieId) {
+                if (ws) {
+                    if (ws.nativeView) ws.nativeView.emptyText = `${PRODUCT_NAMES.javdb} 暂无对应影片`;
+                    ws.setNativeItems([]);
+                    return;
+                }
+                return this.renderNativeMagnetEmpty(context, `${PRODUCT_NAMES.javdb} 暂无对应影片`);
+            }
             const magnets = /** @type {NativeMagnet[]} */ (await this.getRuntimeService("magnet").listNative({ movieId, providerId: "javdb" }, { scope }));
             if (!isCurrent()) return;
+            if (ws) {
+                if (ws.disposed) return;
+                if (ws.nativeView) ws.nativeView.emptyText = "暂无站内磁力";
+                const records = /** @type {Record<string, any>[]} */ (magnets.map(toNativeMagnetRecord).filter(Boolean));
+                ws.setNativeItems(records);
+                context.refreshMagnetReceipts?.();
+                return;
+            }
             host.empty();
             if (!magnets.length) return this.renderNativeMagnetEmpty(context, "暂无站内磁力");
             /** @type {MagnetAssessment[]} */
@@ -718,6 +1067,16 @@ export class Fc2WorkspaceService {
         } catch (error) {
             if (!isCurrent()) return;
             const reload = () => this.fetchAndRenderNativeMagnets(context, movieId);
+            if (ws && !ws.disposed) {
+                if (/** @type {any} */ (error)?.code === "AUTH_REQUIRED") {
+                    await this.renderNativeLoginRequired(context, ws, "magnets", revision, "站内磁力需要登录，请在脚本中登录 JavDB 账号", reload);
+                } else {
+                    const reason = error instanceof Error && error.message ? error.message : "站内磁力请求失败";
+                    ws.setNativeState({ status: "error", message: reason, actionLabel: "重试", onAction: () => void reload() });
+                    this.logger.error("FC2 磁力加载失败", error);
+                }
+                return;
+            }
             if (/** @type {any} */ (error)?.code === "AUTH_REQUIRED") {
                 await this.renderNativeLoginRequired(context, host, "magnets", revision, "站内磁力需要登录，请在脚本中登录 JavDB 账号", reload);
             } else {
@@ -725,7 +1084,7 @@ export class Fc2WorkspaceService {
                 this.logger.error("FC2 磁力加载失败", error);
             }
         } finally {
-            if (isCurrent()) host.attr("aria-busy", "false");
+            if (isCurrent() && !ws) host.attr("aria-busy", "false");
         }
     }
     /** Offer external search without making requests while rendering a native empty state. */
@@ -764,16 +1123,36 @@ export class Fc2WorkspaceService {
             if (!movieId) return this.clearOwnedPanel(context, "reviews"), this.clearOwnedPanel(context, "related"), renderFc2State(context.getSlot("reviews"), `${PRODUCT_NAMES.javdb} 暂无对应影片`), renderFc2State(context.getSlot("related"), `${PRODUCT_NAMES.javdb} 暂无对应影片`);
             this.clearOwnedPanel(context, "reviews"), this.clearOwnedPanel(context, "related");
             const ui = this.getRuntimeService("ui");
+            const doc = context.root[0]?.ownerDocument;
+            const win = doc?.defaultView;
             const dependencies = {
                 settings: this.getRuntimeService("settings"), scope: () => this.getRuntimeService("scope")(),
-                jquery: ui.jquery, notifications: this.getRuntimeService("notifications"), logger: this.logger,
+                jquery: ui.jquery, document: doc, window: win, notifications: this.getRuntimeService("notifications"), logger: this.logger,
             };
-            const relatedPanel = new RelatedPanel({ ...dependencies, related: this.getRuntimeService("related"), formatDate: ui.formatDate });
-            const reviewPanel = new ReviewPanel({ ...dependencies, review: this.getRuntimeService("review"), keywordRules: this.getRuntimeService("keywordRules"), ui, clipboard: this.getRuntimeService("clipboard") });
+            const rawRelated = this.getRuntimeService("related");
+            const rawReview = this.getRuntimeService("review");
+            const wrapSilentUpgrade = (/** @type {any} */ svc) => ({
+                ...svc,
+                list: async (/** @type {any[]} */ ...args) => {
+                    try {
+                        return await svc.list(...args);
+                    } catch (error) {
+                        if (isUpgradeRequiredError(error)) return [];
+                        throw error;
+                    }
+                },
+            });
+            const relatedPanel = new RelatedPanel({ ...dependencies, related: wrapSilentUpgrade(rawRelated), formatDate: ui.formatDate });
+            const reviewPanel = new ReviewPanel({ ...dependencies, review: wrapSilentUpgrade(rawReview), keywordRules: this.getRuntimeService("keywordRules"), ui, clipboard: this.getRuntimeService("clipboard") });
             await Promise.allSettled([ reviewPanel.show(movieId, context.getSlot("reviews"), { ownedSection: context.getSection("reviews"), isActive: context.isAlive, ownCleanup: cleanup => context.addObserver({ disconnect: cleanup }) }), relatedPanel.show(context.getSlot("related"), movieId, { ownedSection: context.getSection("related"), isActive: context.isAlive, ownCleanup: cleanup => context.addObserver({ disconnect: cleanup }) }) ]);
         } catch (error) {
             if (!context.isAlive()) return;
             this.clearOwnedPanel(context, "reviews"), this.clearOwnedPanel(context, "related");
+            if (isUpgradeRequiredError(error)) {
+                renderFc2State(context.getSlot("reviews"), "暂无评论");
+                renderFc2State(context.getSlot("related"), "暂无清单");
+                return;
+            }
             const retry = () => void this.mountPanels(context, this.resolveMovieId(context.carNum));
             renderFc2State(context.getSlot("reviews"), "评论关联失败", retry), renderFc2State(context.getSlot("related"), "相关清单关联失败", retry), this.logger.error("FC2 JavDB 关联失败", error);
         }

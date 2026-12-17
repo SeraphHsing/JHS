@@ -31,7 +31,7 @@ export const FC2_WORKSPACE_STYLES = `
             .jhs-fc2-screenshot { margin-top:var(--jhs-space-4); overflow:hidden; border-radius:var(--jhs-radius-sm); }
             .jhs-fc2-screenshot:empty { display:none; margin:0; }
 
-            .jhs-fc2-resource-stack { display:grid; gap:var(--jhs-space-4); }
+            .jhs-fc2-resource-stack { display:grid; gap:var(--jhs-space-4); min-width:0; }
             .jhs-fc2-resource-group { min-width:0; }
             .jhs-fc2-resource-group + .jhs-fc2-resource-group { padding-top:var(--jhs-space-4); border-top:1px solid var(--jhs-border); }
             .jhs-fc2-resource-title { margin:0 0 var(--jhs-space-3); color:var(--jhs-text); font-size:var(--jhs-font-size-md); }

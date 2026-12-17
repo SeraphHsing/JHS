@@ -2,10 +2,10 @@ import { clickSettingsCategory } from "../harness/settings-navigation.js";
 import { expect, test } from "@playwright/test";
 import { fulfillHostFixtures, injectUserscriptRuntime } from "../harness/runtime.js";
 
-async function openFc2DialogFixture(context, page, settingOverrides = {}) {
+async function openFc2DialogFixture(context, page, settingOverrides = {}, beforeUserscriptInjection) {
   await fulfillHostFixtures(context);
   await page.goto("https://javdb.com/search_advanced?type=3", { waitUntil: "domcontentloaded" });
-  await injectUserscriptRuntime(page, { settingOverrides });
+  await injectUserscriptRuntime(page, { settingOverrides, beforeUserscriptInjection });
   await page.evaluate(() => {
     const fc2 = window.unsafeWindow.pluginManager.getBean("Fc2Plugin");
     fc2.resolveMovieIdForRecord = async () => "fixture-movie-id";
@@ -21,14 +21,15 @@ async function openFc2DialogFixture(context, page, settingOverrides = {}) {
 
 test("FC2 list dialog gets the Feature-managed shared magnet hub", async ({ context, page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-wide", "one deterministic project covers the list-owned FC2 magnet surface");
-  const dialog = await openFc2DialogFixture(context, page);
-  const magnetHub = await page.evaluate(() => {
-    const plugin = window.unsafeWindow.pluginManager.getBean("MagnetHubPlugin");
-    return { available: typeof plugin?.createMagnetHub === "function", managedByFeature: plugin?.managedByFeature };
+  const dialog = await openFc2DialogFixture(context, page, {
+    enableLoadReview: "no",
+    enableLoadOtherSite: "no",
+    enableLoadScreenShot: "no",
   });
-  expect(magnetHub).toEqual({ available: true, managedByFeature: true });
+  await expect(dialog.locator(".jhs-magnet-ws")).toBeVisible();
   await dialog.locator('[data-jhs-action="magnet-hub"]').click();
-  await expect(dialog.locator(".magnet-container")).toBeVisible();
+  await expect(dialog.locator('.jhs-magnet-ws [data-tab="aggregate"]')).toHaveAttribute("aria-selected", "true");
+  await expect(dialog.locator(".jhs-magnet-ws__agg-pane")).toBeVisible();
 });
 
 test("FC2 dialog offline marking keeps movie identity across surfaces", async ({ context, page }, testInfo) => {
@@ -83,24 +84,42 @@ test("FC2 dialog offline marking keeps movie identity across surfaces", async ({
 
 test("FC2 magnet result offline action preserves the dialog movie identity", async ({ context, page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-wide", "one deterministic project covers the full FC2 magnet-to-offline path");
-  const dialog = await openFc2DialogFixture(context, page, { enableLoadReview: "no", enableLoadOtherSite: "no", enableLoadScreenShot: "no" });
+  const dialog = await openFc2DialogFixture(context, page, {
+    enableLoadReview: "no",
+    enableLoadOtherSite: "no",
+    enableLoadScreenShot: "no",
+    magnetBuiltInSources: JSON.stringify([
+      { id: "u9a9", enabled: true },
+      { id: "sukebei", enabled: false },
+      { id: "u3c3", enabled: false },
+      { id: "sokitty", enabled: false },
+      { id: "javdb", enabled: false },
+      { id: "btsow", enabled: false },
+      { id: "omagnet", enabled: false },
+    ]),
+  }, async (hostPage) => {
+    await hostPage.evaluate(() => {
+      const baseGm = window.GM_xmlhttpRequest;
+      window.GM_xmlhttpRequest = (options) => {
+        const url = String(options.url || "");
+        if (url.startsWith("https://u9a9.com/")) {
+          const body = `<table class="torrent-list"><tbody><tr>
+            <td></td>
+            <td><a href="/view/1">FC2-PPV-4959150 FC2 fixture magnet</a></td>
+            <td><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">magnet</a></td>
+            <td>1.00 GB</td><td>2026-12-10</td><td>10</td><td>1</td>
+          </tr></tbody></table>`;
+          queueMicrotask(() => options.onload?.({ status: 200, response: body, responseText: body, responseHeaders: "content-type: text/html; charset=utf-8" }));
+          return { abort() {} };
+        }
+        return baseGm(options);
+      };
+    });
+  });
   await page.evaluate(async () => {
     await window.stateService.patch("ABC-001", { downloaded: false }, { type: "fixture-seed", record: { carNum: "ABC-001", url: "/v/abc-001", names: "" } });
-    const hub = window.unsafeWindow.pluginManager.getBean("MagnetHubPlugin");
-    hub.resourceSettings.getBuiltInSources = async () => [{ id: "fixture", enabled: true }];
-    hub.resourceSettings.getMagnetSources = async () => [];
-    hub.resourceSettings.getMagnetTagRules = async () => [];
-    hub.resourceSettings.getMagnetFilterRules = async () => [];
-    hub.magnet = {
-      getBuiltInSources: () => [{ id: "fixture", name: "Fixture", enabled: true, baseUrl: "https://fixture.example" }],
-      searchSource: async () => [{
-        title: "FC2 fixture magnet",
-        magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
-        size: "1 GB",
-        seeders: 10,
-      }],
-      getSourceTargetUrl: () => "https://fixture.example",
-    };
+    const fc2 = window.unsafeWindow.pluginManager.getBean("Fc2Plugin");
+    fc2.getRuntimeService("magnet").sourceCache?.clear?.();
     const offline = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin");
     offline.registry = {
       getCandidates: async () => [{ provider: { id: "fixture", name: "Fixture", isEnabled: async () => true, submit: async (_resource, info) => { window.__hubOfflineContext = info; } }, availability: { authState: "ready" } }],
@@ -108,7 +127,7 @@ test("FC2 magnet result offline action preserves the dialog movie identity", asy
     };
   });
   await dialog.locator('[data-jhs-action="magnet-hub"]').click();
-  const resultButton = dialog.locator(".magnet-result .jhs-offline-btn");
+  const resultButton = dialog.locator(".jhs-magnet-ws__agg-pane .magnet-result .jhs-offline-btn");
   await expect(resultButton).toBeVisible();
   await resultButton.click();
   await expect.poll(() => page.evaluate(() => window.__hubOfflineContext?.carNum)).toBe("FC2-PPV-4959150");
@@ -119,33 +138,50 @@ test("FC2 magnet result offline action preserves the dialog movie identity", asy
 
 test("FC2 aggregate magnet search excludes magnets from the underlying page", async ({ context, page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-wide", "one deterministic project covers aggregate magnet ownership");
-  const dialog = await openFc2DialogFixture(context, page, { enableLoadReview: "no", enableLoadOtherSite: "no", enableLoadScreenShot: "no" });
+  const dialog = await openFc2DialogFixture(context, page, {
+    enableLoadReview: "no",
+    enableLoadOtherSite: "no",
+    enableLoadScreenShot: "no",
+    magnetBuiltInSources: JSON.stringify([
+      { id: "u9a9", enabled: true },
+      { id: "sukebei", enabled: false },
+      { id: "u3c3", enabled: false },
+      { id: "sokitty", enabled: false },
+      { id: "javdb", enabled: false },
+      { id: "btsow", enabled: false },
+      { id: "omagnet", enabled: false },
+    ]),
+  }, async (hostPage) => {
+    await hostPage.evaluate(() => {
+      const baseGm = window.GM_xmlhttpRequest;
+      window.GM_xmlhttpRequest = (options) => {
+        const url = String(options.url || "");
+        if (url.startsWith("https://u9a9.com/")) {
+          const body = `<table class="torrent-list"><tbody><tr>
+            <td></td>
+            <td><a href="/view/2">FC2-PPV-4959150 FC2 movie magnet</a></td>
+            <td><a href="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">magnet</a></td>
+            <td>1.00 GB</td><td>2026-12-10</td><td>8</td><td>1</td>
+          </tr></tbody></table>`;
+          queueMicrotask(() => options.onload?.({ status: 200, response: body, responseText: body, responseHeaders: "content-type: text/html; charset=utf-8" }));
+          return { abort() {} };
+        }
+        return baseGm(options);
+      };
+    });
+  });
   await page.evaluate(() => {
     const link = document.createElement("a");
     link.href = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     link.textContent = "Underlying movie magnet";
     document.body.append(link);
-    const hub = window.unsafeWindow.pluginManager.getBean("MagnetHubPlugin");
-    hub.resourceSettings.getBuiltInSources = async () => [{ id: "fixture", enabled: true }];
-    hub.resourceSettings.getMagnetSources = async () => [];
-    hub.resourceSettings.getMagnetTagRules = async () => [];
-    hub.resourceSettings.getMagnetFilterRules = async () => [];
-    hub.magnet = {
-      getBuiltInSources: () => [{ id: "fixture", name: "Fixture", enabled: true, baseUrl: "https://fixture.example" }],
-      searchSource: async () => [{
-        title: "FC2 movie magnet",
-        magnet: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        size: "1 GB",
-      }],
-      getSourceTargetUrl: () => "https://fixture.example",
-    };
-    hub.storage.setLocal("jhs_magnetHub_selectedEngine", "all");
+    window.unsafeWindow.pluginManager.getBean("Fc2Plugin").getRuntimeService("magnet").sourceCache?.clear?.();
   });
   await dialog.locator('[data-jhs-action="magnet-hub"]').click();
-  await expect(dialog.locator(".magnet-container .jhs-magnet-ws")).toBeVisible();
-  await expect(dialog.locator(".magnet-container .magnet-result")).toHaveCount(1);
-  await expect(dialog.locator(".magnet-container .magnet-result")).toContainText("FC2 movie magnet");
-  await expect(dialog.locator(".magnet-container .magnet-result")).not.toContainText("Underlying movie magnet");
+  await expect(dialog.locator(".jhs-magnet-ws")).toBeVisible();
+  await expect(dialog.locator(".jhs-magnet-ws__agg-pane .magnet-result")).toHaveCount(1);
+  await expect(dialog.locator(".jhs-magnet-ws__agg-pane .magnet-result")).toContainText("FC2 movie magnet");
+  await expect(dialog.locator(".jhs-magnet-ws__agg-pane .magnet-result")).not.toContainText("Underlying movie magnet");
 });
 
 test("NewVideo hover preview follows its owning dialog and is destroyed on close", async ({ context, page }, testInfo) => {

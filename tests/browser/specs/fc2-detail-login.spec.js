@@ -82,6 +82,8 @@ for (const [entry, screenshotUnavailable] of [["owned", false], ["card", false],
         const login = summary.getByRole("button", { name: "登录 JavDB", exact: true });
         await expect(login).toBeVisible();
         const magnetLogin = magnets.getByRole("button", { name: "登录 JavDB", exact: true });
+        await expect(page.locator('.jhs-magnet-ws [data-tab="native"]')).toHaveAttribute("aria-selected", "true");
+        await expect(page.locator('.jhs-magnet-ws [data-tab="aggregate"]')).toBeVisible();
         await expect(magnets).toContainText("站内磁力需要登录");
         await expect(magnetLogin).toBeVisible();
         if (entry === "card") {
@@ -104,6 +106,7 @@ for (const [entry, screenshotUnavailable] of [["owned", false], ["card", false],
         await expect(summary).toContainText("FC2 Fixture title");
         await expect(page.locator(".layui-layer #loginBtn")).toHaveCount(0);
         await expect(summary.getByRole("button", { name: "登录 JavDB", exact: true })).toHaveCount(0);
+        await expect(page.locator('.jhs-magnet-ws [data-tab="native"]')).toContainText("站内磁力 (0)");
         await expect(magnets).toContainText("暂无站内磁力");
         await expect(page.locator('[data-jhs-role="gallery-grid"] img')).toHaveAttribute("src", "https://images.example.test/gallery.svg");
         await expect(page.locator('[data-jhs-role="main-preview"] img')).toHaveAttribute("src", "https://images.example.test/cover.svg");

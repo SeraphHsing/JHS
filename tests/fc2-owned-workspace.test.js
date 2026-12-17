@@ -347,7 +347,7 @@ it("keeps existing native magnet rows and updates offline actions when either pr
     const context = createFc2DetailContext(shell, { carNum: "FC2-123" });
     context.movieId = "abc";
     context.getSlot("resources").append('<div data-jhs-role="native-magnets"></div>');
-    const values = { enable123Offline: true, enable115Offline: false };
+    const values = { enable123Offline: true, enable115Offline: false, magnetDisplayMode: "native-dialog" };
     const settings = Object.assign(new dom.window.EventTarget(), { snapshot: () => values });
     const listNative = vi.fn(async () => [{ hash: "a".repeat(40), title: "磁力" }]);
     const service = new Fc2WorkspaceService({ runtimeServices: { settings, magnet: { listNative, assess: assessMagnetQuality }, scope: () => Promise.resolve(scope) } });
@@ -364,4 +364,224 @@ it("keeps existing native magnet rows and updates offline actions when either pr
     send("enable115Offline");
     expect(action.hidden).toBe(false);
     expect(listNative).toHaveBeenCalledOnce();
+});
+
+describe("FC2 dual-tab MagnetWorkspace, slot order, and UpgradeRequired fallback", () => {
+    function createDualTabEnv(overrides = {}) {
+        const { $, dom } = loadWorkspace();
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+        const scope = new LifecycleScope("fc2-dual-tab");
+        const values = {
+            magnetDisplayMode: "native-replace",
+            nativeMagnetDefaultTab: "native",
+            magnetSortMode: "quality",
+            enableMagnetsFilter: "no",
+            enable123Offline: true,
+            enable115Offline: false,
+            enableLoadScreenShot: "no",
+            enableLoadOtherSite: "no",
+            translateTitle: "no",
+            ...(overrides.settingsValues || {}),
+        };
+        const settings = Object.assign(new dom.window.EventTarget(), {
+            snapshot: () => values,
+            set: vi.fn(async (k, v) => { values[k] = v; }),
+        });
+        const events = {
+            on: vi.fn(() => () => {}),
+        };
+        const builtInSources = overrides.builtInSources ?? [{ id: "u9a9", name: "U9A9", enabled: true }];
+        const aggregate = overrides.aggregate ?? vi.fn(async () => ({
+            keyword: "FC2-PPV-123",
+            items: [{ title: "FC2-123 U9A9", magnet: "magnet:?xt=urn:btih:" + "b".repeat(40), sourceKey: "u9a9", sourceLabel: "U9A9" }],
+            allItems: [{ title: "FC2-123 U9A9", magnet: "magnet:?xt=urn:btih:" + "b".repeat(40), sourceKey: "u9a9", sourceLabel: "U9A9" }],
+            completedCount: 1,
+            totalCount: 1,
+            hiddenCount: 0,
+            sourceStates: { u9a9: { id: "u9a9", name: "U9A9", status: "ok", count: 1 } },
+            done: true,
+        }));
+        const magnet = {
+            listNative: overrides.listNative ?? vi.fn(async () => []),
+            assess: assessMagnetQuality,
+            applyRules: (items) => items,
+            seedNativeRows: vi.fn(),
+            getResolvedBuiltInSources: () => builtInSources,
+            aggregate,
+            retryFailedSources: vi.fn(async (snap) => snap),
+        };
+        const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+        const service = new Fc2WorkspaceService({
+            runtimeServices: {
+                settings,
+                magnet,
+                movie: {
+                    detail: vi.fn(async () => ({ title: "FC2 Fixture", carNum: "FC2-123", imageUrls: [] })),
+                    sourceUrls: () => [],
+                },
+                review: overrides.review ?? { list: vi.fn(async () => []) },
+                related: overrides.related ?? { list: vi.fn(async () => []) },
+                keywordRules: { getReviewKeywords: async () => [] },
+                translation: { enabled: false },
+                state: { getState: vi.fn(async () => ({})), patch: vi.fn(async () => ({})), subscribe: vi.fn(() => () => {}) },
+                events,
+                ui: { jquery: $, openImageViewer: vi.fn(), setupEscClose: vi.fn(), formatDate: (v) => String(v || "") },
+                clipboard: { copyText: vi.fn(async () => true) },
+                notifications: { error: vi.fn(), ok: vi.fn(), info: vi.fn() },
+                screenshot: { isEnabled: () => false },
+                offline: overrides.offline ?? null,
+                scope: () => Promise.resolve(scope),
+                logger,
+            },
+            readMagnetHub: overrides.readMagnetHub ?? (() => null),
+            readExternalSites: overrides.readExternalSites ?? (() => null),
+        });
+        cleanup.push(() => scope.dispose());
+        return { $, dom, scope, values, settings, magnet, aggregate, logger, service };
+    }
+
+    it("mounts dual-tab MagnetWorkspace by default, keeps non-empty native items on native tab, and applies offline receipts", async () => {
+        const hash = "a".repeat(40);
+        const receiptRead = vi.fn(async () => ({ state: "submitted", at: Date.now() }));
+        const listNative = vi.fn(async () => [{ hash, title: "FC2-123 4K 中字", hasHdTag: true, hasSubtitleTag: true, sizeMb: 2048, fileCount: 2, createdAt: "2026-12-10" }]);
+        const env = createDualTabEnv({
+            listNative,
+            offline: { receipts: { read: receiptRead } },
+        });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: "movie-1", carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+        cleanup.push(() => context.destroy());
+
+        await vi.waitFor(() => expect(context.root.find('.jhs-magnet-ws [data-tab="native"]').text()).toContain("站内磁力 (1)"));
+        expect(context.root.find(".jhs-magnet-ws")).toHaveLength(1);
+        expect(context.root.find('[data-jhs-role="native-magnets"]')).toHaveLength(1);
+        expect(context.root.find('[data-jhs-action="magnet-hub"]')).toHaveLength(1);
+        expect(context.root.find('.jhs-magnet-ws [data-tab="native"]').attr("aria-selected")).toBe("true");
+        expect(env.aggregate).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(context.root.find(".jhs-magnet-receipt").text()).toContain("已离线"));
+
+        // Clicking [data-jhs-action="magnet-hub"] switches to aggregate tab and lazy-loads
+        context.root.find('[data-jhs-action="magnet-hub"]').trigger("click");
+        await vi.waitFor(() => expect(env.aggregate).toHaveBeenCalledOnce());
+        expect(context.root.find('.jhs-magnet-ws [data-tab="aggregate"]').attr("aria-selected")).toBe("true");
+    });
+
+    it("auto-switches to aggregate tab when native magnets are empty", async () => {
+        const env = createDualTabEnv({ listNative: vi.fn(async () => []) });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: "movie-1", carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+        cleanup.push(() => context.destroy());
+
+        await vi.waitFor(() => expect(env.aggregate).toHaveBeenCalledOnce());
+        expect(context.root.find('.jhs-magnet-ws [data-tab="aggregate"]').attr("aria-selected")).toBe("true");
+        expect(context.root.find(".jhs-magnet-ws__agg-pane .magnet-result")).toHaveLength(1);
+    });
+
+    it("stays on native tab with reason and retry on native failure while allowing manual switch to aggregate", async () => {
+        const listNative = vi.fn()
+            .mockRejectedValueOnce(new Error("上游网关 502"))
+            .mockResolvedValueOnce([{ hash: "c".repeat(40), title: "FC2-123 重试成功", sizeMb: 1024 }]);
+        const env = createDualTabEnv({ listNative });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: "movie-1", carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+        cleanup.push(() => context.destroy());
+
+        await vi.waitFor(() => expect(context.root.find('[data-jhs-role="native-magnets"]').text()).toContain("站内磁力加载失败"));
+        expect(context.root.find('[data-jhs-role="native-magnets"]').text()).toContain("上游网关 502");
+        expect(context.root.find('.jhs-magnet-ws [data-tab="native"]').attr("aria-selected")).toBe("true");
+        expect(env.aggregate).not.toHaveBeenCalled();
+
+        // Can manually switch to aggregate tab anytime
+        context.root.find('.jhs-magnet-ws [data-tab="aggregate"]').trigger("click");
+        await vi.waitFor(() => expect(env.aggregate).toHaveBeenCalledOnce());
+
+        // Switch back to native and click retry
+        context.root.find('.jhs-magnet-ws [data-tab="native"]').trigger("click");
+        context.root.find('[data-jhs-role="native-magnets"] [data-action="native-state-action"]').trigger("click");
+        await vi.waitFor(() => expect(context.root.find('.jhs-magnet-ws [data-tab="native"]').text()).toContain("站内磁力 (1)"));
+    });
+
+    it("stays on native tab with login action on AUTH_REQUIRED and allows manual switch to aggregate", async () => {
+        const listNative = vi.fn(async () => { throw Object.assign(new Error("请登录"), { code: "AUTH_REQUIRED" }); });
+        const env = createDualTabEnv({ listNative });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: "movie-1", carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+        cleanup.push(() => context.destroy());
+
+        await vi.waitFor(() => expect(context.root.find('[data-jhs-role="native-magnets"]').text()).toContain("站内磁力需要登录"));
+        expect(context.root.find('[data-jhs-role="native-magnets"] [data-action="native-state-action"]').text()).toBe("登录 JavDB");
+        expect(context.root.find('.jhs-magnet-ws [data-tab="native"]').attr("aria-selected")).toBe("true");
+        expect(env.aggregate).not.toHaveBeenCalled();
+
+        context.root.find('.jhs-magnet-ws [data-tab="aggregate"]').trigger("click");
+        await vi.waitFor(() => expect(env.aggregate).toHaveBeenCalledOnce());
+    });
+
+    it("supports live settings updates and falls back to native-dialog mode when magnetDisplayMode switches", async () => {
+        const hash = "d".repeat(40);
+        const env = createDualTabEnv({
+            listNative: vi.fn(async () => [{ hash, title: "FC2-123 磁力", sizeMb: 1024 }]),
+            readMagnetHub: () => ({ createMagnetHub: vi.fn() }),
+        });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: "movie-1", carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+
+        await vi.waitFor(() => expect(context.root.find(".jhs-magnet-ws")).toHaveLength(1));
+        const send = (...names) => env.settings.dispatchEvent(new env.dom.window.CustomEvent("settings.changed", { detail: { names } }));
+
+        env.values.magnetSortMode = "size-desc";
+        send("magnetSortMode");
+        expect(context.magnetWorkspace.sortMode).toBe("size-desc");
+
+        env.values.enable123Offline = false;
+        env.values.enable115Offline = false;
+        send("enable123Offline");
+        expect(context.root.find(".jhs-magnet-ws .jhs-offline-btn").prop("hidden")).toBe(true);
+
+        env.values.magnetDisplayMode = "native-dialog";
+        send("magnetDisplayMode");
+        await vi.waitFor(() => expect(context.root.find(".jhs-fc2-magnet-item")).toHaveLength(1));
+        expect(context.root.find(".jhs-magnet-ws")).toHaveLength(0);
+        expect(context.root.find('[data-jhs-role="magnet-hub"]')).toHaveLength(1);
+
+        context.destroy();
+        expect(context.magnetWorkspace).toBeNull();
+    });
+
+    it("places refreshed third-party sites inside .jhs-fc2-resource-stack before .jhs-115-match", () => {
+        const { $, dom } = loadWorkspace();
+        const workspace = $('<div class="jhs-fc2-workspace"><div data-jhs-slot="resources"><div class="jhs-fc2-resource-stack"><section class="jhs-fc2-resource-group"><div data-jhs-role="magnet-workspace"></div></section><div class="panel-block jhs-115-match">115 匹配</div></div></div></div>').appendTo("#host");
+        const resources = workspace.find('[data-jhs-slot="resources"]');
+        const context = { root: workspace, isAlive: () => true, getSlot: () => resources, otherSiteGeneration: 0 };
+        workspace.data("jhsFc2Context", context);
+        const plugin = new Fc2Plugin({ readExternalSites: () => ({ loadOtherSite: vi.fn() }) });
+        vi.spyOn(plugin, "mountFc2OtherSites").mockImplementation(() => {});
+
+        plugin.refreshExternalSites();
+
+        const stack = resources.find(".jhs-fc2-resource-stack");
+        expect(stack).toHaveLength(1);
+        expect(resources.children(".jhs-fc2-resource-group")).toHaveLength(0);
+        const children = stack.children().toArray();
+        expect(children).toHaveLength(3);
+        expect(children[0].querySelector('[data-jhs-role="magnet-workspace"]')).not.toBeNull();
+        expect(children[1].querySelector('[data-jhs-role="other-sites"]')).not.toBeNull();
+        expect(children[2].classList.contains("jhs-115-match")).toBe(true);
+        expect(dom.window.document.querySelector(".jhs-fc2-resource-group + .jhs-fc2-resource-group")).toBe(children[1]);
+    });
+
+    it("silently degrades reviews and related panels on UpgradeRequired without error logs", async () => {
+        const upgradeError = Object.assign(new Error("UpgradeRequired"), { details: { reason: "UPGRADE_REQUIRED" } });
+        const env = createDualTabEnv({
+            settingsValues: { enableLoadReview: "yes", enableLoadRelated: "yes" },
+            review: { list: vi.fn(async () => { throw upgradeError; }) },
+            related: { list: vi.fn(async () => { throw upgradeError; }) },
+        });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: "movie-1", carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+        cleanup.push(() => context.destroy());
+
+        await vi.waitFor(() => {
+            expect(context.getSlot("reviews").text()).toContain("暂无评论");
+            expect(context.getSlot("related").text()).toContain("暂无清单");
+        });
+        expect(context.getSlot("reviews").text()).not.toContain("获取评论失败");
+        expect(context.getSlot("related").text()).not.toContain("获取清单失败");
+        expect(env.logger.error).not.toHaveBeenCalled();
+    });
 });

@@ -6,6 +6,8 @@ import { PORT, SERVICE } from "../../contracts/tokens.js";
 import { Fc2OwnedPageController } from "./fc2-owned-page-controller.js";
 import { Fc2WorkspaceService } from "./fc2-workspace-service.js";
 import { FC2_WORKSPACE_STYLES } from "../../ui/detail/fc2-workspace-styles.js";
+import { MAGNET_RESULTS_STYLES } from "../../ui/detail/magnet-results.js";
+import { MAGNET_WORKSPACE_STYLES } from "../../ui/detail/magnet-workspace.js";
 import { DETAIL_SHORTCUT_STYLES, DetailShortcutController } from "./detail-shortcut-controller.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 
@@ -16,6 +18,7 @@ export default defineFeature({
     id: "fc2-workspace", kind: "feature", disableable: true,
     sites: ["javdb"], routes: ["list", "detail", "owned-detail"], startup: "eager",
     requires: [PORT.style, SERVICE.movie, SERVICE.magnet, SERVICE.dialog, SERVICE.account, SERVICE.credential, SERVICE.translation, SERVICE.privacy, SERVICE.settings, SERVICE.storage, SERVICE.screenshot, SERVICE.detailContent, SERVICE.keywordRules, SERVICE.state, SERVICE.events, SERVICE.domUi, SERVICE.clipboard, SERVICE.notifications, SERVICE.clog],
+    optionalRequires: [SERVICE.offline],
     contributionRoutes: ["list", "detail", "owned-detail"],
     contributes: [contributionId], providesCommands: [commandId],
     activate: async (/** @type {any} */ deps, /** @type {any} */ runtime) => {
@@ -32,6 +35,7 @@ export default defineFeature({
                 settings: deps[SERVICE.settings], storage: deps[SERVICE.storage], screenshot: deps[SERVICE.screenshot],
                 review: deps[SERVICE.detailContent].review, keywordRules: deps[SERVICE.keywordRules], related: deps[SERVICE.detailContent].related, state: deps[SERVICE.state], events: deps[SERVICE.events],
                 ui: deps[SERVICE.domUi], clipboard: deps[SERVICE.clipboard], notifications: deps[SERVICE.notifications], logger: deps[SERVICE.clog],
+                offline: deps[SERVICE.offline] ?? null,
                 ensureFc2Catalog: () => runtime.executeCommand("fc2-catalog.ensure"),
                 openSubtitles: (/** @type {any} */ movie) => runtime.isCommandAvailable?.("subtitle.open") ? runtime.executeCommand("subtitle.open", movie) : Promise.resolve(null),
                 scope: () => Promise.resolve(runtime.scope),
@@ -56,7 +60,7 @@ export default defineFeature({
         runtime.onCapabilityChanged?.("detail.external-sites", () => service.refreshExternalSites());
         runtime.scope.listen(deps[SERVICE.credential], "credentials.changed", (/** @type {any} */ event) => { if (event.detail?.key === "jhs_appAuthorization") service.refreshWantAccounts(); });
         runtime.scope.addCleanup(() => service.disposeWantContexts());
-        runtime.scope.addCleanup(deps[PORT.style].register("jhs-fc2-workspace-feature", FC2_WORKSPACE_STYLES + SCREENSHOT_PANEL_STYLES));
+        runtime.scope.addCleanup(deps[PORT.style].register("jhs-fc2-workspace-feature", `${FC2_WORKSPACE_STYLES}\n${SCREENSHOT_PANEL_STYLES}\n${MAGNET_RESULTS_STYLES}\n${MAGNET_WORKSPACE_STYLES}`));
         const releaseCompatibilityBean = runtime.registerCompatibilityBean?.("Fc2Plugin", service);
         if (typeof releaseCompatibilityBean === "function") runtime.scope.addCleanup(releaseCompatibilityBean);
 
