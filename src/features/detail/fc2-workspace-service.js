@@ -293,6 +293,7 @@ export class Fc2WorkspaceService {
         previous?.destroy?.(), target.empty();
         const shell = createFc2DetailShell(options).appendTo(target), context = /** @type {Fc2DetailContext} */ (/** @type {unknown} */ (createFc2DetailContext(shell, options)));
         target.data("jhsFc2Context", context), context.translationGeneration = 0, context.screenshotGeneration = 0, context.otherSiteGeneration = 0;
+        context.addObserver({ disconnect: () => context.magnetWorkspaceScope?.dispose() });
         this.initializeWorkspace(context);
         this.bindFc2FeatureLifecycle(context);
         return context;
@@ -358,7 +359,7 @@ export class Fc2WorkspaceService {
 
         const setupMagnetSurface = () => {
             const snap = settings?.snapshot?.() ?? {};
-            const dualTab = isDualTabMode(snap);
+            const dualTab = isDualTabMode(snap) && Boolean(this.runtimeServices.magnet);
             context.magnetWorkspaceScope?.dispose();
             context.magnetWorkspaceScope = null;
             context.magnetWorkspace = null;
@@ -435,7 +436,6 @@ export class Fc2WorkspaceService {
             const doc = context.root[0].ownerDocument;
             const win = doc?.defaultView ?? globalThis.window;
             const wsScope = context.magnetWorkspaceScope = new LifecycleScope("fc2-magnet-workspace");
-            context.addObserver({ disconnect: () => wsScope.dispose() });
 
             const receipts = this.runtimeServices.offline?.receipts ?? null;
             const receiptSet = new Set();

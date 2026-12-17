@@ -412,28 +412,30 @@ describe("FC2 dual-tab MagnetWorkspace, slot order, and UpgradeRequired fallback
             retryFailedSources: vi.fn(async (snap) => snap),
         };
         const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
-        const service = new Fc2WorkspaceService({
-            runtimeServices: {
-                settings,
-                magnet,
-                movie: {
-                    detail: vi.fn(async () => ({ title: "FC2 Fixture", carNum: "FC2-123", imageUrls: [] })),
-                    sourceUrls: () => [],
-                },
-                review: overrides.review ?? { list: vi.fn(async () => []) },
-                related: overrides.related ?? { list: vi.fn(async () => []) },
-                keywordRules: { getReviewKeywords: async () => [] },
-                translation: { enabled: false },
-                state: { getState: vi.fn(async () => ({})), patch: vi.fn(async () => ({})), subscribe: vi.fn(() => () => {}) },
-                events,
-                ui: { jquery: $, openImageViewer: vi.fn(), setupEscClose: vi.fn(), formatDate: (v) => String(v || "") },
-                clipboard: { copyText: vi.fn(async () => true) },
-                notifications: { error: vi.fn(), ok: vi.fn(), info: vi.fn() },
-                screenshot: { isEnabled: () => false },
-                offline: overrides.offline ?? null,
-                scope: () => Promise.resolve(scope),
-                logger,
+        const runtimeServices = {
+            settings,
+            magnet,
+            movie: {
+                detail: vi.fn(async () => ({ title: "FC2 Fixture", carNum: "FC2-123", imageUrls: [] })),
+                sourceUrls: () => [],
             },
+            review: overrides.review ?? { list: vi.fn(async () => []) },
+            related: overrides.related ?? { list: vi.fn(async () => []) },
+            keywordRules: { getReviewKeywords: async () => [] },
+            translation: { enabled: false },
+            state: { getState: vi.fn(async () => ({})), patch: vi.fn(async () => ({})), subscribe: vi.fn(() => () => {}) },
+            events,
+            ui: { jquery: $, openImageViewer: vi.fn(), setupEscClose: vi.fn(), formatDate: (v) => String(v || "") },
+            clipboard: { copyText: vi.fn(async () => true) },
+            notifications: { error: vi.fn(), ok: vi.fn(), info: vi.fn() },
+            screenshot: { isEnabled: () => false },
+            offline: overrides.offline ?? null,
+            scope: () => Promise.resolve(scope),
+            logger,
+        };
+        if (overrides.omitMagnet) delete runtimeServices.magnet;
+        const service = new Fc2WorkspaceService({
+            runtimeServices,
             readMagnetHub: overrides.readMagnetHub ?? (() => null),
             readExternalSites: overrides.readExternalSites ?? (() => null),
         });
@@ -540,8 +542,31 @@ describe("FC2 dual-tab MagnetWorkspace, slot order, and UpgradeRequired fallback
         expect(context.root.find(".jhs-magnet-ws")).toHaveLength(0);
         expect(context.root.find('[data-jhs-role="magnet-hub"]')).toHaveLength(1);
 
+        const observerCount = context.observers.size;
+        env.values.magnetDisplayMode = "native-replace";
+        send("magnetDisplayMode");
+        await vi.waitFor(() => expect(context.root.find(".jhs-magnet-ws")).toHaveLength(1));
+        expect(context.observers.size).toBe(observerCount);
+
         context.destroy();
         expect(context.magnetWorkspace).toBeNull();
+    });
+
+    it("falls back safely to classic single-column mode without throwing when runtimeServices.magnet is missing", async () => {
+        const env = createDualTabEnv({
+            omitMagnet: true,
+            settingsValues: { magnetDisplayMode: "native-replace" },
+        });
+        const context = env.service.mountFc2Detail(env.$("#host"), { movieId: null, carNum: "FC2-123", url: "https://javdb.com/v/movie-1", source: "fc2", mode: "page" });
+        cleanup.push(() => context.destroy());
+
+        expect(context.magnetWorkspace).toBeNull();
+        expect(context.root.find(".jhs-magnet-ws")).toHaveLength(0);
+        expect(context.root.find('[data-jhs-role="magnet-workspace"]')).toHaveLength(0);
+        expect(context.root.find('[data-jhs-role="native-magnets"]')).toHaveLength(1);
+        expect(context.root.find('[data-jhs-role="native-magnets"]').closest(".jhs-fc2-resource-group").find("h3").text()).toBe("站内磁力");
+        await vi.waitFor(() => expect(context.root.find('[data-jhs-role="native-magnets"]').text()).toContain("JavDB 暂无对应影片"));
+        expect(env.logger.error).not.toHaveBeenCalled();
     });
 
     it("places refreshed third-party sites inside .jhs-fc2-resource-stack before .jhs-115-match", () => {
