@@ -54,6 +54,60 @@ describe("MagnetService", () => {
         expect(listMagnets).toHaveBeenCalledWith({ movieId: "9", providerId: "javdb" }, { scope: "scope" });
     });
 
+    it("preserves web-fallback ed2k entries and metadata in listNative without dropping items lacking btih hash", async () => {
+        const ed2kEntry = {
+            name: "FC2-4995326.mp4",
+            title: "FC2-4995326.mp4",
+            hash: "",
+            infoHash: null,
+            magnet: "ed2k://|file|FC2-4995326.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/",
+            resource: "ed2k://|file|FC2-4995326.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/",
+            protocol: "ed2k",
+            sizeBytes: 2147483648,
+            fileCount: 1,
+            tags: ["字幕"],
+            date: "2026-10-05",
+            createdAt: "2026-10-05",
+            hasHdTag: false,
+            hasSubtitleTag: true,
+            providerId: "javdb",
+        };
+        const magnetEntry = {
+            name: "FC2-4995326 中字高清",
+            title: "FC2-4995326 中字高清",
+            hash: "0123456789abcdef0123456789abcdef01234567",
+            magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            resource: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            protocol: "magnet",
+            sizeBytes: 3758096384,
+            fileCount: 4,
+            tags: ["字幕", "高清"],
+            date: "2026-10-06",
+            hasHdTag: true,
+            hasSubtitleTag: true,
+            providerId: "javdb",
+        };
+        const integrations = {
+            list: vi.fn(() => [{ id: "javdb" }]),
+            getAdapter: vi.fn(() => ({ listMagnets: vi.fn(async () => [ed2kEntry, magnetEntry]) })),
+        };
+
+        const rows = await new MagnetService(integrations).listNative({ movieId: "m-fc2", providerId: "javdb" });
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toEqual(ed2kEntry);
+        expect(rows[1]).toEqual(magnetEntry);
+
+        // Entries lacking magnet, resource, hash, and infoHash must be filtered out while keeping metadata rows
+        const mixedIntegrations = {
+            list: vi.fn(() => [{ id: "javdb" }]),
+            getAdapter: vi.fn(() => ({
+                listMagnets: vi.fn(async () => [ed2kEntry, { title: "empty-row", hash: "" }, null, magnetEntry]),
+            })),
+        };
+        const filteredRows = await new MagnetService(mixedIntegrations).listNative({ movieId: "m-fc2", providerId: "javdb" });
+        expect(filteredRows).toEqual([ed2kEntry, magnetEntry]);
+    });
+
     it("routes built-in source discovery and search through the magnet Integration", async () => {
         const sources = [{ id: "u9a9", baseUrl: "https://u9a9.com" }], search = vi.fn(async () => [{ source: "u9a9" }]), targetUrl = vi.fn(() => "https://u9a9.com/?search=ABC");
         const adapter = { getSources: vi.fn(() => sources), search, targetUrl };

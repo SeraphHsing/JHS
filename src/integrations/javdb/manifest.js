@@ -6,11 +6,45 @@ import { normalizeMovieCarNum } from "../../core/movie-identity.js";
 import { buildJavdbSearchAliases, getFc2FallbackKeyword, parseMagnetResource } from "../../core/magnet-model.js";
 import { createJavDbSignature } from "./signature.js";
 import { isAbortError, JhsError } from "../../core/jhs-error.js";
+import { createJavDbWebDetail } from "./web-detail.js";
 import { createJavDbWebLists } from "./web-lists.js";
-import { createJavDbWebMagnets } from "./web-magnets.js";
+import { createJavDbWebMagnets, searchJavDbWebMovie } from "./web-magnets.js";
 import { createJavDbWebReview } from "./web-review.js";
 
 const API_ORIGIN = "https://jdforrepam.com";
+const FALLBACK_APP_UNAVAILABLE_CODES = new Set([
+    "CIRCUIT_OPEN",
+    "RATE_LIMITED",
+    "NOT_FOUND",
+    "CF_BLOCKED",
+]);
+
+/** @param {any} payload */
+export function isUpgradeRequiredPayload(payload) {
+    if (!payload || payload.success !== 0) return false;
+    const action = String(payload.action || "");
+    const code = String(payload.code || "");
+    const message = String(payload.message || "");
+    return /UpgradeRequired/i.test(action)
+        || /^UPGRADE_REQUIRED$/i.test(code)
+        || /請更新|请更新|更新\s*App|upgrade\s*required|版本[過过]低|最新版本/i.test(message);
+}
+
+/** @param {unknown} error */
+function isUpgradeRequiredError(error) {
+    return error instanceof JhsError && error.details?.reason === "UPGRADE_REQUIRED";
+}
+
+/** @param {unknown} error */
+function isAppUnavailableFallbackError(error) {
+    if (isAbortError(error)) return false;
+    if (!(error instanceof JhsError)) return false;
+    if (error.code === "AUTH_REQUIRED") return false;
+    if (isUpgradeRequiredError(error)) return true;
+    if (FALLBACK_APP_UNAVAILABLE_CODES.has(error.code)) return true;
+    const status = Number(error.details?.status);
+    return Number.isFinite(status) && status >= 400 && ![401, 403].includes(status);
+}
 
 /** @param {unknown} value */
 function readDetailName(value) {
@@ -63,6 +97,12 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
             if (/登[录錄入]|log[ -]?in|sign[ -]?in/i.test(String(payload.message || ""))) {
                 throw new JhsError("AUTH_REQUIRED", "请在脚本中登录 JavDB 账号后重试", { source: "javdb" });
             }
+            if (isUpgradeRequiredPayload(payload)) {
+                throw new JhsError("INVALID_RESPONSE", String(payload.message || "JavDB App API 需要更新版本"), {
+                    source: "javdb",
+                    details: { reason: "UPGRADE_REQUIRED", action: String(payload.action || "") },
+                });
+            }
             throw new JhsError("INVALID_RESPONSE", "JavDB API 请求未成功", { source: "javdb" });
         }
         return payload;
@@ -106,48 +146,67 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
         return hostAdapter.parseActorMoviePage(response.data, final.href);
     };
     const webMagnets = createJavDbWebMagnets(http, hostPolicy);
-    /** @param {Record<string, unknown>} movieRef @param {{scope?: any}} [options] */
+    const webDetail = createJavDbWebDetail(http, hostPolicy);
+    /** @param {Record<string, unknown>} movieRef @param {{scope?: any, baseUrl?: string, origin?: string, refreshCache?: boolean}} [options] */
     const resolveMovie = async (movieRef, options = {}) => {
         const carNum = normalizeMovieCarNum(movieRef.carNum);
         if (!carNum) return null;
         const aliases = buildJavdbSearchAliases(movieRef.carNum ?? carNum);
         const targetNumbers = new Set(aliases.map((item) => normalizeMovieCarNum(item)).filter(Boolean));
         const fc2Targets = new Set(aliases.map((item) => getFc2FallbackKeyword(item)).filter(Boolean));
-        for (const alias of aliases) {
-            const payload = await request("/api/v2/search", { q: alias, page: 1, type: "movie", limit: 20, movie_type: "all", from_recent: "false", movie_filter_by: "all", movie_sort_by: "relevance" }, options, { "user-agent": "Dart/3.5 (dart:io)", "accept-language": "zh-TW", host: "jdforrepam.com" }, "movie.search");
-            if (!Array.isArray(payload?.data?.movies)) throw new Error(payload?.message || "JavDB search response is invalid");
-            const movies = payload.data.movies;
-            const match = movies.find((/** @type {any} */ movie) => normalizeMovieCarNum(movie.number) === carNum)
-                || movies.find((/** @type {any} */ movie) => {
-                    const normalized = normalizeMovieCarNum(movie.number);
-                    if (!normalized) return false;
-                    if (targetNumbers.has(normalized)) return true;
-                    const fc2 = getFc2FallbackKeyword(normalized);
-                    return Boolean(fc2 && fc2Targets.has(fc2));
-                });
-            if (match?.id) {
-                return Object.freeze({ carNum: normalizeMovieCarNum(match.number) || carNum, movieId: String(match.id), providerId: "javdb" });
+        try {
+            for (const alias of aliases) {
+                const payload = await request("/api/v2/search", { q: alias, page: 1, type: "movie", limit: 20, movie_type: "all", from_recent: "false", movie_filter_by: "all", movie_sort_by: "relevance" }, options, { "user-agent": "Dart/3.5 (dart:io)", "accept-language": "zh-TW", host: "jdforrepam.com" }, "movie.search");
+                if (!Array.isArray(payload?.data?.movies)) throw new Error(payload?.message || "JavDB search response is invalid");
+                const movies = payload.data.movies;
+                const match = movies.find((/** @type {any} */ movie) => normalizeMovieCarNum(movie.number) === carNum)
+                    || movies.find((/** @type {any} */ movie) => {
+                        const normalized = normalizeMovieCarNum(movie.number);
+                        if (!normalized) return false;
+                        if (targetNumbers.has(normalized)) return true;
+                        const fc2 = getFc2FallbackKeyword(normalized);
+                        return Boolean(fc2 && fc2Targets.has(fc2));
+                    });
+                if (match?.id) {
+                    return Object.freeze({ carNum: normalizeMovieCarNum(match.number) || carNum, movieId: String(match.id), providerId: "javdb" });
+                }
             }
+            return null;
+        } catch (error) {
+            if (!isAppUnavailableFallbackError(error)) throw error;
+            const matched = await searchJavDbWebMovie(http, hostPolicy, { ...movieRef, carNum }, options);
+            if (!matched) return null;
+            return Object.freeze({
+                carNum: matched.carNum || carNum,
+                movieId: matched.movieId,
+                detailUrl: matched.detailUrl,
+                providerId: "javdb",
+            });
         }
-        return null;
     };
-    /** @param {Record<string, unknown>} movieRef @param {{scope?: any}} [options] */
+    /** @param {Record<string, unknown>} movieRef @param {{scope?: any, baseUrl?: string, origin?: string, refreshCache?: boolean}} [options] */
     const listMagnets = async (movieRef, options = {}) => {
         const movieId = String(movieRef.movieId || "").trim();
         if (!movieId) return [];
-        const payload = await request(`/api/v1/movies/${encodeURIComponent(movieId)}/magnets`, {}, options, {}, "movie.magnets");
-        if (!Array.isArray(payload?.data?.magnets)) throw new Error(payload?.message || "JavDB magnet response is invalid");
-        return payload.data.magnets.map((/** @type {any} */ item) => Object.freeze({
-            hash: String(item.hash || ""), title: String(item.name || ""), hasHdTag: Boolean(item.hd), hasSubtitleTag: Boolean(item.cnsub),
-            createdAt: item.created_at || null, seeders: Number(item.seeders) || 0, sizeMb: Number(item.size) || 0,
-            fileCount: Number(item.files_count) || 0, providerId: "javdb",
-        }));
+        try {
+            const payload = await request(`/api/v1/movies/${encodeURIComponent(movieId)}/magnets`, {}, options, {}, "movie.magnets");
+            if (!Array.isArray(payload?.data?.magnets)) throw new Error(payload?.message || "JavDB magnet response is invalid");
+            return payload.data.magnets.map((/** @type {any} */ item) => Object.freeze({
+                hash: String(item.hash || ""), title: String(item.name || ""), hasHdTag: Boolean(item.hd), hasSubtitleTag: Boolean(item.cnsub),
+                createdAt: item.created_at || null, seeders: Number(item.seeders) || 0, sizeMb: Number(item.size) || 0,
+                fileCount: Number(item.files_count) || 0, providerId: "javdb",
+            }));
+        } catch (error) {
+            if (!isAppUnavailableFallbackError(error)) throw error;
+            return (await webDetail.fetchJavDbWebDetailPage({ ...movieRef, movieId }, options)).magnets;
+        }
     };
     return Object.freeze({
         contracts: ["MovieRef", "MovieDetail", "Actor", "Magnet", "Review", "RelatedList", "AccountSession", "MovieList"],
         ...createJavDbWebLists(http),
         ...createJavDbWebReview(http),
         ...webMagnets,
+        ...webDetail,
         actorPlaceholderUrl: () => "https://c0.jdbstatic.com/images/actor_unknow.jpg",
         /** @param {{username: string, password: string}} credentials @param {{scope?: any}} [options] */
         async login(credentials, options = {}) {
@@ -199,28 +258,33 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
         collectActor: (/** @type {Parameters<typeof changeActorCollection>[0]} */ actorRef, options = {}) => changeActorCollection(actorRef, options, "collect"),
         uncollectActor: (/** @type {Parameters<typeof changeActorCollection>[0]} */ actorRef, options = {}) => changeActorCollection(actorRef, options, "uncollect"),
         resolveMovie,
-        /** @param {Record<string, unknown>} movieRef @param {{scope?: any}} [options] */
+        /** @param {Record<string, unknown>} movieRef @param {{scope?: any, baseUrl?: string, origin?: string, refreshCache?: boolean}} [options] */
         async getDetail(movieRef, options = {}) {
             const movieId = String(movieRef.movieId || "").trim();
             if (!movieId) throw new TypeError("JavDB movie id is required");
-            const payload = await request(`/api/v4/movies/${encodeURIComponent(movieId)}`, {}, options, {}, "movie.detail");
-            const movie = payload?.data?.movie;
-            if (!movie?.number) throw new Error(payload?.message || "JavDB detail response is invalid");
-            const imageUrls = Array.isArray(movie.preview_images) ? movie.preview_images.map((/** @type {any} */ image) => String(image.large_url || "").replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com")).filter(Boolean) : [];
-            const coverUrl = movie.cover_url ? String(movie.cover_url).replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com") : "";
-            const maker = readDetailName(movie.maker_name) || readDetailName(movie.maker?.name) || readDetailName(movie.maker);
-            const series = readDetailName(movie.series_name) || readDetailName(movie.series?.name) || readDetailName(movie.series);
-            const tags = normalizeJavDbTags(movie.tags);
-            return Object.freeze({
-                movieId: String(movie.id || movieId), carNum: normalizeMovieCarNum(movie.number),
-                title: String(movie.title || movie.origin_title || ""),
-                originalTitle: String(movie.origin_title || movie.title || ""),
-                coverUrl: coverUrl || null,
-                actors: Array.isArray(movie.actors) ? movie.actors.map((/** @type {any} */ actor) => Object.freeze({ id: String(actor.id), name: String(actor.name || ""), gender: Number(actor.gender) })) : [],
-                duration: Number(movie.duration) || null, score: Number(movie.score) || 0, releaseDate: movie.release_date || null,
-                watchedCount: Number(movie.watched_count) || 0, imageUrls: Object.freeze(imageUrls), providerId: "javdb",
-                maker, series, tags,
-            });
+            try {
+                const payload = await request(`/api/v4/movies/${encodeURIComponent(movieId)}`, {}, options, {}, "movie.detail");
+                const movie = payload?.data?.movie;
+                if (!movie?.number) throw new Error(payload?.message || "JavDB detail response is invalid");
+                const imageUrls = Array.isArray(movie.preview_images) ? movie.preview_images.map((/** @type {any} */ image) => String(image.large_url || "").replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com")).filter(Boolean) : [];
+                const coverUrl = movie.cover_url ? String(movie.cover_url).replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com") : "";
+                const maker = readDetailName(movie.maker_name) || readDetailName(movie.maker?.name) || readDetailName(movie.maker);
+                const series = readDetailName(movie.series_name) || readDetailName(movie.series?.name) || readDetailName(movie.series);
+                const tags = normalizeJavDbTags(movie.tags);
+                return Object.freeze({
+                    movieId: String(movie.id || movieId), carNum: normalizeMovieCarNum(movie.number),
+                    title: String(movie.title || movie.origin_title || ""),
+                    originalTitle: String(movie.origin_title || movie.title || ""),
+                    coverUrl: coverUrl || null,
+                    actors: Array.isArray(movie.actors) ? movie.actors.map((/** @type {any} */ actor) => Object.freeze({ id: String(actor.id), name: String(actor.name || ""), gender: Number(actor.gender) })) : [],
+                    duration: Number(movie.duration) || null, score: Number(movie.score) || 0, releaseDate: movie.release_date || null,
+                    watchedCount: Number(movie.watched_count) || 0, imageUrls: Object.freeze(imageUrls), providerId: "javdb",
+                    maker, series, tags,
+                });
+            } catch (error) {
+                if (!isAppUnavailableFallbackError(error)) throw error;
+                return (await webDetail.fetchJavDbWebDetailPage({ ...movieRef, movieId }, options)).detail;
+            }
         },
         listMagnets,
         /** Cross-site magnet search: tries JavDB API first, then falls back to webpage HTML scraping on API failure or empty result. */
@@ -236,6 +300,7 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
                     const apiMagnets = await listMagnets({ ...movieRef, movieId: resolvedMovieId }, options);
                     if (apiMagnets.length) {
                         return Object.freeze(apiMagnets.map((/** @type {any} */ item) => {
+                            if (item.magnet || item.resource) return item;
                             const magnet = item.hash ? `magnet:?xt=urn:btih:${item.hash}` : "";
                             const parsed = parseMagnetResource(magnet);
                             const sizeBytes = item.sizeMb > 0 ? Math.round(item.sizeMb * 1024 * 1024) : null;
@@ -254,42 +319,61 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
                 }
             } catch (error) {
                 if (isAbortError(error)) throw error;
+                // App API search/magnets failed; fall through to dedicated web-magnets fallback.
             }
             return webMagnets.fetchWebMagnets({ ...movieRef, ...(resolvedMovieId ? { movieId: resolvedMovieId } : {}) }, options);
         },
         /** @param {{period?: string, filter?: string, scope?: any}} [options] */
         async listRankings(options = {}) {
-            const payload = await request("/api/v1/rankings/playback", { period: options.period || "daily", filter_by: options.filter || "high_score" }, options, {}, "movie.ranking");
-            if (!Array.isArray(payload?.data?.movies)) throw new Error(payload?.message || "JavDB ranking response is invalid");
-            return payload.data.movies.map((/** @type {any} */ movie) => Object.freeze({
-                movieId: String(movie.id), carNum: normalizeMovieCarNum(movie.number), title: String(movie.origin_title || ""),
-                coverUrl: String(movie.cover_url || "").replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com"), releaseDate: movie.release_date || null,
-                hasSubtitle: Boolean(movie.has_cnsub), magnetCount: Number(movie.magnets_count) || 0, newMagnets: Boolean(movie.new_magnets), providerId: "javdb",
-            }));
+            try {
+                const payload = await request("/api/v1/rankings/playback", { period: options.period || "daily", filter_by: options.filter || "high_score" }, options, {}, "movie.ranking");
+                if (!Array.isArray(payload?.data?.movies)) throw new Error(payload?.message || "JavDB ranking response is invalid");
+                return payload.data.movies.map((/** @type {any} */ movie) => Object.freeze({
+                    movieId: String(movie.id), carNum: normalizeMovieCarNum(movie.number), title: String(movie.origin_title || ""),
+                    coverUrl: String(movie.cover_url || "").replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com"), releaseDate: movie.release_date || null,
+                    hasSubtitle: Boolean(movie.has_cnsub), magnetCount: Number(movie.magnets_count) || 0, newMagnets: Boolean(movie.new_magnets), providerId: "javdb",
+                }));
+            } catch (error) {
+                // JavDB App API returns UpgradeRequired on deprecated endpoints; silently degrade rankings to empty.
+                if (isUpgradeRequiredError(error)) return Object.freeze([]);
+                throw error;
+            }
         },
         /** @param {Record<string, unknown>} movieRef @param {{scope?: any, page?: number, limit?: number}} [options] */
         async listReviews(movieRef, options = {}) {
             const movieId = String(movieRef.movieId || "").trim();
             if (!movieId) return [];
-            const payload = await request(`/api/v1/movies/${encodeURIComponent(movieId)}/reviews`, { page: options.page ?? 1, sort_by: "hotly", limit: options.limit ?? 20 }, options, {}, "movie.reviews");
-            if (!Array.isArray(payload?.data?.reviews)) throw new Error(payload?.message || "JavDB review response is invalid");
-            return payload.data.reviews.map((/** @type {any} */ review) => Object.freeze({
-                author: String(review.username || "匿名用户"), content: String(review.content || ""),
-                score: Number(review.score) || 0, createdAt: review.created_at || null,
-                likes: Number(review.likes_count) || 0,
-            }));
+            try {
+                const payload = await request(`/api/v1/movies/${encodeURIComponent(movieId)}/reviews`, { page: options.page ?? 1, sort_by: "hotly", limit: options.limit ?? 20 }, options, {}, "movie.reviews");
+                if (!Array.isArray(payload?.data?.reviews)) throw new Error(payload?.message || "JavDB review response is invalid");
+                return payload.data.reviews.map((/** @type {any} */ review) => Object.freeze({
+                    author: String(review.username || "匿名用户"), content: String(review.content || ""),
+                    score: Number(review.score) || 0, createdAt: review.created_at || null,
+                    likes: Number(review.likes_count) || 0,
+                }));
+            } catch (error) {
+                // JavDB App API returns UpgradeRequired on deprecated endpoints; silently degrade reviews to empty.
+                if (isUpgradeRequiredError(error)) return Object.freeze([]);
+                throw error;
+            }
         },
         /** @param {Record<string, unknown>} movieRef @param {{scope?: any, page?: number, limit?: number}} [options] */
         async listRelated(movieRef, options = {}) {
             const movieId = String(movieRef.movieId || "").trim();
             if (!movieId) return [];
-            const payload = await request("/api/v1/lists/related", { movie_id: movieId, page: options.page ?? 1, limit: options.limit ?? 20 }, options, {}, "movie.related");
-            if (!Array.isArray(payload?.data?.lists)) throw new Error(payload?.message || "JavDB related response is invalid");
-            return payload.data.lists.map((/** @type {any} */ item) => Object.freeze({
-                id: String(item.id), name: String(item.name || "未命名清单"), movieCount: Number(item.movies_count) || 0,
-                collectionCount: Number(item.collections_count) || 0, viewCount: Number(item.views_count) || 0,
-                createdAt: item.created_at || null,
-            }));
+            try {
+                const payload = await request("/api/v1/lists/related", { movie_id: movieId, page: options.page ?? 1, limit: options.limit ?? 20 }, options, {}, "movie.related");
+                if (!Array.isArray(payload?.data?.lists)) throw new Error(payload?.message || "JavDB related response is invalid");
+                return payload.data.lists.map((/** @type {any} */ item) => Object.freeze({
+                    id: String(item.id), name: String(item.name || "未命名清单"), movieCount: Number(item.movies_count) || 0,
+                    collectionCount: Number(item.collections_count) || 0, viewCount: Number(item.views_count) || 0,
+                    createdAt: item.created_at || null,
+                }));
+            } catch (error) {
+                // JavDB App API returns UpgradeRequired on deprecated endpoints; silently degrade related lists to empty.
+                if (isUpgradeRequiredError(error)) return Object.freeze([]);
+                throw error;
+            }
         },
     });
 }

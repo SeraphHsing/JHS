@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { createJavDbAdapter } from "../../src/integrations/javdb/manifest.js";
+import { parseJavDbWebDetail, parseJavDbWebMagnets as parseJavDbWebDetailMagnets } from "../../src/integrations/javdb/web-detail.js";
 import { parseJavDbWebMagnets } from "../../src/integrations/javdb/web-magnets.js";
 import { HttpService } from "../../src/services/http-service.js";
 import { CacheService } from "../../src/services/cache-service.js";
@@ -332,4 +333,293 @@ it("falls back to web magnets when JavDB API returns empty results and rethrows 
     const abortAdapter = createJavDbAdapter({ request: abortRequest }, () => "signature");
     await expect(abortAdapter.searchMagnets({ carNum: "ABC-123" })).rejects.toMatchObject({ name: "AbortError" });
     expect(abortRequest).toHaveBeenCalledTimes(1);
+});
+
+const UPGRADE_REQUIRED_PAYLOAD = {
+    success: 0,
+    action: "UpgradeRequired",
+    message: "請更新 App 到最新版本後再試",
+    data: null,
+};
+
+const WEB_DETAIL_FIXTURE_HTML = `
+    <div class="video-detail">
+        <h2 class="title is-4">
+            <strong>FC2-4995326</strong>
+            <strong class="current-title">FC2 展示标题</strong>
+        </h2>
+        <h2 class="origin-title">FC2 原始日文标题</h2>
+        <div class="column-video-cover">
+            <img class="video-cover" src="/covers/fc2-cover.jpg">
+        </div>
+        <div class="column-video-info">
+            <nav class="panel movie-panel-info">
+                <div class="panel-block first-block">
+                    <strong>番號:</strong>
+                    <span class="value"><a href="/v/m-fc2">FC2-4995326</a></span>
+                    <a class="button" title="複製番號" data-clipboard-text="FC2-4995326">複製番號</a>
+                </div>
+                <div class="panel-block"><strong>日期:</strong><span class="value">2026-10-05</span></div>
+                <div class="panel-block"><strong>時長:</strong><span class="value">48 分鐘</span></div>
+                <div class="panel-block"><strong>片商:</strong><span class="value"><a href="/makers/fc2">FC2 Seller</a></span></div>
+                <div class="panel-block"><strong>系列:</strong><span class="value"><a href="/series/s1">FC2 精选</a></span></div>
+                <div class="panel-block"><strong>評分:</strong><span class="value">4.65分, 由98人評價</span></div>
+                <div class="panel-block"><strong>類別:</strong><span class="value"><a href="/tags/1">素人</a><a href="/tags/2">無碼</a><a href="/tags/1">素人</a></span></div>
+                <div class="panel-block">
+                    <strong>演員:</strong>
+                    <span class="value">
+                        <a href="/actors/act-1">素人甲</a><strong class="symbol female">♀</strong>
+                        <a href="/actors/act-2">男優乙</a><strong class="symbol male">♂</strong>
+                    </span>
+                </div>
+            </nav>
+        </div>
+        <div class="tile-images preview-images">
+            <a class="tile-item" href="/samples/p1.jpg"><img src="/thumbs/p1.jpg"></a>
+            <a class="tile-item" href="https://old.example/rhe951l4q/samples/p2.jpg"><img src="/thumbs/p2.jpg"></a>
+        </div>
+        <div id="magnets-content">
+            <div class="item">
+                <div class="magnet-name">
+                    <a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">
+                        <span class="name">FC2-PPV-4995326 中字高清</span>
+                        <span class="tag">字幕</span>
+                        <span class="tag">高清</span>
+                    </a>
+                    <div class="meta">3.50GiB, 4個文件</div>
+                </div>
+                <div class="date"><span class="time">2026-10-06</span></div>
+            </div>
+            <div class="item">
+                <div class="magnet-name">
+                    <a href="ed2k://|file|FC2-PPV-4995326.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/">
+                        <span class="name">FC2-PPV-4995326.mp4</span>
+                        <span class="tag">字幕</span>
+                    </a>
+                    <div class="meta">2.00GiB, 1個文件</div>
+                </div>
+                <div class="date">2026-10-05</div>
+            </div>
+        </div>
+    </div>`;
+
+it("parses web detail and dual-protocol magnets cleanly from JavDB detail HTML", () => {
+    const detail = parseJavDbWebDetail(WEB_DETAIL_FIXTURE_HTML, {
+        movieId: "m-fc2",
+        detailUrl: "https://javdb.com/v/m-fc2",
+        origin: "https://javdb.com",
+    });
+    expect(detail).toMatchObject({
+        movieId: "m-fc2",
+        carNum: "FC2-4995326",
+        title: "FC2 展示标题",
+        originalTitle: "FC2 原始日文标题",
+        coverUrl: "https://javdb.com/covers/fc2-cover.jpg",
+        duration: 48,
+        score: 4.65,
+        releaseDate: "2026-10-05",
+        maker: "FC2 Seller",
+        series: "FC2 精选",
+        tags: ["素人", "無碼"],
+        imageUrls: ["https://javdb.com/samples/p1.jpg", "https://c0.jdbstatic.com/samples/p2.jpg"],
+        actors: [
+            { id: "act-1", name: "素人甲", gender: 0 },
+            { id: "act-2", name: "男優乙", gender: 1 },
+        ],
+        providerId: "javdb",
+    });
+
+    const magnets = parseJavDbWebDetailMagnets(WEB_DETAIL_FIXTURE_HTML, {
+        detailUrl: "https://javdb.com/v/m-fc2",
+        origin: "https://javdb.com",
+    });
+    expect(magnets).toHaveLength(2);
+    expect(magnets[0]).toMatchObject({
+        name: "FC2-PPV-4995326 中字高清",
+        title: "FC2-PPV-4995326 中字高清",
+        hash: "0123456789abcdef0123456789abcdef01234567",
+        infoHash: "0123456789abcdef0123456789abcdef01234567",
+        protocol: "magnet",
+        size: "3.50GiB",
+        sizeMb: 3584,
+        sizeBytes: Math.round(3.5 * 1024 ** 3),
+        fileCount: 4,
+        date: "2026-10-06",
+        createdAt: "2026-10-06",
+        hasHdTag: true,
+        hasSubtitleTag: true,
+        tags: ["字幕", "高清"],
+        seeders: null,
+        providerId: "javdb",
+    });
+    expect(magnets[1]).toMatchObject({
+        name: "FC2-PPV-4995326.mp4",
+        protocol: "ed2k",
+        magnet: "ed2k://|file|FC2-PPV-4995326.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/",
+        resource: "ed2k://|file|FC2-PPV-4995326.mp4|2147483648|0123456789ABCDEF0123456789ABCDEF|/",
+        sizeBytes: 2147483648,
+        sizeMb: 2048,
+        fileCount: 1,
+        date: "2026-10-05",
+        createdAt: "2026-10-05",
+        hasSubtitleTag: true,
+        tags: ["字幕"],
+        providerId: "javdb",
+    });
+});
+
+it("shares a single GET /v/<id> across concurrent getDetail + listMagnets on UpgradeRequired and keeps TTL cache", async () => {
+    const request = vi.fn(async (opts) => {
+        if (opts.url.includes("jdforrepam.com")) {
+            return { status: 200, finalUrl: opts.url, data: UPGRADE_REQUIRED_PAYLOAD };
+        }
+        if (opts.url === "https://javdb.com/v/m-fc2") {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            return { status: 200, finalUrl: opts.url, data: WEB_DETAIL_FIXTURE_HTML };
+        }
+        throw new Error(`unexpected url ${opts.url}`);
+    });
+    const adapter = createJavDbAdapter({ request }, () => "signature");
+
+    const [detail, magnets] = await Promise.all([
+        adapter.getDetail({ movieId: "m-fc2" }),
+        adapter.listMagnets({ movieId: "m-fc2" }),
+    ]);
+
+    expect(detail).toMatchObject({ movieId: "m-fc2", carNum: "FC2-4995326", title: "FC2 展示标题", duration: 48, score: 4.65 });
+    expect(magnets).toHaveLength(2);
+    expect(magnets.map((item) => item.protocol)).toEqual(["magnet", "ed2k"]);
+
+    const webCalls = request.mock.calls.filter((call) => call[0].url === "https://javdb.com/v/m-fc2");
+    expect(webCalls).toHaveLength(1);
+    expect(webCalls[0][0].transport).toBeUndefined();
+    expect(webCalls[0][0].acceptableStatuses).toEqual([451]);
+
+    // Subsequent read within TTL reuses cached page without issuing a 2nd web GET
+    const cachedDetail = await adapter.getDetail({ movieId: "m-fc2" });
+    expect(cachedDetail.carNum).toBe("FC2-4995326");
+    expect(request.mock.calls.filter((call) => call[0].url === "https://javdb.com/v/m-fc2")).toHaveLength(1);
+});
+
+it("falls back to web search in resolveMovie, silently degrades reviews/related/rankings on UpgradeRequired, and preserves AUTH_REQUIRED", async () => {
+    const searchHtml = `<div class="movie-list"><div class="item"><a class="box" href="/v/m-fc2"><div class="video-title"><strong>FC2-4995326</strong> 标题</div></a></div></div>`;
+    const upgradeRequest = vi.fn(async (opts) => {
+        if (opts.url.includes("jdforrepam.com")) {
+            return { status: 200, finalUrl: opts.url, data: UPGRADE_REQUIRED_PAYLOAD };
+        }
+        if (opts.url === "https://javdb.com/search?q=FC2-PPV-4995326&f=all") {
+            return { status: 200, finalUrl: opts.url, data: searchHtml };
+        }
+        throw new Error(`unexpected url ${opts.url}`);
+    });
+    const upgradeAdapter = createJavDbAdapter({ request: upgradeRequest }, () => "signature");
+
+    await expect(upgradeAdapter.resolveMovie({ carNum: "FC2-PPV-4995326" })).resolves.toMatchObject({
+        carNum: "FC2-4995326",
+        movieId: "m-fc2",
+        detailUrl: "https://javdb.com/v/m-fc2",
+        providerId: "javdb",
+    });
+    await expect(upgradeAdapter.listReviews({ movieId: "m-fc2" })).resolves.toEqual([]);
+    await expect(upgradeAdapter.listRelated({ movieId: "m-fc2" })).resolves.toEqual([]);
+    await expect(upgradeAdapter.listRankings()).resolves.toEqual([]);
+
+    // AUTH_REQUIRED from App API must never be swallowed by web fallback
+    const authRequest = vi.fn(async (opts) => {
+        if (opts.url.includes("jdforrepam.com")) {
+            return { status: 200, finalUrl: opts.url, data: { success: 0, message: "請登錄帳號", data: null } };
+        }
+        throw new Error(`web fallback must not run for AUTH_REQUIRED (${opts.url})`);
+    });
+    const authAdapter = createJavDbAdapter({ request: authRequest }, () => "signature");
+    await expect(authAdapter.getDetail({ movieId: "m-fc2" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authAdapter.listMagnets({ movieId: "m-fc2" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authAdapter.resolveMovie({ carNum: "FC2-PPV-4995326" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authAdapter.listReviews({ movieId: "m-fc2" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authAdapter.listRelated({ movieId: "m-fc2" })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    await expect(authAdapter.listRankings()).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    expect(authRequest.mock.calls.every((call) => call[0].url.includes("jdforrepam.com"))).toBe(true);
+});
+
+it("only silently degrades reviews/related/rankings on UpgradeRequired and keeps non-UpgradeRequired failures visible", async () => {
+    const codeUpgradeAdapter = createJavDbAdapter({
+        request: async () => ({ status: 200, data: { success: 0, code: "UPGRADE_REQUIRED", message: "版本过低" } }),
+    }, () => "signature");
+    await expect(codeUpgradeAdapter.listReviews({ movieId: "m1" })).resolves.toEqual([]);
+    await expect(codeUpgradeAdapter.listRelated({ movieId: "m1" })).resolves.toEqual([]);
+    await expect(codeUpgradeAdapter.listRankings()).resolves.toEqual([]);
+
+    const genericFailRequest = vi.fn(async () => ({ status: 200, data: { success: 0, message: "系統維護中" } }));
+    const genericFailAdapter = createJavDbAdapter({ request: genericFailRequest }, () => "signature");
+    await expect(genericFailAdapter.getDetail({ movieId: "m1" })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(genericFailAdapter.listMagnets({ movieId: "m1" })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(genericFailAdapter.resolveMovie({ carNum: "ABC-123" })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(genericFailAdapter.listReviews({ movieId: "m1" })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(genericFailAdapter.listRelated({ movieId: "m1" })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(genericFailAdapter.listRankings()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(genericFailRequest).toHaveBeenCalledTimes(6);
+});
+
+it("parses web detail title fallback, seller maker fallback, and ignores surrounding .movie-list/.masonry markup", () => {
+    const html = `
+        <div class="movie-list">
+            <div class="item">
+                <h2 class="title">OTHER-999 Wrong Heading</h2>
+                <div class="panel-block"><strong>番號:</strong><span class="value">OTHER-999</span></div>
+                <div class="tile-images"><a class="tile-item" href="/samples/wrong.jpg"></a></div>
+            </div>
+        </div>
+        <div class="video-detail">
+            <h2 class="title">FC2-7654321 Fallback Plain Title</h2>
+            <div class="movie-panel-info">
+                <div class="panel-block"><strong>番號:</strong><span class="value">FC2-7654321</span></div>
+                <div class="panel-block"><strong>賣家:</strong><span class="value">FC2 Studio</span></div>
+                <div class="panel-block"><strong>發行日期:</strong><span class="value">2026/11/02</span></div>
+            </div>
+            <div class="tile-images"><a class="tile-item" href="/samples/right.jpg"></a></div>
+        </div>`;
+    const detail = parseJavDbWebDetail(html, { movieId: "m-seller", origin: "https://javdb.com" });
+    expect(detail).toMatchObject({
+        movieId: "m-seller",
+        carNum: "FC2-7654321",
+        title: "Fallback Plain Title",
+        originalTitle: "Fallback Plain Title",
+        maker: "FC2 Studio",
+        releaseDate: "2026-11-02",
+        imageUrls: ["https://javdb.com/samples/right.jpg"],
+    });
+});
+
+it("coalesces concurrent getDetail + listMagnets over HttpService facade, isolates origins, and honors refreshCache", async () => {
+    const request = vi.fn(async (opts) => {
+        if (opts.url.includes("jdforrepam.com")) {
+            return { status: 200, finalUrl: opts.url, data: UPGRADE_REQUIRED_PAYLOAD };
+        }
+        if (opts.url.endsWith("/v/m-fc2")) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            return { status: 200, finalUrl: opts.url, data: WEB_DETAIL_FIXTURE_HTML };
+        }
+        throw new Error(`unexpected url ${opts.url}`);
+    });
+    const cache = new CacheService();
+    const http = new HttpService({ request }, new ExternalUrlPolicy(), { cache });
+    const adapter = createJavDbAdapter(createIntegrationRequestFacade(http, javdbManifest), () => "signature");
+
+    const [detail, magnets] = await Promise.all([
+        adapter.getDetail({ movieId: "m-fc2" }),
+        adapter.listMagnets({ movieId: "m-fc2" }),
+    ]);
+    expect(detail.carNum).toBe("FC2-4995326");
+    expect(magnets).toHaveLength(2);
+    expect(request.mock.calls.filter((call) => call[0].url === "https://javdb.com/v/m-fc2")).toHaveLength(1);
+    expect([...cache.publicCache.keys()].some((key) => key.includes("jdforrepam.com"))).toBe(false);
+
+    // Different mirror origin must not reuse javdb.com's in-memory TTL cache entry
+    const mirrorDetail = await adapter.getDetail({ movieId: "m-fc2", baseUrl: "https://javdb521.com" });
+    expect(mirrorDetail.coverUrl).toBe("https://javdb521.com/covers/fc2-cover.jpg");
+    expect(request.mock.calls.filter((call) => call[0].url === "https://javdb521.com/v/m-fc2")).toHaveLength(1);
+
+    // refreshCache bypasses TTL cache and issues a fresh web request
+    await adapter.getDetail({ movieId: "m-fc2" }, { refreshCache: true });
+    expect(request.mock.calls.filter((call) => call[0].url === "https://javdb.com/v/m-fc2")).toHaveLength(2);
 });

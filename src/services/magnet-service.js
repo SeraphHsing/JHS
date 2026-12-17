@@ -183,7 +183,15 @@ export class MagnetService {
         const manifest = (this.integrations?.list("movie.magnets") ?? []).find((item) => item.id === providerId);
         if (!manifest) return [];
         const adapter = this.integrations?.getAdapter(manifest.id);
-        return typeof adapter?.listMagnets === "function" ? adapter.listMagnets(movieRef, context) : [];
+        if (typeof adapter?.listMagnets !== "function") return [];
+        const rows = await adapter.listMagnets(movieRef, context);
+        if (!Array.isArray(rows)) return [];
+        return rows.filter((item) => {
+            if (!item || typeof item !== "object") return false;
+            const resource = String(item.magnet || item.resource || "").trim();
+            const hash = String(item.hash || item.infoHash || "").trim();
+            return Boolean(resource || hash);
+        });
     }
 
     getBuiltInSources() {
