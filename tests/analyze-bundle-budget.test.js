@@ -11,6 +11,10 @@ vi.mock("../scripts/build.mjs", async importOriginal => ({
     ...await importOriginal(), buildUserscript: vi.fn(),
 }));
 
+const { bundle: { softLimitBytes, hardLimitBytes } } = JSON.parse(
+    await readFile(new URL("../performance-budget.json", import.meta.url), "utf8"),
+);
+
 const scratchRoots = [];
 afterEach(async () => {
     vi.clearAllMocks();
@@ -35,18 +39,18 @@ function artifact(sizeBytes, packed) {
 
 describe("bundle analysis budget report", () => {
     it.each([
-        [1700000, 1500000, "warning", "ok", true, 300000, 500000],
-        [2100000, 2000000, "exceeded", "warning", true, -100000, 0],
-        [2100000, 2000001, "exceeded", "exceeded", false, -100000, -1],
+        [softLimitBytes + 1, softLimitBytes, "warning", "ok", true, hardLimitBytes - (softLimitBytes + 1), hardLimitBytes - softLimitBytes],
+        [hardLimitBytes + 100000, hardLimitBytes, "exceeded", "warning", true, -100000, 0],
+        [hardLimitBytes + 100000, hardLimitBytes + 1, "exceeded", "exceeded", false, -100000, -1],
     ])("evaluates unpacked %i and packed %i independently", async (unpackedBytes, packedBytes, unpackedStatus, packedStatus, withinBudget, unpackedRemaining, packedRemaining) => {
         const outputDirectory = await mkdtemp(join(tmpdir(), "jhs-bundle-analysis-"));
         scratchRoots.push(outputDirectory);
         buildUserscript.mockImplementation(async options => artifact(options.packStaticResources ? packedBytes : unpackedBytes, Boolean(options.packStaticResources)));
         const report = await analyzeBundleSize({ outputDirectory });
         expect(report).toMatchObject({
-            softLimitBytes: 1600000, hardLimitBytes: 2000000, maximumBytes: 2000000, withinBudget,
-            unpackedBudget: { sizeBytes: unpackedBytes, status: unpackedStatus, remainingHardBytes: unpackedRemaining },
-            packedBudget: { sizeBytes: packedBytes, status: packedStatus, remainingHardBytes: packedRemaining },
+            softLimitBytes, hardLimitBytes, maximumBytes: hardLimitBytes, withinBudget,
+            unpackedBudget: { sizeBytes: unpackedBytes, status: unpackedStatus, remainingSoftBytes: softLimitBytes - unpackedBytes, remainingHardBytes: unpackedRemaining },
+            packedBudget: { sizeBytes: packedBytes, status: packedStatus, remainingSoftBytes: softLimitBytes - packedBytes, remainingHardBytes: packedRemaining },
         });
         const saved = JSON.parse(await readFile(report.reportPath, "utf8"));
         expect(saved.unpackedBudget).toEqual(report.unpackedBudget);
