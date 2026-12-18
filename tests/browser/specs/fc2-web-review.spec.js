@@ -46,8 +46,19 @@ async function mount(context, page, { entry, loggedIn, loseWrite = false }) {
                 link.textContent = "账号设置";
                 if (entry === "card") {
                     const card = document.querySelector(".movie-list .item");
-                    card.querySelector("a").href = "/v/fixture-id";
+                    card.setAttribute("data-jhs-fc2-source", "fc2");
+                    card.querySelector("a").href = "https://fc2ppvdb.com/articles/4995326";
                     card.querySelector(".video-title strong").textContent = "FC2-4995326";
+                    const baseGm = window.GM_xmlhttpRequest;
+                    window.GM_xmlhttpRequest = options => {
+                        const url = new URL(options.url);
+                        if (url.pathname === "/api/v2/search") {
+                            const data = { success: 1, data: { movies: [{ id: "fixture-id", number: "FC2-PPV-4995326" }] } };
+                            queueMicrotask(() => options.onload?.({ status: 200, response: data, responseText: JSON.stringify(data), finalUrl: url.href, responseHeaders: "content-type: application/json" }));
+                            return { abort() {} };
+                        }
+                        return baseGm(options);
+                    };
                 }
             }, entry);
         },

@@ -26,7 +26,8 @@ for (const [entry, screenshotUnavailable] of [["owned", false], ["card", false],
                 await host.evaluate(({ search, entry, screenshotUnavailable }) => {
                     if (entry === "card") {
                         const card = document.querySelector(".movie-list .item");
-                        card.querySelector("a").setAttribute("href", "/v/fixture-id");
+                        card.setAttribute("data-jhs-fc2-source", "fc2");
+                        card.querySelector("a").setAttribute("href", "https://fc2ppvdb.com/articles/4995326");
                         card.querySelector("a").setAttribute("title", "Card title before opening");
                         card.querySelector(".video-title strong").textContent = "FC2-4995326";
                         card.querySelector("img").src = "https://images.example.test/card.svg";
@@ -44,6 +45,8 @@ for (const [entry, screenshotUnavailable] of [["owned", false], ["card", false],
                             data = url.pathname === "/search" ? (screenshotUnavailable ? "<main></main>" : search) : '<main><img src="https://img2.javstore.net/fc2ppv-4995326_s.jpg" alt="FC2PPV-4995326"></main>';
                         } else if (url.pathname === "/api/v1/sessions") {
                             data = { success: 1, data: { token: "fixture-login-token" } };
+                        } else if (url.pathname === "/api/v2/search") {
+                            data = { success: 1, data: { movies: [{ id: "fixture-id", number: "FC2-PPV-4995326" }] } };
                         } else if (url.pathname === "/api/v1/movies/fixture-id/magnets") {
                             const authenticated = options.headers.authorization === "Bearer fixture-login-token";
                             window.fc2MagnetRequests.push(authenticated);

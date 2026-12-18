@@ -8,8 +8,9 @@ async function boot(page, context, themeMode) {
   await page.goto("https://javdb.com/");
   await page.evaluate(() => {
     const card = document.querySelector(".movie-list .item");
+    card.setAttribute("data-jhs-fc2-source", "fc2");
     card.querySelector("strong").textContent = "FC2-1234567";
-    card.querySelector("a").setAttribute("href", "/v/fixture-id");
+    card.querySelector("a").setAttribute("href", "https://fc2ppvdb.com/articles/1234567");
   });
   await injectUserscriptRuntime(page, { settingOverrides: { themeMode, enableLoadReview: "yes", reviewCount: 2, enableLoadRelated: "no", enableLoadScreenShot: "no", enableLoadOtherSite: "no" } });
   await page.evaluate(() => {

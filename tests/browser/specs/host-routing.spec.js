@@ -160,7 +160,16 @@ test("the legacy FC2 navigation disable ID stays attached to List Feature", asyn
   test.skip(testInfo.project.name !== "desktop-wide", "one deterministic project covers the legacy FC2 disable key");
   await fulfillHostFixtures(context);
   await page.goto("https://javdb.com/search_advanced?type=3", { waitUntil: "domcontentloaded" });
-  await injectUserscriptRuntime(page, { disabledPlugins: ["Fc2NavigationPlugin"] });
+  await injectUserscriptRuntime(page, {
+    disabledPlugins: ["Fc2NavigationPlugin"],
+    beforeUserscriptInjection: async (host) => {
+      await host.evaluate(() => {
+        const card = document.querySelector(".movie-list .item");
+        card?.setAttribute("data-jhs-fc2-source", "fc2");
+        card?.querySelector("a")?.setAttribute("href", "https://fc2ppvdb.com/articles/4959150");
+      });
+    },
+  });
   await expect(page.locator(".movie-list .item")).toHaveCount(1);
   await expect(page.locator('.movie-list .item[data-jhs-fc2-protected="true"]')).toHaveCount(0);
   const manager = await page.evaluate(() => ({
@@ -171,38 +180,108 @@ test("the legacy FC2 navigation disable ID stays attached to List Feature", asyn
   expect(manager.listCompatibilityOwner).toBe(true);
 });
 
-test("FC2 cards keep dialog navigation and use owned-page anchor fallback", async ({ context, page }, testInfo) => {
+test("FC2 cards route native /v/ items directly and keep dialog/page navigation for external and 123AV items", async ({ context, page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-wide", "one deterministic project covers navigation semantics");
   await fulfillHostFixtures(context);
   await page.goto("https://javdb.com/search_advanced?type=3", { waitUntil: "domcontentloaded" });
-  await injectUserscriptRuntime(page);
+  await injectUserscriptRuntime(page, {
+    beforeUserscriptInjection: async (host) => {
+      await host.evaluate(() => {
+        const list = document.querySelector(".movie-list");
+        const nativeCard = list?.querySelector(".item");
+        if (!list || !nativeCard) return;
+        nativeCard.id = "fc2-native-card";
+        const externalCard = nativeCard.cloneNode(true);
+        externalCard.id = "fc2-external-card";
+        externalCard.setAttribute("data-jhs-fc2-source", "fc2");
+        externalCard.querySelector("a")?.setAttribute("href", "https://fc2ppvdb.com/articles/4959150");
+        const av123Card = nativeCard.cloneNode(true);
+        av123Card.id = "fc2-123av-card";
+        av123Card.setAttribute("data-jhs-fc2-source", "123av");
+        av123Card.querySelector("a")?.setAttribute("href", "https://123av.com/zh/v/fc2-ppv-4959150");
+        list.append(externalCard, av123Card);
+      });
+    },
+  });
   expect(await page.evaluate(() => window.__jhsBrowserDiagnostics.getContributionDescriptors())).toContainEqual({ name: "Fc2NavigationPlugin", disableable: true });
-  await expect.poll(() => page.locator(".movie-list .item").getAttribute("data-jhs-fc2-protected")).toBe("true");
-  const primary = page.locator('.movie-list .item a[data-jhs-fc2-primary="true"]');
-  const href = await primary.getAttribute("href");
-  expect(href).toBe("/v/vip-fc2-placeholder");
-  expect(await primary.getAttribute("data-jhs-fc2-primary")).toBe("true");
-  await expect(page.locator(".movie-list .item .tags a").first()).toHaveAttribute("href", "/actors/fixture-actor");
+
+  const nativeCard = page.locator("#fc2-native-card");
+  await expect(nativeCard).not.toHaveAttribute("data-jhs-fc2-protected", "true");
+  await expect(nativeCard.locator("a[data-jhs-fc2-primary]")).toHaveCount(0);
+  await expect(nativeCard.locator("a").first()).toHaveAttribute("href", "/v/vip-fc2-placeholder");
+
+  for (const [id, expectedHref, expectedSource] of [
+    ["#fc2-external-card", "https://fc2ppvdb.com/articles/4959150", "fc2"],
+    ["#fc2-123av-card", "https://123av.com/zh/v/fc2-ppv-4959150", "123av"],
+  ]) {
+    const card = page.locator(id);
+    await expect.poll(() => card.getAttribute("data-jhs-fc2-protected")).toBe("true");
+    await expect(card).toHaveAttribute("data-jhs-fc2-source", expectedSource);
+    const primary = card.locator('a[data-jhs-fc2-primary="true"]');
+    await expect(primary).toHaveAttribute("href", expectedHref);
+  }
+  await expect(page.locator("#fc2-external-card .tags a").first()).toHaveAttribute("href", "/actors/fixture-actor");
+
   await page.evaluate(() => {
+    const listPlugin = window.unsafeWindow.pluginManager.getBean("ListPagePlugin");
     const fc2 = window.unsafeWindow.pluginManager.getBean("Fc2Plugin");
+    window.__jhsNativeOpens = [];
+    const navController = listPlugin?.controllers?.navigation;
+    const navUi = navController?.ui;
+    if (navController && navUi) {
+      const originalOpenPage = navUi.openPage.bind(navUi);
+      navController.ui = {
+        ...navUi,
+        openPage: (href, carNum, replace, nav = {}) => {
+          window.__jhsNativeOpens.push({ href, carNum, newTab: Boolean(nav.newTab) });
+          return originalOpenPage(href, carNum, replace, nav);
+        },
+      };
+    }
     fc2.resolveMovieIdForRecord = async () => null;
-    fc2.resolveFc2Source = async () => "fc2";
     fc2.openFc2Dialog = (...args) => { window.__jhsFc2Navigation = { mode: "dialog", args }; };
     fc2.openFc2Page = (...args) => { window.__jhsFc2Navigation = { mode: "page", args }; };
   });
-  await page.evaluate(() => document.querySelector(".movie-list .item img").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })));
-  await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("dialog");
-  await page.evaluate(() => { window.__jhsFc2Navigation = null; });
-  await page.evaluate(() => document.querySelector(".movie-list .item img").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true })));
-  await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("page");
-  await page.evaluate(() => { window.__jhsFc2Navigation = null; document.querySelector(".movie-list .item img").dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 })); });
-  await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("page");
-  await page.evaluate(() => { window.__jhsFc2Navigation = null; document.querySelector(".movie-list .item a[data-jhs-fc2-primary]").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })); });
-  await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("dialog");
+
+  await page.evaluate(() => {
+    window.__jhsFc2Navigation = null;
+    document.querySelector("#fc2-native-card img").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  await expect.poll(() => page.evaluate(() => window.__jhsNativeOpens)).toEqual([
+    { href: "https://javdb.com/v/vip-fc2-placeholder", carNum: "FC2-PPV-4959150", newTab: false },
+  ]);
+  expect(await page.evaluate(() => window.__jhsFc2Navigation)).toBeNull();
+
+  await page.evaluate(() => {
+    window.__jhsNativeOpens = [];
+    document.querySelector("#fc2-native-card img").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+  });
+  await expect.poll(() => page.evaluate(() => window.__jhsNativeOpens)).toEqual([
+    { href: "https://javdb.com/v/vip-fc2-placeholder", carNum: "FC2-PPV-4959150", newTab: true },
+  ]);
+
+  for (const [id, expectedSource] of [["#fc2-external-card", "fc2"], ["#fc2-123av-card", "123av"]]) {
+    await page.evaluate(() => { window.__jhsFc2Navigation = null; });
+    await page.evaluate((cardId) => document.querySelector(`${cardId} img`).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })), id);
+    await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("dialog");
+    expect(await page.evaluate(() => window.__jhsFc2Navigation?.args?.[3]?.source)).toBe(expectedSource);
+
+    await page.evaluate(() => { window.__jhsFc2Navigation = null; });
+    await page.evaluate((cardId) => document.querySelector(`${cardId} img`).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true })), id);
+    await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("page");
+    expect(await page.evaluate(() => window.__jhsFc2Navigation?.args?.[4]?.source)).toBe(expectedSource);
+
+    await page.evaluate((cardId) => { window.__jhsFc2Navigation = null; document.querySelector(`${cardId} img`).dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 })); }, id);
+    await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("page");
+
+    await page.evaluate((cardId) => { window.__jhsFc2Navigation = null; document.querySelector(`${cardId} a[data-jhs-fc2-primary]`).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })); }, id);
+    await expect.poll(() => page.evaluate(() => window.__jhsFc2Navigation?.mode)).toBe("dialog");
+  }
+
   const ownedUrl = new URL("/users/collection_codes", page.url());
   ownedUrl.searchParams.set("movieId", "fixture-id");
   ownedUrl.searchParams.set("carNum", "FC2-PPV-4959150");
-  ownedUrl.searchParams.set("url", href);
+  ownedUrl.searchParams.set("url", "https://fc2ppvdb.com/articles/4959150");
   ownedUrl.searchParams.set("source", "fc2");
   await page.goto(ownedUrl.href, { waitUntil: "domcontentloaded" });
   await injectUserscriptRuntime(page);

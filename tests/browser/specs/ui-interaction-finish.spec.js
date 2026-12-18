@@ -9,7 +9,15 @@ async function openFc2(page, context, theme) {
     await context.route("https://images.example.test/**", route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400"><rect width="600" height="400" fill="#63768c"/></svg>' }));
     await page.goto("https://javdb.com/search_advanced?type=3");
     await injectUserscriptRuntime(page, {
-        hostStyles: true, realFeedback: true, beforeUserscriptInjection: injectRealLayer,
+        hostStyles: true, realFeedback: true,
+        beforeUserscriptInjection: async (hostPage) => {
+            await injectRealLayer(hostPage);
+            await hostPage.evaluate(() => {
+                const card = document.querySelector(".movie-list .item");
+                card?.setAttribute("data-jhs-fc2-source", "fc2");
+                card?.querySelector("a")?.setAttribute("href", "https://fc2ppvdb.com/articles/4959150");
+            });
+        },
         settingOverrides: { themeMode: theme, defaultQuickFilterTab: "all", enableLoadReview: "no", enableLoadRelated: "no", enableLoadScreenShot: "no", enableLoadOtherSite: "no" },
     });
     await page.evaluate(() => {

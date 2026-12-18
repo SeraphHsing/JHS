@@ -142,7 +142,14 @@ for (const theme of ["light", "dark"]) {
     await routeFc2Review(context, "fixture-movie-id", "FC2-4959150");
     await page.goto("https://javdb.com/search_advanced?type=3", { waitUntil: "domcontentloaded" });
     await injectUserscriptRuntime(page, {
-      beforeUserscriptInjection: addWebAccountLink,
+      beforeUserscriptInjection: async (host) => {
+        await host.evaluate(() => {
+          const card = document.querySelector(".movie-list .item");
+          card?.setAttribute("data-jhs-fc2-source", "fc2");
+          card?.querySelector("a")?.setAttribute("href", "https://fc2ppvdb.com/articles/4959150");
+        });
+        await addWebAccountLink(host);
+      },
       settingOverrides: {
         enableLoadReview: "yes",
         enableLoadRelated: "yes",

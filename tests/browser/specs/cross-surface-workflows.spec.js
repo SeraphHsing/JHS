@@ -5,7 +5,17 @@ import { fulfillHostFixtures, injectUserscriptRuntime } from "../harness/runtime
 async function openFc2DialogFixture(context, page, settingOverrides = {}, beforeUserscriptInjection) {
   await fulfillHostFixtures(context);
   await page.goto("https://javdb.com/search_advanced?type=3", { waitUntil: "domcontentloaded" });
-  await injectUserscriptRuntime(page, { settingOverrides, beforeUserscriptInjection });
+  await injectUserscriptRuntime(page, {
+    settingOverrides,
+    beforeUserscriptInjection: async (hostPage) => {
+      await hostPage.evaluate(() => {
+        const card = document.querySelector(".movie-list .item");
+        card?.setAttribute("data-jhs-fc2-source", "fc2");
+        card?.querySelector("a")?.setAttribute("href", "https://fc2ppvdb.com/articles/4959150");
+      });
+      await beforeUserscriptInjection?.(hostPage);
+    },
+  });
   await page.evaluate(() => {
     const fc2 = window.unsafeWindow.pluginManager.getBean("Fc2Plugin");
     fc2.resolveMovieIdForRecord = async () => "fixture-movie-id";
@@ -38,6 +48,13 @@ test("FC2 dialog offline marking keeps movie identity across surfaces", async ({
   await page.goto("https://javdb.com/rankings/playback?p=daily&t=high_score", { waitUntil: "domcontentloaded" });
   await injectUserscriptRuntime(page, {
     settingOverrides: { enableLoadReview: "no", enableLoadOtherSite: "no", enableLoadScreenShot: "no" },
+    beforeUserscriptInjection: async (hostPage) => {
+      await hostPage.evaluate(() => {
+        const card = document.querySelector("#native-fc2") || [...document.querySelectorAll(".movie-list .item")].find((item) => item.textContent?.includes("FC2-PPV-4959150"));
+        card?.setAttribute("data-jhs-fc2-source", "fc2");
+        card?.querySelector("a")?.setAttribute("href", "https://fc2ppvdb.com/articles/4959150");
+      });
+    },
     rankingMovies: [
       { id: "hot-fixture-fc2", number: "FC2-PPV-4959150", origin_title: "Hot FC2", release_date: "2026-08-28", cover_url: "https://c0.jdbstatic.com/covers/fc2.jpg", has_cnsub: false, magnets_count: 1, new_magnets: false },
       { id: "hot-fixture-underlying", number: "ABC-001", origin_title: "Underlying fixture", release_date: "2026-08-27", cover_url: "https://c0.jdbstatic.com/covers/fixture.jpg", has_cnsub: false, magnets_count: 0, new_magnets: false },
