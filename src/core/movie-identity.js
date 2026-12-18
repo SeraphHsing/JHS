@@ -54,6 +54,34 @@ export function extractJavDbMovieId(/** @type {unknown} */ value, /** @type {str
     try { return new URL(String(value || ""), baseUrl).pathname.match(/^\/v\/([^/]+)\/?$/)?.[1] || null; } catch { return null; }
 }
 
+/** 判定 URL 是否明确指向 JavDB 原生影片详情页（`/v/<id>`）。
+ * @param {unknown} url
+ * @param {string} [baseUrl]
+ * @returns {boolean}
+ */
+export function hasJavDbNativeDetailUrl(url, baseUrl = "https://javdb.com") {
+    const raw = String(url || "").trim();
+    if (!raw) return false;
+    try {
+        const parsed = new URL(raw, baseUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        return detectSite(parsed).isJavDB === true && Boolean(extractJavDbMovieId(parsed.href, baseUrl));
+    } catch {
+        return false;
+    }
+}
+
+/** 判定 FC2 记录/卡片是否应进入自有 FC2 工作区。
+ * @param {{url?: unknown, fc2Source?: unknown} | null} [target]
+ * @param {string} [baseUrl]
+ * @returns {boolean}
+ */
+export function shouldOpenOwnedFc2Workspace(target = {}, baseUrl = "https://javdb.com") {
+    const { url = "", fc2Source = "" } = target && typeof target === "object" ? target : {};
+    if (fc2Source === "123av") return true;
+    return !hasJavDbNativeDetailUrl(url, baseUrl);
+}
+
 /** @param {unknown[]} candidates @param {unknown} url @param {{baseUrl?: string, hint?: unknown}} [options] */
 export function resolveJavDbMovieIdentity(candidates, url, { baseUrl = "https://javdb.com", hint } = {}) {
     const native = candidates.map(normalizeMovieCarNum).filter(value => value !== null);

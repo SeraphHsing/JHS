@@ -8,6 +8,7 @@ import {
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
     extract115CodePrefix,
+    rank115Candidates,
     render115TemplateString,
     resolve115TitleZhField,
     sanitize115Segment,
@@ -411,7 +412,7 @@ function normalizeActorList(rawActors, rawSingleActor) {
 /** Build all 18+ normalized template fields from a filename and movie metadata.
  * @param {unknown} fileName
  * @param {Record<string, any>} [meta]
- * @param {{forceLtx?: boolean, verified?: boolean}} [options]
+ * @param {{forceLtx?: boolean, verified?: boolean, includeDisc?: boolean, tags?: readonly string[]}} [options]
  * @returns {Template115Fields}
  */
 export function build115TemplateFields(fileName, meta = {}, options = {}) {
@@ -425,7 +426,19 @@ export function build115TemplateFields(fileName, meta = {}, options = {}) {
     const verified = explicitVerified !== false && Boolean(detectedCode);
     const code = verified ? detectedCode : "";
 
-    const allTags = code ? detect115SuffixTags(rawName, code, { forceLtx: Boolean(options.forceLtx) }) : [];
+    const includeDisc = options.includeDisc !== false;
+    const allTags = code
+        ? (Array.isArray(options.tags)
+            ? sort115SuffixTags(
+                options.tags
+                    .map((tag) => String(tag ?? "").trim())
+                    .filter((tag) => Boolean(tag) && (includeDisc || !/^(?:cd|sp)/i.test(tag))),
+            )
+            : detect115SuffixTags(rawName, code, {
+                forceLtx: Boolean(options.forceLtx),
+                includeDisc,
+            }))
+        : [];
     const disc = allTags.find((tag) => /^(?:cd|sp)/i.test(tag)) || "";
     const res = allTags.find((tag) => /^(?:8K|4K|1440P|1080P|720P)$/i.test(tag)) || "";
     const fps = allTags.find((tag) => /^\d+FPS$/i.test(tag)) || "";
@@ -558,6 +571,136 @@ export function resolve115Fc2Layout(code, videoCount, otherKeepCount = 0, option
 export function resolve115Fc2FolderName(code, options = {}) {
     const layout = resolve115Fc2Layout(code, options.videoCount ?? 1, options.otherKeepCount ?? 0, options);
     return layout ? layout.folderName : "";
+}
+
+const ARTWORK_TAG_SET = new Set([...ARTWORK_ENGLISH_TOKENS, ...ARTWORK_CJK_TOKENS]);
+const SHARED_QUALITY_TAGS = new Set(["C", "破解", "流出", "LTX", "VR"]);
+const SENTINEL_TITLE_PATTERN = /^(?:无标题|loading(?:\.\.\.)?|加载中(?:\.\.\.|…)?)$/i;
+
+/** @param {unknown} keptVideos @returns {{name: string, size: number}[]} */
+function normalizeKeptVideoEntries(keptVideos) {
+    if (!Array.isArray(keptVideos)) return [];
+    /** @type {{name: string, size: number}[]} */
+    const entries = [];
+    for (const item of keptVideos) {
+        const name = typeof item === "string"
+            ? item.trim()
+            : (item && typeof item === "object" ? String(item.name ?? "").trim() : "");
+        if (!name) continue;
+        const size = item && typeof item === "object" ? (Number(item.size) || 0) : 0;
+        entries.push({ name, size });
+    }
+    return entries;
+}
+
+/** @param {string} tag @returns {boolean} */
+function isOuterFolderSuffixTag(tag) {
+    return Boolean(tag) && !/^(?:cd|sp)/i.test(tag) && !ARTWORK_TAG_SET.has(tag);
+}
+
+/** @param {unknown} rawTitle @param {string} [code] @returns {string} */
+function stripSentinelTitle(rawTitle, code = "") {
+    const trimmed = String(rawTitle ?? "").trim();
+    if (!trimmed || SENTINEL_TITLE_PATTERN.test(trimmed)) return "";
+    const singleLine = trimmed.replace(/[\r\n]+/g, " ");
+    const stripped = sanitize115Segment(code ? strip115CodeFromTitle(singleLine, code) : singleLine);
+    return !stripped || SENTINEL_TITLE_PATTERN.test(stripped) ? "" : trimmed;
+}
+
+/** Aggregate outer-folder suffix tags across kept videos (excluding disc and artwork tokens; resolution comes from primary video).
+ * @param {readonly (string | {name?: unknown, size?: unknown})[]} [keptVideos]
+ * @param {unknown} [code]
+ * @param {{forceLtx?: boolean}} [options]
+ * @returns {string[]}
+ */
+export function aggregate115KeptVideoTags(keptVideos = [], code = "", options = {}) {
+    const normalized = normalizeKeptVideoEntries(keptVideos);
+    if (!normalized.length) return [];
+
+    const [mainVideo, ...otherVideos] = rank115Candidates(normalized);
+    const forceLtx = Boolean(options?.forceLtx);
+    const merged = new Set(
+        detect115SuffixTags(mainVideo.name, code, { forceLtx, includeDisc: false }).filter(isOuterFolderSuffixTag),
+    );
+    for (const video of otherVideos) {
+        for (const tag of detect115SuffixTags(video.name, code, { forceLtx, includeDisc: false })) {
+            if (isOuterFolderSuffixTag(tag) && SHARED_QUALITY_TAGS.has(tag)) {
+                merged.add(tag);
+            }
+        }
+    }
+    if (merged.has("LTX")) merged.delete("破解");
+    return sort115SuffixTags([...merged]);
+}
+
+/** Resolve final target name for the outer result folder (empty string means no rename / skip).
+ * @param {{
+ *   code?: unknown,
+ *   resultFolderName?: unknown,
+ *   folderTemplate?: unknown,
+ *   keptVideos?: readonly (string | {name?: unknown, size?: unknown})[],
+ *   otherKeepCount?: number,
+ *   meta?: Record<string, any>,
+ *   flatten?: boolean,
+ *   verified?: boolean,
+ *   forceLtx?: boolean,
+ * }} [input]
+ * @returns {string}
+ */
+export function resolve115OuterFolderName({
+    code = "",
+    resultFolderName = "",
+    folderTemplate = "",
+    keptVideos = [],
+    otherKeepCount = 0,
+    meta = {},
+    flatten = false,
+    verified = true,
+    forceLtx = false,
+} = {}) {
+    const safeMeta = meta && typeof meta === "object" ? meta : {};
+    if (verified === false || safeMeta.verified === false) return "";
+
+    const normalizedVideos = normalizeKeptVideoEntries(keptVideos);
+    const resolvedCode = normalizeCodeValue(String(code || safeMeta.code || safeMeta.carNum || ""));
+    const fc2Layout = is115Fc2Code(resolvedCode)
+        ? resolve115Fc2Layout(resolvedCode, normalizedVideos.length, otherKeepCount, { flatten, verified })
+        : null;
+    const isMultiVideoFc2 = Boolean(is115Fc2Code(resolvedCode) && normalizedVideos.length >= 2);
+
+    const cleanUsableTitle = (/** @type {unknown} */ raw) => {
+        const nonSentinel = stripSentinelTitle(raw, resolvedCode);
+        return nonSentinel ? sanitize115Segment(strip115CodeFromTitle(nonSentinel, resolvedCode)) : "";
+    };
+    const usableTitle = cleanUsableTitle(safeMeta.titleZh ?? safeMeta.titlezh) || cleanUsableTitle(safeMeta.title);
+
+    const template = String(folderTemplate ?? "").trim();
+    if (isMultiVideoFc2 && (!template || !usableTitle)) {
+        return fc2Layout?.folderName || "";
+    }
+    if (!template) return "";
+
+    const effectiveMeta = {
+        ...safeMeta,
+        ...(resolvedCode ? { code: resolvedCode } : {}),
+        title: stripSentinelTitle(safeMeta.title, resolvedCode),
+        ...(safeMeta.titleZh !== undefined ? { titleZh: stripSentinelTitle(safeMeta.titleZh, resolvedCode) } : {}),
+        ...(safeMeta.titlezh !== undefined ? { titlezh: stripSentinelTitle(safeMeta.titlezh, resolvedCode) } : {}),
+    };
+
+    const mainVideo = normalizedVideos.length ? rank115Candidates(normalizedVideos)[0] : null;
+    const aggregatedTags = normalizedVideos.length
+        ? aggregate115KeptVideoTags(normalizedVideos, resolvedCode, { forceLtx })
+        : undefined;
+    const seedName = mainVideo ? mainVideo.name : (String(resultFolderName ?? "").trim() || resolvedCode);
+    const fields = build115TemplateFields(seedName, effectiveMeta, {
+        verified,
+        forceLtx,
+        includeDisc: false,
+        ...(aggregatedTags ? { tags: aggregatedTags } : {}),
+    });
+    const rendered = render115Template(template, fields, { verified });
+    return rendered || fc2Layout?.folderName || "";
 }
 
 /** Resolve safe rename plan for a single file, guarding unverified codes from being renamed.

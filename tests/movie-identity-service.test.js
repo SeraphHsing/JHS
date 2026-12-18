@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { MovieIdentityService } from "../src/services/movie-identity-service.js";
-import { extractJavDbMovieId, extractWesternReleaseCode } from "../src/core/movie-identity.js";
+import {
+    extractJavDbMovieId,
+    extractWesternReleaseCode,
+    hasJavDbNativeDetailUrl,
+    shouldOpenOwnedFc2Workspace,
+} from "../src/core/movie-identity.js";
 
 it.each([
     ["Release: BlackedRaw.20.06.03", "BLACKEDRAW.2020.06.03"],
@@ -84,5 +89,39 @@ describe("MovieIdentityService", () => {
         await expect(service.searchExternalSite("javDbBtn", "ABC-123", { scope: "scope" })).resolves.toEqual({ matches: ["movie"] });
         expect(adapter.searchSite).toHaveBeenCalledWith("javDbBtn", "ABC-123", { scope: "scope" });
         expect(service.externalNavigationLinks()).toEqual([{ id: "link" }]);
+    });
+});
+
+describe("FC2 native detail URL seam", () => {
+    it("identifies explicit JavDB native detail URLs only", () => {
+        expect(hasJavDbNativeDetailUrl("https://javdb.com/v/abc123")).toBe(true);
+        expect(hasJavDbNativeDetailUrl("https://javdb522.com/v/abc123?f=1#top")).toBe(true);
+        expect(hasJavDbNativeDetailUrl("/v/abc123")).toBe(true);
+        expect(hasJavDbNativeDetailUrl("/v/abc123", "https://javbus.com")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("https://123av.com/v/fc2-ppv-1234567")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("https://fc2ppvdb.com/articles/1234567")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("https://javdb.com/tags/fc2")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("https://javdb.com/search?q=FC2-123")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("https://javdb.com/v/")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("https://javdb.com/v/abc123/extra")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("")).toBe(false);
+        expect(hasJavDbNativeDetailUrl(null)).toBe(false);
+        expect(hasJavDbNativeDetailUrl("://bad-url")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("/v/abc123", "invalid-base")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("javascript:alert(1)")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("data:text/html,/v/abc123")).toBe(false);
+        expect(hasJavDbNativeDetailUrl("//javdb.com/v/abc123", "https://javbus.com")).toBe(true);
+    });
+
+    it("opens owned FC2 workspace only for 123av or non-JavDB-native items", () => {
+        expect(shouldOpenOwnedFc2Workspace({ url: "https://javdb.com/v/abc123", fc2Source: "123av" })).toBe(true);
+        expect(shouldOpenOwnedFc2Workspace({ url: "/v/abc123", fc2Source: "123av" })).toBe(true);
+        expect(shouldOpenOwnedFc2Workspace({ url: "https://javdb.com/v/abc123", fc2Source: "fc2" })).toBe(false);
+        expect(shouldOpenOwnedFc2Workspace({ url: "/v/abc123" })).toBe(false);
+        expect(shouldOpenOwnedFc2Workspace({ url: "/v/abc123", fc2Source: "fc2" }, "https://javbus.com")).toBe(true);
+        expect(shouldOpenOwnedFc2Workspace({ url: "https://fc2ppvdb.com/articles/1234567", fc2Source: "fc2" })).toBe(true);
+        expect(shouldOpenOwnedFc2Workspace({ url: "", fc2Source: "fc2" })).toBe(true);
+        expect(shouldOpenOwnedFc2Workspace({})).toBe(true);
+        expect(shouldOpenOwnedFc2Workspace(null)).toBe(true);
     });
 });

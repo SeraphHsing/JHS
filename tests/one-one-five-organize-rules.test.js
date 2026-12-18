@@ -12,6 +12,7 @@ import {
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
     SUFFIX_ORDER,
+    aggregate115KeptVideoTags,
     build115TemplateFields,
     classify115Item,
     dedupe115TargetNames,
@@ -24,6 +25,7 @@ import {
     resolve115Fc2FolderName,
     resolve115Fc2Layout,
     resolve115FileRename,
+    resolve115OuterFolderName,
     strip115WatermarkNoise,
     stripCodeFromTitle,
 } from "../src/core/one-one-five-organize-rules.js";
@@ -1168,5 +1170,202 @@ describe("titlezh template support across organize rules", () => {
             title: "SSIS-402\r\n原题*回退",
         });
         expect(dirtyZhFallback.titlezh).toBe("原题 回退");
+    });
+});
+
+describe("FC2 outer folder template/suffix rules and tag aggregation", () => {
+    it("supports includeDisc=false and explicit tags override in build115TemplateFields", () => {
+        const noDisc = build115TemplateFields("FC2-PPV-5020631-C-4K-CD1.mp4", {
+            code: "FC2-PPV-5020631",
+            title: "测试标题",
+        }, { includeDisc: false });
+        expect(noDisc.disc).toBe("");
+        expect(noDisc.tags).toBe("C-4K");
+        expect(noDisc.suffix).toBe("-C-4K");
+
+        const overridden = build115TemplateFields("FC2-PPV-5020631-CD1.mp4", {
+            code: "FC2-PPV-5020631",
+        }, {
+            tags: ["4K", "C", "VR", "60FPS", "LTX", "流出", "破解"],
+        });
+        expect(overridden).toMatchObject({
+            c: "C",
+            res: "4K",
+            vr: "VR",
+            fps: "60FPS",
+            ltx: "LTX",
+            crack: "破解",
+            leak: "流出",
+            disc: "",
+            tags: "C-4K-VR-60FPS-LTX-破解-流出",
+            suffix: "-C-4K-VR-60FPS-LTX-破解-流出",
+        });
+
+        const cleared = build115TemplateFields("FC2-PPV-5020631-CD1.mp4", {
+            code: "FC2-PPV-5020631",
+        }, { tags: [] });
+        expect(cleared.suffix).toBe("");
+        expect(cleared.disc).toBe("");
+
+        const tagsFilteredByIncludeDisc = build115TemplateFields("FC2-PPV-5020631-CD1.mp4", {
+            code: "FC2-PPV-5020631",
+        }, {
+            includeDisc: false,
+            tags: ["4K", "C", "cd1", "sp2"],
+        });
+        expect(tagsFilteredByIncludeDisc.disc).toBe("");
+        expect(tagsFilteredByIncludeDisc.tags).toBe("C-4K");
+        expect(tagsFilteredByIncludeDisc.suffix).toBe("-C-4K");
+    });
+
+    it("aggregates outer tags from kept videos without disc or artwork tokens", () => {
+        expect(aggregate115KeptVideoTags([], "FC2-PPV-5020631")).toEqual([]);
+        expect(aggregate115KeptVideoTags([
+            { name: "fc2-ppv-5020631-4K-CD1.mp4", size: 2_000_000_000 },
+            { name: "fc2-ppv-5020631-C-1080P-CD2.mp4", size: 1_500_000_000 },
+        ], "FC2-PPV-5020631")).toEqual(["C", "4K"]);
+        expect(aggregate115KeptVideoTags([
+            { name: "fc2-ppv-5020631-trailer-4K.mp4", size: 300_000_000 },
+            { name: "fc2-ppv-5020631-C-1080P-CD1.mp4", size: 200_000_000 },
+            { name: "fc2-ppv-5020631-LTX-CD2.mp4", size: 190_000_000 },
+        ], "FC2-PPV-5020631")).toEqual(["C", "1080P", "LTX"]);
+        expect(aggregate115KeptVideoTags([
+            { name: "SSIS-402-破解-cover.mp4", size: 1_000_000_000 },
+            { name: "SSIS-402-LTX-sp1.mp4", size: 800_000_000 },
+        ], "SSIS-402")).toEqual(["LTX"]);
+    });
+
+    it("renders multi-video FC2 outer folder names with title and outer suffix without -cd1", () => {
+        const template = "${actor}-${code}${suffix}-${title}";
+        expect(resolve115OuterFolderName({
+            code: "FC2-5020631",
+            resultFolderName: "raw-torrent-5020631",
+            folderTemplate: template,
+            keptVideos: [
+                { name: "fc2-ppv-5020631-C-CD1.mp4", size: 1_200_000_000 },
+                { name: "fc2-ppv-5020631-C-CD2.mp4", size: 1_100_000_000 },
+            ],
+            meta: { title: "FC2-PPV-5020631 原页面实测标题" },
+        })).toBe("FC2-PPV-5020631-C-原页面实测标题");
+
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            resultFolderName: "raw-torrent-5020631",
+            folderTemplate: template,
+            keptVideos: [
+                { name: "fc2-ppv-5020631-4K-CD1.mp4", size: 2_000_000_000 },
+                { name: "fc2-ppv-5020631-4K-CD2.mp4", size: 1_800_000_000 },
+            ],
+            meta: { title: "日语原题", titleZh: "中文译名" },
+        })).toBe("FC2-PPV-5020631-4K-日语原题");
+    });
+
+    it("falls back to -CD for multi-video FC2 when template or usable title is missing", () => {
+        const videos = [
+            { name: "fc2-ppv-5020631-C-CD1.mp4", size: 1_200_000_000 },
+            { name: "fc2-ppv-5020631-C-CD2.mp4", size: 1_100_000_000 },
+        ];
+        for (const sentinel of [
+            "",
+            "无标题",
+            "Loading...",
+            "  加载中... ",
+            "加载中…",
+            "FC2-PPV-5020631",
+            "FC2-PPV-5020631 无标题",
+            "[FC2-PPV-5020631] Loading...",
+            "FC2-PPV-5020631 - 加载中...",
+            "FC2-PPV-5020631 加载中…",
+        ]) {
+            expect(resolve115OuterFolderName({
+                code: "FC2-PPV-5020631",
+                folderTemplate: "${actor}-${code}${suffix}-${title}",
+                keptVideos: videos,
+                meta: { title: sentinel, titleZh: "" },
+            })).toBe("FC2-PPV-5020631-CD");
+        }
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            folderTemplate: "${actor}-${code}${suffix}-${titlezh}",
+            keptVideos: videos,
+            meta: { title: "FC2-PPV-5020631 无标题", titleZh: "FC2-PPV-5020631 加载中..." },
+        })).toBe("FC2-PPV-5020631-CD");
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            folderTemplate: "",
+            keptVideos: videos,
+            meta: { title: "有效标题" },
+        })).toBe("FC2-PPV-5020631-CD");
+
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            folderTemplate: "${actor}-${code}${suffix}-${titlezh}",
+            keptVideos: videos,
+            meta: { title: "无标题", titleZh: "中文译名" },
+        })).toBe("FC2-PPV-5020631-C-中文译名");
+
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            folderTemplate: "${actor}-${code}${suffix}-${titlezh}",
+            keptVideos: videos,
+            meta: { title: "无标题", titleZh: "加载中..." },
+        })).toBe("FC2-PPV-5020631-CD");
+
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            folderTemplate: "${actor}",
+            keptVideos: videos,
+            meta: { title: "有效标题" },
+        })).toBe("FC2-PPV-5020631-CD");
+    });
+
+    it("extracts outer suffix without disc on single-video FC2 and normal movies, and honors verified=false", () => {
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-4985073",
+            resultFolderName: "raw-dir",
+            folderTemplate: "${actor}-${code}${suffix}-${title}",
+            keptVideos: [{ name: "fc2-ppv-4985073-C-CD1.mp4", size: 1_000_000_000 }],
+            meta: { title: "无标题" },
+        })).toBe("FC2-PPV-4985073-C");
+
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-4985073",
+            resultFolderName: "raw-dir",
+            folderTemplate: "${actor}-${code}${suffix}-${title}",
+            keptVideos: [{ name: "fc2-ppv-4985073-C-CD1.mp4", size: 1_000_000_000 }],
+            meta: { title: "FC2-PPV-4985073 无标题" },
+        })).toBe("FC2-PPV-4985073-C");
+
+        expect(resolve115OuterFolderName({
+            code: "SSIS-001",
+            resultFolderName: "raw-ssis-001",
+            folderTemplate: "${code}-${title}",
+            keptVideos: [{ name: "ssis-001.mp4", size: 1_500_000_000 }],
+            meta: { title: "SSIS-001 正常的无标题党作品名" },
+        })).toBe("SSIS-001-正常的无标题党作品名");
+
+        expect(resolve115OuterFolderName({
+            code: "SSIS-402",
+            resultFolderName: "raw-ssis-402",
+            folderTemplate: "${actor}-${code}${suffix}-${title}",
+            keptVideos: [{ name: "ssis-402-4K-C-CD1.mp4", size: 2_000_000_000 }],
+            meta: { actor: "三上悠亜", title: "作品标题" },
+        })).toBe("三上悠亜-SSIS-402-C-4K-作品标题");
+
+        expect(resolve115OuterFolderName({
+            code: "SSIS-402",
+            resultFolderName: "SSIS-402-C",
+            folderTemplate: "${code}${suffix}-${title}",
+            keptVideos: [],
+            meta: { title: "标题" },
+        })).toBe("SSIS-402-C-标题");
+
+        expect(resolve115OuterFolderName({
+            code: "FC2-PPV-5020631",
+            folderTemplate: "${code}-${title}",
+            keptVideos: [{ name: "fc2-ppv-5020631.mp4", size: 1_000_000_000 }],
+            meta: { title: "标题" },
+            verified: false,
+        })).toBe("");
     });
 });
