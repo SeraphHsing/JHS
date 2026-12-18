@@ -75,9 +75,61 @@ function parseJavDbMovieActors(root, baseUrl) {
     return { actors, panel };
 }
 
+const JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR = ".movie-list, .masonry, .item";
+const JAVDB_DETAIL_TITLE_SELECTORS = Object.freeze([
+    ".column-video-info .current-title",
+    ".video-detail .current-title",
+    ".current-title",
+    ".column-video-info h1",
+    ".video-detail h1",
+    ".video-detail h2.title",
+    "h2.title",
+    ".video-title",
+]);
+
 /** @param {string | null | undefined} value */
 function cleanJavDbMetadataText(value) {
     return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** @param {Element} block */
+function readJavDbPanelBlockLabel(block) {
+    return cleanJavDbMetadataText(block.querySelector("strong, .label")?.textContent).replace(/\s*[:：]\s*$/u, "");
+}
+
+/** @param {Element} block */
+function readJavDbPanelBlockValue(block) {
+    const valueEl = block.querySelector(".value");
+    if (valueEl) return cleanJavDbMetadataText(valueEl.textContent);
+    const clone = /** @type {Element} */ (block.cloneNode(true));
+    clone.querySelectorAll("strong, .label").forEach((node) => node.remove());
+    return cleanJavDbMetadataText(clone.textContent).replace(/^[:：]\s*/u, "");
+}
+
+/** @param {Document | Element} root @param {readonly string[]} selectors */
+function readFirstDetailText(root, selectors) {
+    for (const selector of selectors) {
+        for (const element of root.querySelectorAll(selector)) {
+            if (element.closest(JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR)) continue;
+            const text = element.textContent?.trim() ?? "";
+            if (text) return text;
+        }
+    }
+    return "";
+}
+
+/** @param {Document | Element} root */
+function readJavDbPublishTime(root) {
+    for (const block of root.querySelectorAll(".panel-block")) {
+        if (block.closest(JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR)) continue;
+        if (!/^(?:日期|發行日期|发行日期)$/u.test(readJavDbPanelBlockLabel(block))) continue;
+        const value = readJavDbPanelBlockValue(block);
+        if (value) return value;
+    }
+    const legacyLabel = [...root.querySelectorAll("strong")].find(
+        (element) => !element.closest(JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR) && element.textContent?.includes("日期:"),
+    );
+    return legacyLabel?.parentElement?.querySelector(".value")?.textContent?.trim() ?? "";
 }
 
 /** Extract maker, series, and deduplicated tags from JavDB detail `.panel-block` nodes.
@@ -92,31 +144,22 @@ function parseJavDbMovieMetadata(root) {
     const tags = [];
     const seenTags = new Set();
 
-    /** @param {Element} block */
-    const readValueText = (block) => {
-        const valueEl = block.querySelector(".value");
-        if (valueEl) return cleanJavDbMetadataText(valueEl.textContent);
-        const clone = /** @type {Element} */ (block.cloneNode(true));
-        clone.querySelectorAll("strong, .label").forEach((node) => node.remove());
-        return cleanJavDbMetadataText(clone.textContent).replace(/^[:：]\s*/u, "");
-    };
-
     for (const block of root.querySelectorAll(".panel-block")) {
-        if (block.closest(".movie-list, .masonry")) continue;
-        const label = cleanJavDbMetadataText(block.querySelector("strong, .label")?.textContent).replace(/\s*[:：]\s*$/u, "");
+        if (block.closest(JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR)) continue;
+        const label = readJavDbPanelBlockLabel(block);
         if (!label) continue;
         if (!primaryMaker && /^(?:片商|製作商|制作商)$/u.test(label)) {
-            primaryMaker = readValueText(block);
-        } else if (!fallbackPublisher && /^(?:發行商|发行商)$/u.test(label)) {
-            fallbackPublisher = readValueText(block);
+            primaryMaker = readJavDbPanelBlockValue(block);
+        } else if (!fallbackPublisher && /^(?:發行商|发行商|賣家|卖家)$/u.test(label)) {
+            fallbackPublisher = readJavDbPanelBlockValue(block);
         } else if (!series && /^系列$/u.test(label)) {
-            series = readValueText(block);
+            series = readJavDbPanelBlockValue(block);
         } else if (/^(?:類別|类别|標籤|标签)$/u.test(label)) {
             const container = block.querySelector(".value") ?? block;
             const tagNodes = [...container.querySelectorAll("a, .tag")].filter((node) => !node.closest("strong, .label"));
             const candidates = tagNodes.length
                 ? tagNodes.map((node) => cleanJavDbMetadataText(node.textContent))
-                : readValueText(block).split(/[,，、\n\r]+/u).map(cleanJavDbMetadataText);
+                : readJavDbPanelBlockValue(block).split(/[,，、\n\r]+/u).map(cleanJavDbMetadataText);
             for (const tag of candidates) {
                 if (!tag || seenTags.has(tag)) continue;
                 seenTags.add(tag);
@@ -321,9 +364,8 @@ export class JavDbHostAdapter {
         const ref = this.readMovieRef();
         if (!ref) return null;
         const { actors } = this.readMovieActors();
-        const dateLabel = [...this.document.querySelectorAll("strong")].find((element) => element.textContent?.includes("日期:"));
-        const publishTime = dateLabel?.parentElement?.querySelector(".value")?.textContent?.trim() ?? "";
-        const title = this.document.querySelector(".column-video-info h1, .video-detail h1, .video-title, h2.title")?.textContent?.trim() ?? "";
+        const publishTime = readJavDbPublishTime(this.document);
+        const title = readFirstDetailText(this.document, JAVDB_DETAIL_TITLE_SELECTORS);
         const { maker, series, tags } = parseJavDbMovieMetadata(this.document);
         return Object.freeze({ ...ref, title, actress: actors.filter(actor => actor.role === "actress").map(actor => actor.name).join(" "), actors: actors.filter(actor => actor.role === "actor").map(actor => actor.name).join(" "), publishTime, maker, series, tags });
     }

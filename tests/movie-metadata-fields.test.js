@@ -134,6 +134,129 @@ describe("JavDB host metadata fields (maker / series / tags)", () => {
             tags: [],
         });
     });
+
+    it("maps FC2 賣家 and 卖家 to maker while keeping 片商 priority over 賣家", () => {
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">FC2-5020631</div>
+                <div class="panel-block"><strong>賣家:</strong><span class="value"><a href="/makers/seller1">  FC2 Seller A </a></span></div>
+            </div>
+        `;
+        const withTraditionalSeller = new JavDbHostAdapter(document, new URL("https://javdb.com/v/fc2a")).readMovieInfo();
+        expect(withTraditionalSeller).toMatchObject({
+            carNum: "FC2-5020631",
+            maker: "FC2 Seller A",
+        });
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">FC2-5020632</div>
+                <div class="panel-block"><strong>卖家：</strong><span class="value">FC2 Seller B</span></div>
+            </div>
+        `;
+        const withSimplifiedSeller = new JavDbHostAdapter(document, new URL("https://javdb.com/v/fc2b")).readMovieInfo();
+        expect(withSimplifiedSeller).toMatchObject({
+            carNum: "FC2-5020632",
+            maker: "FC2 Seller B",
+        });
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">FC2-5020633</div>
+                <div class="panel-block"><strong>賣家:</strong><span class="value">Fallback Seller</span></div>
+                <div class="panel-block"><strong>片商:</strong><span class="value">Primary Maker</span></div>
+            </div>
+        `;
+        const withBoth = new JavDbHostAdapter(document, new URL("https://javdb.com/v/fc2c")).readMovieInfo();
+        expect(withBoth).toMatchObject({
+            carNum: "FC2-5020633",
+            maker: "Primary Maker",
+        });
+    });
+
+    it("prefers .current-title, parses 發行日期/发行日期, and prevents recommendation cards from polluting title or date", () => {
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="column-video-info">
+                    <a title="複製番號" data-clipboard-text="FC2-5020631">FC2-5020631</a>
+                    <h2 class="title is-4">
+                        <strong>FC2-PPV-5020631</strong>
+                        <strong class="current-title">FC2 原生详情标题</strong>
+                    </h2>
+                </div>
+                <div class="movie-panel-info">
+                    <div class="panel-block"><strong>發行日期:</strong><span class="value">2026-03-18</span></div>
+                    <div class="panel-block"><strong>賣家:</strong><span class="value">測試賣家</span></div>
+                </div>
+                <div class="movie-list">
+                    <div class="item">
+                        <a href="/v/rec1">
+                            <div class="video-title"><strong>SSIS-999</strong> 底部推荐污染标题</div>
+                            <div class="panel-block"><strong>日期:</strong><span class="value">1999-01-01</span></div>
+                        </a>
+                    </div>
+                </div>
+            </div>
+        `;
+        const nativeFc2 = new JavDbHostAdapter(document, new URL("https://javdb.com/v/fc2main")).readMovieInfo();
+        expect(nativeFc2).toMatchObject({
+            carNum: "FC2-5020631",
+            title: "FC2 原生详情标题",
+            publishTime: "2026-03-18",
+            maker: "測試賣家",
+        });
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">FC2-4985073</div>
+                <div class="panel-block"><span class="label">发行日期：</span> 2026-04-02 </div>
+                <div class="movie-list">
+                    <div class="item">
+                        <div class="current-title">推荐列表里的current-title</div>
+                        <div class="video-title">推荐列表里的video-title</div>
+                        <div class="panel-block"><strong>日期:</strong><span class="value">2000-01-01</span></div>
+                    </div>
+                </div>
+            </div>
+        `;
+        const withoutDetailTitle = new JavDbHostAdapter(document, new URL("https://javdb.com/v/fc2notitle")).readMovieInfo();
+        expect(withoutDetailTitle).toMatchObject({
+            carNum: "FC2-4985073",
+            title: "",
+            publishTime: "2026-04-02",
+        });
+    });
+
+    it("excludes .masonry and standalone .item nodes for title, legacy 日期: nodes, and 賣家 without .value", () => {
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">FC2-5020999</div>
+                <div class="masonry">
+                    <div class="current-title">瀑布流污染标题</div>
+                    <div><strong>日期:</strong><span class="value">2001-01-01</span></div>
+                    <div class="panel-block"><strong>賣家:</strong><span class="value">瀑布流污染卖家</span></div>
+                </div>
+                <div class="item">
+                    <h2 class="title">独立item污染标题</h2>
+                    <div><strong>日期:</strong><span class="value">2002-02-02</span></div>
+                </div>
+                <div class="column-video-info">
+                    <strong class="current-title">   </strong>
+                    <h2 class="title">主详情回退标题</h2>
+                </div>
+                <div class="panel-block"><span class="label">賣家：</span> 独立无value卖家 </div>
+                <div><strong>日期:</strong><span class="value">2026-04-10</span></div>
+            </div>
+        `;
+
+        const info = new JavDbHostAdapter(document, new URL("https://javdb.com/v/fc2isolated")).readMovieInfo();
+        expect(info).toMatchObject({
+            carNum: "FC2-5020999",
+            title: "主详情回退标题",
+            publishTime: "2026-04-10",
+            maker: "独立无value卖家",
+        });
+    });
 });
 
 describe("JavBus host metadata fields (maker / series / tags)", () => {
