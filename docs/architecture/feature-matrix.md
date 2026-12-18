@@ -4,7 +4,7 @@
 
 `all` 表示 Feature manifest 未限制该字段；Contribution catalog 仍会进一步限定站点、路由和 Surface。下表按 catalog 顺序列出，修改 manifest 时应同步核对。
 
-`detail.shortcuts` 由 Detail Feature 所有；普通详情与 FC2 工作区在各自实例内挂载共享控制器。Contribution 资格包含列表上的 FC2 弹窗，但不会因此在列表启动整个 Detail Feature。配置 `detailShortcuts` 由 SettingsService 持久化，默认全部留空；设置入口为“列表与详情 → 鉴定快捷键”。
+`detail.shortcuts` 由 Detail Feature 所有；普通详情（含 JavDB 原生 `/v/<id>` FC2，由 `HostedDetailSurface` 承载）与无原页 FC2 自绘工作区在各自实例内挂载共享控制器。Contribution 资格包含列表上的无原页 FC2 弹窗，但不会因此在列表启动整个 Detail Feature。配置 `detailShortcuts` 由 SettingsService 持久化，默认全部留空；设置入口为“列表与详情 → 鉴定快捷键”。
 
 | Feature | Kind | Sites | Routes | Startup | Contributions |
 | --- | --- | --- | --- | --- | --- |
@@ -51,9 +51,9 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 | `/rankings/playback?p=…&t=…` | 热播的日、周、月及高分、全部条件 | 保留原生列表；不解释为 Movies 的类型参数 |
 | `/rankings/top?t=…&page=…` | TOP250 总榜、类别榜、年份榜及分页 | 保留原生排名；字幕磁链只过滤当前已加载卡片 |
 | `/search_advanced` | 多条件进阶检索 | 增强检索，不归类为榜单 |
-| `/tags/fc2?c10=1` | JavDB FC2 分类片库 | 与 FC2 排行榜区分 |
+| `/tags/fc2?c10=1` | JavDB FC2 分类片库 | 与 FC2 排行榜区分；具备 `/v/<id>` 原页的条目直达原生详情（`HostedDetailSurface`） |
 | `/rankings/actors`、`/rankings/fanza_award` | 演员榜、FANZA 奖项 | 不套用影片榜单处理 |
-| `/tags/fc2?c10=1&jhs_source=123av` | 123AV 外部 FC2 片库 | 明示来源，独立于 JavDB 榜单 |
+| `/tags/fc2?c10=1&jhs_source=123av` | 123AV 外部 FC2 片库 | 明示来源，独立于 JavDB 榜单；由 `OwnedDetailSurface` 承载自有详情工作区 |
 
 旧 `/advanced_search` 链接在功能挂载前迁到有效页面。旧 TOP250 每页 50 项、原生每页 40 项，迁移按旧页首名次定位；旧字幕参数只保留已加载条目的过滤含义。`movie.rankings()` 作为兼容入口查询 Playback，分类榜与 TOP250 不调用它。榜单算法及高分阈值没有原生说明，不在此定义。
 
@@ -63,7 +63,7 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 | JavDB Detail | `detail` | Vitest + real-origin Edge/Chromium fixture | 登录态内容可能变化 |
 | JavBus List | `list` | Vitest + real-origin Edge/Chromium fixture | 宿主页面可能变化 |
 | JavBus Detail | `detail` | Vitest + real-origin Edge/Chromium fixture | 登录态内容可能变化 |
-| FC2 Owned Detail | `list` / `detail` / `owned-detail` | Vitest owned-surface contract + browser fixture | 弹窗与独立工作区分别验证；第三方资源可能变化 |
+| FC2 Owned Detail | `list` / `detail` / `owned-detail` | Vitest owned-surface contract + browser fixture | 仅服务 123AV 及无 JavDB `/v/<id>` 原页的外部 FC2 条目（JavDB 原生 `/v/<id>` FC2 直达 `HostedDetailSurface`）；弹窗与独立工作区分别验证；第三方资源可能变化 |
 | Compact / landscape | profile-driven | Edge/Chromium fixture viewport matrix | 设备字体和浏览器 UI 可能不同 |
 
 `magnet-dialog` 通过 `magnet.open` 命令为列表卡片、详情及 FC2 工作区按需提供磁力聚合弹窗（受 `detail.external-magnets` 贡献开关门控）。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由上负责 115 匹配、列表占位槽紧凑徽章、列表 115 四态筛选条、详情单行匹配栏及「115 匹配选择器」弹窗，严格保持页内内存缓存而不落入 L2 持久存储。

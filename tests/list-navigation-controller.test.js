@@ -20,16 +20,37 @@ describe("ListNavigationController", () => {
         dom.window.close();
     });
 
-    it("keeps FC2 cards and disposed navigation inert", () => {
+    it("opens JavDB native FC2 cards directly while keeping 123av, external FC2, and disposed navigation inert", () => {
         const dom = new JSDOM("<article class='item'></article>", { url: "https://javdb.com/" });
-        const openPage = vi.fn(), list = { findCarNumAndHref: vi.fn(() => ({ carNum: "FC2-PPV-1", aHref: "/v/fc2" })) };
+        const openPage = vi.fn();
+        const refreshCarNums = vi.fn();
+        const list = {
+            findCarNumAndHref: vi.fn(() => ({ carNum: "FC2-PPV-1", aHref: "/v/fc2", fc2Source: "fc2" })),
+            refreshCarNums,
+        };
         const controller = new ListNavigationController({ hostAdapter: { location: dom.window.location }, list, ui: { jquery: (value) => value, openPage } });
+
+        const event = new dom.window.MouseEvent("click", { ctrlKey: true, bubbles: true });
+        controller.openMovieDetail(dom.window.document.querySelector(".item"), { event, autoplay: true });
+        expect(openPage).toHaveBeenCalledWith("https://javdb.com/v/fc2?autoPlay=1", "FC2-PPV-1", true, expect.objectContaining({ event, newTab: true, onClose: expect.any(Function) }));
+        openPage.mock.calls[0][3].onClose();
+        expect(refreshCarNums).toHaveBeenCalledWith(["FC2-PPV-1"]);
+
+        openPage.mockClear();
+        list.findCarNumAndHref.mockReturnValue({ carNum: "FC2-PPV-2", aHref: "/v/fc2-123av", fc2Source: "123av" });
         controller.openMovieDetail(dom.window.document.querySelector(".item"));
         expect(openPage).not.toHaveBeenCalled();
+
+        list.findCarNumAndHref.mockReturnValue({ carNum: "FC2-PPV-3", aHref: "https://external.example/fc2/3", fc2Source: "fc2" });
+        controller.openMovieDetail(dom.window.document.querySelector(".item"));
+        expect(openPage).not.toHaveBeenCalled();
+
         controller.dispose();
+        openPage.mock.calls[0]?.[3]?.onClose?.();
         list.findCarNumAndHref.mockReturnValue({ carNum: "ABC-1", aHref: "/v/abc-1" });
         controller.openMovieDetail(dom.window.document.querySelector(".item"));
         expect(openPage).not.toHaveBeenCalled();
+        expect(refreshCarNums).toHaveBeenCalledOnce();
         dom.window.close();
     });
 });

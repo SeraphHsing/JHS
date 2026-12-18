@@ -6,6 +6,7 @@ import { isOfflineSubmissionPending, OFFLINE_PROVIDER_INTEGRATIONS } from "../..
 import { getIcon } from "../../core/icons.js";
 import { formatUiDateTime } from "../../core/ui-date-time.js";
 import { normalizeHttpUrl } from "../../core/feature-helpers.js";
+import { hasJavDbNativeDetailUrl } from "../../core/movie-identity.js";
 import { OwnedPopover } from "../../core/owned-popover.js";
 
 import { PRODUCT_NAMES } from "../../core/product-names.js";
@@ -70,6 +71,7 @@ export function buildActionButtons(record, documentRuntime = document) {
     container.className = "action-btns";
     container.dataset.carNum = String(record.carNum || "");
     container.dataset.href = record.url ? String(record.url) : "";
+    if (record.fc2Source) container.dataset.fc2Source = String(record.fc2Source);
     const detail = documentRuntime.createElement("button");
     detail.type = "button", detail.className = "jhs-btn jhs-btn--secondary history-detailBtn";
     const detailSpan = documentRuntime.createElement("span"); detailSpan.textContent = "查看"; detail.appendChild(detailSpan);
@@ -587,10 +589,12 @@ export class HistoryDialogController {
                     if (!flag) throw new TypeError(`无效历史状态操作: ${actionType}`);
                     await this.historyRepository.toggle(a, flag, { type: "history-state", record: { carNum: a, url: i } }), await refresh();
                 });
+            const rowRecord = record || this.tableObj?.getRow?.(a)?.getData?.() || null;
+            const fc2Source = String(record?.fc2Source || n.attr("data-fc2-source") || rowRecord?.fc2Source || "").trim();
             if (t.hasClass("history-filterBtn")) {
                 const record = this.tableObj?.getRow(a)?.getData(), isBlocked = normalizeStateFlags(record?.stateFlags).blocked;
                 isBlocked ? void s(d) : this.confirmHistory(`屏蔽「${escapeHtml(a)}」？`, () => s(d), { confirmText: "屏蔽", tone: "danger" });
-            } else t.hasClass("history-favoriteBtn") ? void s(h) : t.hasClass("history-hasDownBtn") ? void s(g) : t.hasClass("history-hasWatchBtn") ? void s(p) : t.hasClass("history-deleteBtn") ? this.handleDelete(e, a) : t.hasClass("history-detailBtn") && void this.runButtonAction(button, "打开历史详情失败，请重试", () => this.handleClickDetail(e, { carNum: a, url: i }));
+            } else t.hasClass("history-favoriteBtn") ? void s(h) : t.hasClass("history-hasDownBtn") ? void s(g) : t.hasClass("history-hasWatchBtn") ? void s(p) : t.hasClass("history-deleteBtn") ? this.handleDelete(e, a) : t.hasClass("history-detailBtn") && void this.runButtonAction(button, "打开历史详情失败，请重试", () => this.handleClickDetail(e, { carNum: a, url: i, ...(fc2Source ? { fc2Source } : {}) }));
     }
     /** @param {JQueryHandle} root */
     bindHistoryActions(root) {
@@ -1004,15 +1008,51 @@ export class HistoryDialogController {
     }
     /** @param {any} e @param {HistoryRecord} t */
     async handleClickDetail(e, t) {
-        if (t.carNum.includes("FC2-")) {
-            const plugin = this.fc2WorkspaceAvailable ? await this.getFc2Workspace?.() : null;
-            if (!plugin) return t.url ? void this.domUi.openPage(t.url, t.carNum, !1, e) : void this.notifications.info(`${PRODUCT_NAMES.fc2} 详情功能已关闭`);
-            const source = await plugin.resolveFc2Source(t), movieId = await plugin.resolveMovieIdForRecord(t.carNum, t.url);
-            if (this.site === "javdb") plugin.openFc2Dialog(movieId, t.carNum, t.url, { source });
-            else if (this.site === "javbus") await plugin.openFc2Page(movieId, t.carNum, t.url, { newTab: !0 }, { source });
+        const base = this.window.location.href;
+        if (t.carNum?.includes("FC2-")) {
+            const rawUrl = String(t.url || "").trim();
+            const settingsSnapshot = this.settings?.snapshot?.() ?? {};
+            const javDbBase = this.site === "javdb"
+                ? base
+                : (this.movie?.externalSiteOrigin?.("javDbBtn", settingsSnapshot) || "https://javdb.com");
+            // 跨站时先以 JavDB 基址判定原页，避免把相对 /v/<id> 拼到非 JavDB 域名上。
+            if (t.fc2Source !== "123av" && hasJavDbNativeDetailUrl(rawUrl, javDbBase)) {
+                const targetUrl = normalizeHttpUrl(rawUrl, javDbBase);
+                if (targetUrl) {
+                    if (this.site === "javbus") this.window.open(targetUrl, "_blank", "noopener,noreferrer");
+                    else this.domUi.openPage(targetUrl, t.carNum, false, e);
+                    return;
+                }
+            }
+            if (this.site === "javdb") {
+                const plugin = this.fc2WorkspaceAvailable ? await this.getFc2Workspace?.() : null;
+                if (!plugin) {
+                    const fallbackUrl = normalizeHttpUrl(rawUrl, base);
+                    if (fallbackUrl) this.domUi.openPage(fallbackUrl, t.carNum, false, e);
+                    else this.notifications.info(`${PRODUCT_NAMES.fc2} 详情功能已关闭`);
+                    return;
+                }
+                const source = await plugin.resolveFc2Source(t);
+                const movieId = await plugin.resolveMovieIdForRecord(t.carNum, t.url);
+                plugin.openFc2Dialog(movieId, t.carNum, t.url, { source });
+                return;
+            }
+            const externalUrl = hasJavDbNativeDetailUrl(rawUrl, javDbBase) ? null : normalizeHttpUrl(rawUrl, base);
+            if (externalUrl) {
+                const currentOrigin = normalizeHttpUrl("/", base);
+                const isSameOrigin = Boolean(currentOrigin && new URL(externalUrl).origin === new URL(currentOrigin).origin);
+                if (this.site === "javbus" && isSameOrigin) this.domUi.openPage(externalUrl, t.carNum, false, e);
+                else this.window.open(externalUrl, "_blank", "noopener,noreferrer");
+                return;
+            }
+            if (this.site === "javbus") {
+                const target = new URL("/search/" + encodeURIComponent(t.carNum), base);
+                this.window.open(target.href, "_blank", "noopener,noreferrer");
+            } else {
+                this.notifications.info(`${PRODUCT_NAMES.fc2} 详情请在 ${PRODUCT_NAMES.javdb} 站点打开`);
+            }
             return;
         }
-        const base = this.window.location.href;
         const url = normalizeHttpUrl(t.url, base);
         if (!url) {
             const target = new URL(this.site === "javbus" ? "/search/" + encodeURIComponent(t.carNum) : "/search", base);

@@ -12,9 +12,10 @@ class FakeBroadcastChannel {
     postMessage(data) { FakeBroadcastChannel.channels.filter((channel) => channel.name === this.name).forEach((channel) => channel.handlers.forEach((handler) => handler({ data }))); }
 }
 
-function fc2Card(carNum, href) {
+function fc2Card(carNum, href, fc2Source = "") {
     const item = document.createElement("div");
     item.className = "item";
+    if (fc2Source) item.setAttribute("data-jhs-fc2-source", fc2Source);
     const anchor = document.createElement("a");
     anchor.href = href;
     const title = document.createElement("div");
@@ -65,55 +66,87 @@ function makeFc2Mock() {
 describe("FC2 dynamic navigation protection", () => {
     afterEach(() => { vi.unstubAllGlobals(); document.body.innerHTML = ""; });
 
-    it("protects cards appended after initial render via list-items-added and the observer fallback", async () => {
+    it("protects 123av and non-JavDB cards appended after initial render while leaving JavDB native FC2 cards untouched", async () => {
         document.body.innerHTML = '<div class="movie-list"></div>';
         const list = document.querySelector(".movie-list");
-        const first = fc2Card("FC2-123", "/v/abc");
-        list.appendChild(first);
+        const nativeCard = fc2Card("FC2-100", "/v/native");
+        const first = fc2Card("FC2-123", "/v/abc", "123av");
+        list.append(nativeCard, first);
         const $ = jquery;
         vi.stubGlobal("$", $), vi.stubGlobal("jQuery", $), vi.stubGlobal("clog", { warn: vi.fn(), error: vi.fn() });
         globalThis.BroadcastChannel = FakeBroadcastChannel;
         FakeBroadcastChannel.channels = [];
         const eventBus = new JhsEventBus("fc2-navigation-test");
-        const fc2 = makeFc2Mock(), scope = makeScope(), host = { locateListRoot: () => list };
+        const fc2 = makeFc2Mock(), scope = makeScope(), host = { locateListRoot: () => list, location: { origin: "https://javdb.com" } };
         const controller = new Fc2NavigationController({ hostAdapter: host, fc2, scope, eventBus, ui: { jquery: $ } });
 
         await controller.start();
+        expect(nativeCard.getAttribute("data-jhs-fc2-protected")).toBeNull();
+        expect(nativeCard.querySelector("a").getAttribute("data-jhs-fc2-primary")).toBeNull();
+        expect(nativeCard.querySelector("a").getAttribute("href")).toBe("/v/native");
         expect(first.querySelector("a").href).toBe("http://localhost:3000/v/abc");
         expect(first.querySelector("a").dataset.jhsFc2Primary).toBe("true");
         expect(first.querySelectorAll("a")[1].href).toBe("http://localhost:3000/actors/actor-1");
         expect(scope.observe).toHaveBeenCalledWith(list, expect.any(Function), { childList: true, subtree: false });
         expect(scope.observe).toHaveBeenCalledWith(document.documentElement, expect.any(Function), { childList: true, subtree: true });
 
-        // AutoPage appends a new page of cards; list-items-added triggers protection.
-        const second = fc2Card("FC2-456", "/v/xyz");
-        list.appendChild(second);
-        await eventBus.emit("list-items-added", { items: [second] }, { broadcast: false });
+        // AutoPage appends a new page of cards; list-items-added protects non-native cards only.
+        const second = fc2Card("FC2-456", "https://external.example/fc2/xyz");
+        const secondNative = fc2Card("FC2-457", "/v/xyz-native");
+        list.append(second, secondNative);
+        await eventBus.emit("list-items-added", { items: [second, secondNative] }, { broadcast: false });
         await new Promise((resolve) => setTimeout(resolve, 150));
-        expect(second.querySelector("a").href).toBe("http://localhost:3000/v/xyz");
+        expect(second.querySelector("a").href).toBe("https://external.example/fc2/xyz");
         expect(second.querySelector("a").closest(".item").getAttribute("data-jhs-fc2-protected")).toBe("true");
+        expect(secondNative.getAttribute("data-jhs-fc2-protected")).toBeNull();
 
-        // Fallback observer path (list.core disabled) also protects new cards.
-        const third = fc2Card("FC2-789", "/v/zzz");
+        // Fallback observer path (list.core disabled) also protects new non-native cards.
+        const third = fc2Card("FC2-789", "/v/zzz", "123av");
         list.appendChild(third);
         scope.fireAddedNodes(list);
         await new Promise((resolve) => setTimeout(resolve, 150));
         expect(third.querySelector("a").href).toBe("http://localhost:3000/v/zzz");
+        expect(third.getAttribute("data-jhs-fc2-protected")).toBe("true");
 
         scope.dispose();
         expect(eventBus.listeners.get("list-items-added")?.size ?? 0).toBe(0);
     });
 
-    it("handles the whole primary anchor while leaving secondary links native", async () => {
+    it("leaves JavDB native FC2 cards (including mirror origins and query/hash) unwrapped for direct navigation", async () => {
         document.body.innerHTML = '<div class="movie-list"></div>';
-        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-999", "/v/primary");
+        const list = document.querySelector(".movie-list");
+        const mirrorNative = fc2Card("FC2-888", "/v/mirror-native?f=1#top");
+        list.appendChild(mirrorNative);
+        const $ = jquery;
+        vi.stubGlobal("$", $), vi.stubGlobal("jQuery", $), vi.stubGlobal("clog", { warn: vi.fn(), error: vi.fn() });
+        const fc2 = makeFc2Mock(), scope = makeScope(), host = { locateListRoot: () => list, location: { origin: "https://javdb523.com" } };
+        const controller = new Fc2NavigationController({ hostAdapter: host, fc2, scope, eventBus: null, ui: { jquery: $ } });
+
+        await controller.start();
+        const anchor = mirrorNative.querySelector("a");
+        expect(mirrorNative.getAttribute("data-jhs-fc2-protected")).toBeNull();
+        expect(anchor.getAttribute("data-jhs-fc2-primary")).toBeNull();
+        const leftClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+        anchor.dispatchEvent(leftClick);
+        const middleClick = new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 });
+        anchor.dispatchEvent(middleClick);
+        expect(leftClick.defaultPrevented).toBe(false);
+        expect(middleClick.defaultPrevented).toBe(false);
+        expect(fc2.openFc2Dialog).not.toHaveBeenCalled();
+        expect(fc2.openFc2Page).not.toHaveBeenCalled();
+        scope.dispose();
+    });
+
+    it("handles the whole primary anchor on owned FC2 cards while leaving secondary links native", async () => {
+        document.body.innerHTML = '<div class="movie-list"></div>';
+        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-999", "/v/primary", "123av");
         list.appendChild(card);
         const $ = jquery;
         vi.stubGlobal("$", $), vi.stubGlobal("jQuery", $), vi.stubGlobal("clog", { warn: vi.fn(), error: vi.fn() });
         globalThis.BroadcastChannel = FakeBroadcastChannel;
         FakeBroadcastChannel.channels = [];
         const eventBus = new JhsEventBus("fc2-navigation-test");
-        const fc2 = makeFc2Mock(), scope = makeScope(), host = { locateListRoot: () => list };
+        const fc2 = makeFc2Mock(), scope = makeScope(), host = { locateListRoot: () => list, location: { origin: "https://javdb.com" } };
         const controller = new Fc2NavigationController({ hostAdapter: host, fc2, scope, eventBus, ui: { jquery: $ } });
 
         await controller.start();
@@ -126,8 +159,8 @@ describe("FC2 dynamic navigation protection", () => {
         primary.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
         await vi.waitFor(() => expect(fc2.openFc2Page).toHaveBeenCalledTimes(2));
         const initialMovie = { title: "列表已有标题", coverUrl: "http://localhost:3000/cover.jpg", releaseDate: "" };
-        expect(fc2.openFc2Dialog).toHaveBeenCalledWith("mid", "FC2-999", "/v/primary", { source: "fc2", initialMovie });
-        expect(fc2.openFc2Page).toHaveBeenLastCalledWith("mid", "FC2-999", "/v/primary", expect.objectContaining({ newTab: true }), { source: "fc2", initialMovie });
+        expect(fc2.openFc2Dialog).toHaveBeenCalledWith("mid", "FC2-999", "/v/primary", { source: "123av", initialMovie });
+        expect(fc2.openFc2Page).toHaveBeenLastCalledWith("mid", "FC2-999", "/v/primary", expect.objectContaining({ newTab: true }), { source: "123av", initialMovie });
         card.querySelectorAll("a")[1].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
         expect(fc2.openFc2Dialog).toHaveBeenCalledOnce();
         expect(card.querySelectorAll("a")[1].href).toBe("http://localhost:3000/actors/actor-1");
@@ -136,7 +169,7 @@ describe("FC2 dynamic navigation protection", () => {
 
     it("leaves FC2 cover-tool clicks to delegated card handlers", async () => {
         document.body.innerHTML = '<div class="movie-list"></div>';
-        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-2238344", "/v/fc2-tools");
+        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-2238344", "/v/fc2-tools", "123av");
         const tools = document.createElement("div");
         tools.className = "jhs-cover-tools";
         const button = document.createElement("button");
@@ -173,7 +206,7 @@ describe("FC2 dynamic navigation protection", () => {
 
     it("falls back to the original URL when FC2 lookup fails and does nothing without the FC2 capability", async () => {
         document.body.innerHTML = '<div class="movie-list"></div>';
-        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-321", "/v/fallback");
+        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-321", "https://external.example/fc2/fallback");
         list.appendChild(card);
         const $ = jquery;
         vi.stubGlobal("$", $), vi.stubGlobal("jQuery", $), vi.stubGlobal("clog", { warn: vi.fn(), error: vi.fn() });
@@ -187,7 +220,7 @@ describe("FC2 dynamic navigation protection", () => {
         const click = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
         primary.dispatchEvent(click);
         await vi.waitFor(() => expect(fc2.openNativeFallback).toHaveBeenCalledWith(
-            "/v/fallback", "FC2-321", expect.objectContaining({ newTab: true }),
+            "https://external.example/fc2/fallback", "FC2-321", expect.objectContaining({ newTab: true }),
         ));
         expect(click.defaultPrevented).toBe(true);
         scope.dispose();
@@ -201,7 +234,7 @@ describe("FC2 dynamic navigation protection", () => {
 
     it("keeps the native fallback when FC2 lookup and the global logger are unavailable", async () => {
         document.body.innerHTML = '<div class="movie-list"></div>';
-        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-654", "/v/native");
+        const list = document.querySelector(".movie-list"), card = fc2Card("FC2-654", "/v/native", "123av");
         list.appendChild(card);
         vi.stubGlobal("clog", undefined);
         const fc2 = makeFc2Mock(), scope = makeScope(), logger = { warn: vi.fn(), error: vi.fn(() => deliverFeedback(() => { throw new Error("logger unavailable"); })) };

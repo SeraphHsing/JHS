@@ -2,7 +2,7 @@ import { JSDOM } from "jsdom";
 import jqueryFactory from "jquery";
 import { describe, expect, it, vi } from "vitest";
 import { HistoryRepository } from "../src/features/library/history-repository.js";
-import { HistoryDialogController } from "../src/features/library/history-dialog-controller.js";
+import { buildActionButtons, HistoryDialogController } from "../src/features/library/history-dialog-controller.js";
 
 function createRecords(count = 120) {
     return Array.from({ length: count }, ((_, index) => ({
@@ -296,4 +296,134 @@ it("closes an edit-record block confirmation with its history view and discards 
     plugin.dialog.confirm.mock.calls[0][2](12);
     expect(patch).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
+});
+
+function createHistoryRoutingHarness({ site = "javdb", url = "https://javdb.com/users/collection_codes", fc2WorkspaceAvailable = true, settingsSnapshot = {} } = {}) {
+    const dom = new JSDOM('<div id="history"></div>', { url });
+    const $ = jqueryFactory(dom.window);
+    const domUi = { openPage: vi.fn(), getDialogArea: () => [], confirm: vi.fn(), enhanceSelect: vi.fn(), loading: () => ({ close: vi.fn() }) };
+    const notifications = { ok: vi.fn(), info: vi.fn(), error: vi.fn() };
+    const fc2Plugin = {
+        resolveFc2Source: vi.fn(async (record) => record.fc2Source || "fc2"),
+        resolveMovieIdForRecord: vi.fn(async () => "resolved-mid"),
+        openFc2Dialog: vi.fn(),
+        openFc2Page: vi.fn(),
+    };
+    const windowOpen = vi.fn();
+    dom.window.open = windowOpen;
+    const movie = {
+        externalSiteOrigin: vi.fn((siteId, snapshot) => (siteId === "javDbBtn" ? snapshot.javDbUrl || "https://javdb.com" : "")),
+        matchesProviderUrl: vi.fn((providerId, targetUrl) => providerId === "av123" && String(targetUrl).includes("123av.com")),
+    };
+    const stateService = { patch: vi.fn(), remove: vi.fn(), toggle: vi.fn(), getCarList: vi.fn(async () => []), getPersonalRatings: vi.fn(async () => ({})) };
+    const controller = new HistoryDialogController({
+        document: dom.window.document,
+        window: dom.window,
+        jquery: $,
+        domUi,
+        dialog: { open: vi.fn(), close: vi.fn(), confirm: vi.fn() },
+        notifications,
+        logger: { error: vi.fn() },
+        clipboard: { copyText: vi.fn() },
+        movie,
+        settings: { snapshot: () => settingsSnapshot },
+        state: stateService,
+        repository: new HistoryRepository({ state: stateService }),
+        site,
+        fc2WorkspaceAvailable,
+        getFc2Workspace: vi.fn(async () => fc2Plugin),
+    });
+    controller.historyRoot = $("#history");
+    return { controller, dom, $, domUi, notifications, fc2Plugin, windowOpen };
+}
+
+describe("History detail FC2 routing", () => {
+    it("opens JavDB native FC2 records directly on JavDB without invoking FC2 dialog", async () => {
+        const { controller, domUi, fc2Plugin, windowOpen } = createHistoryRoutingHarness({ site: "javdb" });
+        const event = { type: "click" };
+        await controller.handleClickDetail(event, { carNum: "FC2-PPV-100", url: "/v/native1" });
+        expect(domUi.openPage).toHaveBeenCalledWith("https://javdb.com/v/native1", "FC2-PPV-100", false, event);
+        expect(fc2Plugin.openFc2Dialog).not.toHaveBeenCalled();
+        expect(windowOpen).not.toHaveBeenCalled();
+    });
+
+    it("opens owned FC2 dialog on JavDB for 123av, external, or URL-less records", async () => {
+        const { controller, $, domUi, fc2Plugin } = createHistoryRoutingHarness({ site: "javdb" });
+        const button = $('<button class="history-detailBtn"></button>')[0];
+        controller.handleRowAction(
+            { currentTarget: button, preventDefault() {}, stopPropagation() {} },
+            { carNum: "FC2-PPV-200", url: "/v/masked", fc2Source: "123av" },
+        );
+        await vi.waitFor(() => expect(fc2Plugin.openFc2Dialog).toHaveBeenCalledWith("resolved-mid", "FC2-PPV-200", "/v/masked", { source: "123av" }));
+        expect(domUi.openPage).not.toHaveBeenCalled();
+
+        fc2Plugin.openFc2Dialog.mockClear();
+        await controller.handleClickDetail({}, { carNum: "FC2-PPV-201", url: "" });
+        expect(fc2Plugin.openFc2Dialog).toHaveBeenCalledWith("resolved-mid", "FC2-PPV-201", "", { source: "fc2" });
+    });
+
+    it("opens JavDB native FC2 records in a new tab on JavBus without building javbus.com/v or collection_codes URLs", async () => {
+        const { controller, domUi, fc2Plugin, windowOpen } = createHistoryRoutingHarness({
+            site: "javbus",
+            url: "https://www.javbus.com/FC2-PPV-1",
+            settingsSnapshot: { javDbUrl: "https://javdb523.com" },
+        });
+        await controller.handleClickDetail({}, { carNum: "FC2-PPV-300", url: "/v/native2" });
+        expect(windowOpen).toHaveBeenCalledWith("https://javdb523.com/v/native2", "_blank", "noopener,noreferrer");
+        expect(fc2Plugin.openFc2Page).not.toHaveBeenCalled();
+        expect(domUi.openPage).not.toHaveBeenCalled();
+    });
+
+    it("handles non-native FC2 records on JavBus safely across external URLs, same-origin paths, and empty URLs", async () => {
+        const { controller, domUi, fc2Plugin, windowOpen } = createHistoryRoutingHarness({
+            site: "javbus",
+            url: "https://www.javbus.com/history",
+        });
+
+        await controller.handleClickDetail({}, { carNum: "FC2-PPV-401", url: "https://123av.com/zh/v/fc2-ppv-401", fc2Source: "123av" });
+        expect(windowOpen).toHaveBeenLastCalledWith("https://123av.com/zh/v/fc2-ppv-401", "_blank", "noopener,noreferrer");
+
+        const event = { type: "click" };
+        await controller.handleClickDetail(event, { carNum: "FC2-PPV-402", url: "/FC2-PPV-402" });
+        expect(domUi.openPage).toHaveBeenCalledWith("https://www.javbus.com/FC2-PPV-402", "FC2-PPV-402", false, event);
+
+        await controller.handleClickDetail({}, { carNum: "FC2-PPV-403", url: "" });
+        expect(windowOpen).toHaveBeenLastCalledWith("https://www.javbus.com/search/FC2-PPV-403", "_blank", "noopener,noreferrer");
+        expect(fc2Plugin.openFc2Page).not.toHaveBeenCalled();
+    });
+
+    it("preserves fc2Source when clicking the rendered .history-detailBtn through delegated bindHistoryActions", async () => {
+        const { controller, dom, $, domUi, fc2Plugin } = createHistoryRoutingHarness({ site: "javdb" });
+        const rowRecord = { carNum: "FC2-PPV-202", url: "/v/masked", fc2Source: "123av", stateFlags: {} };
+        controller.tableObj = {
+            getRow: (id) => (id === rowRecord.carNum ? { getData: () => rowRecord } : null),
+        };
+        const actionsCell = buildActionButtons(rowRecord, dom.window.document);
+        $("#history").append(actionsCell);
+        controller.bindHistoryActions(controller.historyRoot);
+
+        actionsCell.querySelector(".history-detailBtn").dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+        await vi.waitFor(() => expect(fc2Plugin.openFc2Dialog).toHaveBeenCalledWith("resolved-mid", "FC2-PPV-202", "/v/masked", { source: "123av" }));
+        expect(domUi.openPage).not.toHaveBeenCalled();
+    });
+
+    it("falls back between dataset.fc2Source and tableObj row data when delegated .history-detailBtn is clicked", async () => {
+        const { controller, dom, $, domUi, fc2Plugin } = createHistoryRoutingHarness({ site: "javdb" });
+        const datasetOnlyCell = buildActionButtons({ carNum: "FC2-PPV-203", url: "/v/dataset-only", fc2Source: "123av", stateFlags: {} }, dom.window.document);
+        expect(datasetOnlyCell.dataset.fc2Source).toBe("123av");
+        const rowOnlyCell = buildActionButtons({ carNum: "FC2-PPV-204", url: "/v/row-only", stateFlags: {} }, dom.window.document);
+        expect(rowOnlyCell.dataset.fc2Source).toBeUndefined();
+        controller.tableObj = {
+            getRow: (id) => (id === "FC2-PPV-204" ? { getData: () => ({ carNum: "FC2-PPV-204", url: "/v/row-only", fc2Source: "123av" }) } : null),
+        };
+        $("#history").append(datasetOnlyCell, rowOnlyCell);
+        controller.bindHistoryActions(controller.historyRoot);
+
+        datasetOnlyCell.querySelector(".history-detailBtn").dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+        await vi.waitFor(() => expect(fc2Plugin.openFc2Dialog).toHaveBeenCalledWith("resolved-mid", "FC2-PPV-203", "/v/dataset-only", { source: "123av" }));
+
+        rowOnlyCell.querySelector(".history-detailBtn").dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+        await vi.waitFor(() => expect(fc2Plugin.openFc2Dialog).toHaveBeenCalledWith("resolved-mid", "FC2-PPV-204", "/v/row-only", { source: "123av" }));
+        expect(domUi.openPage).not.toHaveBeenCalled();
+    });
 });

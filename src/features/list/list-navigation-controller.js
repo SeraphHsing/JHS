@@ -1,5 +1,7 @@
 // @ts-check
 
+import { shouldOpenOwnedFc2Workspace } from "../../core/movie-identity.js";
+
 /** Open list cards through the explicit UI capability while preserving 6.5.1 dialog semantics. */
 export class ListNavigationController {
     /** @param {{hostAdapter: any, list: any, ui: any}} options */
@@ -14,10 +16,11 @@ export class ListNavigationController {
     openMovieDetail(item, { event = null, autoplay = false, newTab = false } = {}) {
         if (this.disposed || !this.ui?.openPage || !this.list?.findCarNumAndHref) return;
         const card = item?.jquery ? item : this.ui.jquery(item);
-        const { carNum, aHref } = this.list.findCarNumAndHref(card);
-        if (!aHref || carNum.includes("FC2-")) return;
+        const { carNum, aHref, fc2Source } = this.list.findCarNumAndHref(card);
+        const baseOrigin = this.hostAdapter?.location?.origin ?? "https://javdb.com";
+        if (!aHref || (carNum?.includes("FC2-") && shouldOpenOwnedFc2Workspace({ url: aHref, fc2Source }, baseOrigin))) return;
         const shouldOpenTab = newTab || Boolean(event && (event.ctrlKey || event.metaKey || event.button === 1));
-        const destination = new URL(aHref, this.hostAdapter.location.origin);
+        const destination = new URL(aHref, baseOrigin);
         if (autoplay) destination.searchParams.set("autoPlay", "1");
         const navigation = { event, newTab: shouldOpenTab, ...(this.list.refreshCarNums ? {
             onClose: () => !this.disposed && this.list.refreshCarNums([carNum]),

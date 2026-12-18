@@ -2,6 +2,7 @@
 
 import { normalizeHttpUrl } from "../../core/feature-helpers.js";
 import { readListItem } from "../../core/list-item-reader.js";
+import { shouldOpenOwnedFc2Workspace } from "../../core/movie-identity.js";
 
 const FC2_PRIMARY_SELECTOR = '.item a[data-jhs-fc2-primary="true"]';
 const FC2_NAVIGATION_EVENTS = "click.jhsFc2Navigation auxclick.jhsFc2Navigation";
@@ -95,7 +96,8 @@ export class Fc2NavigationController {
             if (item.attr("data-jhs-fc2-protected") === "true") continue;
             try {
                 const { carNum, aHref, fc2Source } = readListItem(item);
-                if (!carNum?.includes("FC2-") || !aHref) continue;
+                const baseOrigin = this.hostAdapter?.location?.origin ?? "https://javdb.com";
+                if (!carNum?.includes("FC2-") || !aHref || !shouldOpenOwnedFc2Workspace({ url: aHref, fc2Source }, baseOrigin)) continue;
                 const source = fc2Source || (await this.fc2.resolveFc2Source({ url: aHref })) || "";
                 if (this.disposed || this.scope.disposed || !element.isConnected || !root[0]?.contains(element)) continue;
                 const primaryAnchor = item.find("a").first();
