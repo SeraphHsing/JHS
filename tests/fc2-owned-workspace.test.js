@@ -275,6 +275,144 @@ describe("FC2 owned detail workspace", () => {
         detail.addObserver(observer), expect(detail.isAlive()).toBe(true), detail.destroy();
         expect(detail.isAlive()).toBe(false), expect(observer.disconnect).toHaveBeenCalledOnce();
     });
+
+    it("promotes valid initialMovie metadata onto jhsMovieContext and filters sentinel titles", () => {
+        const { $ } = loadWorkspace();
+        const shell = createFc2DetailShell({ carNum: "FC2-777", source: "123av", mode: "dialog" }).appendTo("#host");
+        const detail = createFc2DetailContext(shell, {
+            carNum: "FC2-777",
+            url: "https://123av.com/v/fc2-777",
+            source: "123av",
+            mode: "dialog",
+            initialMovie: {
+                title: "  来自列表的有效标题  ",
+                releaseDate: "2026-12-01",
+                coverUrl: "https://images.example.test/fc2-777.jpg",
+                maker: "测试卖家A",
+                actress: "测试演员A",
+            },
+        });
+        const stored = shell.data("jhsMovieContext");
+        expect(Object.isFrozen(stored)).toBe(true);
+        expect(stored).toMatchObject({
+            carNum: "FC2-777",
+            title: "来自列表的有效标题",
+            releaseDate: "2026-12-01",
+            coverUrl: "https://images.example.test/fc2-777.jpg",
+            maker: "测试卖家A",
+            actress: "测试演员A",
+        });
+
+        const sentinelShell = createFc2DetailShell({ carNum: "FC2-778", source: "123av", mode: "dialog" }).appendTo("#host");
+        const sentinelContext = createFc2DetailContext(sentinelShell, {
+            carNum: "FC2-778",
+            mode: "dialog",
+            initialMovie: { title: "  Loading...  ", releaseDate: "2026-12-02" },
+        });
+        expect(sentinelShell.data("jhsMovieContext").title).toBeUndefined();
+        expect(sentinelContext.movieContext.title).toBeUndefined();
+        expect(sentinelShell.data("jhsMovieContext").releaseDate).toBe("2026-12-02");
+    });
+
+    it("syncs renderSummary metadata and seller element without overwriting valid fields with sentinels or blanks", () => {
+        const { $ } = loadWorkspace();
+        const shell = createFc2DetailShell({ carNum: "FC2-888", source: "fc2", mode: "dialog" }).appendTo("#host");
+        shell.find('[data-jhs-slot="summary"]').append('<div data-jhs-role="summary-content"></div>');
+        const context = createFc2DetailContext(shell, {
+            carNum: "FC2-888",
+            mode: "dialog",
+            initialMovie: { title: "  无标题 ", coverUrl: "https://images.example.test/initial.jpg" },
+        });
+        expect(shell.data("jhsMovieContext").title).toBeUndefined();
+
+        const service = new Fc2WorkspaceService();
+        service.renderSummary(context, { title: "加载中…", releaseDate: "" });
+        expect(shell.data("jhsMovieContext").title).toBeUndefined();
+        expect(shell.find('[data-jhs-role="seller"]')).toHaveLength(0);
+
+        service.renderSummary(context, {
+            title: "  异步真实标题  ",
+            releaseDate: "2026-12-10",
+            maker: "卖家工作室",
+            coverUrl: "https://images.example.test/async-cover.jpg",
+            imageUrls: ["https://images.example.test/shot-1.jpg"],
+            actors: [{ id: "10", name: "素人女优", gender: 0 }],
+        });
+        const synced = shell.data("jhsMovieContext");
+        expect(Object.isFrozen(synced)).toBe(true);
+        expect(context.movieContext).toBe(synced);
+        expect(synced).toMatchObject({
+            carNum: "FC2-888",
+            title: "异步真实标题",
+            releaseDate: "2026-12-10",
+            maker: "卖家工作室",
+            coverUrl: "https://images.example.test/async-cover.jpg",
+            imageUrls: ["https://images.example.test/shot-1.jpg"],
+        });
+        expect(synced.actors).toEqual([{ id: "10", name: "素人女优", gender: 0 }]);
+        expect(shell.find('[data-jhs-role="seller"]').text()).toContain("卖家工作室");
+
+        service.renderSummary(context, {
+            title: "无标题",
+            releaseDate: "",
+            maker: "",
+            coverUrl: null,
+            imageUrls: [],
+            actors: [],
+        });
+        const preserved = shell.data("jhsMovieContext");
+        expect(preserved).toMatchObject({
+            title: "异步真实标题",
+            releaseDate: "2026-12-10",
+            maker: "卖家工作室",
+            coverUrl: "https://images.example.test/async-cover.jpg",
+            imageUrls: ["https://images.example.test/shot-1.jpg"],
+        });
+        expect(preserved.actors).toEqual([{ id: "10", name: "素人女优", gender: 0 }]);
+        expect(shell.find('[data-jhs-role="seller"]').text()).toContain("卖家工作室");
+    });
+
+    it("syncs magnetWorkspace.movieContext, derives actress/releaseDate aliases, and ignores case-insensitive sentinels", () => {
+        const { $ } = loadWorkspace();
+        const shell = createFc2DetailShell({ carNum: "FC2-999", source: "123av", mode: "dialog" }).appendTo("#host");
+        shell.find('[data-jhs-slot="summary"]').append('<div data-jhs-role="summary-content"></div>');
+        const context = createFc2DetailContext(shell, {
+            carNum: "FC2-999",
+            mode: "dialog",
+            initialMovie: {
+                title: "  LOADING...  ",
+                cover: "https://images.example.test/cover-alias.jpg",
+                publishTime: "2026-12-12",
+                actors: [
+                    { id: "1", name: "男优甲", gender: 1 },
+                    { id: "2", name: "女优乙", gender: 0 },
+                ],
+            },
+        });
+        expect(context.movieContext.title).toBeUndefined();
+        expect(context.movieContext.coverUrl).toBe("https://images.example.test/cover-alias.jpg");
+        expect(context.movieContext.releaseDate).toBe("2026-12-12");
+        expect(context.movieContext.publishTime).toBe("2026-12-12");
+        expect(context.movieContext.actress).toBe("女优乙");
+
+        const activeMagnetWorkspace = { disposed: false, movieContext: null };
+        context.magnetWorkspace = activeMagnetWorkspace;
+        const service = new Fc2WorkspaceService();
+        service.renderSummary(context, { title: " 加载中... " });
+        expect(context.movieContext.title).toBeUndefined();
+        expect(activeMagnetWorkspace.movieContext).toBe(context.movieContext);
+
+        service.renderSummary(context, { title: "正式影片标题" });
+        expect(activeMagnetWorkspace.movieContext.title).toBe("正式影片标题");
+        expect(shell.find(".jhs-fc2-title .current-title").text()).toBe("正式影片标题");
+
+        const disposedMagnetWorkspace = { disposed: true, movieContext: "stale" };
+        context.magnetWorkspace = disposedMagnetWorkspace;
+        service.renderSummary(context, { title: "无标题", releaseDate: "" });
+        expect(disposedMagnetWorkspace.movieContext).toBe("stale");
+        expect(shell.find(".jhs-fc2-title .current-title").text()).toBe("正式影片标题");
+        expect(shell.find('[data-jhs-role="publish-time"]').text()).toBe("2026-12-12");
+    });
 });
 
 describe("JavDB exact movie resolver", () => {

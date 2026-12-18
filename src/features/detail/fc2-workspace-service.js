@@ -21,7 +21,7 @@ import { createFc2SourceLinks, renderFc2Gallery, renderFc2State, renderFc2Summar
 import { createMagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
 import { RelatedPanel } from "../../ui/detail/related-panel.js";
 import { ReviewPanel } from "../../ui/detail/review-panel.js";
-import { createFc2DetailContext, createFc2DetailShell } from "../../ui/detail/fc2-detail-workspace.js";
+import { createFc2DetailContext, createFc2DetailShell, mergeWorkspaceMovieContext } from "../../ui/detail/fc2-detail-workspace.js";
 import { createLatestSettingWriter } from "../../ui/settings/setting-binding-controller.js";
 
 /** @typedef {any} JQueryHandle */
@@ -70,7 +70,7 @@ import { createLatestSettingWriter } from "../../ui/settings/setting-binding-con
  * @property {string | null} [lastNativeMovieId]
  */
 /** @typedef {{ id: string, name: string, gender?: number }} MovieActor */
-/** @typedef {{ title?: string, originalTitle?: string, coverUrl?: string | null, carNum?: string, releaseDate?: string, score?: number | string, duration?: number | string, actors?: MovieActor[], imageUrls?: string[] }} Fc2Movie */
+/** @typedef {{ title?: string, originalTitle?: string, coverUrl?: string | null, carNum?: string, releaseDate?: string, publishTime?: string, maker?: string, actress?: string, score?: number | string, duration?: number | string, actors?: MovieActor[], imageUrls?: string[] }} Fc2Movie */
 /** @typedef {{ hash?: string, title?: string, hasHdTag?: boolean, hasSubtitleTag?: boolean, createdAt?: string, seeders?: number, sizeMb?: number, fileCount?: number }} NativeMagnet */
 /** @typedef {{ highQuality: boolean, grade: string, score: { total: number } }} MagnetAssessment */
 /** @typedef {{ movieId?: string | null, carNum: string, url: string, source: string, mode: string, layerIndex?: number, initialMovie?: Fc2Movie }} Fc2MountOptions */
@@ -1004,17 +1004,35 @@ export class Fc2WorkspaceService {
     /** @param {Fc2DetailContext} context @param {Fc2Movie} movie */
     renderSummary(context, movie) {
         context.summaryMovie = movie;
+        const surface = context.movieContext?.surface || (/** @type {any} */ (context).mode === "dialog" ? "fc2-dialog" : "native-detail");
+        const baseContext = context.movieContext || context.root.data("jhsMovieContext") || { carNum: context.carNum, url: context.url, source: context.source, movieId: context.movieId };
+        const nextMovieContext = mergeWorkspaceMovieContext(baseContext, movie, surface);
+        if (nextMovieContext) {
+            context.movieContext = nextMovieContext;
+            context.root.data("jhsMovieContext", nextMovieContext);
+            if (context.magnetWorkspace && !context.magnetWorkspace.disposed) {
+                context.magnetWorkspace.movieContext = nextMovieContext;
+            }
+        }
+        const effectiveTitle = (typeof nextMovieContext?.title === "string" && nextMovieContext.title) || "无标题";
+        const effectiveReleaseDate = (typeof movie?.releaseDate === "string" && movie.releaseDate.trim())
+            || (typeof nextMovieContext?.releaseDate === "string" ? nextMovieContext.releaseDate : "");
+        const effectiveMaker = typeof nextMovieContext?.maker === "string" ? nextMovieContext.maker : "";
         const body = context.root.find('[data-jhs-role="summary-content"]').empty(), title = $('<h1 class="jhs-fc2-title"><strong class="current-title"></strong></h1>');
-        title.find("strong").text(movie.title || "无标题"), body.append(title);
-        if (movie.originalTitle && movie.originalTitle !== movie.title) body.append($('<div class="jhs-fc2-original-title"></div>').text(movie.originalTitle));
+        title.find("strong").text(effectiveTitle), body.append(title);
+        if (movie.originalTitle && movie.originalTitle !== effectiveTitle) body.append($('<div class="jhs-fc2-original-title"></div>').text(movie.originalTitle));
         const meta = $('<div class="jhs-fc2-meta"></div>');
         const duration = Number(movie.duration);
-        [ `番号：${movie.carNum || context.carNum}`, `发行：${movie.releaseDate || "未知"}`, `评分：${Number.isFinite(Number(movie.score)) ? movie.score : "无"}`, `时长：${Number.isFinite(duration) && duration > 0 ? duration + " 分钟" : "未知"}` ].forEach((value => meta.append($("<span></span>").text(value)))), body.append(meta);
+        [ `番号：${movie.carNum || context.carNum}`, `发行：${effectiveReleaseDate || "未知"}`, `评分：${Number.isFinite(Number(movie.score)) ? movie.score : "无"}`, `时长：${Number.isFinite(duration) && duration > 0 ? duration + " 分钟" : "未知"}` ].forEach((value => meta.append($("<span></span>").text(value)))), body.append(meta);
         /** @type {string[]} */
         const actressNames = [];
         const actors = $('<div class="jhs-fc2-actors"><strong>主演：</strong></div>');
         (movie.actors || []).forEach((actor => { actors.append($("<a></a>").addClass("jhs-fc2-actor").attr({ href: `/actors/${encodeURIComponent(actor.id)}`, target: "_blank", rel: "noopener noreferrer" }).text(actor.name || "未知演员")), 0 === actor.gender && actressNames.push(actor.name); }));
-        movie.actors?.length || actors.append($("<span></span>").text("暂无演员信息")), body.append(actors, $('<span class="jhs-is-hidden" data-jhs-role="actress-data"></span>').text(actressNames.join(" ")), $('<span class="jhs-is-hidden" data-jhs-role="publish-time"></span>').text(movie.releaseDate || ""));
+        movie.actors?.length || actors.append($("<span></span>").text("暂无演员信息")), body.append(actors);
+        if (effectiveMaker) {
+            body.append($('<div class="jhs-fc2-meta" data-jhs-role="seller"></div>').text(`卖家：${effectiveMaker}`));
+        }
+        body.append($('<span class="jhs-is-hidden" data-jhs-role="actress-data"></span>').text(actressNames.join(" ")), $('<span class="jhs-is-hidden" data-jhs-role="publish-time"></span>').text(effectiveReleaseDate));
     }
     /** @param {Fc2DetailContext} context @param {string | null | undefined} [movieId] */
     async fetchAndRenderNativeMagnets(context, movieId = context.movieId) {
