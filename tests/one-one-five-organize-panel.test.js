@@ -709,4 +709,420 @@ describe("115 organize floating panel & controller", () => {
         expect(doc.querySelectorAll('[data-jhs-115-org-drawer]')).toHaveLength(1);
         expect(doc.querySelector('[data-jhs-115-org-drawer]').textContent).toContain("SSIS-001");
     });
+
+    it("conditionally renders manual picker button and loads candidates for legacy blocked jobs", async () => {
+        const { OneOneFiveOrganizePanel } = await import("../src/ui/detail/one115-organize-panel.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        const loadedCandidates = [
+            { id: "d1", name: "<img src=x>SSIS-001-C", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+            { id: "f1", name: "ssis-001.mp4", isFolder: false, size: 2_147_483_648, isNew: true, hint: "match-file" },
+            { id: "f2", name: "ssis-001.srt", isFolder: false, size: 1536, isNew: true, hint: "misc" },
+            { id: "f3", name: "readme.txt", isFolder: false, size: 512, isNew: false, hint: "misc" },
+        ];
+        const onLoadManualCandidates = vi.fn(async () => loadedCandidates);
+        const panel = new OneOneFiveOrganizePanel({
+            document: doc,
+            window: dom.window,
+            onLoadManualCandidates,
+        });
+        cleanups.push(() => panel.dispose());
+
+        panel.setJobs([
+            makeJob({
+                id: "job-locks",
+                status: "Blocked",
+                blockReason: "web-locks-unavailable",
+                ambiguousCandidates: [],
+                plan: null,
+            }),
+            makeJob({
+                id: "job-legacy-missing",
+                status: "Blocked",
+                blockReason: "result-not-found",
+                ambiguousCandidates: [],
+                plan: null,
+            }),
+            makeJob({
+                id: "job-snapshot-incomplete",
+                status: "Blocked",
+                blockReason: "before-snapshot-incomplete",
+                ambiguousCandidates: [],
+                plan: null,
+            }),
+        ]);
+
+        const locksCard = doc.querySelector('[data-jhs-115-org-job="job-locks"]');
+        expect(locksCard.querySelector('[data-jhs-115-org-action="pick-target"]')).toBeNull();
+
+        const legacyCard = doc.querySelector('[data-jhs-115-org-job="job-legacy-missing"]');
+        const pickBtn = legacyCard.querySelector('[data-jhs-115-org-action="pick-target"]');
+        expect(pickBtn).not.toBeNull();
+        expect(pickBtn.textContent).toBe("手动选定目录/文件");
+        expect(
+            doc.querySelector('[data-jhs-115-org-job="job-snapshot-incomplete"] [data-jhs-115-org-action="pick-target"]'),
+        ).not.toBeNull();
+
+        pickBtn.click();
+        expect(onLoadManualCandidates).toHaveBeenCalledWith("job-legacy-missing");
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const picker = doc.querySelector('[data-jhs-115-org-job="job-legacy-missing"] .jhs-115-org-picker');
+        expect(picker).not.toBeNull();
+        expect(picker.querySelectorAll("img, script, svg")).toHaveLength(0);
+        const rows = [...picker.querySelectorAll("[data-jhs-115-org-picker-item]")];
+        expect(rows).toHaveLength(4);
+        expect(rows[0].textContent).toContain("目录");
+        expect(rows[0].textContent).toContain("新增");
+        expect(rows[0].textContent).toContain("推荐");
+        expect(rows[0].textContent).toContain("<img src=x>SSIS-001-C");
+        expect(rows[1].textContent).toContain("文件");
+        expect(rows[1].textContent).toContain("2.00 GB");
+        expect(rows[2].textContent).toContain("1.5 KB");
+        expect(rows[3].textContent).toContain("512 B");
+        expect(rows[3].textContent).not.toContain("新增");
+    });
+
+    it("enforces mutual exclusion between single folder and multi-file selection, presets, refresh, Esc focus return, redraw retention, and submit guard", async () => {
+        vi.useFakeTimers();
+        cleanups.push(() => vi.useRealTimers());
+        const { OneOneFiveOrganizePanel } = await import("../src/ui/detail/one115-organize-panel.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        let pickResolve;
+        let pickReject;
+        const onLoadManualCandidates = vi.fn(async () => [
+            { id: "d1", name: "SSIS-001-C", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+            { id: "f1", name: "ssis-001.mp4", isFolder: false, size: 10 * 1024 * 1024, isNew: true, hint: "match-file" },
+            { id: "f2", name: "ssis-001.ass", isFolder: false, size: 2048, isNew: true, hint: "misc" },
+        ]);
+        const onPickManualTarget = vi.fn(
+            () => new Promise((res, rej) => {
+                pickResolve = res;
+                pickReject = rej;
+            }),
+        );
+
+        const panel = new OneOneFiveOrganizePanel({
+            document: doc,
+            window: dom.window,
+            autoCollapseMs: 2000,
+            onLoadManualCandidates,
+            onPickManualTarget,
+        });
+        cleanups.push(() => panel.dispose());
+
+        const candidates = [
+            { id: "d1", name: "SSIS-001-C", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+            { id: "d2", name: "ABP-100", isFolder: true, size: 0, isNew: true, hint: "other-code" },
+            { id: "f1", name: "ssis-001.mp4", isFolder: false, size: 10 * 1024 * 1024, isNew: true, hint: "match-file" },
+            { id: "f2", name: "ssis-001.ass", isFolder: false, size: 2048, isNew: true, hint: "misc" },
+            { id: "f3", name: "abp-100.mp4", isFolder: false, size: 5 * 1024 * 1024, isNew: true, hint: "other-code" },
+            { id: "f-old", name: "old-note.txt", isFolder: false, size: 100, isNew: false, hint: "misc" },
+        ];
+        const blockedJob = (extra = {}) => makeJob({
+            id: "job-ambig",
+            status: "Blocked",
+            blockReason: "ambiguous",
+            errorMessage: "目标目录出现多项新增结果，已安全跳过整理",
+            ambiguousCandidates: candidates,
+            plan: null,
+            ...extra,
+        });
+
+        panel.setJobs([blockedJob(), makeJob({ id: "job-done", status: "Done" })]);
+        const card = () => doc.querySelector('[data-jhs-115-org-job="job-ambig"]');
+        const pickBtn = () => card().querySelector('[data-jhs-115-org-action="pick-target"]');
+        pickBtn().click();
+
+        const picker = () => card().querySelector(".jhs-115-org-picker");
+        const checkbox = (id) => picker().querySelector(`[data-jhs-115-org-picker-item="${id}"] input[type="checkbox"]`);
+        const confirmBtn = () => picker().querySelector("[data-jhs-115-org-picker-confirm]");
+        expect(picker()).not.toBeNull();
+        expect(confirmBtn().disabled).toBe(true);
+
+        // Auto-collapse paused while pickingState is active
+        vi.advanceTimersByTime(3000);
+        expect(panel.isCollapsed()).toBe(false);
+
+        // Folder mutual exclusion
+        checkbox("d1").click();
+        expect(checkbox("d1").checked).toBe(true);
+        expect(confirmBtn().disabled).toBe(false);
+        checkbox("d2").click();
+        expect(checkbox("d1").checked).toBe(false);
+        expect(checkbox("d2").checked).toBe(true);
+
+        // Switching to files clears selected folder and allows multi-select
+        checkbox("f1").click();
+        expect(checkbox("d2").checked).toBe(false);
+        expect(checkbox("f1").checked).toBe(true);
+        checkbox("f2").click();
+        expect(checkbox("f1").checked).toBe(true);
+        expect(checkbox("f2").checked).toBe(true);
+
+        // Selecting a folder clears selected files
+        checkbox("d1").click();
+        expect(checkbox("d1").checked).toBe(true);
+        expect(checkbox("f1").checked).toBe(false);
+        expect(checkbox("f2").checked).toBe(false);
+
+        // Preset: match + misc (includes match-file & misc, excludes other-code & old non-new)
+        picker().querySelector('[data-jhs-115-org-picker-preset="match-misc"]').click();
+        expect(checkbox("d1").checked).toBe(false);
+        expect(checkbox("f1").checked).toBe(true);
+        expect(checkbox("f2").checked).toBe(true);
+        expect(checkbox("f3").checked).toBe(false);
+        expect(checkbox("f-old").checked).toBe(false);
+
+        // Preset: all new files
+        picker().querySelector('[data-jhs-115-org-picker-preset="new"]').click();
+        expect(checkbox("f1").checked).toBe(true);
+        expect(checkbox("f2").checked).toBe(true);
+        expect(checkbox("f3").checked).toBe(true);
+        expect(checkbox("f-old").checked).toBe(false);
+
+        // Preserves pickingState and selection across setJobs redraw while still Blocked
+        panel.setJobs([blockedJob({ warnings: ["同步更新"] }), makeJob({ id: "job-done", status: "Done" })]);
+        expect(picker()).not.toBeNull();
+        expect(checkbox("f1").checked).toBe(true);
+        expect(checkbox("f2").checked).toBe(true);
+        expect(checkbox("f3").checked).toBe(true);
+
+        // Refresh prunes disappeared selection (f3 is absent from refreshed result)
+        picker().querySelector("[data-jhs-115-org-picker-refresh]").click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(onLoadManualCandidates).toHaveBeenCalledWith("job-ambig");
+        expect(checkbox("f1").checked).toBe(true);
+        expect(checkbox("f2").checked).toBe(true);
+        expect(picker().querySelector('[data-jhs-115-org-picker-item="f3"]')).toBeNull();
+
+        // Esc closes picker and returns focus to trigger button
+        const inputInPicker = checkbox("f1");
+        inputInPicker.focus();
+        inputInPicker.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        expect(picker()).toBeNull();
+        expect(doc.activeElement).toBe(pickBtn());
+
+        // Reopen, select, test submit busy guard, error retention, and success cleanup
+        pickBtn().click();
+        picker().querySelector('[data-jhs-115-org-picker-preset="match-misc"]').click();
+        confirmBtn().click();
+        expect(onPickManualTarget).toHaveBeenCalledTimes(1);
+        expect(onPickManualTarget).toHaveBeenCalledWith("job-ambig", { itemIds: ["f1", "f2"] });
+        expect(confirmBtn().disabled).toBe(true);
+        expect(confirmBtn().getAttribute("aria-busy")).toBe("true");
+        confirmBtn().click();
+        expect(onPickManualTarget).toHaveBeenCalledTimes(1);
+
+        pickReject(new Error("目标条目已失效"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(picker()).not.toBeNull();
+        expect(picker().querySelector("[data-jhs-115-org-picker-error]").textContent).toContain("目标条目已失效");
+        expect(confirmBtn().disabled).toBe(false);
+
+        confirmBtn().click();
+        expect(onPickManualTarget).toHaveBeenCalledTimes(2);
+        pickResolve({});
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(picker()).toBeNull();
+
+        // Also test leaving Blocked automatically clears pickingState across setJobs
+        pickBtn().click();
+        expect(picker()).not.toBeNull();
+        panel.setJobs([makeJob({ id: "job-ambig", status: "Settling" })]);
+        expect(card().querySelector(".jhs-115-org-picker")).toBeNull();
+    });
+
+    it("wires controller onLoadManualCandidates and onPickManualTarget to organize service", async () => {
+        const { OneOneFiveOrganizeController } = await import("../src/features/external-bridge/one-one-five-organize-controller.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        let currentJobs = [
+            makeJob({
+                id: "job-ctrl",
+                status: "Blocked",
+                blockReason: "ambiguous",
+                ambiguousCandidates: [
+                    { id: "d1", name: "SSIS-001", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+                ],
+                plan: null,
+            }),
+        ];
+        const listeners = new Set();
+        const organize = {
+            getJobs: vi.fn(() => currentJobs),
+            subscribe: vi.fn((fn) => { listeners.add(fn); return () => listeners.delete(fn); }),
+            start: vi.fn(),
+            getFolderUrl: vi.fn((id) => `https://115.com/?cid=${id}`),
+            listManualTargetCandidates: vi.fn(async () => [
+                { id: "d1", name: "SSIS-001", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+                { id: "f1", name: "ssis-001.mp4", isFolder: false, size: 1024, isNew: true, hint: "match-file" },
+            ]),
+            selectManualTarget: vi.fn(async () => ({ id: "job-ctrl", status: "Settling" })),
+        };
+        const settings = Object.assign(new dom.window.EventTarget(), {
+            snapshot: () => ({ enable115OfflineOrganize: true }),
+        });
+        const notifications = { ok: vi.fn(), error: vi.fn(), info: vi.fn() };
+        const diagnostics = { recordError: vi.fn() };
+        const scope = new LifecycleScope("test:manual-pick");
+        const controller = new OneOneFiveOrganizeController({
+            document: doc,
+            window: dom.window,
+            organize,
+            settings,
+            dialog: { open: vi.fn(), close: vi.fn() },
+            notifications,
+            styles: { register: vi.fn(() => () => {}) },
+            diagnostics,
+            scope,
+        });
+        cleanups.push(() => scope.dispose());
+        controller.start();
+
+        doc.querySelector('[data-jhs-115-org-job="job-ctrl"] [data-jhs-115-org-action="pick-target"]').click();
+        doc.querySelector("[data-jhs-115-org-picker-refresh]").click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(organize.listManualTargetCandidates).toHaveBeenCalledWith("job-ctrl");
+
+        doc.querySelector('[data-jhs-115-org-picker-item="f1"] input[type="checkbox"]').click();
+        doc.querySelector("[data-jhs-115-org-picker-confirm]").click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(organize.selectManualTarget).toHaveBeenCalledWith("job-ctrl", { itemIds: ["f1"] });
+        expect(notifications.ok).toHaveBeenCalledWith("已选定整理目标");
+    });
+
+    it("handles candidate loading failures, cancel button auto-collapse recovery, loading re-entry guard, preset folder fallbacks, and mobile drawer Esc focus return", async () => {
+        vi.useFakeTimers();
+        cleanups.push(() => vi.useRealTimers());
+        const { OneOneFiveOrganizePanel } = await import("../src/ui/detail/one115-organize-panel.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+
+        let rejectLoad;
+        let resolveRefresh;
+        let loadCallCount = 0;
+        const onLoadManualCandidates = vi.fn(() => {
+            loadCallCount += 1;
+            if (loadCallCount === 1) {
+                return new Promise((_res, rej) => { rejectLoad = rej; });
+            }
+            if (loadCallCount === 2) {
+                return new Promise((res) => { resolveRefresh = res; });
+            }
+            return Promise.resolve([]);
+        });
+
+        const panel = new OneOneFiveOrganizePanel({
+            document: doc,
+            window: dom.window,
+            autoCollapseMs: 2000,
+            onLoadManualCandidates,
+            openDrawer: ({ content, onClose }) => {
+                const shell = doc.createElement("div");
+                shell.append(content);
+                doc.body.append(shell);
+                return { close: () => { shell.remove(); onClose(); } };
+            },
+        });
+        cleanups.push(() => panel.dispose());
+
+        panel.setJobs([
+            makeJob({
+                id: "job-load-err",
+                status: "Blocked",
+                blockReason: "result-not-found",
+                ambiguousCandidates: [],
+                plan: null,
+            }),
+            makeJob({
+                id: "job-folder-preset",
+                status: "Blocked",
+                blockReason: "ambiguous",
+                ambiguousCandidates: [
+                    { id: "dir-only-match", name: "SSIS-001", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+                    { id: "dir-other", name: "ABP-100", isFolder: true, size: 0, isNew: true, hint: "other-code" },
+                ],
+                plan: null,
+            }),
+            makeJob({
+                id: "job-legacy-non-new",
+                status: "Blocked",
+                blockReason: "ambiguous",
+                ambiguousCandidates: [
+                    { id: "f-match-old", name: "ssis-002.mp4", isFolder: false, size: 1024, isNew: false, hint: "match-file" },
+                    { id: "f-misc-old", name: "ssis-002.srt", isFolder: false, size: 256, isNew: false, hint: "misc" },
+                    { id: "f-other-old", name: "abp-200.mp4", isFolder: false, size: 1024, isNew: false, hint: "other-code" },
+                ],
+                plan: null,
+            }),
+        ]);
+
+        // 1. Candidate loading failure shows error inside picker and supports retry refresh with loading re-entry guard
+        const errCard = () => doc.querySelector('[data-jhs-115-org-job="job-load-err"]');
+        errCard().querySelector('[data-jhs-115-org-action="pick-target"]').click();
+        expect(errCard().querySelector(".jhs-115-org-picker__status").textContent).toContain("正在读取网盘目录候选");
+        expect(errCard().querySelector("[data-jhs-115-org-picker-refresh]").getAttribute("aria-busy")).toBe("true");
+
+        rejectLoad(new Error("目录接口超时"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(errCard().querySelector("[data-jhs-115-org-picker-error]").textContent).toContain("目录接口超时");
+        expect(errCard().querySelector("[data-jhs-115-org-picker-refresh]").disabled).toBe(false);
+
+        // Refresh starts loading and ignores duplicate refresh clicks while loading
+        errCard().querySelector("[data-jhs-115-org-picker-refresh]").click();
+        errCard().querySelector("[data-jhs-115-org-picker-refresh]").click();
+        expect(onLoadManualCandidates).toHaveBeenCalledTimes(2);
+        resolveRefresh([
+            { id: "dir-loaded", name: "SSIS-001-Loaded", isFolder: true, size: 0, isNew: true, hint: "match-folder" },
+        ]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(errCard().querySelector('[data-jhs-115-org-picker-item="dir-loaded"]')).not.toBeNull();
+
+        // 2. Cancel button closes picker and resumes auto-collapse timer
+        errCard().querySelector("[data-jhs-115-org-picker-cancel]").click();
+        expect(errCard().querySelector(".jhs-115-org-picker")).toBeNull();
+        vi.advanceTimersByTime(2100);
+        expect(panel.isCollapsed()).toBe(true);
+        panel.expand();
+
+        // 3. Preset fallbacks when only folders exist ("new" & "match-misc") and when no items have isNew=true
+        const folderCard = () => doc.querySelector('[data-jhs-115-org-job="job-folder-preset"]');
+        folderCard().querySelector('[data-jhs-115-org-action="pick-target"]').click();
+        folderCard().querySelector('[data-jhs-115-org-picker-preset="new"]').click();
+        expect(folderCard().querySelector('[data-jhs-115-org-picker-item="dir-only-match"] input').checked).toBe(true);
+        expect(folderCard().querySelector('[data-jhs-115-org-picker-item="dir-other"] input').checked).toBe(false);
+
+        folderCard().querySelector('[data-jhs-115-org-picker-item="dir-other"] input').click();
+        folderCard().querySelector('[data-jhs-115-org-picker-preset="match-misc"]').click();
+        expect(folderCard().querySelector('[data-jhs-115-org-picker-item="dir-only-match"] input').checked).toBe(true);
+
+        const nonNewCard = () => doc.querySelector('[data-jhs-115-org-job="job-legacy-non-new"]');
+        nonNewCard().querySelector('[data-jhs-115-org-action="pick-target"]').click();
+        nonNewCard().querySelector('[data-jhs-115-org-picker-preset="match-misc"]').click();
+        expect(nonNewCard().querySelector('[data-jhs-115-org-picker-item="f-match-old"] input').checked).toBe(true);
+        expect(nonNewCard().querySelector('[data-jhs-115-org-picker-item="f-misc-old"] input').checked).toBe(true);
+        expect(nonNewCard().querySelector('[data-jhs-115-org-picker-item="f-other-old"] input').checked).toBe(false);
+
+        // 4. Mobile drawer Esc closes picker and returns focus to drawer's trigger button
+        panel.openMobileDrawer();
+        const drawer = doc.querySelector("[data-jhs-115-org-drawer]");
+        const drawerPickBtn = () => drawer.querySelector('[data-jhs-115-org-job="job-folder-preset"] [data-jhs-115-org-action="pick-target"]');
+        drawerPickBtn().click();
+        const drawerCheckbox = drawer.querySelector('[data-jhs-115-org-job="job-folder-preset"] [data-jhs-115-org-picker-item="dir-only-match"] input');
+        expect(drawerCheckbox).not.toBeNull();
+        drawerCheckbox.focus();
+        drawerCheckbox.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        expect(drawer.querySelector(".jhs-115-org-picker")).toBeNull();
+        expect(doc.activeElement).toBe(drawerPickBtn());
+    });
 });

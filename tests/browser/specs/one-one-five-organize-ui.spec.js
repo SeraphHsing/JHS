@@ -351,3 +351,253 @@ test("organize subdialog exposes ${titlezh} chip, inserts into focused field, an
     await expect(dialog.locator("#oneOneFiveRenameTemplate")).toHaveValue("${code} ${titlezh}");
     assertZeroErrors();
 });
+
+function createBlockedJobForPicker() {
+    return {
+        id: "job-blocked-pick",
+        accountId: "fixture-account",
+        carNum: "112726-001",
+        resourceUrl: "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd",
+        taskId: "t-blocked",
+        infoHash: "dddddddddddddddddddddddddddddddddddddddd",
+        targetFolderId: "5193736",
+        targetFolderPath: "/云下载",
+        beforeIds: ["old-0"],
+        beforeFolderIds: [],
+        status: "Blocked",
+        blockReason: "ambiguous",
+        errorMessage: "目标目录出现多项新增结果，已安全跳过整理",
+        kind: "",
+        resultFolderId: "",
+        resultFolderName: "",
+        resultItemId: "",
+        resultItemName: "",
+        mergedNewIds: [],
+        ambiguousCandidates: [
+            {
+                id: "dir-match",
+                name: "caribbeancom-112726-001-very-long-folder-name-without-spaces-to-test-wrapping",
+                isFolder: true,
+                size: 0,
+                isNew: true,
+                hint: "match-folder",
+            },
+            {
+                id: "file-main",
+                name: "112726-001-super-long-filename-without-breaks-1080p-uncensored.mp4",
+                isFolder: false,
+                size: 2_684_354_560,
+                isNew: true,
+                hint: "match-file",
+            },
+            {
+                id: "file-sub",
+                name: "112726-001.chs.srt",
+                isFolder: false,
+                size: 48_128,
+                isNew: true,
+                hint: "misc",
+            },
+            {
+                id: "file-other",
+                name: "ABP-999.mp4",
+                isFolder: false,
+                size: 1_073_741_824,
+                isNew: true,
+                hint: "other-code",
+            },
+        ],
+        meta: { metaSource: "page", code: "112726-001" },
+        verified: true,
+        fc2Layout: null,
+        plan: null,
+        folderTargetName: "",
+        warnings: [],
+        createdAt: 1002,
+        updatedAt: 1002,
+        startedAt: 1002,
+        finishedAt: 1003,
+    };
+}
+
+test("desktop organize panel: inline manual target picker toggles selection, refreshes candidates, submits cleanly without overflow", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers desktop inline picker");
+    const { assertZeroErrors } = await bootOrganizePage(page, context, {
+        theme: "light",
+        jobs: [createBlockedJobForPicker()],
+        realLayer: false,
+    });
+
+    await page.evaluate(() => {
+        window.__pickerListCalls = 0;
+        const offlinePlugin = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin");
+        offlinePlugin.offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offlinePlugin.offline.listDirectory = async (_provider, folderId) => {
+            if (folderId === "5193736") {
+                window.__pickerListCalls += 1;
+                return {
+                    path: "/云下载",
+                    hasMore: false,
+                    items: [
+                        {
+                            folderId: "dir-match",
+                            name: "caribbeancom-112726-001-very-long-folder-name-without-spaces-to-test-wrapping",
+                            isFolder: true,
+                            size: 0,
+                        },
+                        {
+                            fileId: "file-main",
+                            name: "112726-001-super-long-filename-without-breaks-1080p-uncensored.mp4",
+                            isFolder: false,
+                            size: 2_684_354_560,
+                        },
+                        {
+                            fileId: "file-sub",
+                            name: "112726-001.chs.srt",
+                            isFolder: false,
+                            size: 48_128,
+                        },
+                        {
+                            fileId: "file-refreshed-nfo",
+                            name: "112726-001.nfo",
+                            isFolder: false,
+                            size: 1024,
+                        },
+                    ],
+                };
+            }
+            if (folderId === "dir-match") {
+                return {
+                    path: "/云下载/caribbeancom-112726-001",
+                    hasMore: false,
+                    items: [{ fileId: "inner-1", name: "112726-001.mp4", isFolder: false, size: 2_684_354_560 }],
+                };
+            }
+            return { path: "/", hasMore: false, items: [] };
+        };
+    });
+
+    const panel = page.locator("[data-jhs-115-org-panel]");
+    const desktopBox = panel.locator(".jhs-115-org-panel__desktop");
+    const card = panel.locator('[data-jhs-115-org-job="job-blocked-pick"]');
+    const pickBtn = card.locator('[data-jhs-115-org-action="pick-target"]');
+    await expect(pickBtn).toHaveText("手动选定目录/文件");
+    await pickBtn.click();
+
+    const picker = card.locator(".jhs-115-org-picker");
+    await expect(picker).toBeVisible();
+
+    const confirmBtn = picker.locator("[data-jhs-115-org-picker-confirm]");
+    await expect(confirmBtn).toBeDisabled();
+
+    // Verify no horizontal overflow inside desktop panel and body
+    const hasOverflow = await desktopBox.evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+    expect(hasOverflow).toBe(false);
+    const bodyOverflow = await panel.locator(".jhs-115-org-panel__body").evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+    expect(bodyOverflow).toBe(false);
+
+    // Preset multi-file selection, then mutually exclusive folder click
+    await picker.locator('[data-jhs-115-org-picker-preset="match-misc"]').click();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="file-main"] input[type="checkbox"]')).toBeChecked();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="file-sub"] input[type="checkbox"]')).toBeChecked();
+    await expect(confirmBtn).toBeEnabled();
+
+    await picker.locator('[data-jhs-115-org-picker-item="dir-match"]').click();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="dir-match"] input[type="checkbox"]')).toBeChecked();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="file-main"] input[type="checkbox"]')).not.toBeChecked();
+
+    // Refresh directory loads latest entry while preserving valid selection
+    await picker.locator("[data-jhs-115-org-picker-refresh]").click();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="file-refreshed-nfo"]')).toBeVisible();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="dir-match"] input[type="checkbox"]')).toBeChecked();
+    const listCallsAfterRefresh = await page.evaluate(() => window.__pickerListCalls);
+    expect(listCallsAfterRefresh).toBeGreaterThanOrEqual(1);
+
+    // Submit selected folder and confirm Blocked transitions cleanly
+    await confirmBtn.click();
+    await expect(picker).toHaveCount(0);
+    await expect(card.locator("[data-jhs-115-org-status]")).not.toHaveAttribute("data-jhs-115-org-status", "Blocked");
+    assertZeroErrors();
+});
+
+test("mobile organize drawer: inline manual target picker keeps 44px touch targets, zero overflow, and completes selection", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile", "mobile project covers drawer inline picker");
+    const { assertZeroErrors } = await bootOrganizePage(page, context, {
+        theme: "dark",
+        jobs: [createBlockedJobForPicker()],
+        realLayer: true,
+    });
+
+    await page.evaluate(() => {
+        const offlinePlugin = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin");
+        offlinePlugin.offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offlinePlugin.offline.listDirectory = async (_provider, folderId) => {
+            if (folderId === "5193736") {
+                return {
+                    path: "/云下载",
+                    hasMore: false,
+                    items: [
+                        {
+                            folderId: "dir-match",
+                            name: "caribbeancom-112726-001-very-long-folder-name-without-spaces-to-test-wrapping",
+                            isFolder: true,
+                            size: 0,
+                        },
+                        {
+                            fileId: "file-main",
+                            name: "112726-001-super-long-filename-without-breaks-1080p-uncensored.mp4",
+                            isFolder: false,
+                            size: 2_684_354_560,
+                        },
+                        {
+                            fileId: "file-sub",
+                            name: "112726-001.chs.srt",
+                            isFolder: false,
+                            size: 48_128,
+                        },
+                    ],
+                };
+            }
+            return { path: "/云下载/caribbeancom-112726-001", hasMore: false, items: [] };
+        };
+    });
+
+    await page.locator('[data-jhs-115-org-pill="mobile"]').click();
+    const drawer = page.locator("[data-jhs-115-org-drawer]");
+    await expect(drawer).toBeVisible();
+
+    const card = drawer.locator('[data-jhs-115-org-job="job-blocked-pick"]');
+    await card.locator('[data-jhs-115-org-action="pick-target"]').click();
+    const picker = card.locator(".jhs-115-org-picker");
+    await expect(picker).toBeVisible();
+
+    // Zero horizontal overflow in mobile drawer
+    const drawerOverflow = await drawer.evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+    expect(drawerOverflow).toBe(false);
+
+    // Every visible touch target (buttons and candidate rows) meets >= 44px
+    const touchTargets = picker.locator("button.jhs-btn, .jhs-115-org-picker__item");
+    const count = await touchTargets.count();
+    expect(count).toBeGreaterThan(0);
+    for (let index = 0; index < count; index += 1) {
+        const el = touchTargets.nth(index);
+        if (await el.isVisible()) {
+            const box = await el.boundingBox();
+            expect(box?.height ?? 0, `mobile picker target #${index} >= 44px`).toBeGreaterThanOrEqual(44);
+        }
+    }
+
+    // Refresh, toggle file selection, confirm selection
+    await picker.locator("[data-jhs-115-org-picker-refresh]").click();
+    await picker.locator('[data-jhs-115-org-picker-preset="match-misc"]').click();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="file-main"] input[type="checkbox"]')).toBeChecked();
+    await expect(picker.locator('[data-jhs-115-org-picker-item="file-sub"] input[type="checkbox"]')).toBeChecked();
+
+    await picker.locator("[data-jhs-115-org-picker-confirm]").click();
+    await expect(picker).toHaveCount(0);
+    await expect(card.locator("[data-jhs-115-org-status]")).not.toHaveAttribute("data-jhs-115-org-status", "Blocked");
+
+    const postSubmitOverflow = await drawer.evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+    expect(postSubmitOverflow).toBe(false);
+    assertZeroErrors();
+});

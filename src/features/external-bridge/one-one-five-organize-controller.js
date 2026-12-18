@@ -159,6 +159,13 @@ export class OneOneFiveOrganizeController {
             ),
             onRetry: (jobId) => this.runSafeAction("retry", "已重新排队整理", () => this.organize.retryJob(jobId)),
             onDismiss: (jobId) => this.runSafeAction("dismiss", "", () => this.organize.dismissJob(jobId)),
+            onLoadManualCandidates: (jobId) => this.organize.listManualTargetCandidates(jobId),
+            onPickManualTarget: (jobId, selection) => this.runSafeAction(
+                "pick-target",
+                "已选定整理目标",
+                () => this.organize.selectManualTarget(jobId, selection),
+                { rethrow: true },
+            ),
             onClose: () => this.hide(),
             openDrawer: (opts) => this.openMobileDrawer(opts),
         });

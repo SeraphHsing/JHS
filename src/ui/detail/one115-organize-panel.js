@@ -13,6 +13,7 @@ const INVALID_FILENAME_CHARS = /[\\/:*?"<>|]/;
 const TERMINAL_STATUSES = new Set(["Done", "TimedOut", "Blocked", "Failed"]);
 const IN_PROGRESS_STATUSES = new Set(["Queued", "Polling", "Settling", "Executing"]);
 const RETRYABLE_STATUSES = new Set(["Failed", "TimedOut", "Blocked"]);
+const MANUAL_PICKABLE_REASONS = new Set(["ambiguous", "result-not-found", "before-snapshot-incomplete"]);
 
 const STATUS_META = Object.freeze({
     Queued: Object.freeze({ label: "排队中", tone: "neutral" }),
@@ -346,6 +347,87 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
     box-sizing: border-box;
     overflow-x: hidden;
 }
+.jhs-115-org-picker {
+    display: grid;
+    gap: var(--jhs-space-2);
+    min-width: 0;
+    padding: var(--jhs-space-2);
+    border: 1px solid var(--jhs-border-strong);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface);
+}
+.jhs-115-org-picker__presets,
+.jhs-115-org-picker__footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--jhs-space-1);
+    min-width: 0;
+}
+.jhs-115-org-picker__status {
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
+.jhs-115-org-picker__list {
+    display: grid;
+    gap: var(--jhs-space-1);
+    max-height: 220px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    min-width: 0;
+}
+.jhs-115-org-picker__item {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    gap: var(--jhs-space-2);
+    padding: var(--jhs-space-1) var(--jhs-space-2);
+    border: 1px solid var(--jhs-border);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface-2);
+    cursor: pointer;
+    min-width: 0;
+    box-sizing: border-box;
+}
+.jhs-115-org-picker__item:hover {
+    background: var(--jhs-surface-hover);
+}
+.jhs-115-org-picker__item.is-selected {
+    border-color: var(--jhs-accent);
+    background: var(--jhs-accent-tint);
+}
+.jhs-115-org-picker__check {
+    margin: 2px 0 0;
+    accent-color: var(--jhs-accent);
+}
+.jhs-115-org-picker__body {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+}
+.jhs-115-org-picker__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--jhs-space-1);
+    min-width: 0;
+}
+.jhs-115-org-picker__name {
+    min-width: 0;
+    color: var(--jhs-text);
+    font-size: var(--jhs-font-size-xs);
+    font-weight: var(--jhs-font-weight-semibold);
+    line-height: var(--jhs-line-height-tight);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.jhs-115-org-picker__size {
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    white-space: nowrap;
+}
 @media (max-width: 767px) {
     .jhs-dialog.jhs-115-org-drawer-dialog.layui-layer {
         left: 0 !important;
@@ -359,7 +441,8 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
         border-bottom: 0;
     }
     .jhs-115-org-drawer .jhs-btn,
-    .jhs-115-org-drawer .jhs-field {
+    .jhs-115-org-drawer .jhs-field,
+    .jhs-115-org-drawer .jhs-115-org-picker__item {
         min-height: var(--jhs-touch-target);
     }
 }
@@ -442,6 +525,29 @@ function isInlineRenameInput(element) {
     );
 }
 
+/** @param {Record<string, any> | null | undefined} job */
+function isJobManualPickable(job) {
+    if (!job || job.status !== "Blocked") return false;
+    return (Array.isArray(job.ambiguousCandidates) && job.ambiguousCandidates.length > 0)
+        || MANUAL_PICKABLE_REASONS.has(job.blockReason);
+}
+
+/** @param {unknown} rawBytes @param {boolean} isFolder */
+function formatCandidateSize(rawBytes, isFolder) {
+    const bytes = Number(rawBytes);
+    if (!Number.isFinite(bytes) || bytes < 0) return "";
+    if (isFolder && bytes === 0) return "";
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** @param {Record<string, any>} candidate */
+function readCandidateId(candidate) {
+    return String(candidate?.id ?? candidate?.folderId ?? candidate?.fileId ?? candidate?.cid ?? candidate?.fid ?? "").trim();
+}
+
 export class OneOneFiveOrganizePanel {
     /**
      * @param {{
@@ -456,6 +562,8 @@ export class OneOneFiveOrganizePanel {
      *   onSingleRename?: (jobId: string, fileId: string, newName: string) => Promise<unknown> | unknown,
      *   onRetry?: (jobId: string) => Promise<unknown> | unknown,
      *   onDismiss?: (jobId: string) => Promise<unknown> | unknown,
+     *   onLoadManualCandidates?: (jobId: string) => Promise<readonly Record<string, any>[]> | readonly Record<string, any>[],
+     *   onPickManualTarget?: (jobId: string, selection: { itemIds: string[] }) => Promise<unknown> | unknown,
      *   onClose?: () => void,
      *   openDrawer?: (options: { title: string, content: HTMLElement, onClose: () => void }) => ({ close?: () => void } | void),
      * }} options
@@ -479,6 +587,8 @@ export class OneOneFiveOrganizePanel {
         this.onSingleRename = options.onSingleRename ?? null;
         this.onRetry = options.onRetry ?? null;
         this.onDismiss = options.onDismiss ?? null;
+        this.onLoadManualCandidates = options.onLoadManualCandidates ?? null;
+        this.onPickManualTarget = options.onPickManualTarget ?? null;
         this.onClose = options.onClose ?? null;
         this.openDrawer = options.openDrawer ?? null;
 
@@ -491,6 +601,8 @@ export class OneOneFiveOrganizePanel {
         this.expandedDetailsKeys = new Set();
         /** @type {{ jobId: string, fileId: string, draftValue: string, error: string } | null} */
         this.editingState = null;
+        /** @type {{ jobId: string, candidates: Record<string, any>[], selectedIds: Set<string>, loading: boolean, submitting: boolean, error: string } | null} */
+        this.pickingState = null;
         /** @type {Map<string, Set<string>>} */
         this.inFlightActions = new Map();
         /** @type {any} */
@@ -561,9 +673,25 @@ export class OneOneFiveOrganizePanel {
         this._onCloseClick = () => this.onClose?.();
         this._onDesktopPillClick = () => this.expand();
         this._onMobilePillClick = () => this.openMobileDrawer();
+        this._onContainerKeyDown = (/** @type {KeyboardEvent} */ event) => {
+            if (event.key !== "Escape" || !this.pickingState) return;
+            const target = /** @type {Element | null} */ (event.target);
+            if (isInlineRenameInput(target)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const fromDrawer = Boolean(this.drawerContent && target && this.drawerContent.contains(target));
+            const pickedJobId = this.pickingState.jobId;
+            this.pickingState = null;
+            this.render();
+            this.scheduleAutoCollapseIfNeeded();
+            const hostContainer = fromDrawer ? this.drawerContent : this.bodyEl;
+            const trigger = this.findJobActionButton(hostContainer, pickedJobId, "pick-target");
+            trigger?.focus({ preventScroll: true });
+        };
 
         this.root.addEventListener("mouseenter", this._onMouseEnter);
         this.root.addEventListener("mouseleave", this._onMouseLeave);
+        this.root.addEventListener("keydown", this._onContainerKeyDown);
         this.collapseBtn.addEventListener("click", this._onCollapseClick);
         this.closeBtn.addEventListener("click", this._onCloseClick);
         this.desktopPillBtn.addEventListener("click", this._onDesktopPillClick);
@@ -604,13 +732,13 @@ export class OneOneFiveOrganizePanel {
 
     scheduleAutoCollapseIfNeeded() {
         this.clearAutoCollapseTimer();
-        if (this.disposed || this.collapsed || this.hovered || this.editingState) return;
+        if (this.disposed || this.collapsed || this.hovered || this.editingState || this.pickingState) return;
         if (!this.jobs.length) return;
         const allTerminal = this.jobs.every((job) => TERMINAL_STATUSES.has(job.status));
         if (!allTerminal) return;
         this.autoCollapseTimer = this.timers.setTimeout(() => {
             this.autoCollapseTimer = null;
-            if (!this.disposed && !this.hovered && !this.editingState) {
+            if (!this.disposed && !this.hovered && !this.editingState && !this.pickingState) {
                 this.collapse();
             }
         }, this.autoCollapseMs);
@@ -679,6 +807,15 @@ export class OneOneFiveOrganizePanel {
                 this.editingState = null;
             }
         }
+        if (this.pickingState) {
+            const pickJob = this.jobs.find((job) => String(job?.id ?? "") === this.pickingState?.jobId);
+            if (!isJobManualPickable(pickJob)) {
+                this.pickingState = null;
+            } else if (Array.isArray(pickJob?.ambiguousCandidates) && pickJob.ambiguousCandidates.length > 0 && !this.pickingState.loading) {
+                this.pickingState.candidates = [...pickJob.ambiguousCandidates];
+                this.prunePickedIds();
+            }
+        }
         this.render();
         this.scheduleAutoCollapseIfNeeded();
     }
@@ -689,6 +826,7 @@ export class OneOneFiveOrganizePanel {
             this.drawerContent = this.document.createElement("div");
             this.drawerContent.className = "jhs-115-org-drawer jhs-ui";
             this.drawerContent.setAttribute("data-jhs-115-org-drawer", "");
+            this.drawerContent.addEventListener("keydown", this._onContainerKeyDown);
         }
         this.renderJobListInto(this.drawerContent);
         if (this.drawerHandle) return;
@@ -707,8 +845,10 @@ export class OneOneFiveOrganizePanel {
 
     closeMobileDrawer() {
         const handle = this.drawerHandle;
+        const content = this.drawerContent;
         this.drawerHandle = null;
         this.drawerContent = null;
+        content?.removeEventListener("keydown", this._onContainerKeyDown);
         handle?.close?.();
     }
 
@@ -1107,6 +1247,20 @@ export class OneOneFiveOrganizePanel {
             actions.append(retryBtn);
         }
 
+        if (isJobManualPickable(job)) {
+            const isPickingThisJob = Boolean(this.pickingState && this.pickingState.jobId === jobId);
+            const pickBtn = doc.createElement("button");
+            pickBtn.type = "button";
+            pickBtn.className = "jhs-btn jhs-btn--primary jhs-btn--sm";
+            pickBtn.setAttribute("data-jhs-115-org-action", "pick-target");
+            pickBtn.setAttribute("aria-expanded", String(isPickingThisJob));
+            pickBtn.textContent = "手动选定目录/文件";
+            pickBtn.addEventListener("click", () => {
+                void this.toggleManualPicker(job);
+            });
+            actions.append(pickBtn);
+        }
+
         if (job.status !== "Executing") {
             const dismissBtn = doc.createElement("button");
             dismissBtn.type = "button";
@@ -1132,6 +1286,10 @@ export class OneOneFiveOrganizePanel {
             card.append(actions);
         }
 
+        if (this.pickingState && this.pickingState.jobId === jobId) {
+            card.append(this.buildManualPicker(job));
+        }
+
         const errorText = String(job.errorMessage ?? "").trim();
         const warnings = Array.isArray(job.warnings) ? job.warnings.filter((/** @type {unknown} */ w) => String(w ?? "").trim()) : [];
         if (errorText || warnings.length) {
@@ -1154,6 +1312,337 @@ export class OneOneFiveOrganizePanel {
         }
 
         return card;
+    }
+
+    /**
+     * @param {HTMLElement | null} container
+     * @param {string} jobId
+     * @param {string} action
+     * @returns {HTMLButtonElement | null}
+     */
+    findJobActionButton(container, jobId, action) {
+        if (!container) return null;
+        for (const card of container.querySelectorAll("[data-jhs-115-org-job]")) {
+            if (card.getAttribute("data-jhs-115-org-job") !== jobId) continue;
+            return /** @type {HTMLButtonElement | null} */ (card.querySelector(`[data-jhs-115-org-action="${action}"]`));
+        }
+        return null;
+    }
+
+    prunePickedIds() {
+        if (!this.pickingState) return;
+        const validIds = new Set(this.pickingState.candidates.map(readCandidateId).filter(Boolean));
+        for (const id of [...this.pickingState.selectedIds]) {
+            if (!validIds.has(id)) this.pickingState.selectedIds.delete(id);
+        }
+    }
+
+    /** @param {Record<string, any>} job */
+    async toggleManualPicker(job) {
+        if (this.disposed) return;
+        const jobId = String(job?.id ?? "");
+        if (!jobId) return;
+        if (this.pickingState && this.pickingState.jobId === jobId) {
+            this.pickingState = null;
+            this.render();
+            this.scheduleAutoCollapseIfNeeded();
+            return;
+        }
+        const initialCandidates = Array.isArray(job.ambiguousCandidates) ? [...job.ambiguousCandidates] : [];
+        this.pickingState = {
+            jobId,
+            candidates: initialCandidates,
+            selectedIds: new Set(),
+            loading: false,
+            submitting: false,
+            error: "",
+        };
+        this.clearAutoCollapseTimer();
+        if (initialCandidates.length === 0 && typeof this.onLoadManualCandidates === "function") {
+            await this.loadManualCandidates(jobId);
+            return;
+        }
+        this.render();
+    }
+
+    /** @param {string} jobId */
+    async loadManualCandidates(jobId) {
+        if (this.disposed || !this.pickingState || this.pickingState.jobId !== jobId) return;
+        if (this.pickingState.loading || this.pickingState.submitting) return;
+        this.pickingState.loading = true;
+        this.pickingState.error = "";
+        this.clearAutoCollapseTimer();
+        this.render();
+        try {
+            const loaded = await this.onLoadManualCandidates?.(jobId);
+            if (this.disposed || !this.pickingState || this.pickingState.jobId !== jobId) return;
+            this.pickingState.candidates = Array.isArray(loaded) ? [...loaded] : [];
+            this.prunePickedIds();
+        } catch (error) {
+            if (this.disposed || !this.pickingState || this.pickingState.jobId !== jobId) return;
+            this.pickingState.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            if (!this.disposed && this.pickingState && this.pickingState.jobId === jobId) {
+                this.pickingState.loading = false;
+                this.render();
+                this.scheduleAutoCollapseIfNeeded();
+            }
+        }
+    }
+
+    /** @param {Record<string, any>} candidate @param {boolean} checked */
+    toggleCandidateSelection(candidate, checked) {
+        if (!this.pickingState || this.pickingState.submitting) return;
+        const id = readCandidateId(candidate);
+        if (!id) return;
+        const isFolder = Boolean(candidate.isFolder);
+        const { selectedIds, candidates } = this.pickingState;
+        if (isFolder) {
+            selectedIds.clear();
+            if (checked) selectedIds.add(id);
+        } else {
+            for (const entry of candidates) {
+                if (entry?.isFolder) selectedIds.delete(readCandidateId(entry));
+            }
+            if (checked) selectedIds.add(id);
+            else selectedIds.delete(id);
+        }
+        this.pickingState.error = "";
+        this.render();
+    }
+
+    /** @param {"new" | "match-misc"} preset */
+    applyPickerPreset(preset) {
+        if (!this.pickingState || this.pickingState.submitting || this.pickingState.loading) return;
+        const { candidates, selectedIds } = this.pickingState;
+        selectedIds.clear();
+        if (preset === "new") {
+            const newFiles = candidates.filter((c) => Boolean(c?.isNew) && !c?.isFolder);
+            if (newFiles.length) {
+                for (const file of newFiles) {
+                    const id = readCandidateId(file);
+                    if (id) selectedIds.add(id);
+                }
+            } else {
+                const newFolder = candidates.find((c) => Boolean(c?.isNew) && c?.isFolder && c?.hint === "match-folder")
+                    || candidates.find((c) => Boolean(c?.isNew) && c?.isFolder);
+                const id = readCandidateId(newFolder || {});
+                if (id) selectedIds.add(id);
+            }
+        } else if (preset === "match-misc") {
+            const hasNewItems = candidates.some((c) => Boolean(c?.isNew));
+            const matchingFiles = candidates.filter((c) => {
+                if (!c || c.isFolder) return false;
+                if (hasNewItems && !c.isNew) return false;
+                return c.hint === "match-file" || c.hint === "misc";
+            });
+            if (matchingFiles.length) {
+                for (const file of matchingFiles) {
+                    const id = readCandidateId(file);
+                    if (id) selectedIds.add(id);
+                }
+            } else {
+                const matchFolder = candidates.find((c) => Boolean(c?.isFolder) && c?.hint === "match-folder");
+                const id = readCandidateId(matchFolder || {});
+                if (id) selectedIds.add(id);
+            }
+        }
+        this.pickingState.error = "";
+        this.render();
+    }
+
+    /** @param {string} jobId */
+    async submitManualPicker(jobId) {
+        const state = this.pickingState;
+        if (this.disposed || !state || state.jobId !== jobId) return;
+        if (state.loading || state.submitting || state.selectedIds.size === 0) return;
+        const itemIds = [...state.selectedIds];
+        state.submitting = true;
+        state.error = "";
+        this.clearAutoCollapseTimer();
+        this.render();
+        try {
+            await this.onPickManualTarget?.(jobId, { itemIds });
+            if (!this.disposed && this.pickingState && this.pickingState.jobId === jobId) {
+                this.pickingState = null;
+            }
+        } catch (error) {
+            if (!this.disposed && this.pickingState && this.pickingState.jobId === jobId) {
+                this.pickingState.error = error instanceof Error ? error.message : String(error);
+            }
+        } finally {
+            if (!this.disposed && this.pickingState && this.pickingState.jobId === jobId) {
+                this.pickingState.submitting = false;
+            }
+            if (!this.disposed) {
+                this.render();
+                this.scheduleAutoCollapseIfNeeded();
+            }
+        }
+    }
+
+    /** @param {Record<string, any>} job */
+    buildManualPicker(job) {
+        const doc = this.document;
+        const state = this.pickingState;
+        const jobId = String(job.id ?? "");
+        const picker = doc.createElement("div");
+        picker.className = "jhs-115-org-picker";
+        picker.setAttribute("data-jhs-115-org-picker", jobId);
+
+        const presets = doc.createElement("div");
+        presets.className = "jhs-115-org-picker__presets";
+
+        const selectNewBtn = doc.createElement("button");
+        selectNewBtn.type = "button";
+        selectNewBtn.className = "jhs-btn jhs-btn--ghost jhs-btn--sm";
+        selectNewBtn.setAttribute("data-jhs-115-org-picker-preset", "new");
+        selectNewBtn.textContent = "全选新增";
+        selectNewBtn.disabled = Boolean(state?.loading || state?.submitting || !state?.candidates.length);
+        selectNewBtn.addEventListener("click", () => this.applyPickerPreset("new"));
+
+        const selectMatchMiscBtn = doc.createElement("button");
+        selectMatchMiscBtn.type = "button";
+        selectMatchMiscBtn.className = "jhs-btn jhs-btn--ghost jhs-btn--sm";
+        selectMatchMiscBtn.setAttribute("data-jhs-115-org-picker-preset", "match-misc");
+        selectMatchMiscBtn.textContent = "勾选匹配+同批杂项";
+        selectMatchMiscBtn.disabled = Boolean(state?.loading || state?.submitting || !state?.candidates.length);
+        selectMatchMiscBtn.addEventListener("click", () => this.applyPickerPreset("match-misc"));
+
+        presets.append(selectNewBtn, selectMatchMiscBtn);
+        picker.append(presets);
+
+        if (state?.loading) {
+            const loadingEl = doc.createElement("div");
+            loadingEl.className = "jhs-115-org-picker__status";
+            loadingEl.textContent = "正在读取网盘目录候选...";
+            picker.append(loadingEl);
+        } else if (!state?.candidates.length) {
+            const emptyEl = doc.createElement("div");
+            emptyEl.className = "jhs-115-org-picker__status";
+            emptyEl.textContent = "当前目录暂无可选条目，请点击刷新目录重试";
+            picker.append(emptyEl);
+        } else {
+            const list = doc.createElement("div");
+            list.className = "jhs-115-org-picker__list";
+            for (const candidate of state.candidates) {
+                const candidateId = readCandidateId(candidate);
+                if (!candidateId) continue;
+                const isFolder = Boolean(candidate.isFolder);
+                const selected = state.selectedIds.has(candidateId);
+
+                const row = doc.createElement("label");
+                row.className = selected ? "jhs-115-org-picker__item is-selected" : "jhs-115-org-picker__item";
+                row.setAttribute("data-jhs-115-org-picker-item", candidateId);
+
+                const checkbox = doc.createElement("input");
+                checkbox.type = "checkbox";
+                checkbox.className = "jhs-115-org-picker__check";
+                checkbox.checked = selected;
+                checkbox.disabled = Boolean(state.submitting);
+                checkbox.addEventListener("change", () => this.toggleCandidateSelection(candidate, checkbox.checked));
+
+                const body = doc.createElement("div");
+                body.className = "jhs-115-org-picker__body";
+
+                const nameEl = doc.createElement("span");
+                nameEl.className = "jhs-115-org-picker__name";
+                nameEl.textContent = String(candidate.name || candidateId);
+
+                const metaRow = doc.createElement("div");
+                metaRow.className = "jhs-115-org-picker__meta";
+
+                const typeBadge = doc.createElement("span");
+                typeBadge.className = "jhs-115-org-badge";
+                typeBadge.textContent = isFolder ? "目录" : "文件";
+                metaRow.append(typeBadge);
+
+                if (candidate.isNew) {
+                    const newBadge = doc.createElement("span");
+                    newBadge.className = "jhs-115-org-badge jhs-115-org-badge--accent";
+                    newBadge.textContent = "新增";
+                    metaRow.append(newBadge);
+                }
+
+                if (candidate.hint === "match-folder" || candidate.hint === "match-file") {
+                    const recBadge = doc.createElement("span");
+                    recBadge.className = "jhs-115-org-badge jhs-115-org-badge--success";
+                    recBadge.textContent = "推荐";
+                    metaRow.append(recBadge);
+                }
+
+                const sizeText = formatCandidateSize(candidate.size, isFolder);
+                if (sizeText) {
+                    const sizeEl = doc.createElement("span");
+                    sizeEl.className = "jhs-115-org-picker__size";
+                    sizeEl.textContent = sizeText;
+                    metaRow.append(sizeEl);
+                }
+
+                body.append(nameEl, metaRow);
+                row.append(checkbox, body);
+                list.append(row);
+            }
+            picker.append(list);
+        }
+
+        if (state?.error) {
+            const errEl = doc.createElement("div");
+            errEl.className = "jhs-115-org-error";
+            errEl.setAttribute("role", "alert");
+            errEl.setAttribute("data-jhs-115-org-picker-error", "");
+            errEl.textContent = state.error;
+            picker.append(errEl);
+        }
+
+        const footer = doc.createElement("div");
+        footer.className = "jhs-115-org-picker__footer";
+
+        const confirmBtn = doc.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "jhs-btn jhs-btn--primary jhs-btn--sm";
+        confirmBtn.setAttribute("data-jhs-115-org-picker-confirm", "");
+        confirmBtn.textContent = "确认选定";
+        if (state?.submitting) {
+            applyButtonBusyState(confirmBtn, true);
+        } else if (!state || state.loading || state.selectedIds.size === 0) {
+            confirmBtn.disabled = true;
+            confirmBtn.setAttribute("aria-disabled", "true");
+        }
+        confirmBtn.addEventListener("click", () => {
+            void this.submitManualPicker(jobId);
+        });
+
+        const refreshBtn = doc.createElement("button");
+        refreshBtn.type = "button";
+        refreshBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+        refreshBtn.setAttribute("data-jhs-115-org-picker-refresh", "");
+        refreshBtn.textContent = "刷新目录";
+        if (state?.loading) {
+            applyButtonBusyState(refreshBtn, true);
+        } else if (state?.submitting) {
+            refreshBtn.disabled = true;
+            refreshBtn.setAttribute("aria-disabled", "true");
+        }
+        refreshBtn.addEventListener("click", () => {
+            void this.loadManualCandidates(jobId);
+        });
+
+        const cancelBtn = doc.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "jhs-btn jhs-btn--ghost jhs-btn--sm";
+        cancelBtn.setAttribute("data-jhs-115-org-picker-cancel", "");
+        cancelBtn.textContent = "取消";
+        cancelBtn.disabled = Boolean(state?.submitting);
+        cancelBtn.addEventListener("click", () => {
+            this.pickingState = null;
+            this.render();
+            this.scheduleAutoCollapseIfNeeded();
+        });
+
+        footer.append(confirmBtn, refreshBtn, cancelBtn);
+        picker.append(footer);
+        return picker;
     }
 
     /**
@@ -1191,6 +1680,7 @@ export class OneOneFiveOrganizePanel {
         this.closeMobileDrawer();
         this.root.removeEventListener("mouseenter", this._onMouseEnter);
         this.root.removeEventListener("mouseleave", this._onMouseLeave);
+        this.root.removeEventListener("keydown", this._onContainerKeyDown);
         this.collapseBtn.removeEventListener("click", this._onCollapseClick);
         this.closeBtn.removeEventListener("click", this._onCloseClick);
         this.desktopPillBtn.removeEventListener("click", this._onDesktopPillClick);
@@ -1199,6 +1689,7 @@ export class OneOneFiveOrganizePanel {
         this.drawerContent?.remove();
         this.drawerContent = null;
         this.editingState = null;
+        this.pickingState = null;
         this.inFlightActions.clear();
         this.expandedDetailsKeys.clear();
     }
