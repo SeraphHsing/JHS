@@ -277,7 +277,7 @@ describe("OneOneFiveOrganizeService", () => {
             expect(statuses).toContain("PlanReady");
             expect(statuses).toContain("Executing");
             expect(h.offline.deleteFiles).toHaveBeenCalledWith("one115", ["f2"], expect.objectContaining({ expectedAccountId: "acc-1" }));
-            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "200", "SSIS-001", expect.objectContaining({ expectedAccountId: "acc-1" }));
+            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "200", "SSIS-001-C", expect.objectContaining({ expectedAccountId: "acc-1" }));
             expect(h.onMovieMutated).toHaveBeenCalledWith(expect.objectContaining({ carNum: "SSIS-001", accountId: "acc-1" }));
         });
 
@@ -3195,6 +3195,1126 @@ describe("OneOneFiveOrganizeService", () => {
             expect(ready?.pendingTargetDirPath).toBe("");
             expect(ready?.folderTargetName).toBe("SSIS-715 日本語の原題");
             expect(ready?.plan?.renames?.[0]?.targetName).toBe("SSIS-715 日本語の原題.mp4");
+        });
+    });
+
+    describe("PR 2.5-R2 C2.5.R13: FIFO scheduling, safe claiming, flat-bundle, FC2 outer folder & manual target API", () => {
+        it("persists extended job fields with schema version 1, strips credentials, and caps ambiguousCandidates at 50", async () => {
+            const storage = createMemoryStorage();
+            const h = createServiceHarness({ storage, locks: null });
+            activeServices.push(h.service);
+
+            const tooManyCandidates = Array.from({ length: 65 }, (_, index) => ({
+                id: `cand-${index + 1}`,
+                name: `item-${index + 1}.mp4`,
+                isFolder: false,
+                size: 1000 + index,
+                isNew: index % 2 === 0,
+                hint: "misc",
+                cookie: "secret-cookie",
+                pickCode: "secret-pc",
+                nested: { token: "secret-tok" },
+            }));
+
+            storage.setValue(ONE115_ORGANIZE_JOBS_KEY, {
+                version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                updatedAt: 1000,
+                jobs: [{
+                    id: "legacy-ext-1",
+                    accountId: "acc-1",
+                    carNum: "SSIS-800",
+                    taskName: "SSIS-800-Task",
+                    beforeSnapshotTruncated: true,
+                    beforeSnapshotFailed: false,
+                    kind: "flat-bundle",
+                    bundleItemIds: ["b1", "b2", "b1"],
+                    ambiguousCandidates: tooManyCandidates,
+                    status: ONE115_ORGANIZE_JOB_STATUS.Blocked,
+                    blockReason: "ambiguous",
+                }],
+            });
+
+            const loaded = h.service.getJob("legacy-ext-1");
+            expect(loaded?.taskName).toBe("SSIS-800-Task");
+            expect(loaded?.beforeSnapshotTruncated).toBe(true);
+            expect(loaded?.beforeSnapshotFailed).toBe(false);
+            expect(loaded?.kind).toBe("flat-bundle");
+            expect(loaded?.bundleItemIds).toEqual(["b1", "b2"]);
+            expect(loaded?.ambiguousCandidates).toHaveLength(50);
+            expect(JSON.stringify(loaded?.ambiguousCandidates)).not.toContain("secret-");
+
+            const enqueued = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-801",
+                taskName: "SSIS-801-Raw",
+                beforeSnapshotTruncated: true,
+                beforeSnapshotFailed: true,
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            expect(enqueued.taskName).toBe("SSIS-801-Raw");
+            expect(enqueued.beforeSnapshotTruncated).toBe(true);
+            expect(enqueued.beforeSnapshotFailed).toBe(true);
+            expect(enqueued.bundleItemIds).toEqual([]);
+            expect(enqueued.ambiguousCandidates).toEqual([]);
+        });
+
+        it("enqueues jobs in FIFO order and prioritizes ready cloud tasks over slower in-progress head tasks across paged listTasks", async () => {
+            const storage = createMemoryStorage();
+            const hSeed = createServiceHarness({ storage, locks: null });
+            activeServices.push(hSeed.service);
+            await hSeed.service.enqueue({ accountId: "acc-1", carNum: "SSIS-810", taskId: "t-slow", targetFolderId: "100" });
+            await hSeed.service.enqueue({ accountId: "acc-1", carNum: "SSIS-811", taskId: "t-fast", targetFolderId: "100" });
+            expect(hSeed.service.getJobs({ accountId: "acc-1" }).map((j) => j.carNum)).toEqual(["SSIS-810", "SSIS-811"]);
+
+            let slowReady = false;
+            const listTaskPages = [];
+            const completionOrder = [];
+            const h = createServiceHarness({
+                pollBackoffMs: [30, 30],
+                offline: {
+                    listTasks: vi.fn(async (_p, opts) => {
+                        const page = opts?.page ?? 1;
+                        listTaskPages.push(page);
+                        if (page === 1) {
+                            return {
+                                page: 1,
+                                total: 2,
+                                items: [{ id: "t-slow", name: "SSIS-810-slow", status: slowReady ? "完成" : "下载中" }],
+                            };
+                        }
+                        if (page === 2) {
+                            return {
+                                page: 2,
+                                total: 2,
+                                items: [{ id: "t-fast", name: "SSIS-811-fast", status: "完成" }],
+                            };
+                        }
+                        return { page, total: 2, items: [] };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [
+                                    { folderId: "211", name: "raw-ssis-811", isFolder: true, size: 0 },
+                                    ...(slowReady ? [{ folderId: "210", name: "raw-ssis-810", isFolder: true, size: 0 }] : []),
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "211") {
+                            return { items: [{ fileId: "f-811", name: "SSIS-811.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        if (folderId === "210") {
+                            return { items: [{ fileId: "f-810", name: "SSIS-810.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+                onMovieMutated: vi.fn((info) => {
+                    completionOrder.push(info.carNum);
+                }),
+            });
+            activeServices.push(h.service);
+
+            const jSlow = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-810",
+                taskId: "t-slow",
+                taskName: "raw-ssis-810",
+                targetFolderId: "100",
+                beforeIds: [],
+                autoOrganize: true,
+            });
+            const jFast = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-811",
+                taskId: "t-fast",
+                taskName: "raw-ssis-811",
+                targetFolderId: "100",
+                beforeIds: [],
+                autoOrganize: true,
+            });
+
+            await waitUntil(() => h.service.getJob(jFast.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(h.service.getJob(jFast.id)?.taskName).toBe("SSIS-811-fast");
+            expect(h.service.getJob(jSlow.id)?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Polling);
+            expect(h.service.getJob(jSlow.id)?.taskName).toBe("SSIS-810-slow");
+            expect(listTaskPages).toContain(2);
+
+            slowReady = true;
+            await waitUntil(() => h.service.getJob(jSlow.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(completionOrder[0]).toBe("SSIS-811");
+            expect(completionOrder[1]).toBe("SSIS-810");
+        });
+
+        it("prevents premature polling exit when !matchedTask but an active sibling exists in the same targetFolderId", async () => {
+            let job2Finished = false;
+            const h = createServiceHarness({
+                pollBackoffMs: [5, 5],
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 1,
+                        items: [{ id: "t-other", name: "SSIS-821", status: job2Finished ? "完成" : "下载中" }],
+                    })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [
+                                    { folderId: "221", name: "SSIS-821", isFolder: true, size: 0 },
+                                    ...(job2Finished ? [{ folderId: "220", name: "SSIS-820", isFolder: true, size: 0 }] : []),
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "221") {
+                            return { items: [{ fileId: "f-821", name: "SSIS-821.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        if (folderId === "220") {
+                            return { items: [{ fileId: "f-820", name: "SSIS-820.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            // j1 is not yet listed in listTasks, while j2 is Polling in the same folder and already dropped SSIS-821 folder.
+            const j1 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-820",
+                taskId: "t-missing",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            const j2 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-821",
+                taskId: "t-other",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+
+            // Wait one polling cycle; j1 must stay Polling (must NOT exit early on SSIS-821 folder).
+            await new Promise((r) => globalThis.setTimeout(r, 30));
+            expect(h.service.getJob(j1.id)?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Polling);
+
+            job2Finished = true;
+            await waitUntil(() => (
+                h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady
+                && h.service.getJob(j2.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady
+            ));
+            expect(h.service.getJob(j1.id)?.resultFolderId).toBe("220");
+            expect(h.service.getJob(j2.id)?.resultFolderId).toBe("221");
+        });
+
+        it("blocks with before-snapshot-incomplete and stores ambiguousCandidates when before snapshot is truncated or failed", async () => {
+            const h = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 1,
+                        items: [{ id: "t-trunc", name: "SSIS-830", status: "完成" }],
+                    })),
+                    listDirectory: vi.fn(async () => ({
+                        items: [
+                            { folderId: "230", name: "SSIS-830", isFolder: true, size: 0 },
+                            { folderId: "231", name: "OLD-999", isFolder: true, size: 0 },
+                        ],
+                        nextOffset: 2,
+                        hasMore: false,
+                        total: 2,
+                    })),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-830",
+                taskId: "t-trunc",
+                targetFolderId: "100",
+                beforeIds: [],
+                beforeSnapshotTruncated: true,
+            });
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            const blocked = h.service.getJob(job.id);
+            expect(blocked?.blockReason).toBe("before-snapshot-incomplete");
+            expect(blocked?.ambiguousCandidates).toEqual([
+                expect.objectContaining({ id: "230", name: "SSIS-830", isFolder: true, hint: "match-folder", isNew: true }),
+                expect.objectContaining({ id: "231", name: "OLD-999", isFolder: true, hint: "other-code", isNew: true }),
+            ]);
+        });
+
+        it("claims concurrent flat single files and 6-digit uncensored alias folders in the same targetFolderId without false ambiguous", async () => {
+            // 1. Concurrent flat single files (112726-001 & 052226-001)
+            const rootItems = [
+                { fileId: "old-0", name: "existing.mp4", isFolder: false, size: 1_000_000_000 },
+                { fileId: "f1", name: "112726-001.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "f2", name: "052226-001.mp4", isFolder: false, size: 2_000_000_000 },
+            ];
+            const folderContents = new Map();
+            let folderSeq = 500;
+            const hFlat = createServiceHarness({
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: true,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                        oneOneFiveRenameTemplate: "${code}${suffix}",
+                    }),
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 2,
+                        items: [{ id: "h1", status: "完成" }, { id: "h2", status: "完成" }],
+                    })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        const fid = String(++folderSeq);
+                        const name = path.split("/").filter(Boolean).pop() || path;
+                        rootItems.push({ folderId: fid, name, isFolder: true, size: 0 });
+                        folderContents.set(fid, []);
+                        return { folderId: fid, path, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        const moved = [];
+                        for (let i = rootItems.length - 1; i >= 0; i--) {
+                            if (ids.includes(rootItems[i].fileId)) {
+                                moved.push(...rootItems.splice(i, 1));
+                            }
+                        }
+                        const dest = folderContents.get(targetId) || [];
+                        dest.push(...moved);
+                        folderContents.set(targetId, dest);
+                        return { success: true, moved: moved.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return { items: [...rootItems], nextOffset: rootItems.length, hasMore: false, total: rootItems.length, path: "/云下载" };
+                        }
+                        const sub = folderContents.get(folderId) || [];
+                        return { items: [...sub], nextOffset: sub.length, hasMore: false, total: sub.length };
+                    }),
+                },
+            });
+            activeServices.push(hFlat.service);
+
+            const j1 = await hFlat.service.enqueue({
+                accountId: "acc-1",
+                carNum: "112726-001",
+                taskId: "h1",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                beforeIds: ["old-0"],
+                meta: { code: "112726-001" },
+            });
+            const j2 = await hFlat.service.enqueue({
+                accountId: "acc-1",
+                carNum: "052226-001",
+                taskId: "h2",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                beforeIds: ["old-0"],
+                meta: { code: "052226-001" },
+            });
+
+            await waitUntil(() => (
+                hFlat.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done
+                && hFlat.service.getJob(j2.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done
+            ));
+            expect(hFlat.service.getJob(j1.id)?.resultFolderName).toBe("112726-001");
+            expect(hFlat.service.getJob(j2.id)?.resultFolderName).toBe("052226-001");
+
+            // 2. Concurrent 6-digit uncensored alias folders (caribbeancom-112726-001 & 1pondo-052226_001)
+            const hFolders = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 2,
+                        items: [{ id: "f-h1", status: "完成" }, { id: "f-h2", status: "完成" }],
+                    })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [
+                                    { folderId: "d1", name: "caribbeancom-112726-001", isFolder: true, size: 0 },
+                                    { folderId: "d2", name: "1pondo-052226_001", isFolder: true, size: 0 },
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "d1") return { items: [{ fileId: "v1", name: "112726-001.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        if (folderId === "d2") return { items: [{ fileId: "v2", name: "052226_001.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hFolders.service);
+
+            const jf1 = await hFolders.service.enqueue({ accountId: "acc-1", carNum: "112726-001", taskId: "f-h1", targetFolderId: "100", beforeIds: [] });
+            const jf2 = await hFolders.service.enqueue({ accountId: "acc-1", carNum: "052226-001", taskId: "f-h2", targetFolderId: "100", beforeIds: [] });
+            await waitUntil(() => (
+                hFolders.service.getJob(jf1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady
+                && hFolders.service.getJob(jf2.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady
+            ));
+            expect(hFolders.service.getJob(jf1.id)?.resultFolderId).toBe("d1");
+            expect(hFolders.service.getJob(jf2.id)?.resultFolderId).toBe("d2");
+        });
+
+        it("bundles single-job flat multi-file torrents via tryFoldFlatBundle when flatten=false, and supports in-place flat-bundle cleanup/rename when flatten=true", async () => {
+            // Case A: fold flat-bundle into new work folder
+            let bundleItems = [
+                { fileId: "old-0", name: "unrelated.mp4", isFolder: false, size: 1_000_000_000 },
+                { fileId: "b-vid", name: "112726-001.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "b-img", name: "cover.jpg", isFolder: false, size: 200_000 },
+                { fileId: "b-txt", name: "最新地址.txt", isFolder: false, size: 120 },
+            ];
+            let foldedItems = [];
+            const hFold = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tb-1", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "950", path, created: true, exists: true })),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "950") {
+                            for (const id of ids) {
+                                const idx = bundleItems.findIndex((item) => item.fileId === id);
+                                if (idx >= 0) foldedItems.push(...bundleItems.splice(idx, 1));
+                            }
+                        }
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [...bundleItems], nextOffset: bundleItems.length, hasMore: false, total: bundleItems.length, path: "/云下载" };
+                        if (folderId === "950") return { items: [...foldedItems], nextOffset: foldedItems.length, hasMore: false, total: foldedItems.length, path: "/云下载/112726-001-Carib" };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                    deleteFiles: vi.fn(async (_p, ids) => {
+                        foldedItems = foldedItems.filter((item) => !ids.includes(item.fileId));
+                        return { success: true, deleted: ids.length, batches: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hFold.service);
+
+            const jFold = await hFold.service.enqueue({
+                accountId: "acc-1",
+                carNum: "112726-001",
+                taskId: "tb-1",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                beforeIds: ["old-0"],
+                flatten: false,
+                autoOrganize: true,
+                folderTemplate: "${code}${suffix}",
+                renameTemplate: "${code}${suffix}",
+                meta: { code: "112726-001-Carib" },
+            });
+            await waitUntil(() => hFold.service.getJob(jFold.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(hFold.service.getJob(jFold.id)?.kind).toBe("folder");
+            expect(hFold.offline.moveItems).toHaveBeenCalledWith(
+                "one115",
+                expect.arrayContaining(["b-vid", "b-img", "b-txt"]),
+                "950",
+                expect.anything(),
+            );
+            expect(hFold.offline.deleteFiles).toHaveBeenCalledWith("one115", ["b-txt"], expect.anything());
+            expect(bundleItems.map((i) => i.fileId)).toEqual(["old-0"]);
+
+            // Case B: flatten=true keeps flat-bundle in place, only cleans/renames bundleItemIds, never touches old-0
+            let flatRoot = [
+                { fileId: "old-0", name: "最新地址.txt", isFolder: false, size: 100 },
+                { fileId: "fb-vid", name: "ssis-840-C.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "fb-junk", name: "扫码 下载.url", isFolder: false, size: 50 },
+            ];
+            const hFlatBundle = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tb-2", status: 2 }] })),
+                    listDirectory: vi.fn(async () => ({ items: [...flatRoot], nextOffset: flatRoot.length, hasMore: false, total: flatRoot.length, path: "/云下载" })),
+                    deleteFiles: vi.fn(async (_p, ids) => {
+                        flatRoot = flatRoot.filter((item) => !ids.includes(item.fileId));
+                        return { success: true, deleted: ids.length, batches: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hFlatBundle.service);
+
+            const jFlatBundle = await hFlatBundle.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-840",
+                taskId: "tb-2",
+                targetFolderId: "100",
+                beforeIds: ["old-0"],
+                flatten: true,
+                autoOrganize: true,
+                renameTemplate: "${code}${suffix}",
+            });
+            await waitUntil(() => hFlatBundle.service.getJob(jFlatBundle.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+            const doneFlatBundle = hFlatBundle.service.getJob(jFlatBundle.id);
+            expect(doneFlatBundle?.kind).toBe("flat-bundle");
+            expect(hFlatBundle.offline.deleteFiles).toHaveBeenCalledWith("one115", ["fb-junk"], expect.anything());
+            expect(hFlatBundle.offline.renameFile).toHaveBeenCalledWith("one115", "fb-vid", "SSIS-840-C.mp4", expect.anything());
+            expect(hFlatBundle.offline.moveItems).not.toHaveBeenCalled();
+            expect(flatRoot.some((i) => i.fileId === "old-0")).toBe(true);
+        });
+
+        it("blocks with ambiguous when concurrent siblings exist alongside unattributed nameless misc files", async () => {
+            const h = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 2,
+                        items: [
+                            { id: "c1", status: "完成" },
+                            { id: "c2", status: "下载中" },
+                        ],
+                    })),
+                    listDirectory: vi.fn(async () => ({
+                        items: [
+                            { fileId: "f1", name: "SSIS-850.mp4", isFolder: false, size: 2_000_000_000 },
+                            { fileId: "u1", name: "最新地址.txt", isFolder: false, size: 100 },
+                        ],
+                        nextOffset: 2,
+                        hasMore: false,
+                        total: 2,
+                    })),
+                },
+            });
+            activeServices.push(h.service);
+
+            const j1 = await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-850", taskId: "c1", targetFolderId: "100", beforeIds: [] });
+            await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-851", taskId: "c2", targetFolderId: "100", beforeIds: [] });
+
+            await waitUntil(() => h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            const blocked = h.service.getJob(j1.id);
+            expect(blocked?.blockReason).toBe("ambiguous");
+            expect(blocked?.ambiguousCandidates).toEqual(expect.arrayContaining([
+                expect.objectContaining({ id: "f1", hint: "match-file", isNew: true }),
+                expect.objectContaining({ id: "u1", hint: "misc", isNew: true }),
+            ]));
+            expect(h.offline.deleteFiles).not.toHaveBeenCalled();
+            expect(h.offline.moveItems).not.toHaveBeenCalled();
+        });
+
+        it("delegates outer folder naming to resolve115OuterFolderName for multi-video FC2 with title/suffix and preserves -CD fallback without title", async () => {
+            const h = createServiceHarness({
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: true,
+                        enable115OfflineFlatten: true,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveOfflineFolderTemplate: "${actor}-${code}${suffix}-${title}",
+                        oneOneFiveRenameTemplate: "${code}${suffix}",
+                    }),
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 2,
+                        items: [{ id: "fc-1", status: 2 }, { id: "fc-2", status: 2 }],
+                    })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [
+                                    { folderId: "401", name: "raw-fc2-1", isFolder: true, size: 0 },
+                                    { folderId: "402", name: "raw-fc2-2", isFolder: true, size: 0 },
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "401") {
+                            return {
+                                items: [
+                                    { fileId: "v401-1", name: "fc2-ppv-5020631-C-main.mp4", size: 2_000_000_000, isFolder: false },
+                                    { fileId: "v401-2", name: "fc2-ppv-5020631-C-bonus.mp4", size: 1_800_000_000, isFolder: false },
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "402") {
+                            return {
+                                items: [
+                                    { fileId: "v402-1", name: "fc2-ppv-5020632-main.mp4", size: 2_000_000_000, isFolder: false },
+                                    { fileId: "v402-2", name: "fc2-ppv-5020632-bonus.mp4", size: 1_800_000_000, isFolder: false },
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const jWithTitle = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "FC2-5020631",
+                taskId: "fc-1",
+                taskName: "raw-fc2-1",
+                targetFolderId: "100",
+                beforeIds: [],
+                meta: { code: "FC2-PPV-5020631", title: "多视频実測タイトル" },
+            });
+            const jSentinelTitle = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "FC2-5020632",
+                taskId: "fc-2",
+                taskName: "raw-fc2-2",
+                targetFolderId: "100",
+                beforeIds: [],
+                meta: { code: "FC2-PPV-5020632", title: "无标题" },
+            });
+
+            await waitUntil(() => (
+                h.service.getJob(jWithTitle.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done
+                && h.service.getJob(jSentinelTitle.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done
+            ));
+            const doneWithTitle = h.service.getJob(jWithTitle.id);
+            const doneSentinel = h.service.getJob(jSentinelTitle.id);
+
+            expect(doneWithTitle?.resultFolderName).toBe("FC2-PPV-5020631-C-多视频実測タイトル");
+            expect(doneWithTitle?.plan?.flattenPlan?.enabled).toBe(false);
+            expect(doneWithTitle?.plan?.flattenPlan?.reason).toBe("fc2-cd-folder");
+            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "v401-1", "FC2-PPV-5020631-C.01.mp4", expect.anything());
+            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "v401-2", "FC2-PPV-5020631-C.02.mp4", expect.anything());
+
+            expect(doneSentinel?.resultFolderName).toBe("FC2-PPV-5020632-CD");
+            expect(doneSentinel?.plan?.flattenPlan?.reason).toBe("fc2-cd-folder");
+        });
+
+        it("supports listManualTargetCandidates, selectManualTarget (single folder / multi-file flat-bundle), and retryJob recovery", async () => {
+            let dirEntries = [
+                { fileId: "old-1", name: "existing.mp4", isFolder: false, size: 1_000_000_000 },
+                { folderId: "cand-dir-1", name: "Mystery Folder", isFolder: true, size: 0 },
+                { folderId: "cand-dir-2", name: "OTHER-100", isFolder: true, size: 0 },
+                { fileId: "cand-f1", name: "mystery-main.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "cand-f2", name: "mystery.srt", isFolder: false, size: 40_000 },
+                { fileId: "cand-junk", name: "最新地址.txt", isFolder: false, size: 100 },
+            ];
+            let subDirEntries = [
+                { fileId: "sub-v1", name: "SSIS-860.mp4", isFolder: false, size: 2_000_000_000 },
+            ];
+            let foldedDirEntries = [];
+            const h = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tm-manual", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "960", path, created: true, exists: true })),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "960") {
+                            for (const id of ids) {
+                                const idx = dirEntries.findIndex((item) => (item.fileId || item.folderId) === id);
+                                if (idx >= 0) foldedDirEntries.push(...dirEntries.splice(idx, 1));
+                            }
+                        }
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [...dirEntries], nextOffset: dirEntries.length, hasMore: false, total: dirEntries.length, path: "/云下载" };
+                        if (folderId === "cand-dir-1") return { items: [...subDirEntries], nextOffset: subDirEntries.length, hasMore: false, total: subDirEntries.length };
+                        if (folderId === "960") return { items: [...foldedDirEntries], nextOffset: foldedDirEntries.length, hasMore: false, total: foldedDirEntries.length };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            // 1. Trigger Blocked (ambiguous)
+            const j1 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-860",
+                taskId: "tm-manual",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                beforeIds: ["old-1"],
+            });
+            await waitUntil(() => h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+
+            // 2. listManualTargetCandidates refreshes and annotates isNew / hint
+            const listed = await h.service.listManualTargetCandidates(j1.id);
+            expect(listed.find((c) => c.id === "old-1")).toMatchObject({ isNew: false, hint: "misc" });
+            expect(listed.find((c) => c.id === "cand-dir-2")).toMatchObject({ isNew: true, hint: "other-code" });
+
+            // 3. Reject invalid selections
+            await expect(h.service.selectManualTarget(j1.id, { itemIds: [] })).rejects.toThrow();
+            await expect(h.service.selectManualTarget(j1.id, { itemIds: ["cand-dir-1", "cand-dir-2"] })).rejects.toThrow();
+            await expect(h.service.selectManualTarget(j1.id, { itemIds: ["non-existent-id"] })).rejects.toThrow();
+
+            // 4. Pick single folder -> Settling -> PlanReady
+            const pickedFolder = await h.service.selectManualTarget(j1.id, { itemIds: ["cand-dir-1"] });
+            expect(pickedFolder?.kind).toBe("folder");
+            expect(pickedFolder?.resultFolderId).toBe("cand-dir-1");
+            expect(pickedFolder?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Settling);
+            expect(pickedFolder?.ambiguousCandidates).toEqual([]);
+            await waitUntil(() => h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+
+            // 5. Second job blocked -> pick multiple files (flat-bundle) -> auto folds & plans
+            const j2 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-861",
+                taskId: "tm-manual",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                beforeIds: ["old-1"],
+                folderTemplate: "${code}",
+                flatten: false,
+            });
+            await waitUntil(() => h.service.getJob(j2.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+
+            const pickedBundle = await h.service.selectManualTarget(j2.id, { itemIds: ["cand-f1", "cand-f2", "cand-junk"] });
+            expect(pickedBundle?.kind).toBe("flat-bundle");
+            expect(pickedBundle?.bundleItemIds).toEqual(["cand-f1", "cand-f2", "cand-junk"]);
+            expect(pickedBundle?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Settling);
+
+            await waitUntil(() => h.service.getJob(j2.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(h.service.getJob(j2.id)?.kind).toBe("folder");
+            expect(h.service.getJob(j2.id)?.plan?.junk?.map((i) => i.fileId)).toEqual(["cand-junk"]);
+
+            // 6. retryJob clears ambiguousCandidates & wakes runner to recover after external cleanup
+            const j3 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-862",
+                taskId: "tm-manual",
+                targetFolderId: "100",
+                beforeIds: ["old-1"],
+            });
+            await waitUntil(() => h.service.getJob(j3.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(h.service.getJob(j3.id)?.ambiguousCandidates?.length).toBeGreaterThan(0);
+
+            dirEntries = [
+                { fileId: "old-1", name: "existing.mp4", isFolder: false, size: 1_000_000_000 },
+                { folderId: "cand-dir-1", name: "SSIS-862", isFolder: true, size: 0 },
+            ];
+            subDirEntries = [{ fileId: "sub-v2", name: "SSIS-862.mp4", isFolder: false, size: 2_000_000_000 }];
+            const retried = await h.service.retryJob(j3.id);
+            expect(retried?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Queued);
+            expect(retried?.ambiguousCandidates).toEqual([]);
+            expect(retried?.blockReason).toBe("");
+            await waitUntil(() => h.service.getJob(j3.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+        });
+
+        it("enforces cleanupBlocked safety lock on flat-bundle and relocates flat-bundle under pendingTargetDirPath", async () => {
+            // 1. cleanupBlocked safety lock blocks deletion on flat-bundle with only junk items after manual pick
+            let lockRoot = [
+                { fileId: "old-1", name: "other.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "j-a", name: "最新地址.txt", isFolder: false, size: 50 },
+                { fileId: "j-b", name: "扫码 下载.url", isFolder: false, size: 50 },
+            ];
+            const hLock = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tb-lock", status: 2 }] })),
+                    listDirectory: vi.fn(async () => ({ items: [...lockRoot], nextOffset: lockRoot.length, hasMore: false, total: lockRoot.length, path: "/云下载" })),
+                },
+            });
+            activeServices.push(hLock.service);
+
+            const jLock = await hLock.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-870",
+                taskId: "tb-lock",
+                targetFolderId: "100",
+                beforeIds: ["old-1"],
+                flatten: true,
+                autoOrganize: true,
+            });
+            await waitUntil(() => hLock.service.getJob(jLock.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            await hLock.service.selectManualTarget(jLock.id, { itemIds: ["j-a", "j-b"] });
+            await waitUntil(() => hLock.service.getJob(jLock.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hLock.service.getJob(jLock.id)?.kind).toBe("flat-bundle");
+            expect(hLock.service.getJob(jLock.id)?.plan?.cleanupBlocked).toBe(true);
+            await expect(hLock.service.runCleanup(jLock.id)).rejects.toThrow(/清理安全锁/);
+            expect(hLock.offline.deleteFiles).not.toHaveBeenCalled();
+
+            // 2. pendingTargetDirPath relocates flat-bundle into created work folder under deferred destination
+            let rootFiles = [
+                { fileId: "rel-vid", name: "SSIS-871-C.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "rel-txt", name: "最新地址.txt", isFolder: false, size: 60 },
+            ];
+            let workFiles = [];
+            const ensuredPaths = [];
+            const hRelocate = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tb-rel", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        ensuredPaths.push(path);
+                        if (path === "片库/SSIS-871") return { folderId: "980", path: `/${path}`, created: true, exists: true };
+                        return { folderId: "981", path: `/${path.replace(/^\/+/, "")}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "981") {
+                            for (const id of ids) {
+                                const idx = rootFiles.findIndex((entry) => entry.fileId === id);
+                                if (idx >= 0) workFiles.push(...rootFiles.splice(idx, 1));
+                            }
+                        }
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [...rootFiles], nextOffset: rootFiles.length, hasMore: false, total: rootFiles.length, path: "/云下载" };
+                        if (folderId === "981") return { items: [...workFiles], nextOffset: workFiles.length, hasMore: false, total: workFiles.length, path: "/片库/SSIS-871/SSIS-871-C" };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                    deleteFiles: vi.fn(async (_p, ids) => {
+                        workFiles = workFiles.filter((entry) => !ids.includes(entry.fileId));
+                        return { success: true, deleted: ids.length, batches: 1 };
+                    }),
+                },
+            });
+            activeServices.push(hRelocate.service);
+
+            const jRel = await hRelocate.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-871",
+                taskId: "tb-rel",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/SSIS-871",
+                beforeIds: [],
+                flatten: false,
+                autoOrganize: true,
+                folderTemplate: "${code}${suffix}",
+                renameTemplate: "${code}${suffix}",
+            });
+            await waitUntil(() => hRelocate.service.getJob(jRel.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(ensuredPaths).toEqual(["片库/SSIS-871", "/片库/SSIS-871/SSIS-871-C"]);
+            expect(hRelocate.service.getJob(jRel.id)?.kind).toBe("folder");
+            expect(hRelocate.service.getJob(jRel.id)?.resultFolderId).toBe("981");
+            expect(hRelocate.offline.deleteFiles).toHaveBeenCalledWith("one115", ["rel-txt"], expect.anything());
+        });
+
+        it("serves trailing cloud-Failed tasks without head-of-line blocking and keeps pollState in memory only", async () => {
+            let slowDone = false;
+            const h = createServiceHarness({
+                pollBackoffMs: [30, 30],
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 2,
+                        items: [
+                            { id: "t-head", name: "SSIS-881-head", status: slowDone ? "完成" : "下载中" },
+                            { id: "t-fail", name: "SSIS-882-fail", status: "失败" },
+                        ],
+                    })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: slowDone ? [{ folderId: "281", name: "SSIS-881", isFolder: true, size: 0 }] : [],
+                                nextOffset: slowDone ? 1 : 0,
+                                hasMore: false,
+                                total: slowDone ? 1 : 0,
+                            };
+                        }
+                        if (folderId === "281") {
+                            return { items: [{ fileId: "f-281", name: "SSIS-881.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const jHead = await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-881", taskId: "t-head", targetFolderId: "100", beforeIds: [] });
+            const jFail = await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-882", taskId: "t-fail", targetFolderId: "100", beforeIds: [] });
+
+            await waitUntil(() => h.service.getJob(jFail.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Failed);
+            expect(h.service.getJob(jHead.id)?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Polling);
+
+            const persistedJson = JSON.stringify(h.storage.getValue(ONE115_ORGANIZE_JOBS_KEY));
+            expect(persistedJson).not.toContain("nextPollAt");
+            expect(persistedJson).not.toContain("pollState");
+
+            slowDone = true;
+            await waitUntil(() => h.service.getJob(jHead.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+        });
+
+        it("handles beforeSnapshotFailed conservatively unless a unique matching folder is locked", async () => {
+            const hBlocked = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-bf-1", status: "完成" }] })),
+                    listDirectory: vi.fn(async () => ({
+                        items: [
+                            { folderId: "301", name: "SSIS-883", isFolder: true, size: 0 },
+                            { fileId: "302", name: "legacy-old.mp4", isFolder: false, size: 2_000_000_000 },
+                        ],
+                        nextOffset: 2,
+                        hasMore: false,
+                        total: 2,
+                    })),
+                },
+            });
+            activeServices.push(hBlocked.service);
+
+            const jBlocked = await hBlocked.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-883",
+                taskId: "t-bf-1",
+                targetFolderId: "100",
+                beforeIds: [],
+                beforeSnapshotFailed: true,
+            });
+            await waitUntil(() => hBlocked.service.getJob(jBlocked.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(hBlocked.service.getJob(jBlocked.id)?.blockReason).toBe("before-snapshot-incomplete");
+            expect(hBlocked.service.getJob(jBlocked.id)?.ambiguousCandidates?.length).toBe(2);
+
+            const hUnique = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-bf-2", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return { items: [{ folderId: "303", name: "SSIS-884", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        if (folderId === "303") {
+                            return { items: [{ fileId: "v-303", name: "SSIS-884.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hUnique.service);
+
+            const jUnique = await hUnique.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-884",
+                taskId: "t-bf-2",
+                targetFolderId: "100",
+                beforeIds: [],
+                beforeSnapshotFailed: true,
+            });
+            await waitUntil(() => hUnique.service.getJob(jUnique.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hUnique.service.getJob(jUnique.id)?.resultFolderId).toBe("303");
+        });
+
+        it("blocks unattributed nameless large video on single job and relocates concurrent pendingTargetDirPath siblings independently", async () => {
+            // Case A: single job with unattributed large nameless video -> Blocked (ambiguous)
+            const hVideoGuard = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tv-1", status: "完成" }] })),
+                    listDirectory: vi.fn(async () => ({
+                        items: [
+                            { fileId: "mv-1", name: "SSIS-885.mp4", isFolder: false, size: 2_000_000_000 },
+                            { fileId: "mv-2", name: "bonus-hd.mp4", isFolder: false, size: 2_000_000_000 },
+                        ],
+                        nextOffset: 2,
+                        hasMore: false,
+                        total: 2,
+                    })),
+                },
+            });
+            activeServices.push(hVideoGuard.service);
+
+            const jGuard = await hVideoGuard.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-885",
+                taskId: "tv-1",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            await waitUntil(() => hVideoGuard.service.getJob(jGuard.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(hVideoGuard.service.getJob(jGuard.id)?.blockReason).toBe("ambiguous");
+            expect(hVideoGuard.offline.moveItems).not.toHaveBeenCalled();
+
+            // Case B: concurrent pendingTargetDirPath fallback to shared ancestor folder relocates both cleanly
+            const ancestorItems = [
+                { folderId: "d-886", name: "caribbeancom-112726-001", isFolder: true, size: 0 },
+                { folderId: "d-887", name: "1pondo-052226_001", isFolder: true, size: 0 },
+            ];
+            const destMap = new Map([["886", []], ["887", []]]);
+            const hReloc = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 2,
+                        items: [{ id: "tr-1", status: 2 }, { id: "tr-2", status: 2 }],
+                    })),
+                    ensureFolderPath: vi.fn(async (_p, path) => {
+                        if (path.includes("112726-001")) return { folderId: "886", path: `/${path}`, created: true, exists: true };
+                        return { folderId: "887", path: `/${path}`, created: true, exists: true };
+                    }),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        for (const id of ids) {
+                            const idx = ancestorItems.findIndex((item) => item.folderId === id);
+                            if (idx >= 0) destMap.get(targetId)?.push(...ancestorItems.splice(idx, 1));
+                        }
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [...ancestorItems], nextOffset: ancestorItems.length, hasMore: false, total: ancestorItems.length, path: "/云下载" };
+                        if (folderId === "886" || folderId === "887") {
+                            const list = destMap.get(folderId) || [];
+                            return { items: [...list], nextOffset: list.length, hasMore: false, total: list.length };
+                        }
+                        if (folderId === "d-886") return { items: [{ fileId: "v-886", name: "112726-001.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        if (folderId === "d-887") return { items: [{ fileId: "v-887", name: "052226_001.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hReloc.service);
+
+            const jr1 = await hReloc.service.enqueue({
+                accountId: "acc-1",
+                carNum: "112726-001",
+                taskId: "tr-1",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/112726-001",
+                beforeIds: [],
+                autoOrganize: true,
+            });
+            const jr2 = await hReloc.service.enqueue({
+                accountId: "acc-1",
+                carNum: "052226-001",
+                taskId: "tr-2",
+                targetFolderId: "100",
+                pendingTargetDirPath: "片库/052226-001",
+                beforeIds: [],
+                autoOrganize: true,
+            });
+            await waitUntil(() => (
+                hReloc.service.getJob(jr1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done
+                && hReloc.service.getJob(jr2.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done
+            ));
+            expect(hReloc.service.getJob(jr1.id)?.targetFolderId).toBe("886");
+            expect(hReloc.service.getJob(jr2.id)?.targetFolderId).toBe("887");
+        });
+
+        it("rejects mixed folder+file selection and clears block state when selecting a single flat file via selectManualTarget", async () => {
+            const rootItems = [
+                { folderId: "mix-dir", name: "Mystery", isFolder: true, size: 0 },
+                { fileId: "mix-file", name: "SSIS-888.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "mix-junk", name: "ad.txt", isFolder: false, size: 50 },
+            ];
+            let foldedItems = [];
+            const h = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tm-single", status: 2 }] })),
+                    ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "990", path, created: true, exists: true })),
+                    moveItems: vi.fn(async (_p, ids, targetId) => {
+                        if (targetId === "990") {
+                            for (const id of ids) {
+                                const idx = rootItems.findIndex((item) => item.fileId === id);
+                                if (idx >= 0) foldedItems.push(...rootItems.splice(idx, 1));
+                            }
+                        }
+                        return { success: true, moved: ids.length };
+                    }),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [...rootItems], nextOffset: rootItems.length, hasMore: false, total: rootItems.length, path: "/云下载" };
+                        if (folderId === "990") return { items: [...foldedItems], nextOffset: foldedItems.length, hasMore: false, total: foldedItems.length, path: "/云下载/SSIS-888" };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-888",
+                taskId: "tm-single",
+                targetFolderId: "100",
+                targetFolderPath: "/云下载",
+                beforeIds: [],
+                folderTemplate: "${code}",
+                flatten: false,
+            });
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+
+            await expect(h.service.selectManualTarget(job.id, { itemIds: ["mix-dir", "mix-file"] })).rejects.toThrow(/仅允许单选 1 个目录/);
+
+            const picked = await h.service.selectManualTarget(job.id, { itemIds: ["mix-file"] });
+            expect(picked?.kind).toBe("folder");
+            expect(picked?.resultFolderId).toBe("990");
+            expect(picked?.blockReason).toBe("");
+            expect(picked?.errorMessage).toBe("");
+            expect(picked?.ambiguousCandidates).toEqual([]);
+            expect(picked?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Settling);
+
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+        });
+
+        it("requires high-confidence match for beforeFolderIds delta when active sibling exists in same targetFolderId", async () => {
+            let subDirItems = [
+                { fileId: "old-sub-1", name: "existing-preview.mp4", isFolder: false, size: 100_000_000 },
+                { fileId: "noise-1", name: "readme.txt", isFolder: false, size: 120 },
+                { fileId: "noise-2", name: "promo.mp4", isFolder: false, size: 80_000_000 },
+            ];
+            let siblingReady = false;
+            const h = createServiceHarness({
+                pollBackoffMs: [5, 5],
+                offline: {
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 1,
+                        items: [{ id: "t-sib", name: "SSIS-891", status: siblingReady ? "完成" : "下载中" }],
+                    })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [
+                                    { folderId: "289", name: "SSIS-890", isFolder: true, size: 0 },
+                                    ...(siblingReady ? [{ folderId: "291", name: "SSIS-891", isFolder: true, size: 0 }] : []),
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "289") {
+                            return { items: [...subDirItems], nextOffset: subDirItems.length, hasMore: false, total: subDirItems.length };
+                        }
+                        if (folderId === "291") {
+                            return { items: [{ fileId: "f-891", name: "SSIS-891.mp4", isFolder: false, size: 2_000_000_000 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const j1 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-890",
+                taskId: "t-missing-890",
+                taskName: "SSIS-890-custom.mp4",
+                targetFolderId: "100",
+                beforeIds: ["289"],
+                beforeFolderIds: [{ folderId: "289", name: "SSIS-890", code: "SSIS-890", childIds: ["old-sub-1"] }],
+            });
+            await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-891",
+                taskId: "t-sib",
+                targetFolderId: "100",
+                beforeIds: ["289"],
+            });
+
+            // Only nameless noise items added in beforeFolderIds: must remain Polling while sibling is active.
+            await new Promise((r) => globalThis.setTimeout(r, 30));
+            expect(h.service.getJob(j1.id)?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Polling);
+
+            // Once a high-confidence matching item lands inside beforeFolderIds, polling should advance to PlanReady (merged) even while sibling is still active.
+            subDirItems = [
+                ...subDirItems,
+                { fileId: "real-890", name: "SSIS-890.mp4", isFolder: false, size: 2_000_000_000 },
+            ];
+            await waitUntil(() => h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(h.service.getJob(j1.id)?.kind).toBe("merged");
+
+            siblingReady = true;
+            await waitUntil(() => h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
         });
     });
 });

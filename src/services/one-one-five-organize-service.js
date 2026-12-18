@@ -2,7 +2,12 @@
 
 import { normalizeCarNum } from "../core/constants.js";
 import { LifecycleScope } from "../core/lifecycle-scope.js";
-import { isAlreadyChineseTitle, templateUses115Variable } from "../core/one-one-five-file-identity.js";
+import {
+    is115PromoVideoName,
+    isAlreadyChineseTitle,
+    matches115FileName,
+    templateUses115Variable,
+} from "../core/one-one-five-file-identity.js";
 import {
     ONE115_ORGANIZE_MAX_DEPTH,
     ONE115_ORGANIZE_MAX_FOLDERS,
@@ -12,8 +17,7 @@ import {
     is115Fc2Code,
     plan115OrganizeTree,
     render115DirPath,
-    render115Template,
-    resolve115Fc2Layout,
+    resolve115OuterFolderName,
 } from "../core/one-one-five-organize-rules.js";
 
 export const ONE115_ORGANIZE_JOBS_KEY = "jhs_one115_organize_jobs_v1";
@@ -63,6 +67,8 @@ const MAX_DELETE_BATCH_SIZE = 60;
 const MAX_TERMINAL_JOBS = 50;
 const MAX_TOTAL_JOBS = 100;
 const MAX_BEFORE_FOLDERS = 3;
+const MAX_MANUAL_CANDIDATES = 50;
+const MAX_TASK_LIST_PAGES = 10;
 
 /**
  * @typedef {Object} TimerPort
@@ -81,12 +87,23 @@ const MAX_BEFORE_FOLDERS = 3;
  */
 
 /**
+ * @typedef {Object} OrganizeManualCandidate
+ * @property {string} id
+ * @property {string} name
+ * @property {boolean} isFolder
+ * @property {number} size
+ * @property {boolean} isNew
+ * @property {string} hint
+ */
+
+/**
  * @typedef {Object} OrganizeJob
  * @property {string} id
  * @property {string} accountId
  * @property {string} carNum
  * @property {string} resourceUrl
  * @property {string} taskId
+ * @property {string} taskName
  * @property {string} infoHash
  * @property {string} targetFolderId
  * @property {string} targetFolderPath
@@ -95,14 +112,18 @@ const MAX_BEFORE_FOLDERS = 3;
  * @property {boolean} pendingDirFromTemplate
  * @property {string[]} beforeIds
  * @property {BeforeFolderSnapshot[]} beforeFolderIds
+ * @property {boolean} beforeSnapshotTruncated
+ * @property {boolean} beforeSnapshotFailed
  * @property {string} status
  * @property {string} blockReason
  * @property {string} errorMessage
- * @property {"folder" | "flat" | "merged" | "fc2-cd" | ""} kind
+ * @property {"folder" | "flat" | "flat-bundle" | "merged" | "fc2-cd" | ""} kind
  * @property {string} resultFolderId
  * @property {string} resultFolderName
  * @property {string} resultItemId
  * @property {string} resultItemName
+ * @property {string[]} bundleItemIds
+ * @property {OrganizeManualCandidate[]} ambiguousCandidates
  * @property {string[]} mergedNewIds
  * @property {boolean | undefined} autoOrganize
  * @property {boolean | undefined} flatten
@@ -388,6 +409,38 @@ function normalizeBeforeFolders(input) {
     return out;
 }
 
+/** @param {unknown} a @param {unknown} b @returns {boolean} */
+function sameTaskName(a, b) {
+    const left = String(a ?? "").trim();
+    const right = String(b ?? "").trim();
+    return Boolean(left && right && left === right);
+}
+
+/** @param {unknown} rawCandidates @returns {OrganizeManualCandidate[]} */
+function sanitizeManualCandidates(rawCandidates) {
+    if (!Array.isArray(rawCandidates)) return [];
+    /** @type {OrganizeManualCandidate[]} */
+    const out = [];
+    for (const raw of rawCandidates) {
+        if (out.length >= MAX_MANUAL_CANDIDATES) break;
+        const clean = cloneSanitizedValue(raw);
+        if (!clean || typeof clean !== "object") continue;
+        const record = /** @type {Record<string, any>} */ (clean);
+        const id = String(record.id ?? "").trim();
+        if (!id) continue;
+        const sizeNum = Number(record.size);
+        out.push({
+            id,
+            name: String(record.name ?? "").trim(),
+            isFolder: Boolean(record.isFolder),
+            size: Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : 0,
+            isNew: Boolean(record.isNew),
+            hint: String(record.hint ?? "").trim(),
+        });
+    }
+    return out;
+}
+
 /** @param {unknown} rawMeta @returns {Record<string, any>} */
 function sanitizeJobMeta(rawMeta) {
     // Strip any accidental sensitive keys recursively from persisted metadata.
@@ -410,6 +463,7 @@ function sanitizeJob(raw) {
         carNum: String(record.carNum ?? "").trim(),
         resourceUrl: String(record.resourceUrl ?? "").trim(),
         taskId: String(record.taskId ?? "").trim(),
+        taskName: String(record.taskName ?? "").trim(),
         infoHash: String(record.infoHash ?? extractInfoHash(record.resourceUrl)).trim().toLowerCase(),
         targetFolderId: String(record.targetFolderId ?? "0").trim() || "0",
         targetFolderPath: String(record.targetFolderPath ?? "").trim(),
@@ -420,6 +474,8 @@ function sanitizeJob(raw) {
             ? [...new Set(record.beforeIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
             : [],
         beforeFolderIds: normalizeBeforeFolders(record.beforeFolderIds),
+        beforeSnapshotTruncated: Boolean(record.beforeSnapshotTruncated),
+        beforeSnapshotFailed: Boolean(record.beforeSnapshotFailed),
         status: String(record.status ?? ONE115_ORGANIZE_JOB_STATUS.Queued),
         blockReason: String(record.blockReason ?? ""),
         errorMessage: String(record.errorMessage ?? ""),
@@ -428,6 +484,10 @@ function sanitizeJob(raw) {
         resultFolderName: String(record.resultFolderName ?? ""),
         resultItemId: String(record.resultItemId ?? ""),
         resultItemName: String(record.resultItemName ?? ""),
+        bundleItemIds: Array.isArray(record.bundleItemIds)
+            ? [...new Set(record.bundleItemIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
+            : [],
+        ambiguousCandidates: sanitizeManualCandidates(record.ambiguousCandidates),
         mergedNewIds: Array.isArray(record.mergedNewIds)
             ? [...new Set(record.mergedNewIds.map((/** @type {unknown} */ x) => String(x ?? "").trim()).filter(Boolean))]
             : [],
@@ -509,17 +569,34 @@ function matchTaskInList(job, items) {
         const byHash = items.find((item) => String(item?.id ?? "").trim().toLowerCase() === job.infoHash);
         if (byHash) return byHash;
     }
+    if (job.taskName) {
+        const byTaskName = items.find((item) => sameTaskName(item?.name, job.taskName));
+        if (byTaskName) return byTaskName;
+    }
     const targetCode = normalizeCodeSafe(job.carNum);
-    if (targetCode) {
+    const matchTarget = job.carNum || targetCode;
+    if (targetCode || matchTarget) {
         const byCode = items.find((item) => {
             const name = String(item?.name ?? "");
             if (!name) return false;
-            const extracted = normalizeCodeSafe(name);
-            return extracted === targetCode || name.toUpperCase().includes(targetCode);
+            if (targetCode && normalizeCodeSafe(name) === targetCode) return true;
+            if (matchTarget && matches115FileName(name, matchTarget)) return true;
+            return Boolean(targetCode && name.toUpperCase().includes(targetCode));
         });
         if (byCode) return byCode;
     }
     return null;
+}
+
+/** @param {Record<string, any>} item @param {Readonly<OrganizeJob>} job @param {string} expectedCode @returns {boolean} */
+function isHighConfidenceJobEntryMatch(item, job, expectedCode) {
+    const name = String(item?.name ?? "").trim();
+    if (!name) return false;
+    if (sameTaskName(name, job.taskName)) return true;
+    const matchTarget = job.carNum || expectedCode;
+    if (matchTarget && matches115FileName(name, matchTarget)) return true;
+    if (expectedCode && normalizeCodeSafe(name) === expectedCode) return true;
+    return false;
 }
 
 /** @param {unknown} items @returns {any[]} */
@@ -628,6 +705,11 @@ export class OneOneFiveOrganizeService {
         this.flattenQueue = Promise.resolve();
         /** @type {Promise<void>} */
         this.storageWriteChain = Promise.resolve();
+        /** @type {Map<string, { nextPollAt: number, attempt: number }>} */
+        this.pollState = new Map();
+        /** @type {(() => void) | null} */
+        this.pollWakeResolver = null;
+        this.lastLiveAccountId = "";
     }
 
     /** @returns {boolean} */
@@ -790,7 +872,7 @@ export class OneOneFiveOrganizeService {
         return queued;
     }
 
-    /** @param {string} jobId @param {(job: OrganizeJob) => OrganizeJob | void} updater @param {LifecycleScope | null} [scope] */
+    /** @param {string} jobId @param {(job: OrganizeJob) => OrganizeJob | void} updater @param {LifecycleScope | null} [scope] @returns {Promise<OrganizeJob | null>} */
     async updateJob(jobId, updater, scope = null) {
         if (scope) {
             this.assertLeadershipActive(scope);
@@ -888,6 +970,7 @@ export class OneOneFiveOrganizeService {
         const jobId = String(input?.id ?? "").trim() || `org_${ts}_${Math.random().toString(36).slice(2, 8)}`;
         const resourceUrl = String(input?.resourceUrl ?? input?.resource ?? "").trim();
         const missingLocks = !this.hasWebLocks();
+        const explicitInfoHash = String(input?.infoHash ?? "").trim().toLowerCase();
 
         /** @type {OrganizeJob} */
         const job = {
@@ -896,7 +979,8 @@ export class OneOneFiveOrganizeService {
             carNum: String(input?.carNum ?? "").trim(),
             resourceUrl,
             taskId: String(input?.taskId ?? "").trim(),
-            infoHash: extractInfoHash(resourceUrl),
+            taskName: String(input?.taskName ?? "").trim(),
+            infoHash: explicitInfoHash || extractInfoHash(resourceUrl),
             targetFolderId: String(input?.targetFolderId ?? "0").trim() || "0",
             targetFolderPath: String(input?.targetFolderPath ?? "").trim(),
             pendingTargetDirPath: normalizePendingTargetDirPath(input?.pendingTargetDirPath),
@@ -906,6 +990,8 @@ export class OneOneFiveOrganizeService {
                 ? [...new Set(input.beforeIds.map((/** @type {unknown} */ id) => String(id ?? "").trim()).filter(Boolean))]
                 : [],
             beforeFolderIds: normalizeBeforeFolders(input?.beforeFolderIds),
+            beforeSnapshotTruncated: Boolean(input?.beforeSnapshotTruncated),
+            beforeSnapshotFailed: Boolean(input?.beforeSnapshotFailed),
             status: missingLocks ? ONE115_ORGANIZE_JOB_STATUS.Blocked : ONE115_ORGANIZE_JOB_STATUS.Queued,
             blockReason: missingLocks ? "web-locks-unavailable" : "",
             errorMessage: missingLocks ? "当前环境缺少 Web Locks，已暂停后台自动整理" : "",
@@ -914,6 +1000,8 @@ export class OneOneFiveOrganizeService {
             resultFolderName: "",
             resultItemId: "",
             resultItemName: "",
+            bundleItemIds: [],
+            ambiguousCandidates: [],
             mergedNewIds: [],
             autoOrganize: typeof input?.autoOrganize === "boolean" ? input.autoOrganize : undefined,
             flatten: typeof input?.flatten === "boolean" ? input.flatten : undefined,
@@ -932,8 +1020,9 @@ export class OneOneFiveOrganizeService {
             finishedAt: missingLocks ? ts : null,
         };
 
-        await this.mutateJobs((jobs) => [job, ...jobs]);
+        await this.mutateJobs((jobs) => [...jobs, job]);
         if (!missingLocks) {
+            this.wakePollWaiters();
             this.scheduleRunner();
         }
         return /** @type {Readonly<OrganizeJob>} */ (deepFreeze(cloneSanitizedValue(job)));
@@ -1143,6 +1232,104 @@ export class OneOneFiveOrganizeService {
         }
     }
 
+    wakePollWaiters() {
+        const resolver = this.pollWakeResolver;
+        if (resolver) {
+            this.pollWakeResolver = null;
+            resolver();
+        }
+    }
+
+    /** @param {number} ms @param {LifecycleScope} scope @returns {Promise<"timeout" | "woken">} */
+    waitForNextPoll(ms, scope) {
+        const signal = scope?.signal;
+        if (signal?.aborted) {
+            return Promise.reject(Object.assign(new Error("操作已取消"), { name: "AbortError", code: "ABORTED" }));
+        }
+        const duration = Math.max(1, Number(ms) || 1);
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+                if (this.pollWakeResolver === onWake) {
+                    this.pollWakeResolver = null;
+                }
+                signal?.removeEventListener("abort", onAbort);
+            };
+            const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                this.timers.clearTimeout(timerId);
+                cleanup();
+                reject(Object.assign(new Error("操作已取消"), { name: "AbortError", code: "ABORTED" }));
+            };
+            const onWake = () => {
+                if (settled) return;
+                settled = true;
+                this.timers.clearTimeout(timerId);
+                cleanup();
+                resolve("woken");
+            };
+            const timerId = this.timers.setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve("timeout");
+            }, duration);
+            this.pollWakeResolver = onWake;
+            signal?.addEventListener("abort", onAbort, { once: true });
+        });
+    }
+
+    /**
+     * Fetch task list pages once for a batch of polling jobs, stopping early once all jobs match or end of list is reached.
+     * @param {readonly OrganizeJob[]} jobs
+     * @param {LifecycleScope} scope
+     * @param {number} [maxPages]
+     * @returns {Promise<Map<string, Record<string, any> | null>>}
+     */
+    async fetchTaskPagesForJobs(jobs, scope, maxPages = MAX_TASK_LIST_PAGES) {
+        /** @type {Map<string, Record<string, any> | null>} */
+        const matchedMap = new Map();
+        for (const job of jobs) matchedMap.set(job.id, null);
+        if (!jobs.length) return matchedMap;
+
+        const pageLimit = Math.max(1, Number(maxPages) || MAX_TASK_LIST_PAGES);
+        const remaining = [...jobs];
+        let seenCount = 0;
+
+        for (let page = 1; page <= pageLimit; page++) {
+            this.assertLeadershipActive(scope);
+            const taskList = await this.callReadWithRetry(
+                () => this.offline.listTasks("one115", { page, scope }),
+                scope,
+            );
+            const items = Array.isArray(taskList?.items) ? taskList.items : [];
+            seenCount += items.length;
+
+            for (let i = remaining.length - 1; i >= 0; i--) {
+                const job = remaining[i];
+                const hit = matchTaskInList(job, items);
+                if (hit) {
+                    matchedMap.set(job.id, hit);
+                    remaining.splice(i, 1);
+                }
+            }
+
+            if (!remaining.length) break;
+            if (!items.length) break;
+            const total = Number(taskList?.total);
+            if (Number.isFinite(total) && total >= 0 && seenCount >= total) break;
+            if (taskList?.hasMore === false) break;
+        }
+        return matchedMap;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @param {number} [maxPages] */
+    async listTasksMatchingJob(job, scope, maxPages = MAX_TASK_LIST_PAGES) {
+        const matched = await this.fetchTaskPagesForJobs([job], scope, maxPages);
+        return matched.get(job.id) ?? null;
+    }
+
     /** @param {LifecycleScope} scope */
     async processPendingJobs(scope) {
         try {
@@ -1154,14 +1341,33 @@ export class OneOneFiveOrganizeService {
                 const liveAccountId = await this.getLiveAccountId(scope);
                 this.assertLeadershipActive(scope);
 
+                if (liveAccountId && this.lastLiveAccountId && liveAccountId !== this.lastLiveAccountId) {
+                    this.pollState.clear();
+                }
+                if (liveAccountId) {
+                    this.lastLiveAccountId = liveAccountId;
+                }
+
+                const activePollIds = new Set(
+                    envelope.jobs
+                        .filter((job) => !job.kind && (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling))
+                        .map((job) => job.id),
+                );
+                for (const key of this.pollState.keys()) {
+                    if (!activePollIds.has(key)) this.pollState.delete(key);
+                }
+
                 const candidates = envelope.jobs.filter((job) => needsAutomaticProcessing(job, settingsSnapshot));
-                if (!candidates.length) return;
+                if (!candidates.length) {
+                    this.pollState.clear();
+                    return;
+                }
 
-                const matchingJob = liveAccountId
-                    ? candidates.find((job) => job.accountId === liveAccountId)
-                    : candidates[0];
+                const accountJobs = liveAccountId
+                    ? candidates.filter((job) => job.accountId === liveAccountId)
+                    : candidates;
 
-                if (!matchingJob) {
+                if (!accountJobs.length) {
                     // Only interrupt in-flight jobs of another account; leave untouched Queued jobs of another account alone.
                     const inFlightForeign = candidates.find((job) => job.status !== ONE115_ORGANIZE_JOB_STATUS.Queued);
                     if (inFlightForeign) {
@@ -1171,7 +1377,99 @@ export class OneOneFiveOrganizeService {
                     return;
                 }
 
-                await this.runJobLifecycle(matchingJob.id, scope);
+                // Priority 1: advance earliest job already past polling (Settling / PlanReady / Executing / claimed kind).
+                const laterStageJob = accountJobs.find(
+                    (job) => Boolean(job.kind)
+                        || (job.status !== ONE115_ORGANIZE_JOB_STATUS.Queued && job.status !== ONE115_ORGANIZE_JOB_STATUS.Polling),
+                );
+                if (laterStageJob) {
+                    this.pollState.delete(laterStageJob.id);
+                    await this.runJobLifecycle(laterStageJob.id, scope);
+                    continue;
+                }
+
+                // Priority 2: only Queued/Polling jobs remain; batch-fetch cloud tasks and serve ready siblings first.
+                const pollingJobs = accountJobs;
+                const batchPollStartedAt = this.now();
+                /** @type {Map<string, Record<string, any> | null>} */
+                let matchedMap;
+                try {
+                    matchedMap = await this.fetchTaskPagesForJobs(pollingJobs, scope, MAX_TASK_LIST_PAGES);
+                } catch (error) {
+                    if (isAbortError(error) || isLeadershipLostError(error)) throw error;
+                    if (isAccountMismatchError(error)) {
+                        await this.markAccountMismatch(pollingJobs[0].id, scope);
+                        continue;
+                    }
+                    this.pollState.delete(pollingJobs[0].id);
+                    await this.recordJobFailure(pollingJobs[0].id, error, scope);
+                    continue;
+                }
+
+                const readyCloudJob = pollingJobs.find((job) => {
+                    const matched = matchedMap.get(job.id);
+                    return Boolean(matched && (isTaskFailedStatus(matched.status) || isTaskDoneStatus(matched.status)));
+                });
+                if (readyCloudJob) {
+                    this.pollState.delete(readyCloudJob.id);
+                    await this.runJobLifecycle(readyCloudJob.id, scope, {
+                        prefetchedTask: matchedMap.get(readyCloudJob.id),
+                        pollStartedAt: batchPollStartedAt,
+                    });
+                    continue;
+                }
+
+                const nowTs = this.now();
+                const dueJobs = pollingJobs.filter((job) => {
+                    const state = this.pollState.get(job.id);
+                    return !state || state.nextPollAt <= nowTs;
+                });
+                const jobsToStep = dueJobs.length ? dueJobs : [];
+
+                let advancedReady = false;
+                for (const job of jobsToStep) {
+                    this.assertLeadershipActive(scope);
+                    const outcome = await this.stepPollingJob(
+                        job,
+                        matchedMap.get(job.id) ?? null,
+                        pollingJobs,
+                        scope,
+                        batchPollStartedAt,
+                    );
+                    if (outcome === "ready") {
+                        this.pollState.delete(job.id);
+                        await this.runJobLifecycle(job.id, scope, { skipPolling: true });
+                        advancedReady = true;
+                        break;
+                    }
+                    if (outcome === "terminal") {
+                        this.pollState.delete(job.id);
+                        advancedReady = true;
+                    }
+                }
+                if (advancedReady) continue;
+
+                let minNextPollAt = Infinity;
+                for (const job of pollingJobs) {
+                    const state = this.pollState.get(job.id);
+                    if (state && state.nextPollAt < minNextPollAt) {
+                        minNextPollAt = state.nextPollAt;
+                    }
+                }
+                if (!Number.isFinite(minNextPollAt)) continue;
+                const sleepStartNow = this.now();
+                const waitMs = Math.max(1, minNextPollAt - sleepStartNow);
+                const wakeReason = await this.waitForNextPoll(waitMs, scope);
+                if (wakeReason === "timeout") {
+                    const postSleepNow = this.now();
+                    if (postSleepNow < minNextPollAt) {
+                        for (const state of this.pollState.values()) {
+                            if (state.nextPollAt <= minNextPollAt) {
+                                state.nextPollAt = postSleepNow;
+                            }
+                        }
+                    }
+                }
             }
         } catch (error) {
             if (isLeadershipLostError(error)) return;
@@ -1249,8 +1547,8 @@ export class OneOneFiveOrganizeService {
         });
     }
 
-    /** @param {string} jobId @param {LifecycleScope} scope */
-    async runJobLifecycle(jobId, scope) {
+    /** @param {string} jobId @param {LifecycleScope} scope @param {{prefetchedTask?: Record<string, any> | null, skipPolling?: boolean, pollStartedAt?: number}} [options] */
+    async runJobLifecycle(jobId, scope, options = {}) {
         try {
             this.assertLeadershipActive(scope);
             let job = this.getJob(jobId);
@@ -1258,8 +1556,11 @@ export class OneOneFiveOrganizeService {
             const settingsSnapshot = this.settings?.snapshot?.() ?? {};
             if (!needsAutomaticProcessing(job, settingsSnapshot)) return;
 
-            if (!job.kind && (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling)) {
-                const polled = await this.runPollingStage(job, scope);
+            if (!options?.skipPolling && !job.kind && (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Polling)) {
+                const polled = await this.runPollingStage(job, scope, {
+                    prefetchedTask: options?.prefetchedTask,
+                    pollStartedAt: options?.pollStartedAt,
+                });
                 if (!polled) return;
                 job = this.getJob(jobId);
                 if (!job || TERMINAL_STATUSES.has(job.status)) return;
@@ -1283,6 +1584,17 @@ export class OneOneFiveOrganizeService {
                 if (!relocated) return;
                 job = this.getJob(jobId);
                 if (!job || TERMINAL_STATUSES.has(job.status)) return;
+            }
+
+            if (job.kind === "flat-bundle" && !job.pendingTargetDirPath && !TERMINAL_STATUSES.has(job.status)) {
+                const latestFoldSettings = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+                const alreadyFallback = job.warnings.some((w) => w.includes("多文件折入新目录"));
+                if (!alreadyFallback && !latestFoldSettings.flatten && job.verified !== false && String(latestFoldSettings.folderTemplate || "").trim()) {
+                    const folded = await this.tryFoldFlatBundleForJob(job, latestFoldSettings.folderTemplate, scope);
+                    if (!folded) return;
+                    job = this.getJob(jobId);
+                    if (!job || TERMINAL_STATUSES.has(job.status)) return;
+                }
             }
 
             if (!job.plan && (job.status === ONE115_ORGANIZE_JOB_STATUS.Queued || job.status === ONE115_ORGANIZE_JOB_STATUS.Settling)) {
@@ -1315,72 +1627,378 @@ export class OneOneFiveOrganizeService {
         }
     }
 
-    /** @param {Readonly<OrganizeJob>} initialJob @param {LifecycleScope} scope @returns {Promise<boolean>} */
-    async runPollingStage(initialJob, scope) {
-        const startAt = initialJob.startedAt ?? this.now();
-        await this.updateJob(initialJob.id, (draft) => {
+    /**
+     * Persist matched cloud task metadata while transitioning/maintaining Polling state.
+     * @param {Readonly<OrganizeJob>} job
+     * @param {Record<string, any> | null} matchedTask
+     * @param {number} startAt
+     * @param {LifecycleScope} scope
+     */
+    async syncPollingJobState(job, matchedTask, startAt, scope) {
+        const matchedName = String(matchedTask?.name ?? "").trim();
+        const matchedId = String(matchedTask?.id ?? "").trim();
+        const matchedHash = /^[a-f0-9]{32,40}$/i.test(matchedId) ? matchedId.toLowerCase() : "";
+        const needsUpdate = (
+            job.status !== ONE115_ORGANIZE_JOB_STATUS.Polling
+            || job.startedAt == null
+            || (Boolean(matchedName) && job.taskName !== matchedName)
+            || (Boolean(matchedId) && !job.taskId)
+            || (Boolean(matchedHash) && !job.infoHash)
+        );
+        if (!needsUpdate) return job;
+        const updated = await this.updateJob(job.id, (draft) => {
             draft.status = ONE115_ORGANIZE_JOB_STATUS.Polling;
             draft.startedAt ??= startAt;
+            if (matchedName) draft.taskName = matchedName;
+            if (matchedId && !draft.taskId) draft.taskId = matchedId;
+            if (matchedHash && !draft.infoHash) draft.infoHash = matchedHash;
         }, scope);
+        return updated ?? job;
+    }
 
-        const beforeIdSet = new Set(initialJob.beforeIds);
-        let attempt = 0;
-
-        while (!this.disposed && !scope.disposed) {
-            this.assertLeadershipActive(scope);
-            await this.assertExpectedAccount(initialJob.accountId, scope);
-            this.assertLeadershipActive(scope);
-            const taskList = await this.callReadWithRetry(
-                () => this.offline.listTasks("one115", { page: 1, scope }),
-                scope,
-            );
-            const matchedTask = matchTaskInList(initialJob, taskList?.items ?? []);
+    /**
+     * Perform one non-blocking poll check for a Queued/Polling job and update memory pollState when waiting.
+     * @param {Readonly<OrganizeJob>} initialJob
+     * @param {Record<string, any> | null} matchedTask
+     * @param {readonly OrganizeJob[]} pollingSiblings
+     * @param {LifecycleScope} scope
+     * @param {number} [pollStartedAt]
+     * @returns {Promise<"ready" | "pending" | "terminal">}
+     */
+    async stepPollingJob(initialJob, matchedTask, pollingSiblings, scope, pollStartedAt) {
+        try {
+            const startAt = initialJob.startedAt ?? pollStartedAt ?? this.now();
+            const job = await this.syncPollingJobState(initialJob, matchedTask, startAt, scope);
 
             if (matchedTask) {
                 if (isTaskFailedStatus(matchedTask.status)) {
                     await this.recordJobFailure(
-                        initialJob.id,
+                        job.id,
                         Object.assign(new Error("115 离线任务下载失败"), {
                             code: "OFFLINE_TASK_FAILED",
-                            details: { jobId: initialJob.id },
+                            details: { jobId: job.id },
                         }),
                         scope,
                         "OFFLINE_TASK_FAILED",
                     );
-                    return false;
+                    return "terminal";
                 }
                 if (isTaskDoneStatus(matchedTask.status)) {
-                    return true;
+                    return "ready";
                 }
             }
 
             const taskStillRunning = Boolean(matchedTask && isTaskInProgressStatus(matchedTask.status));
             if (!taskStillRunning) {
                 this.assertLeadershipActive(scope);
-                const dir = await this.listAllDirectory(initialJob.targetFolderId, scope);
-                const hasNewItem = dir.items.some((item) => {
+                const dir = await this.listAllDirectory(job.targetFolderId, scope);
+                const beforeIdSet = new Set(job.beforeIds);
+                const newItems = dir.items.filter((item) => {
                     const id = readEntryId(item);
                     return Boolean(id) && !beforeIdSet.has(id);
                 });
-                if (hasNewItem) {
-                    return true;
+                const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+                const hasActiveSiblingInDir = pollingSiblings.some(
+                    (s) => s.id !== job.id
+                        && s.accountId === job.accountId
+                        && s.targetFolderId === job.targetFolderId
+                        && !s.kind
+                        && (s.status === ONE115_ORGANIZE_JOB_STATUS.Queued || s.status === ONE115_ORGANIZE_JOB_STATUS.Polling),
+                );
+
+                if (hasActiveSiblingInDir) {
+                    const highConfidenceHit = newItems.some((item) => isHighConfidenceJobEntryMatch(item, job, expectedCode));
+                    if (highConfidenceHit) return "ready";
+                    if (expectedCode) {
+                        for (const snap of job.beforeFolderIds) {
+                            if (snap.code !== expectedCode || !Array.isArray(snap.childIds)) continue;
+                            const baselineSet = new Set(snap.childIds);
+                            const subDir = await this.listAllDirectory(snap.folderId, scope);
+                            const addedHighConfidence = subDir.items.some((item) => {
+                                const id = readEntryId(item);
+                                return Boolean(id) && !baselineSet.has(id) && isHighConfidenceJobEntryMatch(item, job, expectedCode);
+                            });
+                            if (addedHighConfidence) return "ready";
+                        }
+                    }
+                } else if (newItems.length > 0) {
+                    return "ready";
                 }
             }
 
             if (this.now() - startAt >= this.pollTimeoutMs) {
-                await this.updateJob(initialJob.id, (draft) => {
+                await this.updateJob(job.id, (draft) => {
                     draft.status = ONE115_ORGANIZE_JOB_STATUS.TimedOut;
                     draft.errorMessage = "任务已添加，稍后去网盘查看";
                     draft.finishedAt = this.now();
                 }, scope);
-                return false;
+                return "terminal";
             }
 
+            const prevState = this.pollState.get(job.id);
+            const attempt = prevState?.attempt ?? 0;
+            const delay = this.pollBackoffMs[Math.min(attempt, this.pollBackoffMs.length - 1)] ?? 2000;
+            this.pollState.set(job.id, {
+                attempt: attempt + 1,
+                nextPollAt: this.now() + delay,
+            });
+            return "pending";
+        } catch (error) {
+            if (isAbortError(error) || isLeadershipLostError(error)) throw error;
+            if (isAccountMismatchError(error)) {
+                await this.markAccountMismatch(initialJob.id, scope);
+                return "terminal";
+            }
+            await this.recordJobFailure(initialJob.id, error, scope);
+            return "terminal";
+        }
+    }
+
+    /** @param {Readonly<OrganizeJob>} initialJob @param {LifecycleScope} scope @param {{prefetchedTask?: Record<string, any> | null, pollStartedAt?: number}} [options] @returns {Promise<boolean>} */
+    async runPollingStage(initialJob, scope, options = {}) {
+        const startAt = initialJob.startedAt ?? options?.pollStartedAt ?? this.now();
+        let currentJob = initialJob;
+        let attempt = 0;
+        let prefetched = options?.prefetchedTask;
+
+        while (!this.disposed && !scope.disposed) {
+            this.assertLeadershipActive(scope);
+            await this.assertExpectedAccount(currentJob.accountId, scope);
+            this.assertLeadershipActive(scope);
+
+            const matchedTask = prefetched !== undefined
+                ? prefetched
+                : await this.listTasksMatchingJob(currentJob, scope, MAX_TASK_LIST_PAGES);
+            prefetched = undefined;
+
+            const activeSiblings = this.readEnvelope().jobs.filter(
+                (s) => s.id !== currentJob.id
+                    && s.accountId === currentJob.accountId
+                    && s.targetFolderId === currentJob.targetFolderId
+                    && !s.kind
+                    && (s.status === ONE115_ORGANIZE_JOB_STATUS.Queued || s.status === ONE115_ORGANIZE_JOB_STATUS.Polling),
+            );
+            const outcome = await this.stepPollingJob(currentJob, matchedTask, activeSiblings, scope, startAt);
+            if (outcome === "ready") return true;
+            if (outcome === "terminal") return false;
+
+            currentJob = this.getJob(currentJob.id) ?? currentJob;
             const delay = this.pollBackoffMs[Math.min(attempt, this.pollBackoffMs.length - 1)] ?? 2000;
             attempt += 1;
             await waitWithSignal(delay, scope.signal, this.timers);
         }
         return false;
+    }
+
+    /**
+     * Build sanitized, capped manual selection candidates sorted by newness and match priority.
+     * @param {readonly Record<string, any>[]} dirItems
+     * @param {Set<string>} beforeIdSet
+     * @param {Readonly<OrganizeJob>} job
+     * @param {string} expectedCode
+     * @returns {OrganizeManualCandidate[]}
+     */
+    buildManualCandidates(dirItems, beforeIdSet, job, expectedCode) {
+        /** @type {OrganizeManualCandidate[]} */
+        const candidates = [];
+        for (const item of dirItems) {
+            const id = readEntryId(item);
+            if (!id) continue;
+            const name = String(item?.name ?? "").trim();
+            const isFolder = Boolean(item?.isFolder);
+            const sizeNum = Number(item?.size);
+            const size = Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : 0;
+            const isNew = !beforeIdSet.has(id);
+
+            let hint = "misc";
+            if (isHighConfidenceJobEntryMatch(item, job, expectedCode)) {
+                hint = isFolder ? "match-folder" : "match-file";
+            } else if (extractLocal115Code(name)) {
+                hint = "other-code";
+            }
+
+            candidates.push({ id, name, isFolder, size, isNew, hint });
+        }
+
+        /** @param {OrganizeManualCandidate} c */
+        const score = (c) => {
+            const newScore = c.isNew ? 0 : 10;
+            const hintScore = c.hint === "match-folder" ? 0 : c.hint === "match-file" ? 1 : c.hint === "misc" ? 2 : 3;
+            return newScore + hintScore;
+        };
+        candidates.sort((a, b) => score(a) - score(b));
+        return sanitizeManualCandidates(candidates);
+    }
+
+    /**
+     * @param {Readonly<OrganizeJob>} job
+     * @param {readonly Record<string, any>[]} dirItems
+     * @param {Set<string>} beforeIdSet
+     * @param {string} expectedCode
+     * @param {string} blockReason
+     * @param {string} message
+     * @param {LifecycleScope} scope
+     * @returns {Promise<false>}
+     */
+    async blockWithAmbiguousCandidates(job, dirItems, beforeIdSet, expectedCode, blockReason, message, scope) {
+        const candidates = this.buildManualCandidates(dirItems, beforeIdSet, job, expectedCode);
+        await this.updateJob(job.id, (draft) => {
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+            draft.blockReason = blockReason;
+            draft.errorMessage = message;
+            draft.ambiguousCandidates = candidates;
+            draft.finishedAt = this.now();
+        }, scope);
+        return false;
+    }
+
+    /**
+     * Claim a single flat file (folding into a work folder when configured, or keeping flat).
+     * @param {Readonly<OrganizeJob>} job
+     * @param {Record<string, any>} single
+     * @param {string} targetDirPath
+     * @param {{flatten: boolean, folderTemplate: string}} resolvedSettings
+     * @param {LifecycleScope} scope
+     * @param {{clearBlocked?: boolean}} [options]
+     * @returns {Promise<boolean>}
+     */
+    async claimSingleFlatFile(job, single, targetDirPath, resolvedSettings, scope, options = {}) {
+        const singleId = readEntryId(single);
+        const clearBlocked = Boolean(options?.clearBlocked);
+        let foldFallbackWarning = "";
+        // Single flat file: fold into a newly created folder unless pendingTargetDirPath defers folder creation to relocatePendingTarget.
+        if (!job.pendingTargetDirPath && !resolvedSettings.flatten && job.verified !== false && String(resolvedSettings.folderTemplate || "").trim()) {
+            const folded = await this.tryFoldFlatResult(job, single, targetDirPath, resolvedSettings.folderTemplate, scope);
+            if (folded?.status === "folded") {
+                await this.updateJob(job.id, (draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = folded.folderId;
+                    draft.resultFolderName = folded.folderName;
+                    draft.resultItemId = singleId;
+                    draft.resultItemName = String(single.name ?? "");
+                    draft.bundleItemIds = [];
+                    if (clearBlocked) {
+                        draft.blockReason = "";
+                        draft.errorMessage = "";
+                        draft.ambiguousCandidates = [];
+                        draft.finishedAt = null;
+                    }
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                }, scope);
+                return true;
+            }
+            if (folded?.status === "unconfirmed") {
+                await this.updateJob(job.id, (draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = folded.folderId;
+                    draft.resultFolderName = folded.folderName;
+                    draft.resultItemId = singleId;
+                    draft.resultItemName = String(single.name ?? "");
+                    draft.bundleItemIds = [];
+                    draft.ambiguousCandidates = [];
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+                    draft.blockReason = "fold-unconfirmed";
+                    draft.errorMessage = "单文件已移入新目录但暂未确认落地，请稍后重新扫描确认";
+                    draft.finishedAt = this.now();
+                    if (folded.warning && !draft.warnings.includes(folded.warning)) {
+                        draft.warnings.push(folded.warning);
+                    }
+                }, scope);
+                return false;
+            }
+            if (folded?.status === "fallback_flat" && folded.warning) {
+                foldFallbackWarning = folded.warning;
+            }
+        }
+
+        await this.updateJob(job.id, (draft) => {
+            draft.kind = "flat";
+            draft.resultFolderId = "";
+            draft.resultFolderName = "";
+            draft.resultItemId = singleId;
+            draft.resultItemName = String(single.name ?? "");
+            draft.bundleItemIds = [];
+            if (clearBlocked) {
+                draft.blockReason = "";
+                draft.errorMessage = "";
+                draft.ambiguousCandidates = [];
+                draft.finishedAt = null;
+            }
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+            if (foldFallbackWarning && !draft.warnings.includes(foldFallbackWarning)) {
+                draft.warnings.push(foldFallbackWarning);
+            }
+        }, scope);
+        return true;
+    }
+
+    /**
+     * Claim a flat multi-file bundle (folding via tryFoldFlatBundle when configured, or keeping flat-bundle).
+     * @param {Readonly<OrganizeJob>} job
+     * @param {readonly Record<string, any>[]} bundleEntries
+     * @param {string} targetDirPath
+     * @param {{flatten: boolean, folderTemplate: string}} resolvedSettings
+     * @param {LifecycleScope} scope
+     * @returns {Promise<boolean>}
+     */
+    async claimFlatBundle(job, bundleEntries, targetDirPath, resolvedSettings, scope) {
+        const bundleItemIds = [...new Set(bundleEntries.map(readEntryId).filter(Boolean))];
+        if (!bundleItemIds.length) return false;
+        let foldFallbackWarning = "";
+
+        if (!job.pendingTargetDirPath && !resolvedSettings.flatten && job.verified !== false && String(resolvedSettings.folderTemplate || "").trim()) {
+            const folded = await this.tryFoldFlatBundle(job, bundleEntries, targetDirPath, resolvedSettings.folderTemplate, scope);
+            if (folded?.status === "folded") {
+                await this.updateJob(job.id, (draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = folded.folderId;
+                    draft.resultFolderName = folded.folderName;
+                    draft.resultItemId = "";
+                    draft.resultItemName = "";
+                    draft.bundleItemIds = [];
+                    draft.ambiguousCandidates = [];
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                }, scope);
+                return true;
+            }
+            if (folded?.status === "unconfirmed") {
+                await this.updateJob(job.id, (draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = folded.folderId;
+                    draft.resultFolderName = folded.folderName;
+                    draft.resultItemId = "";
+                    draft.resultItemName = "";
+                    draft.bundleItemIds = [];
+                    draft.ambiguousCandidates = [];
+                    draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+                    draft.blockReason = "fold-unconfirmed";
+                    draft.errorMessage = "多文件已移入新目录但暂未确认落地，请稍后重新扫描确认";
+                    draft.finishedAt = this.now();
+                    if (folded.warning && !draft.warnings.includes(folded.warning)) {
+                        draft.warnings.push(folded.warning);
+                    }
+                }, scope);
+                return false;
+            }
+            if (folded?.status === "fallback_flat" && folded.warning) {
+                foldFallbackWarning = folded.warning;
+            }
+        }
+
+        await this.updateJob(job.id, (draft) => {
+            draft.kind = "flat-bundle";
+            draft.resultFolderId = "";
+            draft.resultFolderName = "";
+            draft.resultItemId = "";
+            draft.resultItemName = "";
+            draft.bundleItemIds = bundleItemIds;
+            draft.ambiguousCandidates = [];
+            draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+            if (foldFallbackWarning && !draft.warnings.includes(foldFallbackWarning)) {
+                draft.warnings.push(foldFallbackWarning);
+            }
+        }, scope);
+        return true;
     }
 
     /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope @returns {Promise<boolean>} */
@@ -1397,6 +2015,22 @@ export class OneOneFiveOrganizeService {
         const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
         const resolvedSettings = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
 
+        if (job.beforeSnapshotTruncated || job.beforeSnapshotFailed) {
+            const single = newItems.length === 1 ? newItems[0] : null;
+            const lockedUniqueFolder = Boolean(single && single.isFolder && isHighConfidenceJobEntryMatch(single, job, expectedCode));
+            if (!lockedUniqueFolder) {
+                return this.blockWithAmbiguousCandidates(
+                    job,
+                    targetDir.items,
+                    beforeIdSet,
+                    expectedCode,
+                    "before-snapshot-incomplete",
+                    "离线提交前目录快照不完整，请手动确认整理目标目录或文件",
+                    scope,
+                );
+            }
+        }
+
         if (newItems.length === 1) {
             const single = newItems[0];
             const singleId = readEntryId(single);
@@ -1405,83 +2039,128 @@ export class OneOneFiveOrganizeService {
                     draft.kind = "folder";
                     draft.resultFolderId = singleId;
                     draft.resultFolderName = String(single.name ?? "");
+                    draft.ambiguousCandidates = [];
                     draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
                 }, scope);
                 return true;
             }
-
-            let foldFallbackWarning = "";
-            // Single flat file: fold into a newly created folder unless pendingTargetDirPath defers folder creation to relocatePendingTarget.
-            if (!job.pendingTargetDirPath && !resolvedSettings.flatten && job.verified !== false && String(resolvedSettings.folderTemplate || "").trim()) {
-                const folded = await this.tryFoldFlatResult(job, single, targetDir.path, resolvedSettings.folderTemplate, scope);
-                if (folded?.status === "folded") {
-                    await this.updateJob(job.id, (draft) => {
-                        draft.kind = "folder";
-                        draft.resultFolderId = folded.folderId;
-                        draft.resultFolderName = folded.folderName;
-                        draft.resultItemId = singleId;
-                        draft.resultItemName = String(single.name ?? "");
-                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
-                    }, scope);
-                    return true;
-                }
-                if (folded?.status === "unconfirmed") {
-                    await this.updateJob(job.id, (draft) => {
-                        draft.kind = "folder";
-                        draft.resultFolderId = folded.folderId;
-                        draft.resultFolderName = folded.folderName;
-                        draft.resultItemId = singleId;
-                        draft.resultItemName = String(single.name ?? "");
-                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
-                        draft.blockReason = "fold-unconfirmed";
-                        draft.errorMessage = "单文件已移入新目录但暂未确认落地，请稍后重新扫描确认";
-                        draft.finishedAt = this.now();
-                        if (folded.warning && !draft.warnings.includes(folded.warning)) {
-                            draft.warnings.push(folded.warning);
-                        }
-                    }, scope);
-                    return false;
-                }
-                if (folded?.status === "fallback_flat" && folded.warning) {
-                    foldFallbackWarning = folded.warning;
-                }
-            }
-
-            await this.updateJob(job.id, (draft) => {
-                draft.kind = "flat";
-                draft.resultItemId = singleId;
-                draft.resultItemName = String(single.name ?? "");
-                draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
-                if (foldFallbackWarning && !draft.warnings.includes(foldFallbackWarning)) {
-                    draft.warnings.push(foldFallbackWarning);
-                }
-            }, scope);
-            return true;
+            return this.claimSingleFlatFile(job, single, targetDir.path, resolvedSettings, scope);
         }
 
         if (newItems.length > 1) {
-            const matchedFolders = newItems.filter((item) => {
-                if (!item.isFolder) return false;
-                if (!expectedCode) return false;
-                return normalizeCodeSafe(item.name) === expectedCode;
-            });
+            const matchedFolders = newItems.filter(
+                (item) => Boolean(item.isFolder) && isHighConfidenceJobEntryMatch(item, job, expectedCode),
+            );
             if (matchedFolders.length === 1) {
                 const folder = matchedFolders[0];
                 await this.updateJob(job.id, (draft) => {
                     draft.kind = "folder";
                     draft.resultFolderId = readEntryId(folder);
                     draft.resultFolderName = String(folder.name ?? "");
+                    draft.ambiguousCandidates = [];
                     draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
                 }, scope);
                 return true;
             }
-            await this.updateJob(job.id, (draft) => {
-                draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
-                draft.blockReason = "ambiguous";
-                draft.errorMessage = "目标目录出现多项新增结果，已安全跳过整理";
-                draft.finishedAt = this.now();
-            }, scope);
-            return false;
+            if (matchedFolders.length >= 2) {
+                return this.blockWithAmbiguousCandidates(
+                    job,
+                    targetDir.items,
+                    beforeIdSet,
+                    expectedCode,
+                    "ambiguous",
+                    "目标目录出现多项匹配的结果目录，已安全跳过整理",
+                    scope,
+                );
+            }
+
+            const matchedFiles = newItems.filter(
+                (item) => !item.isFolder && isHighConfidenceJobEntryMatch(item, job, expectedCode),
+            );
+            if (!matchedFiles.length) {
+                return this.blockWithAmbiguousCandidates(
+                    job,
+                    targetDir.items,
+                    beforeIdSet,
+                    expectedCode,
+                    "ambiguous",
+                    "目标目录出现多项新增结果，已安全跳过整理",
+                    scope,
+                );
+            }
+
+            const sameTargetSiblings = this.readEnvelope().jobs.filter(
+                (s) => s.id !== job.id && s.accountId === job.accountId && s.targetFolderId === job.targetFolderId,
+            );
+            const hasCompetingTargetJob = sameTargetSiblings.some(
+                (s) => !s.kind && (
+                    !TERMINAL_STATUSES.has(s.status)
+                    || (
+                        s.status === ONE115_ORGANIZE_JOB_STATUS.Blocked
+                        && (s.blockReason === "ambiguous" || s.blockReason === "before-snapshot-incomplete")
+                    )
+                ),
+            );
+
+            const matchedFileIdSet = new Set(matchedFiles.map(readEntryId));
+            const otherNewItems = newItems.filter((item) => !matchedFileIdSet.has(readEntryId(item)));
+            const matchTarget = job.carNum || expectedCode;
+
+            /** @param {Record<string, any>} item */
+            const isForeignIdentified = (item) => {
+                const itemName = String(item?.name ?? "").trim();
+                const itemCode = extractLocal115Code(itemName);
+                const isOtherCode = Boolean(
+                    itemCode && (!expectedCode || (itemCode !== expectedCode && !(matchTarget && matches115FileName(itemName, matchTarget)))),
+                );
+                const matchesSibling = sameTargetSiblings.some(
+                    (s) => (!TERMINAL_STATUSES.has(s.status) || s.status === ONE115_ORGANIZE_JOB_STATUS.Blocked)
+                        && (sameTaskName(itemName, s.taskName) || (s.carNum && matches115FileName(itemName, s.carNum))),
+                );
+                return isOtherCode || matchesSibling;
+            };
+
+            /** @param {Record<string, any>} item */
+            const isAmbiguousNamelessVideo = (item) => {
+                if (item.isFolder) return false;
+                const itemName = String(item?.name ?? "").trim();
+                if (is115PromoVideoName(itemName)) return false;
+                const classified = classify115Item(item, { minSizeMb: resolvedSettings.minSizeMb, expectedCode });
+                return classified.category === "video" && classified.keep === true;
+            };
+
+            const safeToBundle = (
+                !hasCompetingTargetJob
+                && !otherNewItems.some((item) => Boolean(item.isFolder))
+                && !otherNewItems.some((item) => isForeignIdentified(item))
+                && !otherNewItems.some((item) => isAmbiguousNamelessVideo(item))
+            );
+            if (safeToBundle) {
+                const bundleEntries = [...matchedFiles, ...otherNewItems];
+                if (bundleEntries.length === 1) {
+                    return this.claimSingleFlatFile(job, bundleEntries[0], targetDir.path, resolvedSettings, scope);
+                }
+                return this.claimFlatBundle(job, bundleEntries, targetDir.path, resolvedSettings, scope);
+            }
+
+            // Concurrent/foreign items present: claim exact matchedFiles only when every other new item is clearly foreign-identified.
+            const allOtherClearlyForeign = otherNewItems.length > 0 && otherNewItems.every((item) => isForeignIdentified(item));
+            if (allOtherClearlyForeign) {
+                if (matchedFiles.length === 1) {
+                    return this.claimSingleFlatFile(job, matchedFiles[0], targetDir.path, resolvedSettings, scope);
+                }
+                return this.claimFlatBundle(job, matchedFiles, targetDir.path, resolvedSettings, scope);
+            }
+
+            return this.blockWithAmbiguousCandidates(
+                job,
+                targetDir.items,
+                beforeIdSet,
+                expectedCode,
+                "ambiguous",
+                "目标目录出现多项新增结果，已安全跳过整理",
+                scope,
+            );
         }
 
         // newItems.length === 0: inspect up to 3 beforeFolderIds for unique merged mode.
@@ -1512,30 +2191,60 @@ export class OneOneFiveOrganizeService {
                 draft.resultFolderId = hit.snapshot.folderId;
                 draft.resultFolderName = hit.name;
                 draft.mergedNewIds = hit.addedIds;
+                draft.ambiguousCandidates = [];
                 draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
             }, scope);
             return true;
         }
 
-        await this.updateJob(job.id, (draft) => {
-            draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
-            draft.blockReason = matchedMerged.length > 1 ? "ambiguous" : "result-not-found";
-            draft.errorMessage = matchedMerged.length > 1
-                ? "多个同番号目录均发生变更，已安全跳过整理"
-                : "未在目标目录定位到唯一离线结果，已安全跳过";
-            draft.finishedAt = this.now();
-        }, scope);
-        return false;
+        const blockReason = matchedMerged.length > 1 ? "ambiguous" : "result-not-found";
+        const message = matchedMerged.length > 1
+            ? "多个同番号目录均发生变更，已安全跳过整理"
+            : "未在目标目录定位到唯一离线结果，已安全跳过";
+        return this.blockWithAmbiguousCandidates(job, targetDir.items, beforeIdSet, expectedCode, blockReason, message, scope);
     }
 
-    /** @param {Readonly<OrganizeJob>} job @param {Record<string, any>} fileItem @param {string} targetDirPath @param {string} folderTemplate @param {LifecycleScope} scope */
-    async tryFoldFlatResult(job, fileItem, targetDirPath, folderTemplate, scope) {
-        const fileId = readEntryId(fileItem);
-        const fileName = String(fileItem.name ?? "").trim();
-        if (!fileId || !fileName) return null;
+    /** @param {Readonly<OrganizeJob>} job @param {readonly Record<string, any>[]} entries @param {string} folderTemplate */
+    computeFoldWorkFolderName(job, entries, folderTemplate) {
+        if (!entries.length) return "";
+        const resolved = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+        const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+        const classifiedKepts = entries
+            .map((entry) => ({
+                entry,
+                classified: classify115Item(entry, { minSizeMb: resolved.minSizeMb, expectedCode }),
+            }))
+            .filter(({ classified }) => classified.keep);
+        const keptVideos = classifiedKepts
+            .filter(({ classified }) => classified.category === "video")
+            .map(({ entry }) => entry);
+        const otherKeepCount = classifiedKepts.length - keptVideos.length;
+        const effectiveVideos = keptVideos.length ? keptVideos : (entries.length === 1 ? entries : []);
+        return resolve115OuterFolderName({
+            code: job.carNum || job.meta?.code || "",
+            resultFolderName: String(entries[0]?.name ?? "").trim(),
+            folderTemplate,
+            keptVideos: effectiveVideos,
+            otherKeepCount,
+            meta: job.meta,
+            flatten: false,
+            verified: job.verified,
+        });
+    }
 
-        const fields = build115TemplateFields(fileName, { ...job.meta, code: job.carNum || job.meta?.code }, { verified: job.verified });
-        const folderName = render115Template(folderTemplate, fields, { verified: job.verified });
+    /**
+     * Create work folder under target directory, move entries in, and verify landing or fallback.
+     * @param {Readonly<OrganizeJob>} job
+     * @param {readonly Record<string, any>[]} entries
+     * @param {string} targetDirPath
+     * @param {string} folderTemplate
+     * @param {LifecycleScope} scope
+     * @param {{singleFileMode?: boolean}} [options]
+     */
+    async foldItemsIntoWorkFolder(job, entries, targetDirPath, folderTemplate, scope, options = {}) {
+        const itemIds = [...new Set(entries.map(readEntryId).filter(Boolean))];
+        if (!itemIds.length) return null;
+        const folderName = this.computeFoldWorkFolderName(job, entries, folderTemplate);
         if (!folderName) return null;
 
         await this.assertSafeToWrite(job, scope);
@@ -1566,43 +2275,111 @@ export class OneOneFiveOrganizeService {
         if (!createdFolderId || createdFolderId === "0") return null;
 
         await this.assertSafeToWrite(job, scope);
-        await this.offline.moveItems("one115", [fileId], createdFolderId, {
+        await this.offline.moveItems("one115", itemIds, createdFolderId, {
             expectedAccountId: job.accountId,
             conflictPolicy: "keep_both",
             scope,
         });
 
+        const singleName = options?.singleFileMode ? String(entries[0]?.name ?? "").trim() : "";
         for (let attempt = 0; attempt < this.foldPollAttempts; attempt++) {
             await waitWithSignal(this.foldPollIntervalMs, scope.signal, this.timers);
             this.assertLeadershipActive(scope);
             const landed = await this.listAllDirectory(createdFolderId, scope);
-            const confirmed = landed.items.some((item) => !item.isFolder && (readEntryId(item) === fileId || item.name === fileName));
+            const landedIds = new Set(landed.items.map(readEntryId).filter(Boolean));
+            const confirmed = options?.singleFileMode
+                ? landed.items.some((item) => !item.isFolder && (readEntryId(item) === itemIds[0] || (singleName && item.name === singleName)))
+                : itemIds.every((id) => landedIds.has(id));
             if (confirmed) {
                 return { status: "folded", folderId: createdFolderId, folderName };
             }
         }
 
         // moveItems succeeded, but landing in createdFolderId was not observed within poll attempts.
-        // Re-check source folder so we never falsely treat an already-moved file as still flat at source.
+        // Re-check source folder so we never falsely treat already-moved files as still flat at source.
         this.assertLeadershipActive(scope);
         const sourceCheck = await this.listAllDirectory(job.targetFolderId, scope);
-        const stillInSource = sourceCheck.items.some((item) => !item.isFolder && readEntryId(item) === fileId);
-        if (stillInSource) {
-            const warning = "单文件折入新目录后未确认落地且仍在原目录，已回退原路径继续处理";
+        const sourceIds = new Set(sourceCheck.items.filter((item) => !item.isFolder).map(readEntryId).filter(Boolean));
+        const allStillInSource = itemIds.every((id) => sourceIds.has(id));
+        if (allStillInSource) {
+            const warning = options?.singleFileMode
+                ? "单文件折入新目录后未确认落地且仍在原目录，已回退原路径继续处理"
+                : "多文件折入新目录后未确认落地且仍在原目录，已回退原路径继续处理";
             this.logger?.warn?.("[115-organize] fold move unconfirmed, item remains at source", {
                 jobId: job.id,
-                fileId,
+                itemIds,
                 createdFolderId,
             });
             return { status: "fallback_flat", folderId: createdFolderId, folderName, warning };
         }
-        const warning = "单文件已移入新目录但轮询未确认落地，已安全暂停以防误判原路径";
+        const warning = options?.singleFileMode
+            ? "单文件已移入新目录但轮询未确认落地，已安全暂停以防误判原路径"
+            : "多文件已移入新目录但轮询未确认落地，已安全暂停以防误判原路径";
         this.logger?.warn?.("[115-organize] fold move left source but landing unconfirmed after polling", {
             jobId: job.id,
-            fileId,
+            itemIds,
             createdFolderId,
         });
         return { status: "unconfirmed", folderId: createdFolderId, folderName, warning };
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {Record<string, any>} fileItem @param {string} targetDirPath @param {string} folderTemplate @param {LifecycleScope} scope */
+    async tryFoldFlatResult(job, fileItem, targetDirPath, folderTemplate, scope) {
+        const fileId = readEntryId(fileItem);
+        const fileName = String(fileItem?.name ?? "").trim();
+        if (!fileId || !fileName) return null;
+        return this.foldItemsIntoWorkFolder(job, [fileItem], targetDirPath, folderTemplate, scope, { singleFileMode: true });
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {readonly Record<string, any>[]} bundleEntries @param {string} targetDirPath @param {string} folderTemplate @param {LifecycleScope} scope */
+    async tryFoldFlatBundle(job, bundleEntries, targetDirPath, folderTemplate, scope) {
+        if (!Array.isArray(bundleEntries) || !bundleEntries.length) return null;
+        return this.foldItemsIntoWorkFolder(job, bundleEntries, targetDirPath, folderTemplate, scope, { singleFileMode: false });
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {string} folderTemplate @param {LifecycleScope} scope @returns {Promise<boolean>} */
+    async tryFoldFlatBundleForJob(job, folderTemplate, scope) {
+        const idSet = new Set(job.bundleItemIds);
+        if (!idSet.size) return true;
+        const dir = await this.listAllDirectory(job.targetFolderId, scope);
+        const bundleEntries = dir.items.filter((entry) => !entry.isFolder && idSet.has(readEntryId(entry)));
+        if (!bundleEntries.length) return true;
+        const folded = await this.tryFoldFlatBundle(job, bundleEntries, dir.path, folderTemplate, scope);
+        if (!folded) return true;
+        if (folded.status === "folded") {
+            await this.updateJob(job.id, (draft) => {
+                draft.kind = "folder";
+                draft.resultFolderId = folded.folderId;
+                draft.resultFolderName = folded.folderName;
+                draft.bundleItemIds = [];
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+            }, scope);
+            return true;
+        }
+        if (folded.status === "unconfirmed") {
+            await this.updateJob(job.id, (draft) => {
+                draft.kind = "folder";
+                draft.resultFolderId = folded.folderId;
+                draft.resultFolderName = folded.folderName;
+                draft.bundleItemIds = [];
+                draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
+                draft.blockReason = "fold-unconfirmed";
+                draft.errorMessage = "多文件已移入新目录但暂未确认落地，请稍后重新扫描确认";
+                draft.finishedAt = this.now();
+                if (folded.warning && !draft.warnings.includes(folded.warning)) {
+                    draft.warnings.push(folded.warning);
+                }
+            }, scope);
+            return false;
+        }
+        if (folded.status === "fallback_flat" && folded.warning) {
+            await this.updateJob(job.id, (draft) => {
+                if (!draft.warnings.includes(folded.warning)) {
+                    draft.warnings.push(folded.warning);
+                }
+            }, scope);
+        }
+        return true;
     }
 
     /** @param {Readonly<OrganizeJob>} job @param {string} targetParentId @param {string[]} expectedIds @param {string} sourceParentId @param {LifecycleScope} scope */
@@ -1688,13 +2465,23 @@ export class OneOneFiveOrganizeService {
         return true;
     }
 
-    /** @param {Readonly<OrganizeJob>} job @param {string} seedName @param {{flatten: boolean, folderTemplate: string}} resolved @returns {string} */
-    resolveRelocateWorkFolderName(job, seedName, resolved) {
+    /** @param {Readonly<OrganizeJob>} job @param {string} seedName @param {{flatten: boolean, folderTemplate: string}} resolved @param {readonly Record<string, any>[]} [keptVideos] @returns {string} */
+    resolveRelocateWorkFolderName(job, seedName, resolved, keptVideos = []) {
         if (resolved.flatten || job.verified === false) return "";
-        const template = String(resolved.folderTemplate || "").trim();
-        if (!template || !seedName) return "";
-        const fields = build115TemplateFields(seedName, { ...job.meta, code: job.carNum || job.meta?.code }, { verified: job.verified });
-        return render115Template(template, fields, { verified: job.verified });
+        const entries = Array.isArray(keptVideos) && keptVideos.length
+            ? keptVideos
+            : (seedName ? [{ name: String(seedName).trim(), size: 0 }] : []);
+        const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+        if (!entries.length && !is115Fc2Code(expectedCode)) return "";
+        return resolve115OuterFolderName({
+            code: job.carNum || job.meta?.code || "",
+            resultFolderName: String(seedName ?? "").trim(),
+            folderTemplate: resolved.folderTemplate,
+            keptVideos: entries,
+            meta: job.meta,
+            flatten: resolved.flatten,
+            verified: job.verified,
+        });
     }
 
     /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
@@ -1828,7 +2615,26 @@ export class OneOneFiveOrganizeService {
             ? this.resolveRelocateWorkFolderName(job, String(job.resultItemName ?? "").trim(), resolved)
             : "";
 
-        if (destFolderId === job.targetFolderId && !flatWorkFolderName) {
+        let bundleEntries = /** @type {Record<string, any>[]} */ ([]);
+        let bundleKeptVideos = /** @type {Record<string, any>[]} */ ([]);
+        let bundleWorkFolderName = "";
+        if (job.kind === "flat-bundle") {
+            const movedIds = [...new Set(job.bundleItemIds)].filter(Boolean);
+            if (!movedIds.length) throw new Error("缺少待归位的打包条目 ID");
+            const sourceDir = await this.listAllDirectory(job.targetFolderId, scope);
+            const idSet = new Set(movedIds);
+            bundleEntries = sourceDir.items.filter((entry) => idSet.has(readEntryId(entry)));
+            const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+            bundleKeptVideos = bundleEntries.filter((entry) => {
+                if (entry.isFolder) return false;
+                const c = classify115Item(entry, { minSizeMb: resolved.minSizeMb, expectedCode });
+                return c.keep && c.category === "video";
+            });
+            const seedName = String(bundleEntries[0]?.name ?? job.carNum ?? job.meta?.code ?? "").trim();
+            bundleWorkFolderName = this.resolveRelocateWorkFolderName(job, seedName, resolved, bundleKeptVideos);
+        }
+
+        if (destFolderId === job.targetFolderId && !flatWorkFolderName && !bundleWorkFolderName) {
             await this.updateJob(job.id, (draft) => {
                 if (destPath) draft.targetFolderPath = destPath;
                 draft.pendingTargetDirPath = "";
@@ -1974,6 +2780,47 @@ export class OneOneFiveOrganizeService {
             }, scope);
         }
 
+        if (job.kind === "flat-bundle") {
+            const movedIds = [...new Set(job.bundleItemIds)].filter(Boolean);
+            if (!movedIds.length) throw new Error("缺少待归位的打包条目 ID");
+            if (bundleWorkFolderName) {
+                const workFolderId = await createWorkFolderUnderDest(bundleWorkFolderName);
+                const applyFolderState = (/** @type {OrganizeJob} */ draft) => {
+                    draft.kind = "folder";
+                    draft.resultFolderId = workFolderId;
+                    draft.resultFolderName = bundleWorkFolderName;
+                    draft.bundleItemIds = [];
+                };
+                return this.moveAndVerifyRelocate(job, {
+                    ids: movedIds,
+                    targetParentId: workFolderId,
+                    sourceParentId: job.targetFolderId,
+                    destFolderId,
+                    destPath,
+                    stillMessage: "打包文件移动后仍停留在原目录，归位未生效，请重试",
+                    unconfirmedMessage: "打包文件已移出原目录但暂未在目标作品目录确认落地，请稍后重试从新目录核验恢复",
+                    applyConfirmed: applyFolderState,
+                    applyUnconfirmed: applyFolderState,
+                }, scope);
+            }
+
+            return this.moveAndVerifyRelocate(job, {
+                ids: movedIds,
+                targetParentId: destFolderId,
+                sourceParentId: job.targetFolderId,
+                destFolderId,
+                destPath,
+                stillMessage: "打包文件移动后仍停留在原目录，归位未生效，请重试",
+                unconfirmedMessage: "打包文件已移出原目录但暂未在新目标目录确认落地，请稍后重试从新目录核验恢复",
+                applyConfirmed: (draft) => {
+                    draft.bundleItemIds = movedIds;
+                },
+                applyUnconfirmed: (draft) => {
+                    draft.bundleItemIds = movedIds;
+                },
+            }, scope);
+        }
+
         return true;
     }
 
@@ -2021,6 +2868,13 @@ export class OneOneFiveOrganizeService {
             const item = dir.items.find((entry) => readEntryId(entry) === job.resultItemId);
             return item ? `1:${Number(item.size) || 0}` : "0:0";
         }
+        if (job.kind === "flat-bundle") {
+            const dir = await this.listAllDirectory(job.targetFolderId, scope);
+            const allow = new Set(job.bundleItemIds);
+            const items = dir.items.filter((entry) => allow.has(readEntryId(entry)));
+            const totalBytes = items.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
+            return `${items.length}:${totalBytes}`;
+        }
         const dir = await this.listAllDirectory(job.resultFolderId, scope);
         let items = dir.items;
         if (job.kind === "merged" && job.mergedNewIds.length) {
@@ -2042,9 +2896,9 @@ export class OneOneFiveOrganizeService {
             minSizeMb: resolved.minSizeMb,
             maxDepth: ONE115_ORGANIZE_MAX_DEPTH,
             maxFolders: ONE115_ORGANIZE_MAX_FOLDERS,
-            flatten: resolved.flatten,
+            flatten: job.kind === "flat-bundle" ? false : resolved.flatten,
             expectedCode,
-            kind: job.kind || "folder",
+            kind: job.kind === "flat-bundle" ? "flat" : (job.kind || "folder"),
             renameTemplate: resolved.renameTemplate,
             folderTemplate: resolved.folderTemplate,
             meta: job.meta,
@@ -2072,30 +2926,19 @@ export class OneOneFiveOrganizeService {
     /** @param {Readonly<OrganizeJob>} job @param {Record<string, any>} plan @param {{flatten: boolean, folderTemplate: string}} resolved @param {string} expectedCode */
     computeFolderTargetName(job, plan, resolved, expectedCode) {
         if (job.kind !== "folder" || plan.flattenPlan?.enabled || job.verified === false) return "";
-        const template = String(resolved.folderTemplate ?? "").trim();
-        if (!template) return "";
 
         const keptVideos = (plan.keeps || []).filter((/** @type {any} */ item) => !item.isFolder && item.category === "video");
         const otherKeepCount = (plan.keeps || []).length - keptVideos.length;
-        const fc2Layout = is115Fc2Code(expectedCode)
-            ? resolve115Fc2Layout(expectedCode, keptVideos.length, otherKeepCount, {
-                flatten: resolved.flatten,
-                verified: job.verified,
-            })
-            : null;
-
-        let target = "";
-        if (fc2Layout && fc2Layout.mode === "folder" && fc2Layout.folderName.endsWith("-CD")) {
-            target = fc2Layout.folderName;
-        } else {
-            const fields = build115TemplateFields(
-                job.resultFolderName || expectedCode,
-                { ...job.meta, code: expectedCode },
-                { verified: job.verified },
-            );
-            target = render115Template(template, fields, { verified: job.verified });
-            if (!target && fc2Layout?.folderName) target = fc2Layout.folderName;
-        }
+        const target = resolve115OuterFolderName({
+            code: expectedCode || job.carNum || job.meta?.code || "",
+            resultFolderName: job.resultFolderName,
+            folderTemplate: resolved.folderTemplate,
+            keptVideos,
+            otherKeepCount,
+            meta: job.meta,
+            flatten: resolved.flatten,
+            verified: job.verified,
+        });
         return target && target !== job.resultFolderName ? target : "";
     }
 
@@ -2109,6 +2952,20 @@ export class OneOneFiveOrganizeService {
                 name: "",
                 kind: "flat",
                 entries: targetItem ? [buildSafeOrganizeTreeNode(targetItem)] : [],
+            };
+        }
+
+        if (job.kind === "flat-bundle") {
+            const dir = await this.listAllDirectory(job.targetFolderId, scope);
+            const allow = new Set(job.bundleItemIds);
+            const entries = dir.items
+                .filter((entry) => !entry.isFolder && allow.has(readEntryId(entry)))
+                .map((entry) => buildSafeOrganizeTreeNode(entry));
+            return {
+                folderId: job.targetFolderId,
+                name: "",
+                kind: "flat-bundle",
+                entries,
             };
         }
 
@@ -2269,6 +3126,9 @@ export class OneOneFiveOrganizeService {
             if (draft.plan && Array.isArray(draft.plan.junk)) {
                 draft.plan.junk = draft.plan.junk.filter((/** @type {any} */ item) => !deletedIds.has(readEntryId(item)));
                 if (draft.plan.stats) draft.plan.stats.junkCount = draft.plan.junk.length;
+            }
+            if (Array.isArray(draft.bundleItemIds) && draft.bundleItemIds.length) {
+                draft.bundleItemIds = draft.bundleItemIds.filter((id) => !deletedIds.has(id));
             }
             if (failedIds.length) {
                 draft.warnings.push(`部分垃圾项删除失败（${failedIds.length} 项）`);
@@ -2657,6 +3517,146 @@ export class OneOneFiveOrganizeService {
         });
     }
 
+    /**
+     * Read-only list latest entries in targetFolderId, annotate isNew & hint, persist capped ambiguousCandidates, and return them.
+     * @param {string} jobId
+     * @returns {Promise<readonly Readonly<OrganizeManualCandidate>[]>}
+     */
+    async listManualTargetCandidates(jobId) {
+        this.assertNotSchemaBlocked();
+        const preCheck = this.getJob(jobId);
+        if (!preCheck) return Object.freeze([]);
+        this.assertManualOperationAllowed(preCheck);
+        return this.withExclusiveLeadership(async (scope) => {
+            const job = this.getJob(jobId);
+            if (!job) return Object.freeze([]);
+            this.assertManualOperationAllowed(job);
+            try {
+                this.assertLeadershipActive(scope);
+                await this.assertExpectedAccount(job.accountId, scope);
+                const dir = await this.listAllDirectory(job.targetFolderId, scope);
+                const beforeIdSet = new Set(job.beforeIds);
+                const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+                const candidates = this.buildManualCandidates(dir.items, beforeIdSet, job, expectedCode);
+                await this.updateJob(job.id, (draft) => {
+                    draft.ambiguousCandidates = candidates;
+                }, scope);
+                return deepFreeze(cloneSanitizedValue(candidates));
+            } catch (error) {
+                if (isAccountMismatchError(error)) {
+                    await this.markAccountMismatch(jobId, scope);
+                }
+                throw error;
+            }
+        });
+    }
+
+    /**
+     * Manually confirm target folder (single) or files (1 or multiple flat-bundle) for a Blocked job, reset to Settling, and trigger runner.
+     * @param {string} jobId
+     * @param {{itemIds?: readonly string[]}} selection
+     * @returns {Promise<Readonly<OrganizeJob> | null>}
+     */
+    async selectManualTarget(jobId, selection) {
+        this.assertNotSchemaBlocked();
+        const selectedIds = Array.isArray(selection?.itemIds)
+            ? [...new Set(selection.itemIds.map((id) => String(id ?? "").trim()).filter(Boolean))]
+            : [];
+        if (!selectedIds.length) {
+            throw Object.assign(new TypeError("请至少选择一个目录或文件"), { code: "INVALID_MANUAL_SELECTION" });
+        }
+        const preCheck = this.getJob(jobId);
+        if (!preCheck) return null;
+        if (preCheck.status !== ONE115_ORGANIZE_JOB_STATUS.Blocked) {
+            throw Object.assign(new Error("仅支持对已暂停阻塞的任务手动选定目标"), { code: "ORGANIZE_JOB_NOT_BLOCKED" });
+        }
+
+        const updated = await this.withExclusiveLeadership(async (scope) => {
+            const job = this.getJob(jobId);
+            if (!job) return null;
+            if (job.status !== ONE115_ORGANIZE_JOB_STATUS.Blocked) {
+                throw Object.assign(new Error("仅支持对已暂停阻塞的任务手动选定目标"), { code: "ORGANIZE_JOB_NOT_BLOCKED" });
+            }
+            try {
+                await this.assertSafeToWrite(job, scope);
+                const dir = await this.listAllDirectory(job.targetFolderId, scope);
+                /** @type {Map<string, Record<string, any>>} */
+                const entryMap = new Map();
+                for (const item of dir.items) {
+                    const id = readEntryId(item);
+                    if (id) entryMap.set(id, item);
+                }
+                /** @type {Record<string, any>[]} */
+                const chosenItems = [];
+                for (const id of selectedIds) {
+                    const found = entryMap.get(id);
+                    if (!found) {
+                        throw Object.assign(new Error("所选条目已不在目标网盘目录中，请刷新后重试"), {
+                            code: "MANUAL_TARGET_NOT_FOUND",
+                        });
+                    }
+                    chosenItems.push(found);
+                }
+
+                const folderCount = chosenItems.filter((item) => Boolean(item.isFolder)).length;
+                if (folderCount > 0 && chosenItems.length > 1) {
+                    throw Object.assign(new Error("选中目录时仅允许单选 1 个目录"), {
+                        code: "INVALID_MANUAL_SELECTION",
+                    });
+                }
+
+                if (folderCount === 1) {
+                    const folder = chosenItems[0];
+                    await this.updateJob(job.id, (draft) => {
+                        draft.kind = "folder";
+                        draft.resultFolderId = readEntryId(folder);
+                        draft.resultFolderName = String(folder.name ?? "");
+                        draft.resultItemId = "";
+                        draft.resultItemName = "";
+                        draft.bundleItemIds = [];
+                        draft.blockReason = "";
+                        draft.errorMessage = "";
+                        draft.ambiguousCandidates = [];
+                        draft.finishedAt = null;
+                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                    }, scope);
+                } else if (chosenItems.length === 1) {
+                    const resolvedSettings = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+                    await this.claimSingleFlatFile(job, chosenItems[0], dir.path, resolvedSettings, scope, {
+                        clearBlocked: true,
+                    });
+                } else {
+                    await this.updateJob(job.id, (draft) => {
+                        draft.kind = "flat-bundle";
+                        draft.resultFolderId = "";
+                        draft.resultFolderName = "";
+                        draft.resultItemId = "";
+                        draft.resultItemName = "";
+                        draft.bundleItemIds = selectedIds;
+                        draft.blockReason = "";
+                        draft.errorMessage = "";
+                        draft.ambiguousCandidates = [];
+                        draft.finishedAt = null;
+                        draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                    }, scope);
+                }
+                return this.getJob(jobId);
+            } catch (error) {
+                if (isAccountMismatchError(error)) {
+                    await this.markAccountMismatch(jobId, scope);
+                }
+                throw error;
+            }
+        });
+
+        if (updated && updated.status === ONE115_ORGANIZE_JOB_STATUS.Settling && this.hasWebLocks()) {
+            this.pollState.delete(updated.id);
+            this.wakePollWaiters();
+            this.scheduleRunner();
+        }
+        return updated ? deepFreeze(cloneSanitizedValue(updated)) : null;
+    }
+
     /** @param {string} jobId @returns {Promise<Readonly<OrganizeJob> | null>} */
     async retryJob(jobId) {
         this.assertNotSchemaBlocked();
@@ -2672,9 +3672,12 @@ export class OneOneFiveOrganizeService {
             draft.status = ONE115_ORGANIZE_JOB_STATUS.Queued;
             draft.blockReason = "";
             draft.errorMessage = "";
+            draft.ambiguousCandidates = [];
             draft.finishedAt = null;
         });
         if (updated && !missingLocks) {
+            this.pollState.delete(updated.id);
+            this.wakePollWaiters();
             this.scheduleRunner();
         }
         return updated ? deepFreeze(updated) : null;
@@ -2689,12 +3692,17 @@ export class OneOneFiveOrganizeService {
             removed = next.length !== jobs.length;
             return next;
         });
+        if (removed) {
+            this.pollState.delete(jobId);
+        }
         return removed;
     }
 
     dispose() {
         if (this.disposed) return;
         this.disposed = true;
+        this.pollState.clear();
+        this.wakePollWaiters();
         this.clearRenewTimer();
         this.clearStandbyTimer();
         this.runnerScope?.dispose();
