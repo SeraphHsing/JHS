@@ -6,6 +6,8 @@ import { PORT, SERVICE } from "../src/contracts/tokens.js";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import externalBridgeManifest from "../src/features/external-bridge/manifest.js";
 import { UnifiedOfflineController } from "../src/features/external-bridge/unified-offline-controller.js";
+import { Fc2CatalogController } from "../src/features/external-bridge/fc2-catalog-controller.js";
+import { createFc2DetailContext, createFc2DetailShell } from "../src/ui/detail/fc2-detail-workspace.js";
 
 const MAGNET_SSIS = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
 const MAGNET_FC2 = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98";
@@ -355,7 +357,7 @@ describe("unified offline organize wiring", () => {
         expect(enqueued.meta).not.toHaveProperty("cookie");
     });
 
-    it("skips movie enrichment when template only uses code/suffix or when code is FC2, and degrades on movie errors", async () => {
+    it("skips movie enrichment when template only uses code/suffix, and degrades on movie errors", async () => {
         // Template doesn't reference missing metadata -> 0 movie calls
         const noNeed = createHarness({
             settings: {
@@ -472,6 +474,7 @@ describe("unified offline organize wiring", () => {
             carNum: "SSIS-001",
             resourceUrl: MAGNET_SSIS,
             taskId: "task-999",
+            taskName: "",
             targetFolderId: "888001",
             targetFolderPath: "/云下载/三上悠亜",
             pendingTargetDirPath: "",
@@ -482,6 +485,8 @@ describe("unified offline organize wiring", () => {
                 { folderId: "d1", name: "SSIS-001 备份1", code: "SSIS-001", childIds: ["c1"] },
                 { folderId: "d3", name: "ssis001", code: "SSIS-001", childIds: ["c3"] },
             ],
+            beforeSnapshotTruncated: false,
+            beforeSnapshotFailed: false,
             meta: expect.objectContaining({
                 code: "SSIS-001",
                 carNum: "SSIS-001",
@@ -512,6 +517,8 @@ describe("unified offline organize wiring", () => {
         expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
             beforeIds: [],
             beforeFolderIds: [],
+            beforeSnapshotTruncated: false,
+            beforeSnapshotFailed: true,
         }));
         expect(h.button.text()).toBe("已提交");
         expect(h.notifications.ok).toHaveBeenCalledWith("115 离线任务已创建");
@@ -1311,6 +1318,309 @@ describe("unified offline organize wiring", () => {
                 title: "SSIS-001 日本語タイトル",
                 titleZh: "",
             }),
+        }));
+    });
+
+    it("syncs 123AV summary, maker, and actress metadata back to jhsMovieContext without overwriting valid fields with sentinels or blanks", async () => {
+        const dom = new JSDOM('<div id="host"></div>', { url: "https://javdb.com/tags/fc2?c10=1&jhs_source=123av" });
+        const $ = jqueryFactory(dom.window);
+        const prev$ = globalThis.$;
+        globalThis.$ = $;
+        const scope = new LifecycleScope("test:123av-context-sync");
+        cleanups.push(() => {
+            scope.dispose();
+            globalThis.$ = prev$;
+            dom.window.close();
+        });
+
+        const detailMock = vi.fn(async () => ({
+            title: "123AV 详情真实标题",
+            releaseDate: "2026-12-05",
+            maker: "123AV 卖家",
+            actors: [{ name: "123AV 演员", url: "https://123av.com/actress/1" }],
+        }));
+        const catalog = new Fc2CatalogController({
+            document: dom.window.document,
+            window: dom.window,
+            site: "javdb",
+            route: "list",
+            hostAdapter: {},
+            movie: { detail: detailMock, resolve: vi.fn(), people: vi.fn(), images: vi.fn() },
+            ui: { jquery: $ },
+            notifications: { error: vi.fn() },
+            diagnostics: { recordError: vi.fn() },
+            scope,
+        });
+
+        const videoInfo = await catalog.get123AvVideoInfo("FC2-1234567", "https://123av.com/v/fc2-1234567");
+        expect(videoInfo).toMatchObject({
+            title: "123AV 详情真实标题",
+            publishDate: "2026-12-05",
+            maker: "123AV 卖家",
+            actors: [{ name: "123AV 演员", url: "https://123av.com/actress/1" }],
+        });
+
+        const shell = createFc2DetailShell({ carNum: "FC2-1234567", source: "123av", mode: "dialog" }).appendTo("#host");
+        shell.find('[data-jhs-slot="summary"]').append('<div class="jhs-fc2-summary__body"><div data-jhs-role="summary-content"></div></div>');
+        const context = createFc2DetailContext(shell, {
+            carNum: "FC2-1234567",
+            source: "123av",
+            mode: "dialog",
+            initialMovie: {
+                title: "  无标题 ",
+                coverUrl: "https://images.example.test/init-cover.jpg",
+            },
+        });
+        expect(shell.data("jhsMovieContext").title).toBeUndefined();
+
+        catalog.render123AvSummary(context, { title: "Loading...", publishDate: "2026-12-06" });
+        expect(shell.data("jhsMovieContext").title).toBeUndefined();
+        expect(shell.data("jhsMovieContext").releaseDate).toBe("2026-12-06");
+        expect(shell.data("jhsMovieContext").coverUrl).toBe("https://images.example.test/init-cover.jpg");
+
+        catalog.render123AvSummary(context, videoInfo);
+        expect(shell.data("jhsMovieContext")).toMatchObject({
+            carNum: "FC2-1234567",
+            title: "123AV 详情真实标题",
+            releaseDate: "2026-12-05",
+            publishTime: "2026-12-05",
+            maker: "123AV 卖家",
+            coverUrl: "https://images.example.test/init-cover.jpg",
+        });
+
+        catalog.render123AvActress(context, {
+            actors: [{ name: "FC2PPVDB 女优", url: "https://fc2ppvdb.com/actress/1" }],
+            seller: { name: "FC2PPVDB 卖家", url: "https://fc2ppvdb.com/seller/1" },
+        });
+        const afterActress = shell.data("jhsMovieContext");
+        expect(Object.isFrozen(afterActress)).toBe(true);
+        expect(afterActress).toMatchObject({
+            title: "123AV 详情真实标题",
+            maker: "FC2PPVDB 卖家",
+            actress: "FC2PPVDB 女优",
+            coverUrl: "https://images.example.test/init-cover.jpg",
+        });
+
+        catalog.render123AvActress(context, { actors: [], seller: null });
+        expect(shell.data("jhsMovieContext")).toMatchObject({
+            title: "123AV 详情真实标题",
+            maker: "FC2PPVDB 卖家",
+            actress: "FC2PPVDB 女优",
+        });
+    });
+
+    it("cleans sentinel titles and extracts initialMovie and seller/cover fallbacks from owned FC2 dialog DOM", async () => {
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载",
+                oneOneFiveOfflineFolderTemplate: "${code} ${title}",
+                oneOneFiveRenameTemplate: "${code} [${maker}] ${title}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => null,
+            },
+            movie: null,
+        });
+
+        for (const [sentinelTitle, sellerText] of [
+            ["  无标题  ", "卖家：卖家工作室"],
+            ["  LOADING... ", "賣家：繁體賣家"],
+            ["加载中...", "片商：片商卖家"],
+            ["加载中…", "卖家: 半角冒号卖家"],
+        ]) {
+            const ws = h.$(`<div class="jhs-fc2-workspace" data-jhs-car-num="FC2-PPV-7654321">
+                <div class="jhs-fc2-preview" data-jhs-role="main-preview"><img src="https://cdn.example/fc2-cover.jpg"></div>
+                <h1 class="jhs-fc2-title"><strong class="current-title">${sentinelTitle}</strong></h1>
+                <div class="jhs-fc2-meta" data-jhs-role="seller">${sellerText}</div>
+                <span class="jhs-is-hidden" data-jhs-role="publish-time">2026/12/09</span>
+                <button type="button" class="jhs-offline-btn" data-car-num="FC2-PPV-7654321" data-title="${sentinelTitle}" data-resource="${MAGNET_FC2}">离线</button>
+            </div>`).appendTo(h.dom.window.document.body);
+            const btn = ws.find(".jhs-offline-btn");
+
+            const metaNoInitial = h.controller.collectOrganizeMetadata({ carNum: "FC2-PPV-7654321", title: sentinelTitle }, btn);
+            expect(metaNoInitial.title).toBe("");
+            expect(metaNoInitial.maker).toBe(sellerText.replace(/^(?:卖家|賣家|片商)[:：]\s*/, ""));
+            expect(metaNoInitial.date).toBe("2026-12-09");
+            expect(metaNoInitial.coverUrl).toBe("https://cdn.example/fc2-cover.jpg");
+
+            const metaFromInitial = h.controller.collectOrganizeMetadata({
+                carNum: "FC2-PPV-7654321",
+                title: sentinelTitle,
+                initialMovie: {
+                    title: "初始有效标题",
+                    releaseDate: "2026-12-01",
+                    coverUrl: "https://cdn.example/initial-cover.jpg",
+                    maker: "初始卖家",
+                },
+            }, btn);
+            expect(metaFromInitial).toMatchObject({
+                title: "初始有效标题",
+                date: "2026-12-01",
+                coverUrl: "https://cdn.example/initial-cover.jpg",
+                maker: "初始卖家",
+            });
+            ws.remove();
+        }
+
+        const domTitleWs = h.$(`<div class="jhs-fc2-workspace" data-jhs-car-num="FC2-PPV-7654321">
+            <h1 class="jhs-fc2-title"><strong class="current-title">自绘 DOM 真实标题</strong></h1>
+            <div class="jhs-fc2-meta" data-jhs-role="seller">賣家：DOM 卖家</div>
+            <button type="button" class="jhs-offline-btn" data-car-num="FC2-PPV-7654321" data-title="无标题" data-resource="${MAGNET_FC2}">离线</button>
+        </div>`).appendTo(h.dom.window.document.body);
+        await h.controller.submitResource({}, MAGNET_FC2, domTitleWs.find(".jhs-offline-btn"));
+        expect(h.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            carNum: "FC2-PPV-7654321",
+            meta: expect.objectContaining({
+                title: "自绘 DOM 真实标题",
+                maker: "DOM 卖家",
+            }),
+        }));
+    });
+
+    it("enriches missing FC2 metadata via SERVICE.movie without overwriting page fields, and keeps zero requests for code-only templates", async () => {
+        const enriched = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载",
+                oneOneFiveOfflineFolderTemplate: "${code} [${maker}] ${title}",
+                oneOneFiveRenameTemplate: "${code}${suffix} ${title}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({
+                    carNum: "FC2-PPV-1234567",
+                    title: "无标题",
+                    actress: "页面保留素人",
+                    publishTime: "2026-11-11",
+                    maker: "",
+                }),
+            },
+            movie: {
+                resolve: vi.fn(async ({ carNum }) => ({ carNum, movieId: "fc2-m-1", providerId: "javdb" })),
+                detail: vi.fn(async () => ({
+                    carNum: "FC2-PPV-1234567",
+                    movieId: "fc2-m-1",
+                    providerId: "javdb",
+                    title: "API 补全 FC2 标题",
+                    actors: [{ id: "a2", name: "不应覆盖页面素人", gender: 0 }],
+                    releaseDate: "2020-01-01",
+                    maker: "API 补全卖家",
+                    coverUrl: "https://cdn.example/fc2-api-cover.jpg",
+                })),
+            },
+        });
+
+        await enriched.controller.submitResource({}, MAGNET_FC2, enriched.button);
+
+        expect(enriched.movie.resolve).toHaveBeenCalledWith({ carNum: "FC2-PPV-1234567" }, { scope: enriched.scope });
+        expect(enriched.movie.detail).toHaveBeenCalledWith({ carNum: "FC2-PPV-1234567", movieId: "fc2-m-1", providerId: "javdb" }, { scope: enriched.scope });
+        expect(enriched.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            meta: expect.objectContaining({
+                code: "FC2-PPV-1234567",
+                title: "API 补全 FC2 标题",
+                maker: "API 补全卖家",
+                actor: "页面保留素人",
+                actors: ["页面保留素人"],
+                date: "2026-11-11",
+                coverUrl: "https://cdn.example/fc2-api-cover.jpg",
+            }),
+        }));
+
+        const codeOnly = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code}${suffix}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "FC2-PPV-1234567", title: "无标题", actress: "", publishTime: "", maker: "" }),
+            },
+        });
+
+        await codeOnly.controller.submitResource({}, MAGNET_FC2, codeOnly.button);
+        expect(codeOnly.movie.resolve).not.toHaveBeenCalled();
+        expect(codeOnly.movie.detail).not.toHaveBeenCalled();
+    });
+
+    it("marks snapshotTruncated on 20-page limit, snapshotFailed on listing error, and forwards taskName/infoHash on enqueue", async () => {
+        const truncatedHarness = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        truncatedHarness.offline.listDirectory.mockImplementation(async (_id, _folderId, opts = {}) => {
+            const offset = opts.offset ?? 0;
+            return {
+                items: [{ fileId: `f_${offset}`, name: `file_${offset}.mp4`, isFolder: false }],
+                hasMore: true,
+                nextOffset: offset + 1,
+                total: 9999,
+                path: "/云下载",
+            };
+        });
+        truncatedHarness.offline.submitWithIntegration.mockResolvedValueOnce({
+            success: true,
+            taskId: "task-trunc-1",
+            name: "SSIS-001 云端任务名",
+            infoHash: "0123456789abcdef0123456789abcdef01234567",
+        });
+
+        const paged = await truncatedHarness.controller.listDirectoryPages("5193736", 20, () => true);
+        expect(paged.truncated).toBe(true);
+        expect(paged.items).toHaveLength(20);
+        expect(truncatedHarness.offline.listDirectory).toHaveBeenCalledTimes(20);
+
+        truncatedHarness.offline.listDirectory.mockClear();
+        await truncatedHarness.controller.submitResource({}, MAGNET_SSIS, truncatedHarness.button);
+
+        expect(truncatedHarness.offline.listDirectory).toHaveBeenCalledTimes(20);
+        expect(truncatedHarness.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            taskId: "task-trunc-1",
+            taskName: "SSIS-001 云端任务名",
+            infoHash: "0123456789abcdef0123456789abcdef01234567",
+            beforeSnapshotTruncated: true,
+            beforeSnapshotFailed: false,
+        }));
+
+        const failedHarness = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        failedHarness.offline.listDirectory.mockRejectedValueOnce(new Error("115 list timeout"));
+        failedHarness.offline.submitWithIntegration.mockResolvedValueOnce({
+            success: true,
+            taskId: "task-fail-snap-1",
+            name: "SSIS-001 失败快照任务",
+        });
+
+        const snapshot = await failedHarness.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+        expect(snapshot).toEqual({
+            beforeIds: [],
+            beforeFolderIds: [],
+            folderPath: "",
+            snapshotTruncated: false,
+            snapshotFailed: true,
+        });
+
+        failedHarness.offline.listDirectory.mockRejectedValueOnce(new Error("115 list timeout"));
+        await failedHarness.controller.submitResource({}, MAGNET_SSIS, failedHarness.button);
+        expect(failedHarness.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            taskId: "task-fail-snap-1",
+            taskName: "SSIS-001 失败快照任务",
+            beforeSnapshotTruncated: false,
+            beforeSnapshotFailed: true,
         }));
     });
 });

@@ -7,8 +7,9 @@ import { PRODUCT_NAMES } from "../../core/product-names.js";
 import { normalizeHttpUrl } from "../../core/feature-helpers.js";
 import { classifyJavDbPage } from "../../core/site-context.js";
 import { renderFc2Gallery, renderFc2State, renderFc2SummaryState } from "../../ui/detail/fc2-workspace-view.js";
+import { cleanWorkspaceMetadataTitle, mergeWorkspaceMovieContext } from "../../ui/detail/fc2-detail-workspace.js";
 
-/** @typedef {{ root: any, carNum: string, isAlive: () => boolean, initialMovie?: {title?: string, releaseDate?: string} }} Fc2DetailContext */
+/** @typedef {{ root: any, carNum: string, isAlive: () => boolean, url?: string, source?: string, movieId?: string | null, mode?: string, movieContext?: any, magnetWorkspace?: any, initialMovie?: Record<string, any> }} Fc2DetailContext */
 /** @typedef {{actors: Array<{name: string, url: string}>, seller?: {name: string, url?: string} | null}} Fc2ActressData */
 
 /** Native owner for the 123AV FC2 catalog and the FC2 detail lookup capability. */
@@ -376,20 +377,66 @@ export class Fc2CatalogController {
         }
     }
 
-    /** @param {Fc2DetailContext} context @param {{title: string, publishDate: string}} info */
+    /** 增量同步 123AV 详情元数据至工作区上下文，跳过空值与哨兵词。
+     * @param {Fc2DetailContext} context
+     * @param {Record<string, unknown>} moviePatch
+     */
+    syncWorkspaceMovieContext(context, moviePatch) {
+        const root = context?.root;
+        const nearestWorkspace = root?.is?.(".jhs-fc2-workspace")
+            ? root
+            : (root?.closest?.(".jhs-fc2-workspace")?.length ? root.closest(".jhs-fc2-workspace") : root);
+        const baseContext = context.movieContext
+            || nearestWorkspace?.data?.("jhsMovieContext")
+            || { carNum: context.carNum, url: context.url, source: context.source || "123av", movieId: context.movieId ?? null };
+        const surface = baseContext.surface
+            || (context.mode === "dialog" || nearestWorkspace?.attr?.("data-jhs-fc2-mode") === "dialog" ? "fc2-dialog" : "native-detail");
+        const nextMovieContext = mergeWorkspaceMovieContext(baseContext, { ...moviePatch, carNum: context.carNum }, surface);
+        if (nextMovieContext) {
+            context.movieContext = nextMovieContext;
+            nearestWorkspace?.data?.("jhsMovieContext", nextMovieContext);
+            if (context.magnetWorkspace && !context.magnetWorkspace.disposed) {
+                context.magnetWorkspace.movieContext = nextMovieContext;
+            }
+        }
+        return nextMovieContext;
+    }
+
+    /** @param {Fc2DetailContext} context @param {{title?: string, publishDate?: string, maker?: string, actors?: any[]}} info */
     render123AvSummary(context, info) {
         const $ = this.jquery;
+        const nextMovieContext = this.syncWorkspaceMovieContext(context, {
+            title: info?.title,
+            releaseDate: info?.publishDate,
+            publishTime: info?.publishDate,
+            maker: info?.maker,
+            actors: info?.actors,
+        });
+        const displayTitle = cleanWorkspaceMetadataTitle(nextMovieContext?.title)
+            || cleanWorkspaceMetadataTitle(info?.title)
+            || cleanWorkspaceMetadataTitle(context.initialMovie?.title)
+            || "无标题";
+        const displayDate = String(nextMovieContext?.releaseDate || info?.publishDate || context.initialMovie?.releaseDate || "").trim();
+        const displayMaker = typeof nextMovieContext?.maker === "string" ? nextMovieContext.maker : "";
         const body = context.root.find('[data-jhs-role="summary-content"]').empty();
         const title = $('<h1 class="jhs-fc2-title"><strong class="current-title"></strong></h1>');
-        title.find("strong").text(info.title || context.initialMovie?.title || "无标题");
-        body.append(title, $('<div class="jhs-fc2-meta"></div>').append($('<span></span>').text(`番号：${context.carNum}`), $('<span></span>').text(`发行：${info.publishDate || context.initialMovie?.releaseDate || "未知"}`)), '<div class="jhs-fc2-actors" data-jhs-role="actors" aria-busy="true"><strong>主演：</strong><span role="status">加载中…</span></div>', '<div class="jhs-fc2-meta" data-jhs-role="seller"></div>', $('<span class="jhs-is-hidden" data-jhs-role="publish-time"></span>').text(info.publishDate || ""));
+        title.find("strong").text(displayTitle);
+        const sellerEl = $('<div class="jhs-fc2-meta" data-jhs-role="seller"></div>');
+        if (displayMaker) sellerEl.text(`卖家：${displayMaker}`);
+        body.append(title, $('<div class="jhs-fc2-meta"></div>').append($('<span></span>').text(`番号：${context.carNum}`), $('<span></span>').text(`发行：${displayDate || "未知"}`)), '<div class="jhs-fc2-actors" data-jhs-role="actors" aria-busy="true"><strong>主演：</strong><span role="status">加载中…</span></div>', sellerEl, $('<span class="jhs-is-hidden" data-jhs-role="publish-time"></span>').text(displayDate));
         this.renderCachedActress(context);
     }
 
     /** @param {string} carNum @param {string} url */
     async get123AvVideoInfo(carNum, url) {
         const detail = await this.movie.detail({ carNum, url, providerId: "av123" }, { scope: this.scope });
-        return { title: detail?.title || "", publishDate: detail?.releaseDate || "", moviePoster: null };
+        return {
+            title: detail?.title || "",
+            publishDate: detail?.releaseDate || "",
+            maker: typeof detail?.maker === "string" ? detail.maker.trim() : "",
+            actors: Array.isArray(detail?.actors) ? detail.actors : [],
+            moviePoster: null,
+        };
     }
 
     /** @param {string} carNum */
@@ -436,6 +483,10 @@ export class Fc2CatalogController {
             const href = normalizeHttpUrl(data.seller.url, this.window.location.href);
             context.root.find('[data-jhs-role="seller"]').empty().append("卖家：", href ? $('<a></a>').attr({ href, target: "_blank", rel: "noopener noreferrer" }).text(data.seller.name) : this.document.createTextNode(data.seller.name));
         }
+        this.syncWorkspaceMovieContext(context, {
+            actors: data?.actors,
+            maker: data?.seller?.name,
+        });
     }
 
     dispose() {

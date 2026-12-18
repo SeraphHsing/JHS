@@ -27,6 +27,7 @@ import {
     normalizeCloudSetting,
 } from "../../services/resource-settings-service.js";
 import { getDetailResourceAdapter } from "../../ui/detail/detail-resource-adapter.js";
+import { cleanWorkspaceMetadataTitle as cleanMetadataTitle } from "../../ui/detail/fc2-detail-workspace.js";
 import { OfflineProviderRegistry } from "./offline-provider-registry.js";
 
 /** @typedef {any} JQueryHandle */
@@ -610,14 +611,13 @@ export class UnifiedOfflineController {
         const listItem = info?.listItem || this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger)) || null;
         const fc2Root = info?.fc2Root || trigger?.closest?.(".jhs-fc2-workspace, .jhs-fc2-detail, .jhs-fc2-dialog, [data-jhs-fc2-root]") || null;
 
-        const rawTitle = String(
-            info?.title
-            || trigger?.getAttribute?.("data-title")
-            || hostDetail?.title
-            || ""
-        ).trim();
-        const title = listItem ? readOriginalCardTitle(listItem, rawTitle) : rawTitle;
-        const explicitTitleZh = String(info?.titleZh ?? info?.titlezh ?? "").trim();
+        const rawTitle = cleanMetadataTitle(info?.title)
+            || cleanMetadataTitle(info?.initialMovie?.title)
+            || cleanMetadataTitle(trigger?.getAttribute?.("data-title"))
+            || cleanMetadataTitle(fc2Root?.querySelector?.(".jhs-fc2-title .current-title, .jhs-fc2-title strong")?.textContent)
+            || cleanMetadataTitle(hostDetail?.title);
+        const title = listItem ? cleanMetadataTitle(readOriginalCardTitle(listItem, rawTitle)) : rawTitle;
+        const explicitTitleZh = cleanMetadataTitle(info?.titleZh ?? info?.titlezh);
         const titleZh = explicitTitleZh || readRenderedPageTitleZh({
             document: this.document,
             trigger,
@@ -629,6 +629,12 @@ export class UnifiedOfflineController {
             ? (info.actress.trim() ? info.actress : (Array.isArray(info.actors) ? info.actors : ""))
             : (info?.actress ?? info?.actor ?? info?.names ?? info?.actors);
         let actors = extractActorNames(rawActorSource);
+        if (!actors.length && info?.initialMovie) {
+            const initialActorSource = typeof info.initialMovie.actress === "string"
+                ? (info.initialMovie.actress.trim() ? info.initialMovie.actress : (Array.isArray(info.initialMovie.actors) ? info.initialMovie.actors : ""))
+                : (info.initialMovie.actress ?? info.initialMovie.actor ?? info.initialMovie.names ?? info.initialMovie.actors);
+            actors = extractActorNames(initialActorSource);
+        }
         if (!actors.length && hostDetail) {
             const hostActorSource = typeof hostDetail.actress === "string"
                 ? (hostDetail.actress.trim() ? hostDetail.actress : (Array.isArray(hostDetail.actors) ? hostDetail.actors : ""))
@@ -642,15 +648,29 @@ export class UnifiedOfflineController {
             actors = extractActorNames(fc2Root.querySelector('[data-jhs-role="actress-data"]')?.textContent || "");
         }
 
-        const rawDate = info?.publishTime || info?.releaseDate || info?.date || hostDetail?.publishTime || hostDetail?.releaseDate || hostDetail?.date
-            || fc2Root?.querySelector('[data-jhs-role="publish-time"]')?.textContent || "";
+        const rawDate = info?.publishTime || info?.releaseDate || info?.date
+            || info?.initialMovie?.publishTime || info?.initialMovie?.releaseDate || info?.initialMovie?.date
+            || hostDetail?.publishTime || hostDetail?.releaseDate || hostDetail?.date
+            || fc2Root?.querySelector?.('[data-jhs-role="publish-time"]')?.textContent || "";
         const date = normalizeMetaDate(rawDate);
-        const yearMatch = String(info?.year ?? hostDetail?.year ?? date).match(/\d{4}/);
+        const yearMatch = String(info?.year ?? info?.initialMovie?.year ?? hostDetail?.year ?? date).match(/\d{4}/);
         const year = yearMatch ? yearMatch[0] : "";
-        const maker = String(info?.maker ?? hostDetail?.maker ?? "").trim();
-        const series = String(info?.series ?? hostDetail?.series ?? "").trim();
-        const tags = normalizeMetaTags(info?.tags ?? hostDetail?.tags);
-        const coverUrl = String(info?.coverUrl ?? info?.cover ?? hostDetail?.coverUrl ?? hostDetail?.cover ?? "").trim();
+        const rawFc2Seller = String(fc2Root?.querySelector?.('[data-jhs-role="seller"]')?.textContent ?? "")
+            .replace(/^\s*(?:卖家|賣家|片商)\s*[:：]\s*/u, "")
+            .trim();
+        const maker = String(info?.maker || "").trim()
+            || String(info?.initialMovie?.maker || "").trim()
+            || rawFc2Seller
+            || String(hostDetail?.maker || "").trim();
+        const series = String(info?.series || "").trim()
+            || String(info?.initialMovie?.series || "").trim()
+            || String(hostDetail?.series || "").trim();
+        const tags = normalizeMetaTags(info?.tags ?? info?.initialMovie?.tags ?? hostDetail?.tags);
+        const rawFc2Cover = String(fc2Root?.querySelector?.('[data-jhs-role="main-preview"] img')?.getAttribute?.("src") ?? "").trim();
+        const coverUrl = String(info?.coverUrl || info?.cover || "").trim()
+            || String(info?.initialMovie?.coverUrl || info?.initialMovie?.cover || "").trim()
+            || rawFc2Cover
+            || String(hostDetail?.coverUrl || hostDetail?.cover || "").trim();
 
         /** @type {Record<string, any>} */
         const snapshot = {
@@ -691,7 +711,7 @@ export class UnifiedOfflineController {
         ];
         const usesTitleZh = templateUses115Variable(templates, "titlezh");
 
-        if (snapshot.code && !is115Fc2Code(snapshot.code) && this.movie && (typeof this.movie.resolve === "function" || typeof this.movie.detail === "function")) {
+        if (snapshot.code && this.movie && (typeof this.movie.resolve === "function" || typeof this.movie.detail === "function")) {
             const referencedVars = extractTemplateVariables(templates);
             const missingFields = [...referencedVars].filter((name) => TEMPLATE_META_FIELDS.has(name) && isTemplateFieldMissing(snapshot, name));
             if (usesTitleZh && !snapshot.titleZh && isTemplateFieldMissing(snapshot, "title") && !missingFields.includes("title")) {
@@ -727,7 +747,7 @@ export class UnifiedOfflineController {
                         let enrichedAny = false;
                         const fillString = (/** @type {string} */ key, /** @type {unknown} */ candidate) => {
                             if (snapshot[key]) return;
-                            const value = String(candidate ?? "").trim();
+                            const value = key === "title" ? cleanMetadataTitle(candidate) : String(candidate ?? "").trim();
                             if (value) {
                                 snapshot[key] = value;
                                 enrichedAny = true;
@@ -1039,6 +1059,7 @@ export class UnifiedOfflineController {
         const items = [];
         let offset = 0;
         let path = "";
+        let truncated = false;
         for (let page = 0; page < maxPages; page++) {
             if (!active()) throw new JhsError("ABORTED", "界面已关闭，停止目录快照");
             const res = await this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope: this.scope });
@@ -1050,10 +1071,15 @@ export class UnifiedOfflineController {
             const pageItems = Array.isArray(res?.items) ? res.items : [];
             items.push(...pageItems);
             const nextOffset = typeof res?.nextOffset === "number" ? res.nextOffset : offset + pageItems.length;
-            if (!res?.hasMore || !pageItems.length || nextOffset <= offset) break;
+            const hasMore = Boolean(res?.hasMore);
+            if (!hasMore || !pageItems.length || nextOffset <= offset) {
+                truncated = false;
+                break;
+            }
+            truncated = hasMore;
             offset = nextOffset;
         }
-        return { items, path };
+        return { items, path, truncated };
     }
 
     /** Capture pre-submission top-level item IDs and up to 3 same-code folder snapshots.
@@ -1062,7 +1088,7 @@ export class UnifiedOfflineController {
      */
     async captureBeforeOrganizeSnapshot(targetFolderId, carNum, active) {
         if (typeof this.offline?.listDirectory !== "function") {
-            return { beforeIds: /** @type {string[]} */ ([]), beforeFolderIds: /** @type {any[]} */ ([]), folderPath: "" };
+            return { beforeIds: /** @type {string[]} */ ([]), beforeFolderIds: /** @type {any[]} */ ([]), folderPath: "", snapshotTruncated: false, snapshotFailed: false };
         }
         try {
             const rootDir = await this.listDirectoryPages(targetFolderId, MAX_BEFORE_DIR_PAGES, active);
@@ -1076,11 +1102,13 @@ export class UnifiedOfflineController {
 
             /** @type {Array<{folderId:string, name:string, code:string, childIds:string[]}>} */
             const beforeFolderIds = [];
+            let subTruncated = false;
             for (const folder of matchingFolders) {
                 if (!active()) break;
                 const folderId = readDirectoryEntryId(folder);
                 try {
                     const subDir = await this.listDirectoryPages(folderId, MAX_BEFORE_SUBFOLDER_PAGES, active);
+                    if (subDir.truncated) subTruncated = true;
                     const childIds = [...new Set(subDir.items.map(readDirectoryEntryId).filter(Boolean))];
                     beforeFolderIds.push({
                         folderId,
@@ -1094,10 +1122,16 @@ export class UnifiedOfflineController {
                     this.recordError("offline-before-folder-snapshot", subError);
                 }
             }
-            return { beforeIds, beforeFolderIds, folderPath: rootDir.path };
+            return {
+                beforeIds,
+                beforeFolderIds,
+                folderPath: rootDir.path,
+                snapshotTruncated: Boolean(rootDir.truncated || subTruncated),
+                snapshotFailed: false,
+            };
         } catch (error) {
             this.recordError("offline-before-snapshot", error);
-            return { beforeIds: [], beforeFolderIds: [], folderPath: "" };
+            return { beforeIds: [], beforeFolderIds: [], folderPath: "", snapshotTruncated: false, snapshotFailed: true };
         }
     }
 
@@ -1396,8 +1430,8 @@ export class UnifiedOfflineController {
                 let metaSnapshot = null;
                 /** @type {{targetFolderId:string, targetFolderPath:string, submitFolderId:string, pendingTargetDirPath:string, pendingDirFromTemplate?:boolean, tier:string} | null} */
                 let resolvedTarget = null;
-                /** @type {{beforeIds:string[], beforeFolderIds:any[], folderPath:string}} */
-                let beforeSnapshot = { beforeIds: [], beforeFolderIds: [], folderPath: "" };
+                /** @type {{beforeIds:string[], beforeFolderIds:any[], folderPath:string, snapshotTruncated:boolean, snapshotFailed:boolean}} */
+                let beforeSnapshot = { beforeIds: [], beforeFolderIds: [], folderPath: "", snapshotTruncated: false, snapshotFailed: false };
 
                 if (isOne115) {
                     const restorePendingReceipt = async () => {
@@ -1519,11 +1553,14 @@ export class UnifiedOfflineController {
                         if (!finalAccountId) {
                             this.recordError("offline-organize-account-missing", new Error("缺少 115 账号 ID，已跳过离线整理入队"));
                         } else {
+                            const submittedInfoHash = String(submitResult?.infoHash ?? "").trim();
                             await this.organize.enqueue({
                                 accountId: finalAccountId,
                                 carNum: info.carNum,
                                 resourceUrl: resource,
                                 taskId: String(submitResult?.taskId ?? "").trim(),
+                                taskName: String(submitResult?.name ?? "").trim(),
+                                ...(submittedInfoHash ? { infoHash: submittedInfoHash } : {}),
                                 targetFolderId: resolvedTarget.targetFolderId,
                                 targetFolderPath: resolvedTarget.targetFolderPath,
                                 pendingTargetDirPath: resolvedTarget.pendingTargetDirPath || "",
@@ -1531,6 +1568,8 @@ export class UnifiedOfflineController {
                                 pendingDirFromTemplate: Boolean(resolvedTarget.pendingTargetDirPath && resolvedTarget.tier !== "actor-folder" && resolvedTarget.pendingDirFromTemplate !== false),
                                 beforeIds: beforeSnapshot.beforeIds,
                                 beforeFolderIds: beforeSnapshot.beforeFolderIds,
+                                beforeSnapshotTruncated: Boolean(beforeSnapshot.snapshotTruncated),
+                                beforeSnapshotFailed: Boolean(beforeSnapshot.snapshotFailed),
                                 meta: metaSnapshot ?? { metaSource: "none" },
                                 verified: Boolean(metaSnapshot?.code || normalizeOrganizeCode(info.carNum)),
                                 autoOrganize: organizeSettings.autoOrganize,
