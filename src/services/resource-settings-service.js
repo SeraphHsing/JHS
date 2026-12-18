@@ -20,6 +20,9 @@ export const ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT = "云下载/${actor}";
 export const ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT = "${code}${suffix}";
 export const ONE115_OFFLINE_MIN_SIZE_DEFAULT = 150;
 export const ONE115_OFFLINE_MIN_SIZE_MAX = 100000;
+export const ONE115_SCRAPE_EXTRAFANART_DEFAULT = 6;
+export const ONE115_SCRAPE_EXTRAFANART_MIN = 1;
+export const ONE115_SCRAPE_EXTRAFANART_MAX = 15;
 const INVALID_115_DIR_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INVALID_115_DIR_NAME_CHARS = /[\\:*?"<>|]/;
 
@@ -120,10 +123,24 @@ export function normalizeOneOneFiveOfflineMinSizeMb(value) {
     });
 }
 
+/** Normalize the extrafanart download limit (1..15) for 115 offline scraping.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveScrapeExtrafanartLimit(value) {
+    if (value == null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")) {
+        return ONE115_SCRAPE_EXTRAFANART_DEFAULT;
+    }
+    return parseFiniteNumberSetting(value, ONE115_SCRAPE_EXTRAFANART_DEFAULT, {
+        min: ONE115_SCRAPE_EXTRAFANART_MIN,
+        max: ONE115_SCRAPE_EXTRAFANART_MAX,
+    });
+}
+
 /** Normalize one canonical cloud setting before it reaches storage. */
 /** @param {string} key @param {unknown} value */
 export function normalizeCloudSetting(key, value) {
-    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten"].includes(key)) return parseBooleanSetting(value, false);
+    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten", "enable115OfflineScrape", "enable115ScrapeExtrafanart"].includes(key)) return parseBooleanSetting(value, false);
+    if (key === "enable115ScrapeThumb") return parseBooleanSetting(value, true);
     if (key === "offlineProviderMode") return ["ask", "123", "115"].includes(String(value)) ? String(value) : "ask";
     if (key === "oneOneFiveConcurrency") return parseFiniteNumberSetting(value, 6, { min: 1, max: 10 });
     if (key === "oneOneFiveCacheMinutes") return parseFiniteNumberSetting(value, 60, { min: 1, max: 1440 });
@@ -140,6 +157,7 @@ export function normalizeCloudSetting(key, value) {
     if (key === "oneOneFiveOfflineDirTemplate") return normalizeOneOneFiveOfflineDirTemplate(value);
     if (key === "oneOneFiveOfflineFolderTemplate") return normalizeOneOneFiveOfflineFolderTemplate(value);
     if (key === "oneOneFiveOfflineMinSizeMb") return normalizeOneOneFiveOfflineMinSizeMb(value);
+    if (key === "oneOneFiveScrapeExtrafanartLimit") return normalizeOneOneFiveScrapeExtrafanartLimit(value);
     throw new TypeError(`未知云盘设置: ${key}`);
 }
 
@@ -268,6 +286,10 @@ export class ResourceSettingsService {
             oneOneFiveOfflineFolderTemplate: readSafe(() => normalizeOneOneFiveOfflineFolderTemplate(settings.oneOneFiveOfflineFolderTemplate), ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT),
             enable115OfflineFlatten: parseBooleanSetting(settings.enable115OfflineFlatten, false),
             oneOneFiveOfflineMinSizeMb: normalizeOneOneFiveOfflineMinSizeMb(settings.oneOneFiveOfflineMinSizeMb),
+            enable115OfflineScrape: parseBooleanSetting(settings.enable115OfflineScrape, false),
+            enable115ScrapeThumb: parseBooleanSetting(settings.enable115ScrapeThumb, true),
+            enable115ScrapeExtrafanart: parseBooleanSetting(settings.enable115ScrapeExtrafanart, false),
+            oneOneFiveScrapeExtrafanartLimit: normalizeOneOneFiveScrapeExtrafanartLimit(settings.oneOneFiveScrapeExtrafanartLimit),
         };
     }
     async saveCloudSetting(/** @type {string} */ key, /** @type {unknown} */ value) {
@@ -282,6 +304,7 @@ export class ResourceSettingsService {
             "oneOneFivePlayerMode", "oneOneFiveSubtitleDefaultDir", "oneOneFiveSubtitleLangSuffix",
             "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "oneOneFiveOfflineDirTemplate",
             "oneOneFiveOfflineFolderTemplate", "enable115OfflineFlatten", "oneOneFiveOfflineMinSizeMb",
+            "enable115OfflineScrape", "enable115ScrapeThumb", "enable115ScrapeExtrafanart", "oneOneFiveScrapeExtrafanartLimit",
         ])) {
             if (Object.hasOwn(value, key)) Object.assign(normalized, { [key]: normalizeCloudSetting(key, value[key]) });
         }

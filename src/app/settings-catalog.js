@@ -28,6 +28,9 @@ import {
     ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT,
     ONE115_OFFLINE_MIN_SIZE_DEFAULT,
     ONE115_OFFLINE_MIN_SIZE_MAX,
+    ONE115_SCRAPE_EXTRAFANART_DEFAULT,
+    ONE115_SCRAPE_EXTRAFANART_MAX,
+    ONE115_SCRAPE_EXTRAFANART_MIN,
     ONE115_PLAYER_MODES,
     ONE115_SEARCH_SCOPE_MODES,
     SUBTITLE_LANG_SUFFIXES,
@@ -347,5 +350,36 @@ export function registerDefaultSettings(registry) {
         effect: "live", surfaces: [], section: "cloud",
         normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveOfflineMinSizeMb", value),
         validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= ONE115_OFFLINE_MIN_SIZE_MAX,
+    });
+
+    // ---- 115 媒体库刮削包（UI-02② 二级弹窗承载，不平铺主设置页） ----
+    registry.register({
+        key: "enable115OfflineScrape", owner: "OfflineFeature", label: "离线后自动刮削",
+        description: "115 离线整理落盘后自动生成 NFO 与封面资产",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115OfflineScrape", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "enable115ScrapeThumb", owner: "OfflineFeature", label: "刮削横向缩略图",
+        description: "额外生成 thumb.jpg（共享目录为 <视频基名>-thumb.jpg）",
+        type: "boolean", defaultValue: true, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115ScrapeThumb", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "enable115ScrapeExtrafanart", owner: "OfflineFeature", label: "下载剧照（extrafanart）",
+        description: "仅在独立作品目录下载剧照至 extrafanart/ 子目录",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115ScrapeExtrafanart", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "oneOneFiveScrapeExtrafanartLimit", owner: "OfflineFeature", label: "剧照下载上限",
+        description: "单部作品最多下载剧照数量（1–15 张）",
+        type: "number", defaultValue: ONE115_SCRAPE_EXTRAFANART_DEFAULT, min: ONE115_SCRAPE_EXTRAFANART_MIN, max: ONE115_SCRAPE_EXTRAFANART_MAX, step: 1, integer: true,
+        effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveScrapeExtrafanartLimit", value),
+        validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= ONE115_SCRAPE_EXTRAFANART_MIN && Number(value) <= ONE115_SCRAPE_EXTRAFANART_MAX,
     });
 }

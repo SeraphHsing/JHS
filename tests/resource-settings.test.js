@@ -198,6 +198,8 @@ describe("115 cloud layout, sync validation and subdialog draft shell", () => {
             expect(root.find('[data-jhs-115-subdialogs]').prop("hidden")).toBe(false);
             expect(root.find('[data-jhs-115-subdialog="organize"]')).toHaveLength(1);
             expect(root.find('[data-jhs-115-subdialog-summary="organize"]').text()).toBe("未开启");
+            expect(root.find('[data-jhs-115-subdialog="scrape"]')).toHaveLength(1);
+            expect(root.find('[data-jhs-115-subdialog-summary="scrape"]').text()).toBe("未开启");
 
             // Empty custom entry list keeps the subdialog host hidden.
             root.data("jhsOne115SubdialogEntries", []);
