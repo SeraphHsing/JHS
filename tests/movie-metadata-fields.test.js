@@ -257,6 +257,202 @@ describe("JavDB host metadata fields (maker / series / tags)", () => {
             maker: "独立无value卖家",
         });
     });
+
+    it("extracts coverUrl, originalTitle, duration, score, and deduplicated stills while blocking recommendation noise", () => {
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="column-video-cover">
+                    <img class="video-cover" data-src="https://img.example/rhe951l4q/covers/ssis001.jpg" src="/placeholder.jpg">
+                </div>
+                <div class="column-video-info">
+                    <a title="複製番號" data-clipboard-text="SSIS-001">SSIS-001</a>
+                    <h2 class="title is-4">
+                        <strong class="current-title">SSIS-001 中文译名</strong>
+                    </h2>
+                    <div class="origin-title">  SSIS-001 原題タイトル  </div>
+                </div>
+                <div class="movie-panel-info">
+                    <div class="panel-block"><strong>時長:</strong><span class="value">125 分鐘</span></div>
+                    <div class="panel-block"><strong>評分:</strong><span class="value">4.35分, 由312人評價</span></div>
+                </div>
+                <div class="tile-images preview-images">
+                    <a class="tile-item" href="https://img.example/rhe951l4q/covers/ssis001.jpg"><img src="/t0.jpg"></a>
+                    <a class="tile-item" href="/samples/s1.jpg"><img src="/t1.jpg"></a>
+                    <a class="tile-item" href="https://cdn.example/s2.jpg"><img src="/t2.jpg"></a>
+                    <a class="tile-item" href="https://cdn.example/s2.jpg"><img src="/t2dup.jpg"></a>
+                    <a class="tile-item" href="https://javdb.com/v/other"><img src="/nav.jpg"></a>
+                    <a class="preview-video-container" href="https://cdn.example/video-poster.jpg"><img src="/vp.jpg"></a>
+                    <span class="screen-container"><a class="tile-item" href="https://ad.example/ad.jpg"><img src="/ad.jpg"></a></span>
+                </div>
+                <div class="movie-list">
+                    <div class="item">
+                        <img class="video-cover" src="https://wrong.example/list-cover.jpg">
+                        <div class="origin-title">推荐区污染原题</div>
+                        <div class="panel-block"><strong>時長:</strong><span class="value">999 分鐘</span></div>
+                        <div class="panel-block"><strong>評分:</strong><span class="value">1.1分</span></div>
+                        <div class="tile-images"><a class="tile-item" href="https://wrong.example/list-still.jpg"><img src="/w.jpg"></a></div>
+                    </div>
+                </div>
+                <div class="masonry">
+                    <div class="origin-title">瀑布流污染原题</div>
+                    <div class="tile-images"><a class="tile-item" href="https://wrong.example/masonry-still.jpg"><img src="/m.jpg"></a></div>
+                </div>
+            </div>
+        `;
+
+        const info = new JavDbHostAdapter(document, new URL("https://javdb.com/v/ssis001")).readMovieInfo();
+        expect(info).toMatchObject({
+            carNum: "SSIS-001",
+            title: "SSIS-001 中文译名",
+            originalTitle: "SSIS-001 原題タイトル",
+            coverUrl: "https://c0.jdbstatic.com/covers/ssis001.jpg",
+            duration: 125,
+            score: 4.35,
+            stills: [
+                "https://javdb.com/samples/s1.jpg",
+                "https://cdn.example/s2.jpg",
+            ],
+        });
+        expect(Object.isFrozen(info)).toBe(true);
+        expect(Object.isFrozen(info?.stills)).toBe(true);
+        expect(JSON.parse(JSON.stringify(info))).toEqual(info);
+    });
+
+    it("normalizes missing or unparseable duration/score to null, avoids misparsing counts/dates, and supports preview img fallback", () => {
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">ABP-555</div>
+                <div class="origin-title">   </div>
+                <div class="panel-block"><strong>时长:</strong><span class="value">未知</span></div>
+                <div class="panel-block"><strong>评分:</strong><span class="value">由 312 人評價</span></div>
+                <div class="preview-images">
+                    <img data-src="https://cdn.example/fallback-1.jpg" src="/loading.gif">
+                    <img src="javascript:alert(1)">
+                    <img src="/relative-2.jpg">
+                </div>
+                <div class="tile-images tile-small">
+                    <a class="tile-item" href="/v/rec99"><span class="video-number">REC-99</span><img src="/rec99.jpg"></a>
+                </div>
+            </div>
+        `;
+        const infoA = new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp555")).readMovieInfo();
+        expect(infoA).toMatchObject({
+            carNum: "ABP-555",
+            coverUrl: "",
+            originalTitle: "",
+            duration: null,
+            score: null,
+            stills: ["https://cdn.example/fallback-1.jpg", "https://javdb.com/relative-2.jpg"],
+        });
+        expect(JSON.parse(JSON.stringify(infoA))).toEqual(infoA);
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">ABP-556</div>
+                <div class="panel-block"><strong>評分:</strong><span class="value">2025-05-12</span></div>
+                <div class="panel-block"><strong>時長:</strong><span class="value">0 分钟</span></div>
+            </div>
+        `;
+        const infoB = new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp556")).readMovieInfo();
+        expect(infoB).toMatchObject({
+            coverUrl: "",
+            originalTitle: "",
+            duration: null,
+            score: null,
+            stills: [],
+        });
+        expect(JSON.parse(JSON.stringify(infoB))).toEqual(infoB);
+    });
+
+    it("blocks leading recommendation blocks before detail root and handles score format variants and bounds", () => {
+        document.body.innerHTML = `
+            <div class="movie-list">
+                <div class="item">
+                    <img class="video-cover" src="https://wrong.example/leading-cover.jpg">
+                    <div class="origin-title">前置推荐原题</div>
+                    <div class="panel-block"><strong>時長:</strong><span class="value">99 分钟</span></div>
+                    <div class="panel-block"><strong>評分:</strong><span class="value">9.9分</span></div>
+                    <div class="tile-images"><a class="tile-item" href="https://wrong.example/leading-still.jpg"><img src="/w.jpg"></a></div>
+                </div>
+            </div>
+            <div class="masonry">
+                <div class="origin-title">前置瀑布流原题</div>
+                <div class="tile-images"><a class="tile-item" href="https://wrong.example/leading-masonry.jpg"><img src="/m.jpg"></a></div>
+            </div>
+            <div class="video-detail">
+                <div class="video-id">ABP-557</div>
+                <div class="panel-block"><strong>評分:</strong><span class="value">4.35 / 5</span></div>
+                <div class="panel-block"><strong>類別:</strong><span class="value"><a href="/tags/1">单体</a><a href="/tags/1">单体</a></span></div>
+            </div>
+        `;
+        const infoSlash = new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp557")).readMovieInfo();
+        expect(infoSlash).toMatchObject({
+            carNum: "ABP-557",
+            coverUrl: "",
+            originalTitle: "",
+            duration: null,
+            score: 4.35,
+            tags: ["单体"],
+            stills: [],
+        });
+        expect(Object.isFrozen(infoSlash?.tags)).toBe(true);
+        expect(Object.isFrozen(infoSlash?.stills)).toBe(true);
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">ABP-558</div>
+                <div class="panel-block"><strong>評分:</strong><span class="value">4.6 (120人評價)</span></div>
+            </div>
+        `;
+        expect(new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp558")).readMovieInfo()?.score).toBe(4.6);
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">ABP-559</div>
+                <div class="panel-block"><strong>評分:</strong><span class="value">10.5分</span></div>
+            </div>
+        `;
+        expect(new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp559")).readMovieInfo()?.score).toBeNull();
+    });
+
+    it("rejects date/HH:MM:SS duration, handles space-separated ratings vs MM/DD/YYYY dates, and filters placeholder images", () => {
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">ABP-560</div>
+                <div class="column-video-cover">
+                    <img class="video-cover" src="/assets/placeholder.png">
+                </div>
+                <div class="panel-block"><strong>時長:</strong><span class="value">2025-05-12</span></div>
+                <div class="panel-block"><strong>評分:</strong><span class="value">4.35 312人評價</span></div>
+                <div class="preview-images">
+                    <img src="/loading.gif">
+                    <img src="/assets/placeholder.png">
+                    <img src="/images/spinner.svg">
+                    <img data-src="https://cdn.example/real-still.jpg" src="/blank.png">
+                </div>
+            </div>
+        `;
+        const infoA = new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp560")).readMovieInfo();
+        expect(infoA).toMatchObject({
+            coverUrl: "",
+            duration: null,
+            score: 4.35,
+            stills: ["https://cdn.example/real-still.jpg"],
+        });
+
+        document.body.innerHTML = `
+            <div class="video-detail">
+                <div class="video-id">ABP-561</div>
+                <div class="panel-block"><strong>时长:</strong><span class="value">01:45:00</span></div>
+                <div class="panel-block"><strong>评分:</strong><span class="value">05/12/2025</span></div>
+            </div>
+        `;
+        const infoB = new JavDbHostAdapter(document, new URL("https://javdb.com/v/abp561")).readMovieInfo();
+        expect(infoB).toMatchObject({
+            duration: null,
+            score: null,
+        });
+    });
 });
 
 describe("JavBus host metadata fields (maker / series / tags)", () => {
@@ -368,6 +564,86 @@ describe("JavBus host metadata fields (maker / series / tags)", () => {
             series: "",
             tags: [],
         });
+    });
+
+    it("extracts normalized coverUrl and deduplicated stills via readJavBusDetailImageSequence while keeping freeze and JSON round-trip", () => {
+        document.body.innerHTML = `
+            <main class="container">
+                <h3>SONE-010 封面与剧照样本</h3>
+                <div class="row movie">
+                    <div class="screencap">
+                        <a class="bigImage" href="/pics/cover/sone010.jpg">
+                            <img data-src="/pics/cover/sone010_b.jpg" src="/pics/thumb/sone010.jpg">
+                        </a>
+                    </div>
+                    <div class="info">
+                        <p><span class="header">識別碼:</span> SONE-010</p>
+                    </div>
+                </div>
+                <div id="sample-waterfall">
+                    <a class="sample-box" href="https://www.javbus.com/pics/cover/sone010_b.jpg"><img src="/t0.jpg"></a>
+                    <a class="sample-box" href="https://www.prestige-av.com/images/corner/goods/s1/sample1.jpg"><img src="/t1.jpg"></a>
+                    <a class="sample-box" href="/pics/sample/sone010_2.jpg"><img src="/t2.jpg"></a>
+                    <a class="sample-box" href="/pics/sample/sone010_2.jpg"><img src="/t2dup.jpg"></a>
+                    <div class="screen-container"><a class="sample-box" href="https://ad.example/ad.jpg"><img src="/ad.jpg"></a></div>
+                </div>
+            </main>
+        `;
+        const info = new JavBusHostAdapter(document, new URL("https://www.javbus.com/SONE-010")).readMovieInfo();
+        expect(info).toMatchObject({
+            carNum: "SONE-010",
+            coverUrl: "https://www.javbus.com/pics/cover/sone010_b.jpg",
+            stills: [
+                "https://image.mgstage.com/images/s1/sample1.jpg",
+                "https://www.javbus.com/pics/sample/sone010_2.jpg",
+            ],
+        });
+        expect(Object.isFrozen(info)).toBe(true);
+        expect(Object.isFrozen(info?.stills)).toBe(true);
+        expect(JSON.parse(JSON.stringify(info))).toEqual(info);
+
+        document.body.innerHTML = `
+            <main class="container">
+                <h3>SONE-011 无图样本</h3>
+                <div class="row movie"><div class="info"><p><span class="header">識別碼:</span> SONE-011</p></div></div>
+            </main>
+        `;
+        const minimal = new JavBusHostAdapter(document, new URL("https://www.javbus.com/SONE-011")).readMovieInfo();
+        expect(minimal).toMatchObject({ coverUrl: "", stills: [] });
+        expect(JSON.parse(JSON.stringify(minimal))).toEqual(minimal);
+    });
+
+    it("excludes hash-anchor self URLs and placeholder images from stills while preserving valid sample image fallbacks", () => {
+        document.body.innerHTML = `
+            <main class="container">
+                <h3>SONE-012 锚点与占位图样本</h3>
+                <div class="row movie">
+                    <div class="screencap">
+                        <a class="bigImage"><img src="/loading.gif"></a>
+                    </div>
+                    <div class="info">
+                        <p><span class="header">識別碼:</span> SONE-012</p>
+                    </div>
+                </div>
+                <div id="sample-waterfall">
+                    <a class="sample-box" href="#"><img src="/loading.gif"></a>
+                    <a class="sample-box" href="#"><img src="/assets/placeholder.png"></a>
+                    <a class="sample-box" href="/SONE-012#tab"><img src="/images/spinner.gif"></a>
+                    <a class="sample-box" href="#"><img data-src="https://www.javbus.com/pics/sample/sone012_1.jpg" src="/loading.gif"></a>
+                    <a class="sample-box" href="https://www.javbus.com/pics/sample/sone012_2.jpg"><img src="/t2.jpg"></a>
+                </div>
+            </main>
+        `;
+        const info = new JavBusHostAdapter(document, new URL("https://www.javbus.com/SONE-012")).readMovieInfo();
+        expect(info).toMatchObject({
+            carNum: "SONE-012",
+            coverUrl: "",
+            stills: [
+                "https://www.javbus.com/pics/sample/sone012_1.jpg",
+                "https://www.javbus.com/pics/sample/sone012_2.jpg",
+            ],
+        });
+        expect(JSON.parse(JSON.stringify(info))).toEqual(info);
     });
 });
 

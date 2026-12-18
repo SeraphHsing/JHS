@@ -14,6 +14,70 @@ function cleanJavBusMetadataText(value) {
     return String(value ?? "").replace(/\s+/g, " ").trim();
 }
 
+const JAVBUS_PLACEHOLDER_IMAGE_PATH_RE = /(?:^|\/)(?:loading|placeholder|spinner|blank|spacer|transparent)(?:\/|$)|(?:^|[/._-])(?:loading|placeholder|spinner|blank|spacer|transparent)(?:[-_.]|$)/i;
+
+/** @param {string | null | undefined} rawUrl @param {string} baseUrl */
+function resolveJavBusImageUrl(rawUrl, baseUrl) {
+    const raw = cleanJavBusMetadataText(rawUrl);
+    if (!raw || raw.startsWith("#") || /^javascript:/i.test(raw)) return "";
+    try {
+        const url = new URL(raw, baseUrl || "https://www.javbus.com");
+        if (url.origin === "https://www.prestige-av.com" && !url.username && !url.password && url.pathname.startsWith("/images/corner/goods/")) {
+            url.hostname = "image.mgstage.com";
+            url.pathname = "/images/" + url.pathname.slice("/images/corner/goods/".length);
+        }
+        if (!["http:", "https:"].includes(url.protocol)) return "";
+        if (!url.pathname || url.pathname === "/" || JAVBUS_PLACEHOLDER_IMAGE_PATH_RE.test(url.pathname)) return "";
+        return url.href;
+    } catch {
+        return "";
+    }
+}
+
+/** @param {string} rawUrl */
+function stripUrlHash(rawUrl) {
+    try {
+        const url = new URL(rawUrl);
+        url.hash = "";
+        return url.href;
+    } catch {
+        return rawUrl.split("#")[0];
+    }
+}
+
+/** @param {Document | Element} root @param {string} baseUrl */
+function readJavBusDetailCoverUrl(root, baseUrl) {
+    for (const img of root.querySelectorAll("a.bigImage img, .bigImage img")) {
+        const resolved = resolveJavBusImageUrl(img.getAttribute("data-src"), baseUrl)
+            || resolveJavBusImageUrl(img.getAttribute("src"), baseUrl);
+        if (resolved) return resolved;
+    }
+    return "";
+}
+
+/** @param {Element | null} detailRoot @param {string} pageUrl @param {string} coverUrl @returns {readonly string[]} */
+function readJavBusDetailStills(detailRoot, pageUrl, coverUrl) {
+    const pageUrlNoHash = stripUrlHash(pageUrl);
+    /** @type {string[]} */
+    const stills = [];
+    const seen = new Set();
+    for (const entry of readJavBusDetailImageSequence(detailRoot, pageUrl)) {
+        const rawHref = cleanJavBusMetadataText(entry.trigger?.getAttribute?.("href"));
+        const hrefUsable = Boolean(rawHref && !rawHref.startsWith("#") && !/^javascript:/i.test(rawHref));
+        const resolvedEntry = hrefUsable ? resolveJavBusImageUrl(entry.url, pageUrl) : "";
+        let candidate = resolvedEntry && stripUrlHash(resolvedEntry) !== pageUrlNoHash ? resolvedEntry : "";
+        if (!candidate) {
+            const fallback = resolveJavBusImageUrl(entry.image?.getAttribute?.("data-src"), pageUrl)
+                || resolveJavBusImageUrl(entry.image?.getAttribute?.("src"), pageUrl);
+            if (fallback && stripUrlHash(fallback) !== pageUrlNoHash) candidate = fallback;
+        }
+        if (!candidate || candidate === coverUrl || seen.has(candidate)) continue;
+        seen.add(candidate);
+        stills.push(candidate);
+    }
+    return Object.freeze(stills);
+}
+
 /** @param {Element} element */
 function isJavBusActorNode(element) {
     return element.matches('[onmouseover*="star_"], a[href*="/star/"]')
@@ -219,7 +283,10 @@ export class JavBusHostAdapter {
         const publishTime = release?.parentElement?.textContent?.replace("發行日期:", "").trim() ?? "";
         const title = this.document.querySelector(".container > h3, .container > .row > h3")?.textContent?.trim() ?? "";
         const { maker, series, tags } = parseJavBusMovieMetadata(this.document);
-        return Object.freeze({ ...ref, title, actress, actors: "", publishTime, maker, series, tags });
+        const coverUrl = readJavBusDetailCoverUrl(this.document, this.location.href);
+        const detailRoot = this.locateDetailRoot() ?? this.document.body ?? this.document.documentElement;
+        const stills = readJavBusDetailStills(detailRoot, this.location.href, coverUrl);
+        return Object.freeze({ ...ref, title, coverUrl, actress, actors: "", publishTime, maker, series, tags, stills });
     }
     locateListRoot() { return this.document.querySelector(".masonry"); }
     locateListItems() { return [...(this.locateListRoot()?.querySelectorAll(":scope > .item, :scope > .movie-box") ?? [])]; }

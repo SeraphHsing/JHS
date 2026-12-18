@@ -155,6 +155,65 @@ function normalizeMetaTags(source) {
     return [];
 }
 
+/** @param {unknown} value @returns {number | null} */
+function normalizeMetaDuration(value) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+    if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
+    if (typeof value === "string") {
+        const matched = value.trim().match(/^(\d+)(?:\s*(?:分钟|分鐘|min(?:utes?)?))?$/iu);
+        if (!matched) return null;
+        const minutes = Number(matched[1]);
+        return Number.isFinite(minutes) && minutes > 0 ? minutes : null;
+    }
+    return null;
+}
+
+/** @param {unknown} value @returns {number | null} */
+function normalizeMetaScore(value) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+    if (typeof value === "number") return Number.isFinite(value) && value > 0 && value <= 10 ? value : null;
+    if (typeof value === "string") {
+        const text = value.trim();
+        if (!text || /^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}/.test(text)) return null;
+        const matched = text.match(/^(\d+(?:\.\d+)?)\s*(?:分)?(?:\s*\/\s*\d+(?:\.\d+)?)?$/u);
+        if (!matched) return null;
+        const score = Number(matched[1]);
+        return Number.isFinite(score) && score > 0 && score <= 10 ? score : null;
+    }
+    return null;
+}
+
+/** @param {unknown} source @param {string} [coverUrl] @returns {string[]} */
+function normalizeMetaStills(source, coverUrl = "") {
+    if (!Array.isArray(source)) return [];
+    /** @type {string[]} */
+    const out = [];
+    const seen = new Set();
+    for (const item of source) {
+        const raw = typeof item === "string"
+            ? item
+            : (item && typeof item === "object"
+                ? (/** @type {Record<string, unknown>} */ (item).url
+                    ?? /** @type {Record<string, unknown>} */ (item).large_url
+                    ?? /** @type {Record<string, unknown>} */ (item).src)
+                : "");
+        const url = String(raw ?? "").trim();
+        if (!url || url === coverUrl || seen.has(url)) continue;
+        seen.add(url);
+        out.push(url);
+    }
+    return out;
+}
+
+/** @param {unknown[]} sources @param {string} [coverUrl] @returns {string[]} */
+function firstNonEmptyStills(sources, coverUrl = "") {
+    for (const source of sources) {
+        const list = normalizeMetaStills(source, coverUrl);
+        if (list.length) return list;
+    }
+    return [];
+}
+
 /** @param {string[]} templates @returns {Set<string>} */
 function extractTemplateVariables(templates) {
     /** @type {Set<string>} */
@@ -172,12 +231,16 @@ function extractTemplateVariables(templates) {
 function hasAnyPageMetadata(snapshot) {
     return Boolean(
         snapshot.title
+        || snapshot.originalTitle
         || snapshot.actor
         || snapshot.date
         || snapshot.maker
         || snapshot.series
         || snapshot.tags?.length
         || snapshot.coverUrl
+        || snapshot.duration
+        || snapshot.score
+        || snapshot.stills?.length
     );
 }
 
@@ -600,7 +663,16 @@ export class UnifiedOfflineController {
         // Merge detail host metadata only when its carNum matches (prevents list cards stealing detail state).
         /** @type {Record<string, any> | null} */
         let hostDetail = null;
-        if (info?.maker == null || info?.series == null || info?.tags == null || info?.coverUrl == null) {
+        if (
+            info?.maker == null
+            || info?.series == null
+            || info?.tags == null
+            || info?.coverUrl == null
+            || info?.originalTitle == null
+            || info?.duration == null
+            || info?.score == null
+            || info?.stills == null
+        ) {
             const candidate = this.hostAdapter?.readMovieInfo?.();
             const targetIdentity = normalizeCarNum(carNum) || carNum.toUpperCase();
             const candidateIdentity = normalizeCarNum(candidate?.carNum) || String(candidate?.carNum ?? "").trim().toUpperCase();
@@ -617,6 +689,9 @@ export class UnifiedOfflineController {
             || cleanMetadataTitle(fc2Root?.querySelector?.(".jhs-fc2-title .current-title, .jhs-fc2-title strong")?.textContent)
             || cleanMetadataTitle(hostDetail?.title);
         const title = listItem ? cleanMetadataTitle(readOriginalCardTitle(listItem, rawTitle)) : rawTitle;
+        const originalTitle = cleanMetadataTitle(info?.originalTitle ?? info?.origin_title)
+            || cleanMetadataTitle(info?.initialMovie?.originalTitle ?? info?.initialMovie?.origin_title)
+            || cleanMetadataTitle(hostDetail?.originalTitle ?? hostDetail?.origin_title);
         const explicitTitleZh = cleanMetadataTitle(info?.titleZh ?? info?.titlezh);
         const titleZh = explicitTitleZh || readRenderedPageTitleZh({
             document: this.document,
@@ -666,17 +741,33 @@ export class UnifiedOfflineController {
             || String(info?.initialMovie?.series || "").trim()
             || String(hostDetail?.series || "").trim();
         const tags = normalizeMetaTags(info?.tags ?? info?.initialMovie?.tags ?? hostDetail?.tags);
-        const rawFc2Cover = String(fc2Root?.querySelector?.('[data-jhs-role="main-preview"] img')?.getAttribute?.("src") ?? "").trim();
+        const rawFc2Cover = String(
+            fc2Root?.querySelector?.('[data-jhs-role="main-preview"] img')?.getAttribute?.("data-src")
+            || fc2Root?.querySelector?.('[data-jhs-role="main-preview"] img')?.getAttribute?.("src")
+            || "",
+        ).trim();
         const coverUrl = String(info?.coverUrl || info?.cover || "").trim()
             || String(info?.initialMovie?.coverUrl || info?.initialMovie?.cover || "").trim()
             || rawFc2Cover
             || String(hostDetail?.coverUrl || hostDetail?.cover || "").trim();
+        const duration = normalizeMetaDuration(info?.duration)
+            ?? normalizeMetaDuration(info?.initialMovie?.duration)
+            ?? normalizeMetaDuration(hostDetail?.duration);
+        const score = normalizeMetaScore(info?.score)
+            ?? normalizeMetaScore(info?.initialMovie?.score)
+            ?? normalizeMetaScore(hostDetail?.score);
+        const stills = firstNonEmptyStills([
+            info?.stills ?? info?.imageUrls,
+            info?.initialMovie?.stills ?? info?.initialMovie?.imageUrls,
+            hostDetail?.stills ?? hostDetail?.imageUrls,
+        ], coverUrl);
 
         /** @type {Record<string, any>} */
         const snapshot = {
             code,
             carNum,
             title,
+            originalTitle,
             titleZh,
             actor: actors[0] || "",
             actors,
@@ -686,6 +777,9 @@ export class UnifiedOfflineController {
             series,
             tags,
             coverUrl,
+            duration,
+            score,
+            stills,
             metaSource: isFc2 ? "fc2" : "none",
         };
         if (!isFc2 && hasAnyPageMetadata(snapshot)) snapshot.metaSource = "page";
@@ -747,13 +841,14 @@ export class UnifiedOfflineController {
                         let enrichedAny = false;
                         const fillString = (/** @type {string} */ key, /** @type {unknown} */ candidate) => {
                             if (snapshot[key]) return;
-                            const value = key === "title" ? cleanMetadataTitle(candidate) : String(candidate ?? "").trim();
+                            const value = (key === "title" || key === "originalTitle") ? cleanMetadataTitle(candidate) : String(candidate ?? "").trim();
                             if (value) {
                                 snapshot[key] = value;
                                 enrichedAny = true;
                             }
                         };
                         fillString("title", merged.title);
+                        fillString("originalTitle", merged.originalTitle ?? merged.origin_title);
                         if (!snapshot.actor && !snapshot.actors.length) {
                             const enrichedActors = extractActorNames(merged.actress ?? merged.actor ?? merged.actors);
                             if (enrichedActors.length) {
@@ -786,6 +881,27 @@ export class UnifiedOfflineController {
                             }
                         }
                         fillString("coverUrl", merged.coverUrl ?? merged.cover);
+                        if (snapshot.duration == null) {
+                            const enrichedDuration = normalizeMetaDuration(merged.duration);
+                            if (enrichedDuration != null) {
+                                snapshot.duration = enrichedDuration;
+                                enrichedAny = true;
+                            }
+                        }
+                        if (snapshot.score == null) {
+                            const enrichedScore = normalizeMetaScore(merged.score);
+                            if (enrichedScore != null) {
+                                snapshot.score = enrichedScore;
+                                enrichedAny = true;
+                            }
+                        }
+                        if (!Array.isArray(snapshot.stills) || !snapshot.stills.length) {
+                            const enrichedStills = normalizeMetaStills(merged.stills ?? merged.imageUrls, snapshot.coverUrl);
+                            if (enrichedStills.length) {
+                                snapshot.stills = enrichedStills;
+                                enrichedAny = true;
+                            }
+                        }
 
                         if (enrichedAny) {
                             const providerName = String(merged.providerId || resolvedRef?.providerId || "javdb").trim().toLowerCase() || "javdb";

@@ -86,6 +86,19 @@ const JAVDB_DETAIL_TITLE_SELECTORS = Object.freeze([
     "h2.title",
     ".video-title",
 ]);
+const JAVDB_DETAIL_ORIGIN_TITLE_SELECTORS = Object.freeze([
+    ".column-video-info .origin-title",
+    ".video-detail .origin-title",
+    ".origin-title",
+    ".original-title",
+]);
+const JAVDB_DETAIL_COVER_SELECTORS = Object.freeze([
+    ".column-video-cover img.video-cover",
+    ".column-video-cover img",
+    ".video-cover img",
+    "img.video-cover",
+    ".video-meta-panel .video-cover",
+]);
 
 /** @param {string | null | undefined} value */
 function cleanJavDbMetadataText(value) {
@@ -132,14 +145,107 @@ function readJavDbPublishTime(root) {
     return legacyLabel?.parentElement?.querySelector(".value")?.textContent?.trim() ?? "";
 }
 
-/** Extract maker, series, and deduplicated tags from JavDB detail `.panel-block` nodes.
+const JAVDB_PLACEHOLDER_IMAGE_PATH_RE = /(?:^|\/)(?:loading|placeholder|spinner|blank|spacer|transparent)(?:\/|$)|(?:^|[/._-])(?:loading|placeholder|spinner|blank|spacer|transparent)(?:[-_.]|$)/i;
+
+/** @param {string | null | undefined} rawUrl @param {string} baseUrl */
+function resolveJavDbImageUrl(rawUrl, baseUrl) {
+    const raw = cleanJavDbMetadataText(rawUrl);
+    if (!raw || raw.startsWith("#") || /^javascript:/i.test(raw)) return "";
+    try {
+        const url = new URL(raw, baseUrl || "https://javdb.com");
+        if (!["http:", "https:"].includes(url.protocol)) return "";
+        if (!url.pathname || url.pathname === "/" || JAVDB_PLACEHOLDER_IMAGE_PATH_RE.test(url.pathname)) return "";
+        return url.href.replace(/https:\/\/[^/]+\/rhe951l4q/, "https://c0.jdbstatic.com");
+    } catch {
+        return "";
+    }
+}
+
+/** @param {Document | Element} root @param {string} baseUrl */
+function readJavDbDetailCoverUrl(root, baseUrl) {
+    for (const selector of JAVDB_DETAIL_COVER_SELECTORS) {
+        for (const element of root.querySelectorAll(selector)) {
+            if (element.closest(JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR)) continue;
+            const resolved = resolveJavDbImageUrl(element.getAttribute("data-src"), baseUrl)
+                || resolveJavDbImageUrl(element.getAttribute("src"), baseUrl);
+            if (resolved) return resolved;
+        }
+    }
+    return "";
+}
+
+/** @param {string} rawText @returns {number | null} */
+function parseJavDbDuration(rawText) {
+    const text = cleanJavDbMetadataText(rawText);
+    if (!text) return null;
+    const matched = text.match(/^(\d+)(?:\s*(?:分钟|分鐘|min(?:utes?)?))?$/iu);
+    if (!matched) return null;
+    const minutes = Number(matched[1]);
+    return Number.isFinite(minutes) && minutes > 0 ? minutes : null;
+}
+
+/** @param {string} rawText @returns {number | null} */
+function parseJavDbScore(rawText) {
+    const text = cleanJavDbMetadataText(rawText);
+    if (!text || /\b(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\.\d{1,2}\.\d{4})\b/.test(text)) return null;
+    const matched = text.match(/(\d+(?:\.\d+)?)\s*分/u)
+        ?? text.match(/^(\d+(?:\.\d+)?)\s*\/\s*(?:5|10)(?:\b|$|\s)/u)
+        ?? text.match(/^(\d+(?:\.\d+)?)(?:\s*(?:$|[,，(])|\s+(?:(?:由\s*)?\d+\s*人|[★☆]|(?:評|评)[價价分]))/u);
+    if (!matched) return null;
+    const value = Number(matched[1]);
+    return Number.isFinite(value) && value > 0 && value <= 10 ? value : null;
+}
+
+/** @param {Document | Element} root @param {string} baseUrl @param {string} coverUrl @returns {readonly string[]} */
+function readJavDbDetailStills(root, baseUrl, coverUrl) {
+    /** @type {string[]} */
+    const stills = [];
+    const seen = new Set();
+    const pushStill = (/** @type {string | null | undefined} */ raw) => {
+        const resolved = resolveJavDbImageUrl(raw, baseUrl);
+        if (!resolved || resolved === coverUrl || seen.has(resolved)) return false;
+        seen.add(resolved);
+        stills.push(resolved);
+        return true;
+    };
+    const isExcluded = (/** @type {Element} */ element) => Boolean(
+        element.closest(`${JAVDB_EXCLUDED_DETAIL_AREA_SELECTOR}, .tile-small, .screen-container, .preview-video-container`),
+    );
+    const itemLinks = [...root.querySelectorAll(".tile-images .tile-item[href], .preview-images a[href], .tile-images a[href]")]
+        .filter((element) => !isExcluded(element) && !element.querySelector(".video-number, .video-title"));
+    for (const link of itemLinks) {
+        const href = link.getAttribute("href") || "";
+        if (!href || href.startsWith("#") || /^javascript:/i.test(href)) continue;
+        try {
+            const parsed = new URL(href, baseUrl || "https://javdb.com");
+            if (/^\/(?:v|movies)\//u.test(parsed.pathname)) continue;
+        } catch {
+            continue;
+        }
+        pushStill(href);
+    }
+    if (!stills.length) {
+        const imgs = [...root.querySelectorAll(".tile-images img, .preview-images img, .video-preview-images img")]
+            .filter((element) => !isExcluded(element) && !element.closest('a[href^="/v/"], a[href^="/movies/"]'));
+        for (const img of imgs) {
+            if (!pushStill(img.getAttribute("data-src"))) {
+                pushStill(img.getAttribute("src"));
+            }
+        }
+    }
+    return Object.freeze(stills);
+}
+
+/** Extract maker, series, deduplicated tags, duration, and score from JavDB detail `.panel-block` nodes.
  * @param {Document | Element} root
- * @returns {{maker: string, series: string, tags: readonly string[]}}
+ * @returns {{maker: string, series: string, tags: readonly string[], duration: number | null, score: number | null}}
  */
 function parseJavDbMovieMetadata(root) {
     let primaryMaker = "";
     let fallbackPublisher = "";
     let series = "";
+    let duration = /** @type {number | null} */ (null);
+    let score = /** @type {number | null} */ (null);
     /** @type {string[]} */
     const tags = [];
     const seenTags = new Set();
@@ -154,6 +260,10 @@ function parseJavDbMovieMetadata(root) {
             fallbackPublisher = readJavDbPanelBlockValue(block);
         } else if (!series && /^系列$/u.test(label)) {
             series = readJavDbPanelBlockValue(block);
+        } else if (duration === null && /^(?:時長|时长|片[長长])$/iu.test(label)) {
+            duration = parseJavDbDuration(readJavDbPanelBlockValue(block));
+        } else if (score === null && /^(?:評分|评分)$/iu.test(label)) {
+            score = parseJavDbScore(readJavDbPanelBlockValue(block));
         } else if (/^(?:類別|类别|標籤|标签)$/u.test(label)) {
             const container = block.querySelector(".value") ?? block;
             const tagNodes = [...container.querySelectorAll("a, .tag")].filter((node) => !node.closest("strong, .label"));
@@ -168,7 +278,7 @@ function parseJavDbMovieMetadata(root) {
         }
     }
 
-    return { maker: primaryMaker || fallbackPublisher, series, tags: Object.freeze(tags) };
+    return { maker: primaryMaker || fallbackPublisher, series, tags: Object.freeze(tags), duration, score };
 }
 
 export class JavDbHostAdapter {
@@ -366,8 +476,25 @@ export class JavDbHostAdapter {
         const { actors } = this.readMovieActors();
         const publishTime = readJavDbPublishTime(this.document);
         const title = readFirstDetailText(this.document, JAVDB_DETAIL_TITLE_SELECTORS);
-        const { maker, series, tags } = parseJavDbMovieMetadata(this.document);
-        return Object.freeze({ ...ref, title, actress: actors.filter(actor => actor.role === "actress").map(actor => actor.name).join(" "), actors: actors.filter(actor => actor.role === "actor").map(actor => actor.name).join(" "), publishTime, maker, series, tags });
+        const originalTitle = cleanJavDbMetadataText(readFirstDetailText(this.document, JAVDB_DETAIL_ORIGIN_TITLE_SELECTORS));
+        const { maker, series, tags, duration, score } = parseJavDbMovieMetadata(this.document);
+        const coverUrl = readJavDbDetailCoverUrl(this.document, this.location.href);
+        const stills = readJavDbDetailStills(this.document, this.location.href, coverUrl);
+        return Object.freeze({
+            ...ref,
+            title,
+            originalTitle,
+            coverUrl,
+            actress: actors.filter(actor => actor.role === "actress").map(actor => actor.name).join(" "),
+            actors: actors.filter(actor => actor.role === "actor").map(actor => actor.name).join(" "),
+            publishTime,
+            duration,
+            score,
+            maker,
+            series,
+            tags,
+            stills,
+        });
     }
     /** Resolve native result ownership equally for live and fetched documents. @param {Document | Element} [sourceRoot] */
     resolveListBoundary(sourceRoot = this.document) {

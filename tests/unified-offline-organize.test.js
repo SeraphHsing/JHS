@@ -1623,4 +1623,194 @@ describe("unified offline organize wiring", () => {
             beforeSnapshotFailed: true,
         }));
     });
+
+    it("collects coverUrl, originalTitle, duration, score, and stills without network calls and enriches them only when template enrichment runs", async () => {
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code}${suffix}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: vi.fn(() => ({
+                    carNum: "SSIS-001",
+                    title: "SSIS-001 页面标题",
+                    originalTitle: "SSIS-001 原題",
+                    coverUrl: "https://cdn.example/host-cover.jpg",
+                    duration: 120,
+                    score: 4.4,
+                    stills: [
+                        "https://cdn.example/host-cover.jpg",
+                        "https://cdn.example/still-1.jpg",
+                        "https://cdn.example/still-1.jpg",
+                    ],
+                })),
+            },
+        });
+
+        const collected = h.controller.collectOrganizeMetadata({
+            carNum: "SSIS-001",
+            originalTitle: "  无标题 ",
+            duration: 0,
+            score: "由312人評價",
+            stills: [],
+        }, h.button);
+        expect(collected).toMatchObject({
+            coverUrl: "https://cdn.example/host-cover.jpg",
+            originalTitle: "SSIS-001 原題",
+            duration: 120,
+            score: 4.4,
+            stills: ["https://cdn.example/still-1.jpg"],
+        });
+        expect(h.movie.resolve).not.toHaveBeenCalled();
+        expect(h.movie.detail).not.toHaveBeenCalled();
+
+        // Code/suffix-only template must keep 0 movie calls even when extra scrape fields are missing
+        const codeOnly = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code}${suffix}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "仅标题", originalTitle: "", coverUrl: "", duration: null, score: null, stills: [] }),
+            },
+        });
+        await codeOnly.controller.submitResource({}, MAGNET_SSIS, codeOnly.button);
+        expect(codeOnly.movie.resolve).not.toHaveBeenCalled();
+        expect(codeOnly.movie.detail).not.toHaveBeenCalled();
+
+        // When template triggers on-demand enrichment, fill missing extended fields without overwriting page values
+        const enriched = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${maker}",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code}${suffix}",
+            },
+            hostAdapter: {
+                site: "javbus",
+                locateListItems: () => [],
+                readMovieInfo: () => ({
+                    carNum: "SSIS-001",
+                    title: "页面标题",
+                    originalTitle: "页面已有原题",
+                    coverUrl: "https://cdn.example/bus-cover.jpg",
+                    duration: null,
+                    score: null,
+                    stills: [],
+                    maker: "",
+                }),
+            },
+            movie: {
+                resolve: vi.fn(async ({ carNum }) => ({ carNum, movieId: "m-2", providerId: "javdb" })),
+                detail: vi.fn(async () => ({
+                    carNum: "SSIS-001",
+                    movieId: "m-2",
+                    providerId: "javdb",
+                    maker: "S1",
+                    originalTitle: "API 不应覆盖页面原题",
+                    duration: 135,
+                    score: 4.8,
+                    imageUrls: ["https://cdn.example/bus-cover.jpg", "https://cdn.example/api-still-1.jpg", "https://cdn.example/api-still-2.jpg"],
+                })),
+            },
+        });
+        await enriched.controller.submitResource({}, MAGNET_SSIS, enriched.button);
+        expect(enriched.movie.resolve).toHaveBeenCalledOnce();
+        expect(enriched.movie.detail).toHaveBeenCalledOnce();
+        expect(enriched.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            meta: expect.objectContaining({
+                maker: "S1",
+                originalTitle: "页面已有原题",
+                coverUrl: "https://cdn.example/bus-cover.jpg",
+                duration: 135,
+                score: 4.8,
+                stills: ["https://cdn.example/api-still-1.jpg", "https://cdn.example/api-still-2.jpg"],
+            }),
+        }));
+
+        // Rejects loading sentinels, out-of-range scores, mismatched hostDetail carNum, and preserves existing duration/score/stills during enrichment
+        const guarded = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                oneOneFiveOfflineDirTemplate: "云下载/${maker}",
+                oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                oneOneFiveRenameTemplate: "${code}${suffix}",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({
+                    carNum: "OTHER-999",
+                    originalTitle: "不应串台的详情原题",
+                    coverUrl: "https://wrong.example/other.jpg",
+                    duration: 99,
+                    score: 4.9,
+                    stills: ["https://wrong.example/other-still.jpg"],
+                }),
+            },
+            movie: {
+                resolve: vi.fn(async ({ carNum }) => ({ carNum, movieId: "m-3", providerId: "javdb" })),
+                detail: vi.fn(async () => ({
+                    carNum: "SSIS-001",
+                    movieId: "m-3",
+                    providerId: "javdb",
+                    maker: "S1",
+                    originalTitle: "loading...",
+                    duration: 199,
+                    score: 4.9,
+                    imageUrls: ["https://cdn.example/api-only.jpg"],
+                })),
+            },
+        });
+        const guardedCollected = guarded.controller.collectOrganizeMetadata({
+            carNum: "SSIS-001",
+            title: "有效标题",
+            originalTitle: "Loading...",
+            duration: "118 分钟",
+            score: 11,
+            coverUrl: "https://cdn.example/page-cover.jpg",
+            stills: [
+                { url: "https://cdn.example/page-cover.jpg" },
+                { large_url: "https://cdn.example/page-still.jpg" },
+                { src: "https://cdn.example/page-still.jpg" },
+            ],
+        }, guarded.button);
+        expect(guardedCollected).toMatchObject({
+            originalTitle: "",
+            duration: 118,
+            score: null,
+            coverUrl: "https://cdn.example/page-cover.jpg",
+            stills: ["https://cdn.example/page-still.jpg"],
+        });
+        await guarded.controller.submitResource({}, MAGNET_SSIS, guarded.button, {
+            carNum: "SSIS-001",
+            title: "有效标题",
+            originalTitle: "Loading...",
+            duration: "118 分钟",
+            score: 4.5,
+            coverUrl: "https://cdn.example/page-cover.jpg",
+            stills: [
+                { url: "https://cdn.example/page-cover.jpg" },
+                { large_url: "https://cdn.example/page-still.jpg" },
+                { src: "https://cdn.example/page-still.jpg" },
+            ],
+        });
+        expect(guarded.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+            meta: expect.objectContaining({
+                maker: "S1",
+                originalTitle: "",
+                duration: 118,
+                score: 4.5,
+                stills: ["https://cdn.example/page-still.jpg"],
+            }),
+        }));
+    });
 });
