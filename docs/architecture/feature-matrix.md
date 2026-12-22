@@ -68,4 +68,16 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 
 `magnet-dialog` 通过 `magnet.open` 命令为列表卡片、详情及 FC2 工作区按需提供磁力聚合弹窗（受 `detail.external-magnets` 贡献开关门控）。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由上负责 115 匹配、列表占位槽紧凑徽章、列表 115 四态筛选条、详情单行匹配栏及「115 匹配选择器」弹窗，严格保持页内内存缓存而不落入 L2 持久存储。
 
-性能与请求预算由 `performance-budget.json` 管理，模块边界由 `npm run check:architecture` 校验。自动检查使用同一个独立 Dev 产物。正式发布验收另行记录登录实站结果和正式构建产物。
+## 115 离线刮削包与伴生封面（PR 3）
+
+| 能力 | 入口与 UI 形态 | 核心模块与装配路径 | 设置键 / 动作 | 对应测试 |
+| --- | --- | --- | --- | --- |
+| `UI-02②` 媒体库刮削包设置子窗 | 设置 → 云盘 → 115 二级弹窗网格（ID `"scrape"`，主面板保持 14 行） | `src/ui/settings/one115-scrape-subdialog.js`、`src/app/settings-catalog.js`、`src/services/resource-settings-service.js`、`src/features/settings/resource-settings-controller.js` | `enable115OfflineScrape`、`enable115ScrapeThumb`、`enable115ScrapeExtrafanart`、`oneOneFiveScrapeExtrafanartLimit`（均 `surfaces: []`） | `tests/one-one-five-scrape-settings.test.js`、`tests/resource-settings.test.js` |
+| 刮削规则与元数据提取 | 核心模块（`one-one-five-scrape-nfo.js`）零 DOM、零 I/O；详情字段由宿主 `readMovieInfo()` 从页面 DOM 提取；`collectOrganizeMetadata` 不新增网络请求 | `src/core/one-one-five-scrape-nfo.js`、`src/platform/hosts/javdb-host-adapter.js`、`src/platform/hosts/javbus-host-adapter.js`、`src/features/external-bridge/unified-offline-controller.js` | `plan115ScrapeFilenames`、`hasUsableScrapeMetadata`、`build115MovieNfoXml`、`computePortraitCropRect`、`buildCompanionCoverFilename` | `tests/one-one-five-scrape-nfo.test.js`、`tests/movie-metadata-fields.test.js`、`tests/unified-offline-organize.test.js` |
+| 公共源刮削服务与上传事务 | `SERVICE.offline.scrape` 深模块（匿名 `arraybuffer` 5 MiB、Canvas `3:4.26` 裁切、先落地后软删旧文件、`extrafanart` 先下后建夹） | `src/services/one-one-five-scrape-service.js`、`src/app/create-app-context.js` | `resolvePublicScrapeBundle`、`uploadVerifiedAsset`、`scrapeTarget`、`fetchPublicCoverBytes`、`uploadCompanionCover` | `tests/one-one-five-scrape-service.test.js` |
+| 整理终态自动刮削与面板 `[重新补刮]` | 整理浮窗 `Done` 卡片摘要（`.jhs-115-org-scrape`）与 `[重新补刮]` 按钮 | `src/services/one-one-five-organize-service.js`、`src/features/external-bridge/one-one-five-organize-controller.js`、`src/ui/detail/one115-organize-panel.js` | 自动 `runScrapeForJob`（`conflictMode: "skip"`）；手动 `runScrape(jobId)` / `data-jhs-115-org-action="scrape"`（`overwrite` + `forceRefreshMeta: true`） | `tests/one-one-five-organize-service.test.js`、`tests/one-one-five-organize-panel.test.js` |
+| `UI-03` 选择器 `[封面]` 与 `[批量封面]` | 115 匹配选择器行内 `[封面]` 与顶栏 `[批量封面]`（`<视频基名>.jpg`，默认 `portrait: false`（不裁切竖版），按 `requireJpeg: true` 经 Canvas 优先转码 JPEG（无解码/Canvas 环境降级直传原字节并记录 warning），占位锁互斥并刷新字幕徽标） | `src/features/external-bridge/one-one-five-manifest.js`、`src/features/external-bridge/one-one-five-match-controller.js`、`src/ui/detail/one115-chooser.js` | `runChooserSingleCover` / `.jhs-115-chooser__cover`、`runChooserBatchCover` / `.jhs-115-chooser__batch-cover` | `tests/one-one-five.test.js` |
+
+静态样式打包同步在 `scripts/prebuild-styles.mjs` 与 `scripts/pack-static-resources.mjs` 登记 `src/ui/settings/one115-scrape-subdialog.js`。相关验证命令：`npm run test`（Node v26 环境加 `NODE_OPTIONS="--no-experimental-webstorage"`）、`npm run check:js`、`npm run check:architecture`、`npm run check:performance`。
+
+性能与请求预算由 `performance-budget.json` 管理（包体软阈值 `4 MB` / 硬阈值 `5 MB`，由 `scripts/release-invariants.mjs` 校验），模块边界由 `npm run check:architecture` 校验。自动检查使用同一个独立 Dev 产物。正式发布验收另行记录登录实站结果和正式构建产物。
