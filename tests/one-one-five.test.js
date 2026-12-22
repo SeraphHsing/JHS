@@ -8,13 +8,15 @@ import { join } from "node:path";
 import { normalize115SearchResults } from "../src/integrations/one115/manifest.js";
 import { OneOneFiveMatchController } from "../src/features/external-bridge/one-one-five-match-controller.js";
 import { OneOneFiveMatchService } from "../src/services/one-one-five-match-service.js";
-import { create115SingleRenameView } from "../src/ui/detail/one115-chooser.js";
+import oneOneFiveFeature from "../src/features/external-bridge/one-one-five-manifest.js";
+import { PORT, SERVICE } from "../src/contracts/tokens.js";
+import { ONE115_CHOOSER_STYLES, create115Chooser, create115SingleRenameView } from "../src/ui/detail/one115-chooser.js";
 import { create115RenamePreview } from "../src/ui/detail/one115-rename-preview.js";
 import { format115Size, matches115FileName, normalize115Keyword, preview115Rename } from "../src/features/external-bridge/one-one-five-utils.js";
 
 const mixedMatches = normalize115SearchResults(JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/integrations/one115/mixed-matches.json"), "utf8")));
 
-function createController({ enabled = false, route = "detail", carNum = "ABC-123", playerMode = "official", mobileMode = "auto", searchFiles = vi.fn(async () => []), translation = null } = {}) {
+function createController({ enabled = false, route = "detail", carNum = "ABC-123", playerMode = "official", mobileMode = "auto", searchFiles = vi.fn(async () => []), translation = null, scrape = null } = {}) {
     if (!window.IntersectionObserver) {
         window.IntersectionObserver = class {
             constructor(callback) { this.callback = callback; }
@@ -114,7 +116,7 @@ function createController({ enabled = false, route = "detail", carNum = "ABC-123
         deleteFiles: vi.fn(async () => ({ success: true, deleted: 1, batches: 1 })),
     };
     const controller = new OneOneFiveMatchController({
-        document, window, route, host, offline, settings, events, dialog, ui, notifications, clipboard, openSubtitle, translation, scope,
+        document, window, route, host, offline, settings, events, dialog, ui, notifications, clipboard, openSubtitle, translation, scrape, scope,
         diagnostics: { recordError: vi.fn() },
     });
     return { controller, scope, settings, events, root, summary, host, offline, dialog, ui, notifications, clipboard, openSubtitle, activeLayers };
@@ -2386,6 +2388,819 @@ describe("115 ${titlezh} three-tier resolution and 3 rename entrypoints", () => 
             } finally {
                 h3.scope.dispose();
             }
+        } finally {
+            h.scope.dispose();
+        }
+    });
+});
+
+describe("115 C3.3b companion cover (single & batch)", () => {
+    it("injects offline.scrape into OneOneFiveMatchController from feature manifest", async () => {
+        const scrape = {
+            fetchPublicCoverBytes: vi.fn(),
+            uploadCompanionCover: vi.fn(),
+        };
+        const scope = new LifecycleScope("test-manifest-scrape");
+        let registeredBean = null;
+        const runtime = {
+            route: "detail",
+            enabledContributions: ["external-bridge.115-match"],
+            scope,
+            diagnostics: { recordError: vi.fn() },
+            isCommandAvailable: () => false,
+            executeCommand: vi.fn(),
+            registerCompatibilityBean: (_name, bean) => {
+                registeredBean = bean;
+                return () => {};
+            },
+        };
+        const deps = {
+            [PORT.host]: { readMovieRef: () => null, locateDetailSlots: () => null, locateListRoot: () => null },
+            [PORT.style]: { register: () => () => {} },
+            [SERVICE.dialog]: {},
+            [SERVICE.settings]: { snapshot: () => ({ enable115Match: false }), addEventListener: () => {}, removeEventListener: () => {} },
+            [SERVICE.events]: { on: () => () => {} },
+            [SERVICE.offline]: { api: {}, match: { clear() {} }, tasks: null, scrape },
+            [SERVICE.state]: {},
+            [SERVICE.subtitle]: {},
+            [SERVICE.notifications]: { debug: vi.fn(), info: vi.fn(), ok: vi.fn(), error: vi.fn() },
+            [SERVICE.domUi]: { jquery },
+            [SERVICE.clipboard]: {},
+            [SERVICE.translation]: null,
+        };
+        try {
+            const result = await oneOneFiveFeature.activate(deps, runtime);
+            expect(result.activeContributions).toEqual(["external-bridge.115-match"]);
+            expect(registeredBean?.scrape).toBe(scrape);
+        } finally {
+            scope.dispose();
+        }
+    });
+
+    it("extracts coverUrl and movieId in collectMovieMeta across FC2, list card, and detail page", () => {
+        const h = createController({ route: "detail" });
+        h.host.readMovieInfo = () => ({
+            title: "Detail Title",
+            actress: "Actor A",
+            actors: "",
+            coverUrl: "https://c0.jdbstatic.com/covers/ab/abc123.jpg",
+            movieId: "m-detail-1",
+        });
+
+        const fc2 = document.createElement("div");
+        fc2.className = "jhs-fc2-workspace";
+        fc2.dataset.movieId = "fc2-id-99";
+        fc2.innerHTML = [
+            '<div class="jhs-fc2-title"><strong>FC2 Title</strong></div>',
+            '<span class="jhs-fc2-actor">Seller X</span>',
+            '<div data-jhs-role="main-preview"><img src="https://cdn.example.test/fc2/cover.jpg" /></div>',
+        ].join("");
+        document.body.append(fc2);
+
+        const card = document.createElement("div");
+        card.className = "item";
+        card.dataset.movieId = "list-id-7";
+        card.innerHTML = '<div class="cover"><img src="https://c0.jdbstatic.com/thumbs/xy/xyz007.jpg" /></div><div class="video-title"><strong>XYZ-007</strong> List Title</div>';
+        h.root.append(card);
+
+        try {
+            const fc2Meta = h.controller.collectMovieMeta(fc2);
+            expect(fc2Meta.title).toBe("FC2 Title");
+            expect(fc2Meta.actors).toBe("Seller X");
+            expect(fc2Meta.coverUrl).toBe("https://cdn.example.test/fc2/cover.jpg");
+            expect(fc2Meta.movieId).toBe("fc2-id-99");
+
+            const listMeta = h.controller.collectMovieMeta(card);
+            expect(listMeta.coverUrl).toBe("https://c0.jdbstatic.com/covers/xy/xyz007.jpg");
+            expect(listMeta.movieId).toBe("list-id-7");
+
+            const detailMeta = h.controller.collectMovieMeta(h.summary);
+            expect(detailMeta.title).toBe("Detail Title");
+            expect(detailMeta.coverUrl).toBe("https://c0.jdbstatic.com/covers/ab/abc123.jpg");
+            expect(detailMeta.movieId).toBe("m-detail-1");
+        } finally {
+            fc2.remove();
+            h.scope.dispose();
+        }
+    });
+
+    it("renders chooser cover buttons with proper mobile styles and disables/hides when unavailable", () => {
+        expect(ONE115_CHOOSER_STYLES).toMatch(/\.jhs-115-chooser__toolbar\s+\.jhs-btn[\s\S]*?min-height:\s*var\(--jhs-touch-target\)/);
+        expect(ONE115_CHOOSER_STYLES).toMatch(/\.jhs-115-chooser__actions\s+\.jhs-btn[\s\S]*?min-height:\s*var\(--jhs-touch-target\)/);
+        expect(ONE115_CHOOSER_STYLES).toMatch(/\.jhs-115-chooser__toolbar[\s\S]*?flex-wrap:\s*wrap/);
+        expect(ONE115_CHOOSER_STYLES).toMatch(/\.jhs-115-chooser__actions[\s\S]*?flex-wrap:\s*wrap/);
+
+        const scope = new LifecycleScope("test-chooser-cover-ui");
+        try {
+            const viewWithoutScrape = create115Chooser({
+                document,
+                scope,
+                carNum: "COV-001",
+                matches: [{ fileId: "f1", folderId: "10", name: "COV-001.mp4", size: 1024 }],
+                getDefaultMode: () => "official",
+                isMobile: () => false,
+                onPlay: () => {},
+                onOpenFolder: () => {},
+                onOpenSubtitle: () => {},
+                onRename: async () => {},
+                onDelete: async () => {},
+                onRematch: async () => {},
+                onLoadPaths: async () => ({}),
+                onBatchRename: () => {},
+            });
+            expect(viewWithoutScrape.root.querySelector(".jhs-115-chooser__batch-cover")?.hidden).toBe(true);
+            expect(viewWithoutScrape.root.querySelector(".jhs-115-chooser__cover")?.hidden).toBe(true);
+
+            const viewWithInvalidFolder = create115Chooser({
+                document,
+                scope,
+                carNum: "COV-002",
+                matches: [{ fileId: "f2", folderId: "", name: "COV-002.mp4", size: 1024 }],
+                getDefaultMode: () => "official",
+                isMobile: () => false,
+                onPlay: () => {},
+                onOpenFolder: () => {},
+                onOpenSubtitle: () => {},
+                onRename: async () => {},
+                onDelete: async () => {},
+                onRematch: async () => {},
+                onLoadPaths: async () => ({}),
+                onBatchRename: () => {},
+                onUploadCover: async () => {},
+                onBatchUploadCover: async () => {},
+            });
+            const batchBtn = /** @type {HTMLButtonElement} */ (viewWithInvalidFolder.root.querySelector(".jhs-115-chooser__batch-cover"));
+            const coverBtn = /** @type {HTMLButtonElement} */ (viewWithInvalidFolder.root.querySelector(".jhs-115-chooser__cover"));
+            expect(batchBtn.hidden).toBe(false);
+            expect(batchBtn.textContent).toBe("批量封面");
+            expect(batchBtn.disabled).toBe(true);
+            expect(coverBtn.hidden).toBe(false);
+            expect(coverBtn.textContent).toBe("封面");
+            expect(coverBtn.disabled).toBe(true);
+        } finally {
+            scope.dispose();
+        }
+    });
+
+    it("uploads single companion cover with row mutual exclusion, refreshes siblings cache, and reports missing cover or critical error", async () => {
+        const files = [
+            { name: "COV-100.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        let releaseUpload;
+        const uploadCompanionCover = vi.fn(() => new Promise(resolve => { releaseUpload = resolve; }));
+        const scrape = {
+            fetchPublicCoverBytes: vi.fn(),
+            uploadCompanionCover,
+        };
+        const h = createController({ enabled: true, route: "detail", carNum: "COV-100", searchFiles: vi.fn(async () => files), scrape });
+        h.host.readMovieInfo = () => ({ title: "Cover Movie", actress: "", actors: "", coverUrl: "https://cdn.example.test/c100.jpg", movieId: "id100" });
+        h.offline.listDirectory.mockResolvedValue({
+            items: [
+                { fileId: "v1", name: "COV-100.mp4", isFolder: false },
+                { fileId: "c1", name: "COV-100.jpg", isFolder: false },
+            ],
+            hasMore: false,
+            path: "/电影",
+        });
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const row = chooser.querySelector(".jhs-115-chooser__row");
+            const coverBtn = /** @type {HTMLButtonElement} */ (row.querySelector(".jhs-115-chooser__cover"));
+            const renameBtn = /** @type {HTMLButtonElement} */ (row.querySelector(".jhs-115-chooser__rename"));
+            const deleteBtn = /** @type {HTMLButtonElement} */ (row.querySelector(".jhs-115-chooser__delete"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+
+            // Trigger single cover upload
+            coverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(1));
+            expect(uploadCompanionCover).toHaveBeenCalledWith(
+                expect.objectContaining({ fileId: "v1", folderId: "10", name: "COV-100.mp4" }),
+                expect.objectContaining({
+                    carNum: "COV-100",
+                    accountId: "1",
+                    portrait: false,
+                    conflictMode: "overwrite",
+                    meta: expect.objectContaining({ coverUrl: "https://cdn.example.test/c100.jpg", movieId: "id100" }),
+                    movieRef: { carNum: "COV-100", movieId: "id100" },
+                    scope: h.controller.chooserScope,
+                }),
+            );
+            // Row lock prevents concurrent rename/delete/cover while uploading
+            expect(row.getAttribute("aria-busy")).toBe("true");
+            expect(renameBtn.disabled).toBe(true);
+            expect(deleteBtn.disabled).toBe(true);
+            coverBtn.click();
+            renameBtn.click();
+            expect(uploadCompanionCover).toHaveBeenCalledTimes(1);
+            expect(document.querySelector(".jhs-115-chooser-rename")).toBeNull();
+            // Shade-close blocked while cover upload is running
+            const openOpts = h.dialog.open.mock.calls.at(-1)[0];
+            expect(openOpts.ui.canShadeClose()).toBe(false);
+
+            releaseUpload({ status: "uploaded", fileId: "c1", filename: "COV-100.jpg", warnings: [] });
+            await vi.waitFor(() => expect(row.getAttribute("aria-busy")).toBeNull());
+            expect(statusEl.textContent).toContain("COV-100.jpg");
+            expect(h.offline.listDirectory).toHaveBeenCalledWith("one115", "10", expect.anything());
+            expect(openOpts.ui.canShadeClose()).toBe(true);
+
+            // Missing public cover gives clear status feedback
+            uploadCompanionCover.mockResolvedValueOnce({
+                status: "skipped",
+                fileId: "",
+                filename: "COV-100.jpg",
+                warnings: ["未找到可用的公共封面地址 https://secret.example.test/a?token=abc"],
+            });
+            coverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(2));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("未找到可用的公共封面地址"));
+            expect(statusEl.textContent).not.toContain("secret.example.test");
+            expect(statusEl.textContent).not.toContain("token=abc");
+
+            // Account switch / critical error shows clear prompt
+            uploadCompanionCover.mockRejectedValueOnce(Object.assign(new Error("account changed"), { code: "SUBMISSION_ACCOUNT_CHANGED" }));
+            coverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(3));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("账号"));
+            expect(row.getAttribute("aria-busy")).toBeNull();
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("fetches public cover once during batch cover upload, reuses preloadedCover, skips invalid rows, handles partial errors, and aborts on critical error", async () => {
+        const files = [
+            { name: "COV-200-A.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 },
+            { name: "COV-200-B.mp4", fileId: "v2", videoId: "pc2", folderId: "20", accountId: "1", size: 2 * 1024 ** 3 },
+            { name: "COV-200-NO-FOLDER.mp4", fileId: "v3", videoId: "pc3", folderId: "", accountId: "1", size: 1 * 1024 ** 3 },
+        ];
+        const coverBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer;
+        const enrichedMeta = { title: "Enriched Title", coverUrl: "https://cdn.example.test/c200.jpg", movieId: "m200" };
+        const fetchPublicCoverBytes = vi.fn(async () => ({
+            bytes: coverBytes,
+            mimeType: "image/jpeg",
+            ext: "jpg",
+            sourceUrl: "https://cdn.example.test/c200.jpg",
+            code: "COV-200",
+            meta: enrichedMeta,
+            warnings: [],
+        }));
+        let releaseFirst;
+        const uploadCompanionCover = vi.fn()
+            .mockImplementationOnce(() => new Promise(resolve => { releaseFirst = resolve; }))
+            .mockResolvedValueOnce({ status: "uploaded", fileId: "c2", filename: "COV-200-B.jpg", warnings: [] });
+        const scrape = { fetchPublicCoverBytes, uploadCompanionCover };
+        const h = createController({ enabled: true, route: "detail", carNum: "COV-200", searchFiles: vi.fn(async () => files), scrape });
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const batchCoverBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__batch-cover"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+            const openOpts = h.dialog.open.mock.calls.at(-1)[0];
+
+            // Batch upload reuses single fetched cover bytes
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(1));
+            expect(fetchPublicCoverBytes).toHaveBeenCalledTimes(1);
+            expect(batchCoverBtn.disabled).toBe(true);
+            expect(chooser.querySelector(".jhs-115-chooser__cover").disabled).toBe(true);
+            expect(chooser.querySelector(".jhs-115-chooser__rename").disabled).toBe(true);
+            expect(openOpts.ui.canShadeClose()).toBe(false);
+            // Re-entry blocked
+            batchCoverBtn.click();
+            expect(fetchPublicCoverBytes).toHaveBeenCalledTimes(1);
+
+            releaseFirst({ status: "uploaded", fileId: "c1", filename: "COV-200-A.jpg", warnings: [] });
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(2));
+            await vi.waitFor(() => expect(batchCoverBtn.disabled).toBe(false));
+            expect(openOpts.ui.canShadeClose()).toBe(true);
+
+            // Second item received same preloadedCover bytes & enriched meta
+            expect(uploadCompanionCover).toHaveBeenNthCalledWith(1,
+                expect.objectContaining({ fileId: "v1" }),
+                expect.objectContaining({
+                    portrait: false,
+                    conflictMode: "overwrite",
+                    meta: enrichedMeta,
+                    preloadedCover: { bytes: coverBytes, mimeType: "image/jpeg", code: "COV-200" },
+                }),
+            );
+            expect(uploadCompanionCover).toHaveBeenNthCalledWith(2,
+                expect.objectContaining({ fileId: "v2" }),
+                expect.objectContaining({
+                    portrait: false,
+                    conflictMode: "overwrite",
+                    meta: enrichedMeta,
+                    preloadedCover: { bytes: coverBytes, mimeType: "image/jpeg", code: "COV-200" },
+                }),
+            );
+            expect(statusEl.textContent).toContain("上传 2");
+
+            // Missing cover bytes stops immediately without calling uploadCompanionCover
+            fetchPublicCoverBytes.mockResolvedValueOnce({
+                bytes: null,
+                mimeType: null,
+                ext: null,
+                sourceUrl: "",
+                code: "COV-200",
+                meta: enrichedMeta,
+                warnings: ["拉取失败 https://private.example.test/img?sig=xyz"],
+            });
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(fetchPublicCoverBytes).toHaveBeenCalledTimes(2));
+            await vi.waitFor(() => expect(batchCoverBtn.disabled).toBe(false));
+            expect(uploadCompanionCover).toHaveBeenCalledTimes(2);
+            expect(statusEl.textContent).toContain("未获取");
+            expect(statusEl.textContent).not.toContain("private.example.test");
+            expect(statusEl.textContent).not.toContain("sig=xyz");
+
+            // Non-critical failure counted, sanitized; critical rate-limit error aborts remaining
+            uploadCompanionCover.mockRejectedValueOnce(new Error("upload boom https://bad.example.test/x?token=secret"));
+            uploadCompanionCover.mockResolvedValueOnce({ status: "skipped-identical", fileId: "c2", filename: "COV-200-B.jpg", warnings: [] });
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(4));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("失败 1"));
+            expect(statusEl.textContent).toContain("跳过 1");
+            expect(statusEl.textContent).not.toContain("bad.example.test");
+            expect(statusEl.textContent).not.toContain("token=secret");
+
+            uploadCompanionCover.mockRejectedValueOnce(Object.assign(new Error("rate limited"), { code: "RATE_LIMITED" }));
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(5));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("限流"));
+            expect(uploadCompanionCover).toHaveBeenCalledTimes(5);
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("prioritizes lazy-load data-original/data-src on list cards and rejects unsafe or malformed coverUrl protocols", () => {
+        const h = createController({ route: "list" });
+
+        const makeCard = (imgAttrs, id) => {
+            const card = document.createElement("div");
+            card.className = "item";
+            card.dataset.movieId = id;
+            const img = document.createElement("img");
+            for (const [k, v] of Object.entries(imgAttrs)) img.setAttribute(k, v);
+            const cover = document.createElement("div");
+            cover.className = "cover";
+            cover.append(img);
+            card.append(cover);
+            h.root.append(card);
+            return card;
+        };
+
+        try {
+            const dataOrigCard = makeCard({
+                "data-original": "https://c0.jdbstatic.com/thumbs/aa/a1.jpg",
+                "data-src": "https://c0.jdbstatic.com/thumbs/bb/b1.jpg",
+                src: "https://c0.jdbstatic.com/thumbs/cc/placeholder.jpg",
+            }, "id-orig");
+            expect(h.controller.collectMovieMeta(dataOrigCard).coverUrl).toBe("https://c0.jdbstatic.com/covers/aa/a1.jpg");
+
+            const dataSrcCard = makeCard({
+                "data-src": "https://c0.jdbstatic.com/thumbs/dd/d2.jpg",
+                src: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+            }, "id-src");
+            expect(h.controller.collectMovieMeta(dataSrcCard).coverUrl).toBe("https://c0.jdbstatic.com/covers/dd/d2.jpg");
+
+            for (const badUrl of [
+                "data:image/png;base64,AAAA",
+                "blob:https://example.test/1234",
+                "javascript:alert(1)",
+                "file:///etc/passwd",
+                "http://[invalid",
+                "#anchor-only",
+            ]) {
+                const badCard = makeCard({ "data-original": badUrl }, "id-bad");
+                expect(h.controller.collectMovieMeta(badCard).coverUrl).toBe("");
+            }
+
+            // FC2 falls back to data-src when src is absent
+            const fc2 = document.createElement("div");
+            fc2.className = "jhs-fc2-workspace";
+            fc2.innerHTML = '<div data-jhs-role="main-preview"><img data-src="https://cdn.example.test/fc2/lazy.jpg" /></div>';
+            document.body.append(fc2);
+            try {
+                expect(h.controller.collectMovieMeta(fc2).coverUrl).toBe("https://cdn.example.test/fc2/lazy.jpg");
+            } finally {
+                fc2.remove();
+            }
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("preserves row aria-busy and missing-id disables across setBatchCoverBusy, keeps nth-child(3) as batch rename, and avoids inline styles", () => {
+        const mediaBlock = ONE115_CHOOSER_STYLES.split("@media (max-width: 767px), (pointer: coarse)")[1] || "";
+        expect(mediaBlock).toContain(".jhs-115-chooser__toolbar");
+        expect(mediaBlock).toContain("min-height: var(--jhs-touch-target)");
+        expect(mediaBlock).toContain(".jhs-115-chooser__actions .jhs-btn");
+
+        const scope = new LifecycleScope("test-chooser-busy-interaction");
+        try {
+            const view = create115Chooser({
+                document,
+                scope,
+                carNum: "COV-300",
+                matches: [
+                    { fileId: "f1", folderId: "10", name: "COV-300-A.mp4", size: 2048 },
+                    { fileId: "f2", folderId: "", name: "COV-300-NO-FOLDER.mp4", size: 1024 },
+                ],
+                getDefaultMode: () => "official",
+                isMobile: () => true,
+                onPlay: () => {},
+                onOpenFolder: () => {},
+                onOpenSubtitle: () => {},
+                onRename: async () => {},
+                onDelete: async () => {},
+                onRematch: async () => {},
+                onLoadPaths: async () => ({}),
+                onBatchRename: () => {},
+                onUploadCover: async () => {},
+                onBatchUploadCover: async () => {},
+            });
+
+            expect(view.root.querySelector("[style]")).toBeNull();
+            expect(view.root.querySelector(".jhs-115-chooser__toolbar button:nth-child(3)")?.textContent).toBe("批量重命名");
+
+            const rows = [...view.root.querySelectorAll(".jhs-115-chooser__row")];
+            const rowWithFolder = rows.find(r => r.getAttribute("data-jhs115-file-id") === "f1");
+            const rowNoFolder = rows.find(r => r.getAttribute("data-jhs115-file-id") === "f2");
+            const rematchBtn = /** @type {HTMLButtonElement} */ (view.root.querySelector(".jhs-115-chooser__toolbar button:nth-child(1)"));
+            const batchRenameBtn = /** @type {HTMLButtonElement} */ (view.root.querySelector(".jhs-115-chooser__toolbar button:nth-child(3)"));
+
+            // Row 1 is already locked with aria-busy="true" before batch cover toggles
+            rowWithFolder.setAttribute("aria-busy", "true");
+            view.setBatchCoverBusy(true);
+            expect(view.batchCoverBtn.getAttribute("aria-busy")).toBe("true");
+            expect(view.batchCoverBtn.disabled).toBe(true);
+            expect(rematchBtn.disabled).toBe(true);
+            expect(batchRenameBtn.disabled).toBe(true);
+            expect(rowWithFolder.querySelector(".jhs-115-chooser__cover").disabled).toBe(true);
+            expect(rowNoFolder.querySelector(".jhs-115-chooser__cover").disabled).toBe(true);
+            expect(rowNoFolder.querySelector(".jhs-115-chooser__delete").disabled).toBe(true);
+
+            // Releasing batch busy must NOT unlock aria-busy row or missing-folder cover button
+            view.setBatchCoverBusy(false);
+            expect(view.batchCoverBtn.getAttribute("aria-busy")).toBeNull();
+            expect(view.batchCoverBtn.disabled).toBe(false);
+            expect(rematchBtn.disabled).toBe(false);
+            expect(batchRenameBtn.disabled).toBe(false);
+            expect(rowWithFolder.querySelector(".jhs-115-chooser__cover").disabled).toBe(true);
+            expect(rowWithFolder.querySelector(".jhs-115-chooser__rename").disabled).toBe(true);
+            expect(rowWithFolder.querySelector(".jhs-115-chooser__delete").disabled).toBe(true);
+            expect(rowNoFolder.querySelector(".jhs-115-chooser__cover").disabled).toBe(true);
+            expect(rowNoFolder.querySelector(".jhs-115-chooser__rename").disabled).toBe(false);
+            expect(rowNoFolder.querySelector(".jhs-115-chooser__delete").disabled).toBe(false);
+        } finally {
+            scope.dispose();
+        }
+    });
+
+    it("handles skipped-identical sibling refresh failures gracefully and sanitizes Bearer/file/query secrets without stalling", async () => {
+        const files = [
+            { name: "COV-400.mp4", fileId: "v4", videoId: "pc4", folderId: "40", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        const uploadCompanionCover = vi.fn()
+            .mockResolvedValueOnce({ status: "skipped-identical", fileId: "c4", filename: "COV-400.jpg", warnings: [] })
+            .mockRejectedValueOnce(new Error(
+                `Bearer eyJhbGciOi.${"a".repeat(2000)} file:///secret/path.jpg https://evil.test/x /api?access_token=topsecret&sig=1234&pick_code=pk9 中文提示保留`,
+            ));
+        const h = createController({
+            enabled: true,
+            route: "detail",
+            carNum: "COV-400",
+            searchFiles: vi.fn(async () => files),
+            scrape: { fetchPublicCoverBytes: vi.fn(), uploadCompanionCover },
+        });
+        h.offline.listDirectory.mockRejectedValue(new Error("refresh boom"));
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const row = chooser.querySelector(".jhs-115-chooser__row");
+            const coverBtn = /** @type {HTMLButtonElement} */ (row.querySelector(".jhs-115-chooser__cover"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+
+            coverBtn.click();
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("已是最新"));
+            expect(h.offline.listDirectory).toHaveBeenCalledTimes(1);
+            expect(row.getAttribute("aria-busy")).toBeNull();
+
+            const start = Date.now();
+            coverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(2));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("封面上传失败"));
+            expect(Date.now() - start).toBeLessThan(1000);
+            expect(statusEl.textContent).toContain("Bearer [REDACTED]");
+            expect(statusEl.textContent).toContain("[URL]");
+            expect(statusEl.textContent).toContain("access_token=[REDACTED]");
+            expect(statusEl.textContent).toContain("sig=[REDACTED]");
+            expect(statusEl.textContent).toContain("pick_code=[REDACTED]");
+            expect(statusEl.textContent).toContain("中文提示保留");
+            expect(statusEl.textContent).not.toContain("eyJhbGciOi");
+            expect(statusEl.textContent).not.toContain("/secret/path.jpg");
+            expect(statusEl.textContent).not.toContain("topsecret");
+            expect(statusEl.textContent).not.toContain("pk9");
+            expect(row.getAttribute("aria-busy")).toBeNull();
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("blocks cancel/delete/rematch/batchRename during batch cover, deduplicates folder refreshes, and restores lock on fetch errors", async () => {
+        const files = [
+            { name: "COV-500-A.mp4", fileId: "v1", videoId: "pc1", folderId: "50", accountId: "1", size: 2 * 1024 ** 3 },
+            { name: "COV-500-B.mp4", fileId: "v2", videoId: "pc2", folderId: "50", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        const coverBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer;
+        let releaseFetch;
+        const fetchPublicCoverBytes = vi.fn(() => new Promise(resolve => { releaseFetch = resolve; }));
+        const uploadCompanionCover = vi.fn()
+            .mockResolvedValueOnce({ status: "uploaded", fileId: "c1", filename: "COV-500-A.jpg", warnings: [] })
+            .mockResolvedValueOnce({ status: "uploaded", fileId: "c2", filename: "COV-500-B.jpg", warnings: [] });
+        const h = createController({
+            enabled: true,
+            route: "detail",
+            carNum: "COV-500",
+            searchFiles: vi.fn(async () => files),
+            scrape: { fetchPublicCoverBytes, uploadCompanionCover },
+        });
+        h.offline.listDirectory.mockResolvedValue({ items: [], hasMore: false, path: "/电影" });
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const batchCoverBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__batch-cover"));
+            const rematchBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__toolbar button:nth-child(1)"));
+            const batchRenameBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__toolbar button:nth-child(3)"));
+            const deleteBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__delete"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+            const openOpts = h.dialog.open.mock.calls.at(-1)[0];
+
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(fetchPublicCoverBytes).toHaveBeenCalledTimes(1));
+            expect(openOpts.cancel()).toBe(false);
+            expect(openOpts.ui.canShadeClose()).toBe(false);
+            expect(deleteBtn.disabled).toBe(true);
+            expect(rematchBtn.disabled).toBe(true);
+            expect(batchRenameBtn.disabled).toBe(true);
+            deleteBtn.click();
+            rematchBtn.click();
+            batchRenameBtn.click();
+            expect(document.querySelector(".jhs-115-chooser-confirm")).toBeNull();
+            expect(document.querySelector(".jhs-115-rename-preview")).toBeNull();
+
+            releaseFetch({ bytes: coverBytes, mimeType: "image/jpeg", ext: "jpg", code: "COV-500", warnings: [] });
+            await vi.waitFor(() => expect(batchCoverBtn.disabled).toBe(false));
+            expect(openOpts.cancel()).toBeUndefined();
+            expect(openOpts.ui.canShadeClose()).toBe(true);
+            // Both items share folderId "50", so sibling refresh runs only once
+            expect(h.offline.listDirectory).toHaveBeenCalledTimes(1);
+
+            // fetchPublicCoverBytes throwing AUTH_REQUIRED releases lock and surfaces clear error
+            fetchPublicCoverBytes.mockRejectedValueOnce(Object.assign(new Error("login expired"), { code: "AUTH_REQUIRED" }));
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(fetchPublicCoverBytes).toHaveBeenCalledTimes(2));
+            await vi.waitFor(() => expect(batchCoverBtn.disabled).toBe(false));
+            expect(statusEl.textContent).toContain("登录状态已失效");
+            expect(h.controller.batchCoverRunning).toBe(false);
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("P2-1: locks fileId during rename/delete sibling prep and open dialog, blocks batch cover, releases lock on cancel, and retries siblings on confirm only when initial list failed", async () => {
+        const files = [
+            { name: "COV-600.mp4", fileId: "v6", videoId: "pc6", folderId: "60", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        const fetchPublicCoverBytes = vi.fn(async () => ({
+            bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer,
+            mimeType: "image/jpeg",
+            ext: "jpg",
+            code: "COV-600",
+            warnings: [],
+        }));
+        const uploadCompanionCover = vi.fn(async () => ({ status: "uploaded", fileId: "c6", filename: "COV-600.jpg", warnings: [] }));
+        const h = createController({
+            enabled: true,
+            route: "detail",
+            carNum: "COV-600",
+            searchFiles: vi.fn(async () => files),
+            scrape: { fetchPublicCoverBytes, uploadCompanionCover },
+        });
+        let releaseFirstList;
+        let currentItems = [{ fileId: "v6", name: "COV-600.mp4", isFolder: false }];
+        h.offline.listDirectory
+            .mockImplementationOnce(() => new Promise(resolve => { releaseFirstList = resolve; }))
+            .mockImplementation(async () => ({ items: currentItems.map(item => ({ ...item })), hasMore: false, path: "/电影" }));
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const row = chooser.querySelector(".jhs-115-chooser__row");
+            const renameBtn = /** @type {HTMLButtonElement} */ (row.querySelector(".jhs-115-chooser__rename"));
+            const deleteBtn = /** @type {HTMLButtonElement} */ (row.querySelector(".jhs-115-chooser__delete"));
+            const batchCoverBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__batch-cover"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+
+            // 1) Clicking rename immediately reserves fileId so batch cover cannot start while listing siblings
+            renameBtn.click();
+            await vi.waitFor(() => expect(h.offline.listDirectory).toHaveBeenCalledTimes(1));
+            expect(h.controller.activeFileRenames.has("v6")).toBe(true);
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("文件操作进行中"));
+            expect(fetchPublicCoverBytes).not.toHaveBeenCalled();
+
+            // Resolve initial listing; while dialog stays open lock remains held
+            releaseFirstList({ items: currentItems.map(item => ({ ...item })), hasMore: false, path: "/电影" });
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-rename")).not.toBeNull());
+            expect(h.controller.activeFileRenames.has("v6")).toBe(true);
+
+            // 2) Cancel releases lock and restores row buttons
+            document.querySelector(".jhs-115-chooser-rename .jhs-btn--secondary").click();
+            expect(document.querySelector(".jhs-115-chooser-rename")).toBeNull();
+            expect(h.controller.activeFileRenames.has("v6")).toBe(false);
+            expect(row.getAttribute("aria-busy")).toBeNull();
+            expect(renameBtn.disabled).toBe(false);
+            expect(deleteBtn.disabled).toBe(false);
+
+            // 3) When initial sibling listing failed (!siblingsLoaded), confirm re-fetches siblings and renames newly found cover
+            h.offline.listDirectory.mockRejectedValueOnce(new Error("transient list error"));
+            currentItems = [
+                { fileId: "v6", name: "COV-600.mp4", isFolder: false },
+                { fileId: "c6-new", name: "COV-600.jpg", isFolder: false },
+            ];
+            renameBtn.click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-rename")).not.toBeNull());
+            const renameForm = document.querySelector(".jhs-115-chooser-rename");
+            renameForm.querySelector("input").value = "COV-600-NEW.mp4";
+            renameForm.querySelector(".jhs-btn--primary").click();
+            await vi.waitFor(() => expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "c6-new", "COV-600-NEW.jpg", expect.anything()));
+            await vi.waitFor(() => expect(row.getAttribute("aria-busy")).toBeNull());
+            expect(h.controller.activeFileRenames.has("v6")).toBe(false);
+
+            // 4) Delete keeps dialog open when batchCoverRunning turns true before confirm, and releases lock on cancel
+            currentItems = [{ fileId: "v6", name: "COV-600-NEW.mp4", isFolder: false }];
+            deleteBtn.click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-confirm")).not.toBeNull());
+            expect(h.controller.activeFileRenames.has("v6")).toBe(true);
+            h.controller.batchCoverRunning = true;
+            document.querySelector(".jhs-115-chooser-confirm .jhs-btn--danger").click();
+            expect(document.querySelector(".jhs-115-chooser-confirm")).not.toBeNull();
+            expect(h.offline.deleteFiles).not.toHaveBeenCalled();
+            h.controller.batchCoverRunning = false;
+
+            document.querySelector(".jhs-115-chooser-confirm .jhs-btn--secondary").click();
+            expect(h.controller.activeFileRenames.has("v6")).toBe(false);
+            expect(row.getAttribute("aria-busy")).toBeNull();
+
+            // 5) Delete with loaded siblings reuses snapshot without duplicate listDirectory
+            currentItems = [
+                { fileId: "v6", name: "COV-600-NEW.mp4", isFolder: false },
+                { fileId: "c6-old", name: "COV-600-NEW.jpg", isFolder: false },
+            ];
+            const listCallsBeforeDelete = h.offline.listDirectory.mock.calls.length;
+            deleteBtn.click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser-confirm")).not.toBeNull());
+            document.querySelector(".jhs-115-chooser-confirm .jhs-btn--danger").click();
+            await vi.waitFor(() => expect(h.offline.deleteFiles).toHaveBeenCalledWith(
+                "one115",
+                ["v6", "c6-old"],
+                expect.objectContaining({ expectedAccountId: "1" }),
+            ));
+            expect(h.offline.listDirectory).toHaveBeenCalledTimes(listCallsBeforeDelete + 1);
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("P2-2: refreshes subtitle badges after batch cover for uploaded, skipped-identical, and folders completed before critical abort", async () => {
+        const files = [
+            { name: "COV-700-A.mp4", fileId: "v1", videoId: "pc1", folderId: "71", accountId: "1", size: 2 * 1024 ** 3 },
+            { name: "COV-700-B.mp4", fileId: "v2", videoId: "pc2", folderId: "72", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        const coverBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer;
+        const fetchPublicCoverBytes = vi.fn(async () => ({
+            bytes: coverBytes,
+            mimeType: "image/jpeg",
+            ext: "jpg",
+            code: "COV-700",
+            warnings: [],
+        }));
+        const uploadCompanionCover = vi.fn()
+            .mockResolvedValueOnce({ status: "skipped-identical", fileId: "c1", filename: "COV-700-A.jpg", warnings: [] })
+            .mockRejectedValueOnce(Object.assign(new Error("rate limited"), { code: "RATE_LIMITED" }));
+        const h = createController({
+            enabled: true,
+            route: "detail",
+            carNum: "COV-700",
+            searchFiles: vi.fn(async () => files),
+            scrape: { fetchPublicCoverBytes, uploadCompanionCover },
+        });
+        h.offline.listDirectory.mockImplementation(async (_id, cid) => cid === "71" ? ({
+            items: [
+                { fileId: "v1", name: "COV-700-A.mp4", isFolder: false },
+                { fileId: "s1", name: "COV-700-A.srt", isFolder: false },
+            ],
+            hasMore: false,
+            path: "/电影/71",
+        }) : ({ items: [], hasMore: false, path: "/电影/72" }));
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            const refreshSpy = vi.spyOn(h.controller, "refreshMatchedSubtitleViews");
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const batchCoverBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__batch-cover"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("限流"));
+            await vi.waitFor(() => expect(refreshSpy).toHaveBeenCalledWith(expect.objectContaining({
+                folderIds: ["71"],
+                carNums: ["COV-700"],
+            })));
+            expect(h.summary.textContent).toContain("字幕");
+        } finally {
+            h.scope.dispose();
+        }
+    });
+
+    it("P3-1 & P3-2: redacts schemeless data:/blob: and Basic credentials, and rejects zero-byte ArrayBuffer before uploading", async () => {
+        const files = [
+            { name: "COV-800.mp4", fileId: "v8", videoId: "pc8", folderId: "80", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        const fetchPublicCoverBytes = vi.fn(async () => ({
+            bytes: new ArrayBuffer(0),
+            mimeType: "image/jpeg",
+            ext: "jpg",
+            code: "COV-800",
+            warnings: [],
+        }));
+        const uploadCompanionCover = vi.fn()
+            .mockRejectedValueOnce(new Error("data:text/plain,secret-inline blob:https://evil.test/id Basic dXNlcjpwYXNz 正常中文提示"));
+        const h = createController({
+            enabled: true,
+            route: "detail",
+            carNum: "COV-800",
+            searchFiles: vi.fn(async () => files),
+            scrape: { fetchPublicCoverBytes, uploadCompanionCover },
+        });
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const chooser = document.querySelector(".jhs-115-chooser");
+            const batchCoverBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__batch-cover"));
+            const coverBtn = /** @type {HTMLButtonElement} */ (chooser.querySelector(".jhs-115-chooser__cover"));
+            const statusEl = chooser.querySelector(".jhs-115-chooser__status");
+
+            // Zero-byte ArrayBuffer stops batch cover immediately with 0 uploads
+            batchCoverBtn.click();
+            await vi.waitFor(() => expect(fetchPublicCoverBytes).toHaveBeenCalledTimes(1));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("未获取到可用公共封面"));
+            expect(uploadCompanionCover).not.toHaveBeenCalled();
+
+            // Schemeless data:/blob: and Basic credentials are redacted while keeping Chinese copy intact
+            coverBtn.click();
+            await vi.waitFor(() => expect(uploadCompanionCover).toHaveBeenCalledTimes(1));
+            await vi.waitFor(() => expect(statusEl.textContent).toContain("封面上传失败"));
+            expect(statusEl.textContent).toContain("Basic [REDACTED]");
+            expect(statusEl.textContent).toContain("正常中文提示");
+            expect(statusEl.textContent).not.toContain("secret-inline");
+            expect(statusEl.textContent).not.toContain("evil.test");
+            expect(statusEl.textContent).not.toContain("dXNlcjpwYXNz");
         } finally {
             h.scope.dispose();
         }

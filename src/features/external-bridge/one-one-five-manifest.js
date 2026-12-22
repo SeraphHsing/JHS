@@ -26,6 +26,7 @@ export default Object.assign(defineFeature({
                 settings: deps[SERVICE.settings], events: deps[SERVICE.events], dialog: deps[SERVICE.dialog],
                 ui: deps[SERVICE.domUi], notifications: deps[SERVICE.notifications], clipboard: deps[SERVICE.clipboard],
                 translation: deps[SERVICE.translation] ?? null,
+                scrape: deps[SERVICE.offline]?.scrape ?? null,
                 openSubtitle: (/** @type {any} */ payload) => runtime.isCommandAvailable?.("subtitle.open")
                     ? runtime.executeCommand("subtitle.open", payload)
                     : Promise.resolve(null),

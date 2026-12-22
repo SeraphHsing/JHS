@@ -212,6 +212,13 @@ export const ONE115_CHOOSER_STYLES = `
         max-height: 82dvh !important;
         border-radius: var(--jhs-radius-lg) var(--jhs-radius-lg) 0 0;
     }
+    .jhs-115-chooser__toolbar {
+        width: 100%;
+    }
+    .jhs-115-chooser__toolbar .jhs-btn {
+        min-height: var(--jhs-touch-target);
+        flex: 1 1 auto;
+    }
     .jhs-115-chooser__row {
         grid-template-columns: 1fr;
     }
@@ -309,7 +316,7 @@ export function create115PlaySplitButton({
 }
 
 /** Build the UI-03 "115 匹配选择器" dialog content view.
- * @param {{document: Document, scope: any, carNum: string, matches: any[], getDefaultMode: () => string, isMobile: () => boolean, onPlay: (match: any, mode: string, trigger: HTMLElement) => void, onOpenFolder: (match: any, trigger: HTMLElement) => void, onOpenSubtitle: (match: any, trigger: HTMLElement) => void, onRename: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onDelete: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onRematch: (trigger: HTMLElement) => Promise<void>, onLoadPaths: (folderIds: string[]) => Promise<Record<string, string>>, onBatchRename: (matches: any[], trigger: HTMLElement) => void}} options
+ * @param {{document: Document, scope: any, carNum: string, matches: any[], getDefaultMode: () => string, isMobile: () => boolean, onPlay: (match: any, mode: string, trigger: HTMLElement) => void, onOpenFolder: (match: any, trigger: HTMLElement) => void, onOpenSubtitle: (match: any, trigger: HTMLElement) => void, onUploadCover?: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onRename: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onDelete: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onRematch: (trigger: HTMLElement) => Promise<void>, onLoadPaths: (folderIds: string[]) => Promise<Record<string, string>>, onBatchRename: (matches: any[], trigger: HTMLElement) => void, onBatchUploadCover?: (matches: any[], trigger: HTMLElement) => Promise<void>}} options
  */
 export function create115Chooser({
     document,
@@ -321,11 +328,13 @@ export function create115Chooser({
     onPlay,
     onOpenFolder,
     onOpenSubtitle,
+    onUploadCover,
     onRename,
     onDelete,
     onRematch,
     onLoadPaths,
     onBatchRename,
+    onBatchUploadCover,
 }) {
     const root = document.createElement("div");
     root.className = "jhs-115-chooser jhs-ui";
@@ -353,7 +362,13 @@ export function create115Chooser({
     batchRenameBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
     batchRenameBtn.textContent = "批量重命名";
 
-    toolbar.append(rematchBtn, pathBtn, batchRenameBtn);
+    const batchCoverBtn = document.createElement("button");
+    batchCoverBtn.type = "button";
+    batchCoverBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm jhs-115-chooser__batch-cover";
+    batchCoverBtn.textContent = "批量封面";
+    batchCoverBtn.hidden = typeof onBatchUploadCover !== "function";
+
+    toolbar.append(rematchBtn, pathBtn, batchRenameBtn, batchCoverBtn);
     header.append(title, toolbar);
 
     const status = document.createElement("p");
@@ -368,8 +383,31 @@ export function create115Chooser({
 
     let currentMatches = rank115Candidates(matches);
     let pathsVisible = false;
+    let batchCoverBusy = false;
     /** @type {Record<string, string>} */
     let pathMap = {};
+
+    const hasValidCoverTarget = (/** @type {any} */ match) => Boolean(match?.fileId) && Boolean(String(match?.folderId ?? "").trim());
+
+    const syncToolbarBusyState = () => {
+        const hasCoverTarget = currentMatches.some(hasValidCoverTarget);
+        rematchBtn.disabled = batchCoverBusy;
+        batchRenameBtn.disabled = batchCoverBusy || !currentMatches.length;
+        batchCoverBtn.disabled = batchCoverBusy || !hasCoverTarget;
+        if (batchCoverBusy) batchCoverBtn.setAttribute("aria-busy", "true");
+        else batchCoverBtn.removeAttribute("aria-busy");
+        for (const row of list.querySelectorAll(".jhs-115-chooser__row")) {
+            const rowBusy = row.getAttribute("aria-busy") === "true";
+            const fileId = row.getAttribute("data-jhs115-file-id") || "";
+            const folderId = row.getAttribute("data-jhs115-folder-id") || "";
+            const coverEl = /** @type {HTMLButtonElement | null} */ (row.querySelector(".jhs-115-chooser__cover"));
+            const renameEl = /** @type {HTMLButtonElement | null} */ (row.querySelector(".jhs-115-chooser__rename"));
+            const deleteEl = /** @type {HTMLButtonElement | null} */ (row.querySelector(".jhs-115-chooser__delete"));
+            if (coverEl) coverEl.disabled = batchCoverBusy || rowBusy || !fileId || !folderId;
+            if (renameEl) renameEl.disabled = batchCoverBusy || rowBusy || !fileId;
+            if (deleteEl) deleteEl.disabled = batchCoverBusy || rowBusy || !fileId;
+        }
+    };
 
     /** @param {string} text */
     const setStatus = (text) => {
@@ -405,7 +443,6 @@ export function create115Chooser({
     const render = () => {
         currentMatches = rank115Candidates(currentMatches);
         title.textContent = `${carNum} 的 115 匹配 (${currentMatches.length})`;
-        batchRenameBtn.disabled = !currentMatches.length;
         list.replaceChildren();
         for (const match of currentMatches) {
             const row = document.createElement("div");
@@ -458,24 +495,33 @@ export function create115Chooser({
             subtitleBtn.textContent = "字幕";
             subtitleBtn.addEventListener("click", () => onOpenSubtitle(match, subtitleBtn));
 
+            const coverBtn = document.createElement("button");
+            coverBtn.type = "button";
+            coverBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm jhs-115-chooser__cover";
+            coverBtn.textContent = "封面";
+            coverBtn.hidden = typeof onUploadCover !== "function";
+            coverBtn.disabled = batchCoverBusy || !hasValidCoverTarget(match);
+            coverBtn.addEventListener("click", () => { void onUploadCover?.(match, row, coverBtn); });
+
             const renameBtn = document.createElement("button");
             renameBtn.type = "button";
             renameBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm jhs-115-chooser__rename";
             renameBtn.textContent = "改名";
-            renameBtn.disabled = !match.fileId;
+            renameBtn.disabled = batchCoverBusy || !match.fileId;
             renameBtn.addEventListener("click", () => { void onRename(match, row, renameBtn); });
 
             const deleteBtn = document.createElement("button");
             deleteBtn.type = "button";
             deleteBtn.className = "jhs-btn jhs-btn--ghost jhs-btn--danger jhs-btn--sm jhs-115-chooser__delete";
             deleteBtn.textContent = "删除";
-            deleteBtn.disabled = !match.fileId;
+            deleteBtn.disabled = batchCoverBusy || !match.fileId;
             deleteBtn.addEventListener("click", () => { void onDelete(match, row, deleteBtn); });
 
-            actions.append(split.group, folderBtn, subtitleBtn, renameBtn, deleteBtn);
+            actions.append(split.group, folderBtn, subtitleBtn, coverBtn, renameBtn, deleteBtn);
             row.append(info, actions);
             list.append(row);
         }
+        syncToolbarBusyState();
     };
 
     rematchBtn.addEventListener("click", () => { void onRematch(rematchBtn); });
@@ -487,11 +533,18 @@ export function create115Chooser({
         if (pathsVisible) void loadPaths();
     });
     batchRenameBtn.addEventListener("click", () => onBatchRename(currentMatches, batchRenameBtn));
+    batchCoverBtn.addEventListener("click", () => { void onBatchUploadCover?.(currentMatches, batchCoverBtn); });
 
     render();
     return {
         root,
+        batchCoverBtn,
         setStatus,
+        /** @param {boolean} busy */
+        setBatchCoverBusy(busy) {
+            batchCoverBusy = Boolean(busy);
+            syncToolbarBusyState();
+        },
         /** @param {any[]} nextMatches */
         updateMatches(nextMatches) {
             currentMatches = rank115Candidates(nextMatches);

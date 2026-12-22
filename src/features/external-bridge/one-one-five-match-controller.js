@@ -17,6 +17,7 @@ import {
 import { PRODUCT_NAMES } from "../../core/product-names.js";
 
 import { escapeHtml } from "../../core/constants.js";
+import { isAbortError } from "../../core/jhs-error.js";
 import { readCardNames, readListItem } from "../../core/list-item-reader.js";
 import { parseBooleanSetting } from "../../core/feature-helpers.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
@@ -64,6 +65,78 @@ function isCardDomDownloaded(card) {
     }
 }
 
+const CRITICAL_COVER_ERROR_CODES = new Set([
+    "ABORTED",
+    "AUTH_REQUIRED",
+    "LOGIN_REQUIRED",
+    "RATE_LIMITED",
+    "SUBMISSION_ACCOUNT_CHANGED",
+    "PAN115_ACCOUNT_MISMATCH",
+    "LEADERSHIP_LOST",
+]);
+
+/** @param {unknown} raw @returns {string} */
+function sanitizeCoverStatusDetail(raw) {
+    return String(raw ?? "")
+        .replace(/\b(?:https?|ftp|file|data|blob):\/\/[^\s"'<>]+/gi, "[URL]")
+        .replace(/\b(?:data|blob):[^\s"'<>]+/gi, "[URL]")
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+        .replace(/\bBasic\s+[A-Za-z0-9+/=._~-]+/gi, "Basic [REDACTED]")
+        .replace(/([?&])(cookie|cookies|token|access_token|refresh_token|pick_?code|sid|seid|uid|sig|signature|auth|password|passwd|pwd|secret|session(?:id)?)=([^&#\s"']+)/gi, "$1$2=[REDACTED]")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+/** @param {unknown} warnings @returns {string} */
+function formatCoverWarnings(warnings) {
+    if (!Array.isArray(warnings) || !warnings.length) return "";
+    const items = [...new Set(warnings.map(sanitizeCoverStatusDetail).filter(Boolean))];
+    return items.slice(0, 2).join("；");
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isCriticalCoverError(error) {
+    if (isAbortError(error)) return true;
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const code = String(record?.code ?? "").trim().toUpperCase();
+    if (CRITICAL_COVER_ERROR_CODES.has(code)) return true;
+    return /115\s*账号已切换/.test(String(record?.message ?? ""));
+}
+
+/** @param {unknown} error @returns {string} */
+function formatCoverErrorMessage(error) {
+    if (isAbortError(error)) return "伴生封面上传已取消";
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const code = String(record?.code ?? "").trim().toUpperCase();
+    if (code === "ABORTED") return "伴生封面上传已取消";
+    if (code === "SUBMISSION_ACCOUNT_CHANGED" || code === "PAN115_ACCOUNT_MISMATCH" || /115\s*账号已切换/.test(String(record?.message ?? ""))) {
+        return "115 账号已切换，已中止封面上传，请重新匹配";
+    }
+    if (code === "AUTH_REQUIRED" || code === "LOGIN_REQUIRED") return "115 登录状态已失效，请重新登录后重试";
+    if (code === "RATE_LIMITED") return "115 接口触发限流，已中止封面上传，请稍后重试";
+    if (code === "LEADERSHIP_LOST") return "当前标签页已失去操作权，已中止封面上传";
+    const detail = sanitizeCoverStatusDetail(error instanceof Error ? error.message : error);
+    return detail ? `封面上传失败：${detail}` : "封面上传失败，请重试";
+}
+
+/** @param {unknown} rawUrl @param {string} baseHref @param {boolean} [upgradeThumb] @returns {string} */
+function normalizeCoverUrl(rawUrl, baseHref, upgradeThumb = false) {
+    const text = String(rawUrl ?? "").trim();
+    if (!text || text.startsWith("#") || /^(?:data|blob|javascript|file):/i.test(text)) return "";
+    try {
+        const parsed = new URL(text, baseHref || undefined);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+        return upgradeThumb ? parsed.href.replace("/thumbs/", "/covers/") : parsed.href;
+    } catch {
+        return "";
+    }
+}
+
+/** @param {any} match @returns {boolean} */
+function isValidCoverTarget(match) {
+    return Boolean(match?.fileId) && Boolean(String(match?.folderId ?? "").trim());
+}
+
 /** @param {unknown} error */
 function isAuthCircuitError(error) {
     const code = /** @type {any} */ (error)?.code;
@@ -86,7 +159,7 @@ function buildBadgeTooltip(matches, meta, hasSub) {
 
 /** Own optional 115 file matching on supported list and detail surfaces. */
 export class OneOneFiveMatchController {
-    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, offlineTasks?: any, state?: any, subtitleUpload?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, translation?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
+    /** @param {{document: Document, window: Window & typeof globalThis, route: string, host: any, offline: any, match?: any, offlineTasks?: any, state?: any, subtitleUpload?: any, settings: any, events: any, dialog: any, ui: any, notifications: any, clipboard?: any, translation?: any, scrape?: any, openSubtitle?: (payload: any) => Promise<any>, scope: LifecycleScope, diagnostics: any}} options */
     constructor(options) {
         this.document = options.document;
         this.window = options.window;
@@ -104,6 +177,7 @@ export class OneOneFiveMatchController {
         this.notifications = options.notifications;
         this.clipboard = options.clipboard;
         this.translation = options.translation ?? null;
+        this.scrape = options.scrape ?? null;
         this.openSubtitle = options.openSubtitle;
         this.scope = options.scope;
         this.diagnostics = options.diagnostics;
@@ -140,6 +214,7 @@ export class OneOneFiveMatchController {
         /** @type {LifecycleScope | null} */ this.renameScope = null;
         /** @type {LifecycleScope | null} */ this.chooserScope = null;
         /** @type {Set<string>} */ this.activeFileRenames = new Set();
+        this.batchCoverRunning = false;
         this.recheckingAuth = false;
         this.transientNoticeShown = false;
         this.transientNoticeShownUntil = 0;
@@ -914,8 +989,8 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** Open UI-03 "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete.
-     * @param {{carNum: string, matches: any[], trigger: HTMLElement, parent: LifecycleScope, movieMeta?: {title: string, actors: string}, sourceCard?: Element, sourceSurfaceKey?: Element, onSyncMatches?: (nextMatches: any[]) => void}} options
+    /** Open UI-03 "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete, and companion covers.
+     * @param {{carNum: string, matches: any[], trigger: HTMLElement, parent: LifecycleScope, movieMeta?: {title: string, actors: string, coverUrl?: string, movieId?: string}, sourceCard?: Element, sourceSurfaceKey?: Element, onSyncMatches?: (nextMatches: any[]) => void}} options
      */
     openChooserDialog({ carNum, matches, trigger, parent, movieMeta, sourceCard, sourceSurfaceKey, onSyncMatches }) {
         if (this.chooserScope || parent.disposed || !this.isCurrent(this.lifecycleScope)) return;
@@ -936,6 +1011,9 @@ export class OneOneFiveMatchController {
             }
             chooserScope.dispose();
         };
+
+        const canUploadCover = typeof this.scrape?.uploadCompanionCover === "function";
+        const canBatchUploadCover = canUploadCover && typeof this.scrape?.fetchPublicCoverBytes === "function";
 
         const view = create115Chooser({
             document: this.document,
@@ -960,8 +1038,34 @@ export class OneOneFiveMatchController {
                 }
                 void this.openSubtitle({ carNum, scope: chooserScope, trigger: btn, owner: view.root, lockedMatch: targetMatch });
             },
+            ...(canUploadCover ? {
+                onUploadCover: async (/** @type {any} */ targetMatch, /** @type {HTMLElement} */ row, /** @type {HTMLElement} */ btn) => {
+                    await this.runChooserSingleCover({
+                        carNum,
+                        match: targetMatch,
+                        row,
+                        trigger: btn,
+                        chooserScope,
+                        movieMeta: resolvedMovieMeta,
+                        onStatus: (text) => view.setStatus(text),
+                    });
+                },
+            } : {}),
+            ...(canBatchUploadCover ? {
+                onBatchUploadCover: async (/** @type {any[]} */ listMatches, /** @type {HTMLElement} */ btn) => {
+                    await this.runChooserBatchCover({
+                        carNum,
+                        matches: listMatches,
+                        trigger: btn,
+                        chooserScope,
+                        movieMeta: resolvedMovieMeta,
+                        view,
+                    });
+                },
+            } : {}),
             onLoadPaths: (folderIds) => this.match.resolveFolderPaths(folderIds, { scope: chooserScope }),
             onBatchRename: (listMatches, btn) => {
+                if (this.batchCoverRunning) return;
                 this.openRenamePreview(listMatches, carNum, btn, chooserScope, (renamedByFileId) => {
                     currentMatches = currentMatches.map((item) => {
                         const nextName = renamedByFileId?.get?.(String(item.fileId ?? ""));
@@ -977,6 +1081,7 @@ export class OneOneFiveMatchController {
                 }, resolvedMovieMeta);
             },
             onRematch: async (btn) => {
+                if (this.batchCoverRunning) return;
                 const busy = acquireButtonBusy(btn);
                 if (!busy) return;
                 view.setStatus("正在强制重新匹配 115 文件…");
@@ -1058,7 +1163,8 @@ export class OneOneFiveMatchController {
                 content: this.ui.jquery(view.root),
                 area: this.ui.getResponsiveArea(["720px", "700px"]),
                 scrollbar: false,
-                ui: { size: "md", body: "table", canShadeClose: () => this.activeFileRenames.size === 0 },
+                ui: { size: "md", body: "table", canShadeClose: () => this.activeFileRenames.size === 0 && !this.batchCoverRunning },
+                cancel: () => (this.batchCoverRunning ? false : undefined),
                 success: (/** @type {any} */ layer) => {
                     const rootEl = layer?.nodeType === 1 ? layer : layer?.[0];
                     rootEl?.classList?.add?.("jhs-115-chooser-dialog");
@@ -1070,11 +1176,247 @@ export class OneOneFiveMatchController {
         }
     }
 
+    /** @param {string} carNum @param {Iterable<any>} candidates @param {LifecycleScope} chooserScope */
+    async refreshCoverFolderSubtitles(carNum, candidates, chooserScope) {
+        /** @type {Set<string>} */
+        const seenFolders = new Set();
+        for (const sampleMatch of candidates) {
+            if (chooserScope.disposed || chooserScope.signal?.aborted) break;
+            const folderId = String(sampleMatch?.folderId ?? "").trim();
+            if (folderId) {
+                if (seenFolders.has(folderId)) continue;
+                seenFolders.add(folderId);
+            }
+            try {
+                const siblings = await this.match.findMatchSiblings(sampleMatch, { scope: chooserScope });
+                if (!chooserScope.disposed && (siblings?.subtitles?.length ?? 0) > 0) {
+                    this.match.recordCarSubtitleState?.(sampleMatch?.accountId || this.match.accountId || "", carNum, true);
+                    this.refreshMatchedSubtitleViews({
+                        accountId: sampleMatch?.accountId,
+                        folderIds: folderId ? [folderId] : [],
+                        carNums: [carNum],
+                    });
+                }
+            } catch (refreshError) {
+                if (!chooserScope.disposed) this.report("刷新伴生封面关联缓存失败", refreshError);
+            }
+        }
+    }
+
+    /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, movieMeta?: {title: string, actors: string, coverUrl?: string, movieId?: string, titleZh?: string, listItem?: Element, fc2Root?: Element}, onStatus?: (text: string) => void}} options */
+    async runChooserSingleCover({ carNum, match, row, trigger, chooserScope, movieMeta, onStatus }) {
+        if (
+            typeof this.scrape?.uploadCompanionCover !== "function"
+            || chooserScope.disposed
+            || this.batchCoverRunning
+            || !isValidCoverTarget(match)
+            || this.activeFileRenames.has(match.fileId)
+        ) return;
+        const fileId = match.fileId;
+        this.activeFileRenames.add(fileId);
+        this.setChooserRowBusy(row, true);
+        onStatus?.("正在抓取并上传伴生封面…");
+        const movieId = String(movieMeta?.movieId ?? "").trim();
+        try {
+            const result = await this.scrape.uploadCompanionCover(match, {
+                carNum,
+                meta: movieMeta ?? {},
+                ...(movieId ? { movieRef: { carNum, movieId } } : {}),
+                accountId: String(match?.accountId || this.match.accountId || ""),
+                portrait: false,
+                conflictMode: "overwrite",
+                scope: chooserScope,
+            });
+            if (chooserScope.disposed) return;
+            const warnText = formatCoverWarnings(result?.warnings);
+            const filename = String(result?.filename || "伴生封面");
+            if (result?.status === "uploaded" || result?.status === "skipped-identical") {
+                await this.refreshCoverFolderSubtitles(carNum, [match], chooserScope);
+                if (chooserScope.disposed) return;
+                if (result.status === "uploaded") {
+                    const suffix = warnText ? `（警告：${warnText}）` : "";
+                    onStatus?.(`伴生封面已上传：${filename}${suffix}`);
+                    this.notifications.ok(`已上传伴生封面 ${filename}`);
+                } else {
+                    onStatus?.(`伴生封面已是最新，无需重复上传：${filename}`);
+                    this.notifications.info(`伴生封面已存在且内容一致：${filename}`);
+                }
+                return;
+            }
+            const reason = warnText || (result?.status === "skipped-exists" ? "同名封面已存在" : "未找到可用公共封面");
+            onStatus?.(`已跳过伴生封面 ${filename}：${reason}`);
+            this.notifications.info(reason);
+        } catch (error) {
+            if (chooserScope.disposed) return;
+            const message = formatCoverErrorMessage(error);
+            onStatus?.(message);
+            this.notifications.error(message);
+            this.report("115 伴生封面上传失败", error);
+        } finally {
+            this.activeFileRenames.delete(fileId);
+            this.setChooserRowBusy(row, false);
+        }
+    }
+
+    /** @param {{carNum: string, matches: any[], trigger: HTMLElement, chooserScope: LifecycleScope, movieMeta?: {title: string, actors: string, coverUrl?: string, movieId?: string, titleZh?: string, listItem?: Element, fc2Root?: Element}, view: {setStatus: (text: string) => void, setBatchCoverBusy: (busy: boolean) => void}}} options */
+    async runChooserBatchCover({ carNum, matches, chooserScope, movieMeta, view }) {
+        if (
+            typeof this.scrape?.fetchPublicCoverBytes !== "function"
+            || typeof this.scrape?.uploadCompanionCover !== "function"
+            || chooserScope.disposed
+            || this.batchCoverRunning
+        ) return;
+        const targets = matches.filter(isValidCoverTarget);
+        if (!targets.length) {
+            view.setStatus("当前没有可上传伴生封面的匹配文件");
+            return;
+        }
+        if (this.activeFileRenames.size > 0) {
+            view.setStatus("当前有文件操作进行中，请稍后再试");
+            return;
+        }
+
+        this.batchCoverRunning = true;
+        view.setBatchCoverBusy(true);
+        const movieId = String(movieMeta?.movieId ?? "").trim();
+        const movieRef = movieId ? { carNum, movieId } : undefined;
+        /** @type {string[]} */
+        const warnings = [];
+        let uploadedCount = 0;
+        let skippedCount = 0;
+        let failedCount = 0;
+        let abortedMessage = "";
+        /** @type {Map<string, any>} */
+        const refreshCandidates = new Map();
+
+        try {
+            view.setStatus("正在拉取公共封面…");
+            /** @type {any} */
+            let fetched;
+            try {
+                fetched = await this.scrape.fetchPublicCoverBytes({
+                    carNum,
+                    meta: movieMeta ?? {},
+                    ...(movieRef ? { movieRef } : {}),
+                    scope: chooserScope,
+                });
+            } catch (error) {
+                if (!chooserScope.disposed) {
+                    const message = isCriticalCoverError(error)
+                        ? formatCoverErrorMessage(error)
+                        : `拉取公共封面失败：${sanitizeCoverStatusDetail(error instanceof Error ? error.message : error) || "请重试"}`;
+                    view.setStatus(message);
+                    this.notifications.error(message);
+                    this.report("115 批量封面拉取失败", error);
+                }
+                return;
+            }
+            if (chooserScope.disposed || chooserScope.signal?.aborted) return;
+
+            if (Array.isArray(fetched?.warnings) && fetched.warnings.length) {
+                warnings.push(...fetched.warnings);
+            }
+            if (!(Number(fetched?.bytes?.byteLength) > 0) || !fetched?.mimeType) {
+                const warnText = formatCoverWarnings(warnings);
+                const message = warnText ? `未获取到可用公共封面，已停止上传：${warnText}` : "未获取到可用公共封面，已停止上传";
+                view.setStatus(message);
+                this.notifications.info("未获取到可用公共封面");
+                return;
+            }
+
+            const preloadedCover = {
+                bytes: fetched.bytes,
+                mimeType: fetched.mimeType,
+                code: fetched.code || carNum,
+            };
+            const effectiveMeta = fetched.meta && typeof fetched.meta === "object" ? fetched.meta : (movieMeta ?? {});
+
+            for (const target of targets) {
+                if (chooserScope.disposed || chooserScope.signal?.aborted) {
+                    abortedMessage = "批量封面上传已取消";
+                    break;
+                }
+                const fileId = target.fileId;
+                if (this.activeFileRenames.has(fileId)) {
+                    failedCount += 1;
+                    warnings.push("存在并发文件操作，已跳过");
+                    continue;
+                }
+                this.activeFileRenames.add(fileId);
+                try {
+                    const result = await this.scrape.uploadCompanionCover(target, {
+                        carNum,
+                        meta: effectiveMeta,
+                        ...(movieRef ? { movieRef } : {}),
+                        accountId: String(target?.accountId || this.match.accountId || ""),
+                        preloadedCover,
+                        portrait: false,
+                        conflictMode: "overwrite",
+                        scope: chooserScope,
+                    });
+                    if (chooserScope.disposed) break;
+                    if (Array.isArray(result?.warnings) && result.warnings.length) {
+                        warnings.push(...result.warnings);
+                    }
+                    if (result?.status === "uploaded" || result?.status === "skipped-identical") {
+                        if (result.status === "uploaded") uploadedCount += 1;
+                        else skippedCount += 1;
+                        const folderId = String(target.folderId ?? "").trim();
+                        if (folderId && !refreshCandidates.has(folderId)) refreshCandidates.set(folderId, target);
+                    } else {
+                        skippedCount += 1;
+                    }
+                } catch (error) {
+                    if (chooserScope.disposed) break;
+                    if (isCriticalCoverError(error)) {
+                        abortedMessage = formatCoverErrorMessage(error);
+                        this.report("115 批量封面上传中止", error);
+                        break;
+                    }
+                    failedCount += 1;
+                    warnings.push(sanitizeCoverStatusDetail(error instanceof Error ? error.message : error) || "上传失败");
+                    this.report("115 批量封面单项上传失败", error);
+                } finally {
+                    this.activeFileRenames.delete(fileId);
+                }
+            }
+
+            if (!chooserScope.disposed && !chooserScope.signal?.aborted && refreshCandidates.size > 0) {
+                await this.refreshCoverFolderSubtitles(carNum, refreshCandidates.values(), chooserScope);
+            }
+
+            if (chooserScope.disposed) return;
+            const warnText = formatCoverWarnings(warnings);
+            const warnSuffix = warnText ? `（${warnText}）` : "";
+            if (abortedMessage) {
+                const message = `${abortedMessage}（已完成：上传 ${uploadedCount} · 跳过 ${skippedCount} · 失败 ${failedCount}）`;
+                view.setStatus(message);
+                this.notifications.error(abortedMessage);
+                return;
+            }
+            const summary = `批量封面完成：上传 ${uploadedCount} · 跳过 ${skippedCount} · 失败 ${failedCount}${warnSuffix}`;
+            view.setStatus(summary);
+            if (uploadedCount > 0) this.notifications.ok(summary);
+            else this.notifications.info(summary);
+        } finally {
+            this.batchCoverRunning = false;
+            if (!chooserScope.disposed) view.setBatchCoverBusy(false);
+        }
+    }
+
     /** @param {{carNum: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, movieMeta?: {title: string, actors: string, titleZh?: string, listItem?: Element, fc2Root?: Element}, onRenamed: (nextName: string, siblingCount: number, failedSiblings?: any[]) => void}} options */
     async runChooserSingleRename({ carNum, match, row, trigger, chooserScope, movieMeta, onRenamed }) {
-        if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+        if (chooserScope.disposed || this.batchCoverRunning || this.activeFileRenames.has(match.fileId)) return;
         const releaseBusy = acquireButtonBusy(trigger);
         if (!releaseBusy) return;
+        const fileId = match.fileId;
+        let lockHeld = true;
+        const releaseFileLock = () => {
+            if (!lockHeld) return;
+            lockHeld = false;
+            this.activeFileRenames.delete(fileId);
+        };
+        this.activeFileRenames.add(fileId);
         /** @type {{subtitles?: any[], covers?: any[], all: any[]}} */
         let siblings = { subtitles: [], covers: [], all: [] };
         let siblingsLoaded = false;
@@ -1095,6 +1437,7 @@ export class OneOneFiveMatchController {
         } catch (error) {
             if (chooserScope.disposed) {
                 await optionsPromise;
+                releaseFileLock();
                 releaseBusy();
                 return;
             }
@@ -1103,7 +1446,10 @@ export class OneOneFiveMatchController {
             renameOptions = await optionsPromise;
             releaseBusy();
         }
-        if (chooserScope.disposed) return;
+        if (chooserScope.disposed) {
+            releaseFileLock();
+            return;
+        }
 
         const suggestedName = preview115Rename(match.name, carNum, renameOptions);
         const subScope = new LifecycleScope("115-chooser-rename");
@@ -1112,6 +1458,10 @@ export class OneOneFiveMatchController {
         subScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
         let subId = /** @type {number | null} */ (null);
         let closing = false;
+        let executing = false;
+        subScope.addCleanup(() => {
+            if (!executing) releaseFileLock();
+        });
         const closeSub = () => {
             if (closing) return;
             closing = true;
@@ -1126,19 +1476,34 @@ export class OneOneFiveMatchController {
             siblings,
             onCancel: closeSub,
             onConfirm: async (nextName) => {
-                if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+                if (chooserScope.disposed || executing) return;
+                if (this.batchCoverRunning) {
+                    this.notifications.info("正在上传批量封面，请稍后再试");
+                    return;
+                }
                 if (!nextName || nextName === match.name) {
                     closeSub();
                     if (nextName === match.name) this.notifications.info("名称未变化");
                     return;
                 }
+                executing = true;
                 closeSub();
-                this.activeFileRenames.add(match.fileId);
                 this.setChooserRowBusy(row, true);
                 try {
+                    let latestSiblings = siblings;
+                    let latestLoaded = siblingsLoaded;
+                    if (!latestLoaded) {
+                        try {
+                            latestSiblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+                            latestLoaded = true;
+                        } catch (refreshError) {
+                            if (chooserScope.disposed) return;
+                            this.report("确认改名前刷新同目录关联文件失败", refreshError);
+                        }
+                    }
                     const result = await this.match.renameMatchWithSiblings(match, nextName, {
                         scope: chooserScope,
-                        ...(siblingsLoaded ? { siblings: siblings.all } : {}),
+                        ...(latestLoaded ? { siblings: latestSiblings.all } : {}),
                     });
                     if (!chooserScope.disposed) {
                         onRenamed(result.nextName, result.renamedSiblings.length, result.failedSiblings || []);
@@ -1150,7 +1515,8 @@ export class OneOneFiveMatchController {
                         this.notifications.error(authRequired ? "115 登录状态已变化，请重新匹配" : "重命名失败，请重试");
                     }
                 } finally {
-                    this.activeFileRenames.delete(match.fileId);
+                    executing = false;
+                    releaseFileLock();
                     this.setChooserRowBusy(row, false);
                 }
             },
@@ -1168,29 +1534,40 @@ export class OneOneFiveMatchController {
                     size: "sm",
                     body: "scroll",
                     initialFocus: view.input,
-                    canShadeClose: () => !this.activeFileRenames.has(match.fileId),
+                    canShadeClose: () => !executing,
                 },
                 cancel: () => {
-                    if (this.activeFileRenames.has(match.fileId)) return false;
+                    if (executing) return false;
                     closeSub();
                     return false;
                 },
             });
         } catch (error) {
             subScope.dispose();
+            releaseFileLock();
             this.report("打开重命名弹窗失败", error);
         }
     }
 
     /** @param {{carNum?: string, match: any, row: HTMLElement, trigger: HTMLElement, chooserScope: LifecycleScope, onDeleted: (deletedSiblingsCount: number) => void}} options */
     async runChooserSingleDelete({ carNum = "", match, row, trigger, chooserScope, onDeleted }) {
-        if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
+        if (chooserScope.disposed || this.batchCoverRunning || this.activeFileRenames.has(match.fileId)) return;
         const releaseBusy = acquireButtonBusy(trigger);
         if (!releaseBusy) return;
+        const fileId = match.fileId;
+        let lockHeld = true;
+        const releaseFileLock = () => {
+            if (!lockHeld) return;
+            lockHeld = false;
+            this.activeFileRenames.delete(fileId);
+        };
+        this.activeFileRenames.add(fileId);
         /** @type {{subtitles?: any[], covers?: any[], all: any[]}} */
         let siblings = { subtitles: [], covers: [], all: [] };
+        let siblingsLoaded = false;
         try {
             siblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+            siblingsLoaded = true;
             if (!chooserScope.disposed && (siblings.subtitles?.length ?? 0) > 0) {
                 this.match.recordCarSubtitleState?.(match?.accountId || this.match.accountId || "", carNum, true);
                 this.refreshMatchedSubtitleViews({
@@ -1200,18 +1577,29 @@ export class OneOneFiveMatchController {
                 });
             }
         } catch (error) {
-            if (chooserScope.disposed) { releaseBusy(); return; }
+            if (chooserScope.disposed) {
+                releaseFileLock();
+                releaseBusy();
+                return;
+            }
             this.report("检查同目录关联文件失败", error);
         } finally {
             releaseBusy();
         }
-        if (chooserScope.disposed) return;
+        if (chooserScope.disposed) {
+            releaseFileLock();
+            return;
+        }
 
         const subScope = new LifecycleScope("115-chooser-delete");
         const releaseParent = chooserScope.addCleanup(() => subScope.dispose());
         subScope.addCleanup(releaseParent);
         subScope.addCleanup(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
         let subId = /** @type {number | null} */ (null);
+        let executing = false;
+        subScope.addCleanup(() => {
+            if (!executing) releaseFileLock();
+        });
         const closeSub = () => {
             if (subId !== null) { const id = subId; subId = null; this.dialog.close(id); }
             subScope.dispose();
@@ -1223,14 +1611,28 @@ export class OneOneFiveMatchController {
             siblings,
             onCancel: closeSub,
             onConfirm: async (deleteSiblings) => {
+                if (chooserScope.disposed || executing) return;
+                if (this.batchCoverRunning) {
+                    this.notifications.info("正在上传批量封面，请稍后再试");
+                    return;
+                }
+                executing = true;
                 closeSub();
-                if (chooserScope.disposed || this.activeFileRenames.has(match.fileId)) return;
-                this.activeFileRenames.add(match.fileId);
                 this.setChooserRowBusy(row, true);
                 try {
+                    let siblingIds = siblings.all.map((/** @type {any} */ item) => String(item.fileId));
+                    if (deleteSiblings && !siblingsLoaded) {
+                        try {
+                            const latestSiblings = await this.match.findMatchSiblings(match, { scope: chooserScope });
+                            siblingIds = latestSiblings.all.map((/** @type {any} */ item) => String(item.fileId));
+                        } catch (refreshError) {
+                            if (chooserScope.disposed) return;
+                            this.report("确认删除前刷新同目录关联文件失败", refreshError);
+                        }
+                    }
                     const result = await this.match.deleteMatchWithSiblings(match, {
                         deleteSiblings,
-                        siblingIds: siblings.all.map(item => String(item.fileId)),
+                        siblingIds,
                         scope: chooserScope,
                     });
                     if (!chooserScope.disposed) onDeleted(result.deletedSiblingsCount);
@@ -1241,7 +1643,8 @@ export class OneOneFiveMatchController {
                         this.notifications.error(authRequired ? "115 登录状态已变化，请重新匹配" : "移入回收站失败，请重试");
                     }
                 } finally {
-                    this.activeFileRenames.delete(match.fileId);
+                    executing = false;
+                    releaseFileLock();
                     this.setChooserRowBusy(row, false);
                 }
             },
@@ -1260,6 +1663,7 @@ export class OneOneFiveMatchController {
             });
         } catch (error) {
             subScope.dispose();
+            releaseFileLock();
             this.report("打开删除确认窗失败", error);
         }
     }
@@ -1268,8 +1672,22 @@ export class OneOneFiveMatchController {
     setChooserRowBusy(row, busy) {
         if (busy) row.setAttribute("aria-busy", "true");
         else row.removeAttribute("aria-busy");
+        const keepActionDisabled = !busy && this.batchCoverRunning;
+        const fileId = row.getAttribute("data-jhs115-file-id") || "";
+        const folderId = row.getAttribute("data-jhs115-folder-id") || "";
         for (const button of row.querySelectorAll("button")) {
-            /** @type {HTMLButtonElement} */ (button).disabled = busy;
+            const btn = /** @type {HTMLButtonElement} */ (button);
+            if (busy) {
+                btn.disabled = true;
+            } else if (btn.classList.contains("jhs-115-chooser__cover")) {
+                btn.disabled = keepActionDisabled || !fileId || !folderId;
+            } else if (btn.classList.contains("jhs-115-chooser__rename") || btn.classList.contains("jhs-115-chooser__delete")) {
+                btn.disabled = keepActionDisabled || !fileId;
+            } else if (btn.classList.contains("jhs-115-chooser__folder")) {
+                btn.disabled = !folderId;
+            } else {
+                btn.disabled = false;
+            }
         }
     }
 
@@ -2441,13 +2859,20 @@ export class OneOneFiveMatchController {
 
     /** @param {Element | null | undefined} source */
     collectMovieMeta(source) {
+        const baseHref = String(this.window?.location?.href ?? "");
         const fc2 = source?.closest?.(".jhs-fc2-workspace");
         if (fc2) {
             const rawTitle = fc2.querySelector(".jhs-fc2-title .current-title")?.textContent
                 ?? fc2.querySelector(".jhs-fc2-title strong")?.textContent;
+            const img = fc2.querySelector('[data-jhs-role="main-preview"] img');
+            const rawCover = img?.getAttribute("src") || img?.getAttribute("data-original") || img?.getAttribute("data-src") || "";
+            const ref = this.host.readMovieRef?.();
+            const movieId = String(fc2.getAttribute("data-movie-id") || ref?.movieId || "").trim();
             return {
                 title: cleanMovieTitle(rawTitle),
                 actors: [...fc2.querySelectorAll(".jhs-fc2-actor")].map(actor => String(actor.textContent ?? "").trim()).filter(Boolean).join(" "),
+                coverUrl: normalizeCoverUrl(rawCover, baseHref),
+                movieId,
                 fc2Root: fc2,
             };
         }
@@ -2455,17 +2880,25 @@ export class OneOneFiveMatchController {
         if (card) {
             let fallbackTitle = "";
             try { fallbackTitle = readListItem(card, this.ui.jquery)?.title ?? ""; } catch { fallbackTitle = ""; }
+            const img = card.querySelector(".cover img");
+            const rawCover = img?.getAttribute("data-original") || img?.getAttribute("data-src") || img?.getAttribute("src") || "";
+            const movieId = String(card.getAttribute("data-movie-id") || "").trim();
             return {
                 title: cleanMovieTitle(readOriginalCardTitle(card, fallbackTitle)),
                 actors: readCardNames(card),
+                coverUrl: normalizeCoverUrl(rawCover, baseHref, true),
+                movieId,
                 listItem: card,
             };
         }
-        if (this.route === "list") return { title: "", actors: "" };
+        if (this.route === "list") return { title: "", actors: "", coverUrl: "", movieId: "" };
         const movie = this.host.readMovieInfo?.();
+        const ref = this.host.readMovieRef?.();
         return {
             title: cleanMovieTitle(movie?.title),
             actors: [movie?.actress, movie?.actors].filter(Boolean).join(" "),
+            coverUrl: normalizeCoverUrl(movie?.coverUrl, baseHref),
+            movieId: String(movie?.movieId ?? ref?.movieId ?? "").trim(),
         };
     }
 
