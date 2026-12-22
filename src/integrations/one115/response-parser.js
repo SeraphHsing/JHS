@@ -9,6 +9,32 @@ const RATE_LIMIT_TEXT_PATTERN = /频繁|rate\s*limit|too\s*many\s*requests|风�
 const AUTH_HTML_SCRIPT_PATTERN = /<script\b[^>]*>[\s\S]*?\blocation\b[\s\S]*?(?:passport\.115\.com|login|登录|goto)[\s\S]*?<\/script>/i;
 const AUTH_HTML_PAGE_PATTERN = /(?:<title[^>]*>[^<]*(?:登录|login)|passport\.115\.com|请先登录|请登录|need[\s_-]?login|<form\b[^>]*(?:login|signin|passport|auth)|action\s*=\s*["'][^"']*(?:login|signin|passport|auth)|<input\b[^>]*type\s*=\s*["']password["']|<(?:html|body)\b[^>]*>\s*(?:login|登录)\s*<\/)/i;
 const CAPTCHA_HTML_PATTERN = /<script\b[^>]*>[\s\S]*?captcha[\s\S]*?<\/script>|captchaapi\.115\.com/i;
+const OSS_CODE_PATTERN = /^[A-Za-z0-9]{1,64}$/;
+const OSS_REQUEST_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+/** @type {Readonly<Record<string, string>>} */
+const OSS_403_SAFE_MESSAGES = Object.freeze({
+    SignatureDoesNotMatch: "OSS 签名校验失败（HTTP 403）",
+    AccessDenied: "OSS 拒绝访问（HTTP 403）",
+    InvalidPolicyDocument: "OSS 上传策略校验失败（HTTP 403）",
+    RequestTimeTooSkewed: "本机时钟偏差过大，OSS 拒绝上传（HTTP 403）",
+    MalformedPOSTRequest: "OSS 上传请求格式错误（HTTP 403）",
+    InvalidAccessKeyId: "OSS 上传凭证无效（HTTP 403）",
+});
+
+/** @param {any} headers @param {string} name */
+function extractResponseHeader(headers, name) {
+    const target = name.toLowerCase();
+    if (typeof headers === "string") {
+        const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return headers.match(new RegExp(`(?:^|[\\r\\n])${escaped}:\\s*([^\\r\\n]+)`, "i"))?.[1]?.trim() || "";
+    }
+    if (headers && typeof headers === "object") {
+        for (const [key, value] of Object.entries(headers)) {
+            if (key.toLowerCase() === target) return String(value ?? "").trim();
+        }
+    }
+    return "";
+}
 
 /** @param {any} payload */
 function extractErrorNumber(payload) {
@@ -25,14 +51,7 @@ function extractErrorNumber(payload) {
 export function buildParseErrorDetails(response, rawText) {
     const statusNum = response?.status == null ? NaN : Number(response.status);
     const status = Number.isFinite(statusNum) ? statusNum : null;
-    const headers = response?.responseHeaders;
-    let contentType = "";
-    if (typeof headers === "string") {
-        contentType = headers.match(/(?:^|[\r\n])content-type:\s*([^;\r\n]+)/i)?.[1]?.trim() || "";
-    } else if (headers && typeof headers === "object") {
-        const rawCt = headers["content-type"] ?? headers["Content-Type"] ?? "";
-        contentType = String(rawCt).split(";")[0].trim();
-    }
+    const contentType = extractResponseHeader(response?.responseHeaders, "content-type").split(";")[0].trim();
     const snippet = rawText
         .replace(/\?[^"'<>\s#]+/g, "?[REDACTED]")
         .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
@@ -147,4 +166,33 @@ export function parse115ResponseOrThrow(response) {
         throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
     }
     return /** @type {any} */ (response.data);
+}
+
+/** @param {any} response @param {string} targetUrl */
+export function parseOss403Error(response, targetUrl) {
+    const rawText = typeof response?.responseText === "string" ? response.responseText
+        : typeof response?.data === "string" ? response.data : "";
+    const candidateCode = rawText.match(/<Code>\s*([A-Za-z0-9]{1,64})\s*<\/Code>/)?.[1] ?? "";
+    const ossCode = OSS_CODE_PATTERN.test(candidateCode) ? candidateCode : "";
+    const rawRequestId = extractResponseHeader(response?.responseHeaders, "x-oss-request-id");
+    const ossRequestId = OSS_REQUEST_ID_PATTERN.test(rawRequestId) ? rawRequestId : "";
+    const contentType = extractResponseHeader(response?.responseHeaders, "content-type").split(";")[0].trim();
+    const responseClass = /xml/i.test(contentType) ? "xml" : /json/i.test(contentType) ? "json" : /html/i.test(contentType) ? "html" : "other";
+    let domain = "";
+    try { domain = new URL(String(targetUrl || "")).hostname; } catch { domain = ""; }
+    const safeMessage = Object.hasOwn(OSS_403_SAFE_MESSAGES, ossCode)
+        ? OSS_403_SAFE_MESSAGES[ossCode]
+        : "OSS 上传被拒绝（HTTP 403）";
+    return new JhsError("OPERATION_FAILED", safeMessage, {
+        source: "one115",
+        retryable: false,
+        details: {
+            status: 403,
+            domain,
+            step: "upload-oss",
+            ossCode,
+            ossRequestId,
+            responseClass,
+        },
+    });
 }

@@ -1,7 +1,29 @@
 // @ts-check
 import { JhsError } from "../../core/jhs-error.js";
 import { SUBTITLE_EXTENSIONS, SUBTITLE_MAX_BYTES, subtitleFilename } from "../../core/subtitle-asset.js";
-import { classify115OfflineError, extractErrorMessage, isErrorPayload, parse115ResponseOrThrow } from "./response-parser.js";
+import { classify115OfflineError, extractErrorMessage, isErrorPayload, parse115ResponseOrThrow, parseOss403Error } from "./response-parser.js";
+
+/** @param {unknown} error @param {"upload-init" | "upload-oss"} step */
+function withUploadStep(error, step) {
+    if (error instanceof JhsError) {
+        if (error.details?.step === step) return error;
+        return new JhsError(error.code, error.message, {
+            source: error.source,
+            retryable: error.retryable,
+            cause: error.cause ?? error,
+            details: { ...(error.details ?? {}), step },
+        });
+    }
+    if (error && typeof error === "object" && "details" in error && error.details && typeof error.details === "object") {
+        const record = /** @type {Record<string, any>} */ (error);
+        if (!Object.isFrozen(record.details)) {
+            record.details.step = step;
+        } else if (Object.isExtensible(record)) {
+            record.details = Object.freeze({ ...record.details, step });
+        }
+    }
+    return error;
+}
 
 const policy115 = { trustClass: "builtin-public", hosts: ["115.com"] };
 const ONE115_WEB_HEADERS = Object.freeze({
@@ -80,6 +102,8 @@ export async function list115Directory(http, folderId, options = {}) {
     if (!data || !Array.isArray(data.data) || data.data.length > limit) throw new TypeError("115 目录读取失败");
     const items = data.data.map((/** @type {any} */ item) => {
         const isFolder = !item.fid;
+        const rawTime = item.t ?? item.create_time;
+        const createTime = rawTime != null && String(rawTime).trim() !== "" ? String(rawTime) : "";
         return {
             fileId: String(item.fid || ""),
             folderId: String(isFolder ? (item.cid || item.pid || folderId) : (item.pid || item.cid || folderId)),
@@ -88,8 +112,10 @@ export async function list115Directory(http, folderId, options = {}) {
             size: Number(item.s || item.size || 0),
             sha1: String(item.sha || item.sha1 || "").toLowerCase(),
             isFolder,
+            ...(createTime ? { createTime } : {}),
         };
     });
+    if (data.count == null || data.count === "" || typeof data.count === "boolean") throw new TypeError("115 目录分页信息无效");
     const nextOffset = offset + items.length, total = Number(data.count);
     if (!Number.isSafeInteger(total) || total < 0 || nextOffset < total && !items.length) throw new TypeError("115 目录分页信息无效");
     const { path, breadcrumbs } = parseBreadcrumbs(data.path, folderId);
@@ -116,20 +142,25 @@ export async function upload115Asset(http, identity, file, options = {}) {
         }
     };
     await checkAccount();
-    const init = await http.request({
-        providerId: "one115",
-        capability: "file.upload",
-        method: "POST",
-        url: "https://uplb.115.com/3.0/sampleinitupload.php",
-        body: new URLSearchParams({ filename: file.filename, filesize: String(file.bytes.byteLength), target: `U_1_${file.folderId}` }).toString(),
-        headers: { ...ONE115_WEB_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
-        responseType: "json",
-        retryCount: 0,
-        requestOptions: { anonymous: false },
-        urlPolicy: policy115,
-    }, options.scope);
-    const data = parse115ResponseOrThrow(init);
-    assert115PayloadOk(data, "115 上传初始化失败");
+    let data;
+    try {
+        const init = await http.request({
+            providerId: "one115",
+            capability: "file.upload",
+            method: "POST",
+            url: "https://uplb.115.com/3.0/sampleinitupload.php",
+            body: new URLSearchParams({ filename: file.filename, filesize: String(file.bytes.byteLength), target: `U_1_${file.folderId}` }).toString(),
+            headers: { ...ONE115_WEB_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
+            responseType: "text",
+            retryCount: 0,
+            requestOptions: { anonymous: false },
+            urlPolicy: policy115,
+        }, options.scope);
+        data = parse115ResponseOrThrow(init);
+        assert115PayloadOk(data, "115 上传初始化失败");
+    } catch (error) {
+        throw withUploadStep(error, "upload-init");
+    }
     if (!data) throw new TypeError("115 上传初始化失败");
     if (!data.host) {
         const rapidFileId = String(data.file_id || data.fid || data.data?.file_id || data.data?.fid || "").trim();
@@ -150,19 +181,26 @@ export async function upload115Asset(http, identity, file, options = {}) {
         body.append(key, value);
     }
     body.append("file", new Blob([file.bytes], { type: "application/octet-stream" }), file.filename);
-    const response = await http.request({
-        providerId: "one115",
-        capability: "file.upload",
-        method: "POST",
-        url: target,
-        body,
-        responseType: "json",
-        retryCount: 0,
-        onDispatch: options.onMutationDispatch,
-        requestOptions: { anonymous: true, fetch: true, redirect: "error" },
-        urlPolicy: { trustClass: "builtin-public", hosts: ["aliyuncs.com"], expectedOrigin: new URL(target).origin, expectedUrl: target },
-    }, options.scope);
+    let response;
+    try {
+        response = await http.request({
+            providerId: "one115",
+            capability: "file.upload",
+            method: "POST",
+            url: target,
+            body,
+            responseType: "text",
+            acceptableStatuses: [403],
+            retryCount: 0,
+            onDispatch: options.onMutationDispatch,
+            requestOptions: { anonymous: true, fetch: true, redirect: "error" },
+            urlPolicy: { trustClass: "builtin-public", hosts: ["aliyuncs.com"], expectedOrigin: new URL(target).origin, expectedUrl: target },
+        }, options.scope);
+    } catch (error) {
+        throw withUploadStep(error, "upload-oss");
+    }
     if (response.finalUrl && new URL(response.finalUrl).href !== target) throw new TypeError("115 上传响应离开已确认目标");
+    if (Number(response.status) === 403) throw parseOss403Error(response, target);
     const result = parse115ResponseOrThrow(response);
     assert115PayloadOk(result, "115 上传结果尚未确认");
     if (result?.state !== true && result?.state !== 1) throw new TypeError("115 上传结果尚未确认");

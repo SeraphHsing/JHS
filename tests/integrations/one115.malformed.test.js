@@ -1,7 +1,11 @@
 import { expect, it, vi } from "vitest";
 import { JhsError } from "../../src/core/jhs-error.js";
-import { list115Directory, upload115Asset } from "../../src/integrations/one115/file-transfers.js";
+import { list115Directory, upload115Asset, upload115Subtitle } from "../../src/integrations/one115/file-transfers.js";
 import { classify115OfflineError, createOne115Adapter, normalize115SearchEntries, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
+import { parseOss403Error } from "../../src/integrations/one115/response-parser.js";
+import { ExternalUrlPolicy } from "../../src/services/external-url-policy.js";
+import { HttpService } from "../../src/services/http-service.js";
+import { SubtitleUploadService } from "../../src/services/subtitle-upload-service.js";
 
 it("rejects malformed 115 search responses", () => {
     expect(() => normalize115SearchResults({ state: true })).toThrow(/搜索响应无效/);
@@ -587,4 +591,285 @@ it("classifies malformed, HTML, and rate-limited responses in upload115Asset wit
     expect(ossParseErr).toMatchObject({ code: "PARSE_ERROR", details: { status: 200, contentType: "text/html" } });
 
     await expect(upload115Asset({ request }, identity, file)).resolves.toEqual({ success: true, fileId: "901" });
+});
+
+it("parses sanitized OSS 403 XML through real HttpService without leaking secrets or misclassifying as AUTH_REQUIRED", async () => {
+    const ossTarget = "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/";
+    const validInit = {
+        host: ossTarget,
+        object: "files/fixed-object",
+        policy: "temporary-policy",
+        accessid: "temporary-access",
+        signature: "temporary-signature",
+        callback: "temporary-callback",
+    };
+    const secretXml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<Error>",
+        "  <Code>SignatureDoesNotMatch</Code>",
+        "  <Message>The request signature we calculated does not match secret-raw-msg.</Message>",
+        "  <OSSAccessKeyId>LTAI5tSECRETKEY12345</OSSAccessKeyId>",
+        "  <SignatureProvided>SIG_SECRET_VALUE_999</SignatureProvided>",
+        "  <StringToSign>POST\\napplication/octet-stream\\nSECRET_CANONICAL_STRING</StringToSign>",
+        "</Error>",
+    ].join("\n");
+
+    const portRequest = vi.fn()
+        .mockResolvedValueOnce({
+            status: 200,
+            finalUrl: "https://uplb.115.com/3.0/sampleinitupload.php",
+            responseHeaders: "Content-Type: application/json; charset=utf-8",
+            responseText: JSON.stringify(validInit),
+            data: JSON.stringify(validInit),
+        })
+        .mockResolvedValueOnce({
+            status: 403,
+            finalUrl: ossTarget,
+            responseHeaders: "Content-Type: application/xml; charset=utf-8\r\nx-oss-request-id: 6767ABCD-1234-5678\r\n",
+            responseText: secretXml,
+            data: secretXml,
+        });
+    const http = new HttpService({ request: portRequest }, new ExternalUrlPolicy());
+    const identity = vi.fn(async () => ({ accountId: "1" }));
+    const file = { accountId: "1", folderId: "10", filename: "movie.nfo", bytes: new TextEncoder().encode("<movie/>").buffer };
+
+    const err = await upload115Asset(http, identity, file).catch(e => e);
+    expect(err).toBeInstanceOf(JhsError);
+    expect(err.code).toBe("OPERATION_FAILED");
+    expect(err.code).not.toBe("AUTH_REQUIRED");
+    expect(err.retryable).toBe(false);
+    expect(err.source).toBe("one115");
+    expect(err.message).toBe("OSS 签名校验失败（HTTP 403）");
+    expect(err.details).toEqual({
+        status: 403,
+        domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com",
+        step: "upload-oss",
+        ossCode: "SignatureDoesNotMatch",
+        ossRequestId: "6767ABCD-1234-5678",
+        responseClass: "xml",
+    });
+    const serialized = JSON.stringify(err.toJSON());
+    for (const secret of ["LTAI5tSECRETKEY12345", "SIG_SECRET_VALUE_999", "SECRET_CANONICAL_STRING", "secret-raw-msg", "StringToSign"]) {
+        expect(err.message).not.toContain(secret);
+        expect(serialized).not.toContain(secret);
+    }
+    expect(portRequest.mock.calls[0][0].responseType).toBe("text");
+    expect(portRequest.mock.calls[1][0].responseType).toBe("text");
+    expect(portRequest.mock.calls[1][0].acceptableStatuses).toEqual([403]);
+});
+
+it("maps OSS 403 codes, header casing, responseClass, hostname, and prototype guards safely", () => {
+    const cases = [
+        ["SignatureDoesNotMatch", "OSS 签名校验失败（HTTP 403）"],
+        ["AccessDenied", "OSS 拒绝访问（HTTP 403）"],
+        ["InvalidPolicyDocument", "OSS 上传策略校验失败（HTTP 403）"],
+        ["RequestTimeTooSkewed", "本机时钟偏差过大，OSS 拒绝上传（HTTP 403）"],
+        ["MalformedPOSTRequest", "OSS 上传请求格式错误（HTTP 403）"],
+        ["InvalidAccessKeyId", "OSS 上传凭证无效（HTTP 403）"],
+        ["UnknownCustomCode", "OSS 上传被拒绝（HTTP 403）"],
+        ["constructor", "OSS 上传被拒绝（HTTP 403）"],
+        ["toString", "OSS 上传被拒绝（HTTP 403）"],
+    ];
+    for (const [code, message] of cases) {
+        const err = parseOss403Error({
+            status: 403,
+            responseHeaders: { "Content-Type": "application/xml; charset=utf-8", "X-OSS-Request-Id": "REQ-001-ABC" },
+            responseText: `<Error><Code>${code}</Code><Message>do-not-leak</Message></Error>`,
+        }, "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/upload?Signature=secret");
+        expect(err.code).toBe("OPERATION_FAILED");
+        expect(err.message).toBe(message);
+        expect(err.details).toEqual({
+            status: 403,
+            domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com",
+            step: "upload-oss",
+            ossCode: code,
+            ossRequestId: "REQ-001-ABC",
+            responseClass: "xml",
+        });
+        expect(JSON.stringify(err.toJSON())).not.toMatch(/do-not-leak|Signature=secret/);
+    }
+
+    const badTokens = parseOss403Error({
+        status: 403,
+        responseHeaders: { "content-type": "application/json", "x-oss-request-id": "invalid id with spaces!" },
+        responseText: "<Error><Code>bad-code!</Code></Error>",
+    }, "https://bucket.oss-cn-hangzhou.aliyuncs.com/");
+    expect(badTokens.details).toEqual({
+        status: 403,
+        domain: "bucket.oss-cn-hangzhou.aliyuncs.com",
+        step: "upload-oss",
+        ossCode: "",
+        ossRequestId: "",
+        responseClass: "json",
+    });
+
+    expect(parseOss403Error({
+        status: 403,
+        responseHeaders: "content-type: text/html; charset=utf-8",
+        responseText: "<html>denied</html>",
+    }, "https://bucket.oss-cn-hangzhou.aliyuncs.com/").details?.responseClass).toBe("html");
+    expect(parseOss403Error({
+        status: 403,
+        responseHeaders: "content-type: text/plain",
+        responseText: "denied",
+    }, "https://bucket.oss-cn-hangzhou.aliyuncs.com/").details?.responseClass).toBe("other");
+});
+
+it("preserves AUTH_REQUIRED with step upload-init on Step 1 401/403 and tags Step 2 non-403 errors with step upload-oss", async () => {
+    const ossTarget = "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/";
+    const validInit = {
+        host: ossTarget,
+        object: "files/fixed-object",
+        policy: "temporary-policy",
+        accessid: "temporary-access",
+        signature: "temporary-signature",
+        callback: "temporary-callback",
+    };
+    const file = { accountId: "1", folderId: "10", filename: "poster.jpg", bytes: new Uint8Array([1, 2, 3]).buffer };
+    const identity = vi.fn(async () => ({ accountId: "1" }));
+
+    const initPort = vi.fn()
+        .mockResolvedValueOnce({ status: 403, finalUrl: "https://uplb.115.com/3.0/sampleinitupload.php", responseHeaders: "content-type: text/plain", responseText: "forbidden" })
+        .mockResolvedValueOnce({ status: 401, finalUrl: "https://uplb.115.com/3.0/sampleinitupload.php", responseHeaders: "content-type: text/plain", responseText: "unauthorized" })
+        .mockResolvedValueOnce({ status: 200, finalUrl: "https://uplb.115.com/3.0/sampleinitupload.php", responseHeaders: "content-type: application/json", responseText: JSON.stringify(validInit), data: JSON.stringify(validInit) })
+        .mockResolvedValueOnce({ status: 502, finalUrl: ossTarget, responseHeaders: "content-type: text/html", responseText: "bad gateway" })
+        .mockResolvedValueOnce({ status: 200, finalUrl: "https://uplb.115.com/3.0/sampleinitupload.php", responseHeaders: "content-type: application/json", responseText: JSON.stringify(validInit), data: JSON.stringify(validInit) })
+        .mockResolvedValueOnce({ status: 429, finalUrl: ossTarget, responseHeaders: "content-type: text/plain", responseText: "rate limit" });
+
+    const http = new HttpService({ request: initPort }, new ExternalUrlPolicy());
+
+    await expect(upload115Asset(http, identity, file)).rejects.toMatchObject({
+        code: "AUTH_REQUIRED",
+        details: { status: 403, domain: "uplb.115.com", step: "upload-init" },
+    });
+    await expect(upload115Asset(http, identity, file)).rejects.toMatchObject({
+        code: "AUTH_REQUIRED",
+        details: { status: 401, domain: "uplb.115.com", step: "upload-init" },
+    });
+    await expect(upload115Asset(http, identity, file)).rejects.toMatchObject({
+        code: "NETWORK_ERROR",
+        retryable: true,
+        details: { status: 502, domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com", step: "upload-oss" },
+    });
+    await expect(upload115Asset(http, identity, file)).rejects.toMatchObject({
+        code: "RATE_LIMITED",
+        retryable: true,
+        details: { status: 429, domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com", step: "upload-oss" },
+    });
+});
+
+it("rejects XML entity, newline, and overlong OSS 403 tokens while supporting string headers and data fallback", () => {
+    const overlong = "A".repeat(65);
+    for (const xml of [
+        "<Error><Code>&lt;script&gt;</Code></Error>",
+        "<Error><Code>Access\nDenied</Code></Error>",
+        `<Error><Code>${overlong}</Code></Error>`,
+        "<Error><Code>AccessDenied<script></Code></Error>",
+    ]) {
+        const err = parseOss403Error({
+            status: 403,
+            responseHeaders: `Content-Type: application/xml\r\nx-oss-request-id: ${"R".repeat(65)}\r\n`,
+            data: xml,
+        }, "https://bucket.oss-cn-shenzhen.aliyuncs.com/path?Signature=secret");
+        expect(err.code).toBe("OPERATION_FAILED");
+        expect(err.message).toBe("OSS 上传被拒绝（HTTP 403）");
+        expect(err.details).toEqual({
+            status: 403,
+            domain: "bucket.oss-cn-shenzhen.aliyuncs.com",
+            step: "upload-oss",
+            ossCode: "",
+            ossRequestId: "",
+            responseClass: "xml",
+        });
+    }
+
+    const fromData = parseOss403Error({
+        status: 403,
+        responseHeaders: "fake-x-oss-request-id: IGNORED\r\nX-Oss-Request-Id: REQ-STR-01\r\ncontent-type: text/xml; charset=utf-8",
+        data: "<Error><Code>AccessDenied</Code><Message>raw-secret</Message></Error>",
+    }, "https://bucket.oss-cn-shenzhen.aliyuncs.com/");
+    expect(fromData.details).toEqual({
+        status: 403,
+        domain: "bucket.oss-cn-shenzhen.aliyuncs.com",
+        step: "upload-oss",
+        ossCode: "AccessDenied",
+        ossRequestId: "REQ-STR-01",
+        responseClass: "xml",
+    });
+    expect(JSON.stringify(fromData.toJSON())).not.toContain("raw-secret");
+});
+
+it("blocks finalUrl tampering before parseOss403Error and keeps SubtitleUploadService pending on dispatched OSS 403", async () => {
+    const ossTarget = "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/";
+    const validInit = {
+        host: ossTarget,
+        object: "files/fixed-object",
+        policy: "temporary-policy",
+        accessid: "temporary-access",
+        signature: "temporary-signature",
+        callback: "temporary-callback",
+    };
+    const subFile = {
+        carNum: "ABC-123",
+        accountId: "1",
+        folderId: "10",
+        filename: "ABC-123.zh.srt",
+        bytes: new TextEncoder().encode("1\n00:00:01,000 --> 00:00:02,000\n字幕\n").buffer,
+    };
+    const identity = vi.fn(async () => ({ accountId: "1" }));
+
+    const directTampered = vi.fn()
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify(validInit) })
+        .mockResolvedValueOnce({
+            status: 403,
+            finalUrl: "https://evil.example/steal",
+            responseHeaders: "content-type: application/xml",
+            responseText: "<Error><Code>AccessDenied</Code></Error>",
+        });
+    await expect(upload115Asset({ request: directTampered }, identity, subFile)).rejects.toThrow("115 上传响应离开已确认目标");
+
+    const httpTampered = new HttpService({
+        request: vi.fn()
+            .mockResolvedValueOnce({ status: 200, finalUrl: "https://uplb.115.com/3.0/sampleinitupload.php", responseHeaders: "content-type: application/json", responseText: JSON.stringify(validInit), data: JSON.stringify(validInit) })
+            .mockResolvedValueOnce({ status: 403, finalUrl: "https://evil.example/steal", responseHeaders: "content-type: application/xml", responseText: "<Error><Code>AccessDenied</Code></Error>" }),
+    }, new ExternalUrlPolicy());
+    await expect(upload115Asset(httpTampered, identity, subFile)).rejects.toMatchObject({
+        code: "INVALID_URL",
+        details: { step: "upload-oss" },
+    });
+
+    const values = new Map();
+    const portRequest = vi.fn(async (req) => {
+        if (req.url.includes("sampleinitupload.php")) {
+            return { status: 200, finalUrl: req.url, responseHeaders: "content-type: application/json", responseText: JSON.stringify(validInit), data: JSON.stringify(validInit) };
+        }
+        req.onDispatch?.();
+        return {
+            status: 403,
+            finalUrl: ossTarget,
+            responseHeaders: "content-type: application/xml\r\nx-oss-request-id: REQ-SUB-403",
+            responseText: "<Error><Code>SignatureDoesNotMatch</Code><StringToSign>SECRET</StringToSign></Error>",
+        };
+    });
+    const http = new HttpService({ request: portRequest }, new ExternalUrlPolicy());
+    const service = new SubtitleUploadService({
+        offline: {
+            getAccountIdentity: async () => ({ accountId: "1" }),
+            listDirectory: async () => ({ items: [], hasMore: false, nextOffset: 0 }),
+            uploadSubtitle: (_provider, targetFile, opts) => upload115Subtitle(http, async () => ({ accountId: "1" }), targetFile, opts),
+        },
+        storage: {
+            getValue: async (key) => structuredClone(values.get(key)),
+            setValue: async (key, value) => values.set(key, structuredClone(value)),
+            listValues: async () => [...values.keys()],
+        },
+        matching: { clear: vi.fn(), resolveFolderPaths: vi.fn(async () => ({})) },
+        events: { emit: vi.fn() },
+        locks: { request: (_key, run) => run() },
+    });
+    const result = await service.submit(subFile);
+    expect(result).toMatchObject({
+        state: "pending",
+        message: "上传结果不明，请核对远端后继续",
+    });
 });

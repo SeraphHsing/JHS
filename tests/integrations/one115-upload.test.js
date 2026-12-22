@@ -182,3 +182,72 @@ it("rejects non-whitelisted asset extensions, invalid filenames and payloads ove
     await expect(upload115Asset({ request }, identity, { accountId: "1", folderId: "10", filename: "fanart.webp", bytes: oversized })).rejects.toThrow("115 上传文件无效");
     expect(request).not.toHaveBeenCalled();
 });
+
+it("uses responseType text for Step 1 and Step 2 and sets acceptableStatuses [403] only on OSS POST", async () => {
+    const ossTarget = "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/";
+    const ossInit = { ...init, host: ossTarget };
+    const request = vi.fn()
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify(ossInit) })
+        .mockResolvedValueOnce({ status: 200, data: JSON.stringify({ state: true, data: { file_id: "900" } }), finalUrl: ossTarget });
+    const identity = vi.fn(async () => ({ accountId: "1" }));
+    const dispatch = vi.fn();
+
+    await expect(upload115Asset({ request }, identity, file, { onMutationDispatch: dispatch })).resolves.toEqual({ success: true, fileId: "900" });
+
+    const step1 = request.mock.calls[0][0];
+    expect(step1.responseType).toBe("text");
+    expect(step1.acceptableStatuses).toBeUndefined();
+    expect(step1.retryCount).toBe(0);
+
+    const step2 = request.mock.calls[1][0];
+    expect(step2).toMatchObject({
+        url: ossTarget,
+        responseType: "text",
+        acceptableStatuses: [403],
+        retryCount: 0,
+        onDispatch: dispatch,
+        requestOptions: { anonymous: true, fetch: true, redirect: "error" },
+    });
+    expect(step2.headers).toBeUndefined();
+    expect([...step2.body.keys()]).toEqual(["name", "key", "policy", "OSSAccessKeyId", "callback", "signature", "success_action_status", "file"]);
+});
+
+it("rejects null, empty, or boolean directory count and attaches optional createTime only when non-empty", async () => {
+    for (const badCount of [null, undefined, "", false, true]) {
+        const request = vi.fn(async () => ({
+            data: { state: true, count: badCount, data: [] },
+        }));
+        await expect(list115Directory({ request }, "10")).rejects.toThrow("115 目录分页信息无效");
+    }
+
+    const request = vi.fn(async () => ({
+        data: {
+            state: true,
+            count: 4,
+            data: [
+                { fid: "1", n: "a.mp4", t: 1734850000 },
+                { fid: "2", n: "b.mp4", create_time: "1734850100" },
+                { fid: "3", n: "c.mp4", t: "", create_time: null },
+                { fid: "4", n: "d.mp4" },
+            ],
+        },
+    }));
+    const result = await list115Directory({ request }, "10");
+    expect(result.items[0].createTime).toBe("1734850000");
+    expect(result.items[1].createTime).toBe("1734850100");
+    expect("createTime" in result.items[2]).toBe(false);
+    expect("createTime" in result.items[3]).toBe(false);
+
+    const stringCountRequest = vi.fn(async () => ({
+        data: {
+            state: true,
+            count: "2060",
+            data: [{ fid: "10", n: "video.mp4" }],
+        },
+    }));
+    await expect(list115Directory({ request: stringCountRequest }, "10")).resolves.toMatchObject({
+        total: 2060,
+        nextOffset: 1,
+        hasMore: true,
+    });
+});
