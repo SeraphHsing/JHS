@@ -3205,4 +3205,47 @@ describe("115 C3.3b companion cover (single & batch)", () => {
             h.scope.dispose();
         }
     });
+
+    it("registers setupEscClose requestClose guard blocking Escape while batchCoverRunning or activeFileRenames is busy", async () => {
+        const files = [
+            { name: "ESC-100.mp4", fileId: "v9", videoId: "pc9", folderId: "90", accountId: "1", size: 2 * 1024 ** 3 },
+        ];
+        const h = createController({
+            enabled: true,
+            route: "detail",
+            carNum: "ESC-100",
+            searchFiles: vi.fn(async () => files),
+        });
+        const setupEscClose = vi.fn();
+        h.controller.ui.setupEscClose = setupEscClose;
+
+        try {
+            h.controller.start();
+            await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-manage-all")).not.toBeNull());
+            h.summary.querySelector(".jhs-115-manage-all").click();
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
+
+            const dialogId = h.dialog.open.mock.results.at(-1).value;
+            expect(setupEscClose).toHaveBeenCalledTimes(1);
+            expect(setupEscClose).toHaveBeenCalledWith(dialogId, { requestClose: expect.any(Function) });
+
+            const requestClose = setupEscClose.mock.calls[0][1].requestClose;
+
+            h.controller.batchCoverRunning = true;
+            expect(requestClose()).toBe(false);
+            expect(h.dialog.close).not.toHaveBeenCalled();
+
+            h.controller.batchCoverRunning = false;
+            h.controller.activeFileRenames.add("v9");
+            expect(requestClose()).toBe(false);
+            expect(h.dialog.close).not.toHaveBeenCalled();
+
+            h.controller.activeFileRenames.delete("v9");
+            expect(requestClose()).toBe(true);
+            expect(h.dialog.close).toHaveBeenCalledWith(dialogId);
+            expect(document.querySelector(".jhs-115-chooser")).toBeNull();
+        } finally {
+            h.scope.dispose();
+        }
+    });
 });

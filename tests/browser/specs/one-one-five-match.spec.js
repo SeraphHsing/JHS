@@ -1288,3 +1288,289 @@ test("115 match chooser single rename resolves ${titlezh} on demand with busy st
     ]);
     assertZeroErrors();
 });
+
+test("115 chooser companion cover: toolbar order, single-fetch batch overwrite, single-row mutex, disabled targets, and mobile >=44px", async ({ page, context }, info) => {
+    test.skip(!["desktop-wide", "mobile"].includes(info.project.name), "desktop and mobile cover chooser companion cover");
+    const isMobile = info.project.name === "mobile";
+    const coverUrl = "https://c0.jdbstatic.com/covers/start-657.jpg";
+
+    const mixedMatches = [
+        { name: "start_657-C.mp4", fileId: "cov-1", videoId: "pc-1", folderId: "10" },
+        { name: "START657-CD2.mkv", fileId: "cov-2", videoId: "pc-2", folderId: "10" },
+        { name: "START657-NO-DIR.mp4", fileId: "cov-3", videoId: "pc-3", folderId: "" },
+        { name: "START657-NO-FID.mp4", fileId: "", videoId: "pc-4", folderId: "10" },
+    ];
+
+    await page.route(coverUrl, async (route) => {
+        await route.fulfill({
+            status: 200,
+            contentType: "image/svg+xml",
+            body: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#2b6cb0"/></svg>',
+        });
+    });
+
+    const { assertZeroErrors } = await boot(page, context, "detail", mixedMatches, true, {
+        beforeUserscriptInjection: async (host) => {
+            await host.addScriptTag({ path: fileURLToPath(new URL("../fixtures/layer-runtime/layer-1.0.9.min.js", import.meta.url)) });
+            await host.evaluate((url) => {
+                const img = document.querySelector(".column-video-cover img");
+                if (img) img.setAttribute("src", url);
+
+                const canvas = document.createElement("canvas");
+                canvas.width = 80;
+                canvas.height = 40;
+                const ctx = canvas.getContext("2d");
+                ctx.fillStyle = "#2b6cb0";
+                ctx.fillRect(0, 0, 80, 40);
+                const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
+                const binary = atob(dataUrl.split(",")[1]);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+                window.__fixtureCoverBytes = bytes.buffer;
+                window.__coverFetchCalls = [];
+
+                const origGm = window.GM_xmlhttpRequest;
+                window.GM_xmlhttpRequest = (options) => {
+                    if (String(options?.url || "") === url) {
+                        window.__coverFetchCalls.push({ url: String(options.url), responseType: options.responseType || "" });
+                        let aborted = false;
+                        queueMicrotask(() => {
+                            if (aborted) return;
+                            const copy = window.__fixtureCoverBytes.slice(0);
+                            options.onload?.({
+                                status: 200,
+                                response: copy,
+                                responseText: "",
+                                responseHeaders: "content-type: image/jpeg",
+                                finalUrl: url,
+                            });
+                        });
+                        return { abort() { aborted = true; options.onabort?.(); } };
+                    }
+                    return origGm(options);
+                };
+            }, coverUrl);
+        },
+    });
+
+    await page.evaluate(() => {
+        const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        window.__coverOps = [];
+        window.__coverUploads = [];
+        window.__coverDeletes = [];
+        window.__coverRenameCalls = [];
+        window.__holdSingleUpload = false;
+        let uploadSeq = 0;
+
+        window.__dirItems10 = [
+            { fileId: "cov-1", name: "start_657-C.mp4", isFolder: false, size: 1024 },
+            { fileId: "cov-2", name: "START657-CD2.mkv", isFolder: false, size: 2048 },
+            { fileId: "old-cov-1", name: "start_657-C.jpg", isFolder: false, size: 111, sha1: "0000000000000000000000000000000000000001" },
+            { fileId: "old-cov-2", name: "START657-CD2.jpg", isFolder: false, size: 222, sha1: "0000000000000000000000000000000000000002" },
+        ];
+
+        owner.offline.listDirectory = async () => {
+            window.__coverOps.push("list");
+            return { items: window.__dirItems10.map((item) => ({ ...item })), hasMore: false, path: "/媒体库/10" };
+        };
+        owner.offline.uploadAsset = async (_provider, file, options) => {
+            const execute = () => {
+                uploadSeq += 1;
+                const newId = `new-cov-${uploadSeq}`;
+                window.__coverOps.push(`upload:${file.filename}:${newId}`);
+                window.__coverUploads.push({
+                    filename: file.filename,
+                    folderId: file.folderId,
+                    byteLength: file.bytes.byteLength,
+                    accountId: options?.expectedAccountId,
+                });
+                window.__dirItems10.push({
+                    fileId: newId,
+                    name: file.filename,
+                    isFolder: false,
+                    size: file.bytes.byteLength,
+                });
+                return { fileId: newId, rapid: false };
+            };
+            if (window.__holdSingleUpload) {
+                return new Promise((resolve) => {
+                    window.__releaseSingleUpload = () => resolve(execute());
+                });
+            }
+            return execute();
+        };
+        owner.offline.deleteFiles = async (_provider, fileIds) => {
+            window.__coverOps.push(`delete:${fileIds.join(",")}`);
+            window.__coverDeletes.push([...fileIds]);
+            window.__dirItems10 = window.__dirItems10.filter((item) => !fileIds.includes(item.fileId));
+            return { success: true, deleted: fileIds.length, batches: 1 };
+        };
+        owner.offline.renameFile = async (_provider, fileId, name) => {
+            window.__coverRenameCalls.push({ fileId, name });
+            return { success: true };
+        };
+    });
+
+    await page.locator(".jhs-115-manage-all").click();
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (4)" });
+    await expect(chooser).toBeVisible();
+
+    // Verify toolbar order keeps 批量重命名 at nth-child(3) and appends 批量封面.
+    await expect(chooser.locator(".jhs-115-chooser__toolbar > button:nth-child(3)")).toHaveText("批量重命名");
+    const batchCoverBtn = chooser.locator(".jhs-115-chooser__batch-cover");
+    await expect(batchCoverBtn).toBeVisible();
+    await expect(batchCoverBtn).toHaveText("批量封面");
+
+    // Rows missing fileId or folderId must disable [封面].
+    const rowCov1 = chooser.locator('.jhs-115-chooser__row[data-jhs115-file-id="cov-1"]');
+    const rowCov2 = chooser.locator('.jhs-115-chooser__row[data-jhs115-file-id="cov-2"]');
+    const rowNoDir = chooser.locator('.jhs-115-chooser__row[data-jhs115-file-id="cov-3"]');
+    const rowNoFid = chooser.locator('.jhs-115-chooser__row[data-jhs115-file-id=""]');
+    await expect(rowCov1.locator(".jhs-115-chooser__cover")).toBeEnabled();
+    await expect(rowCov2.locator(".jhs-115-chooser__cover")).toBeEnabled();
+    await expect(rowNoDir.locator(".jhs-115-chooser__cover")).toBeDisabled();
+    await expect(rowNoFid.locator(".jhs-115-chooser__cover")).toBeDisabled();
+
+    // Both desktop-wide and mobile must keep zero horizontal overflow; mobile also verifies settled >=44px touch targets.
+    const overflow = await chooser.evaluate((node) => node.scrollWidth > node.clientWidth);
+    expect(overflow, "chooser horizontal overflow").toBe(false);
+    if (isMobile) {
+        for (const selector of [".jhs-115-chooser__toolbar .jhs-btn", ".jhs-115-chooser__actions .jhs-btn"]) {
+            const buttons = chooser.locator(selector);
+            const count = await buttons.count();
+            expect(count).toBeGreaterThan(0);
+            for (let i = 0; i < count; i += 1) {
+                const btn = buttons.nth(i);
+                if (await btn.isVisible()) {
+                    // Wait for real layer-1.0.9 open scale animation to settle before measuring rendered height.
+                    await expect.poll(async () => (await btn.boundingBox())?.height ?? 0, {
+                        message: `${selector} #${i} height >= 44px`,
+                    }).toBeGreaterThanOrEqual(44);
+                }
+            }
+        }
+    }
+
+    // Batch cover fetches the public cover exactly once, blocks reentry/close while busy, and uploads landscape bytes as-is (verify before delete).
+    await page.evaluate(() => { window.__holdSingleUpload = true; });
+    await batchCoverBtn.click();
+    await expect(batchCoverBtn).toBeDisabled();
+    await expect(batchCoverBtn).toHaveAttribute("aria-busy", "true");
+    await expect(rowCov1.locator(".jhs-115-chooser__cover")).toBeDisabled();
+    await expect(rowCov1.locator(".jhs-115-chooser__rename")).toBeDisabled();
+    await expect(rowCov1.locator(".jhs-115-chooser__delete")).toBeDisabled();
+    await chooser.locator(".jhs-115-chooser__batch-cover").dispatchEvent("click");
+    await page.keyboard.press("Escape");
+    await expect(chooser).toBeVisible();
+    await page.waitForFunction(() => typeof window.__releaseSingleUpload === "function");
+    await page.evaluate(() => {
+        window.__holdSingleUpload = false;
+        window.__releaseSingleUpload();
+        window.__releaseSingleUpload = undefined;
+    });
+    await expect(chooser.locator(".jhs-115-chooser__status")).toContainText("批量封面完成：上传 2");
+    await expect(batchCoverBtn).toBeEnabled();
+    await expect(batchCoverBtn).not.toHaveAttribute("aria-busy", "true");
+
+    const fetchCalls = await page.evaluate(() => window.__coverFetchCalls);
+    expect(fetchCalls).toEqual([{ url: coverUrl, responseType: "arraybuffer" }]);
+
+    const fixtureByteLen = await page.evaluate(() => window.__fixtureCoverBytes.byteLength);
+    const uploads = await page.evaluate(() => window.__coverUploads);
+    expect(uploads).toEqual([
+        { filename: "start_657-C.jpg", folderId: "10", byteLength: fixtureByteLen, accountId: "fixture-account" },
+        { filename: "START657-CD2.jpg", folderId: "10", byteLength: fixtureByteLen, accountId: "fixture-account" },
+    ]);
+
+    const deletes = await page.evaluate(() => window.__coverDeletes);
+    expect(deletes).toEqual([["old-cov-1"], ["old-cov-2"]]);
+
+    const ops = await page.evaluate(() => window.__coverOps);
+    const firstUploadIdx = ops.findIndex((entry) => entry.startsWith("upload:start_657-C.jpg:"));
+    const firstDeleteIdx = ops.indexOf("delete:old-cov-1");
+    expect(firstUploadIdx).toBeGreaterThanOrEqual(0);
+    expect(firstDeleteIdx).toBeGreaterThan(firstUploadIdx);
+    expect(ops.slice(firstUploadIdx + 1, firstDeleteIdx)).toContain("list");
+
+    // Single-row cover upload sets row busy mutex blocking concurrent rename/delete/batch cover.
+    await page.evaluate(() => { window.__holdSingleUpload = true; });
+    const singleCoverBtn = rowCov1.locator(".jhs-115-chooser__cover");
+    await singleCoverBtn.click();
+    await expect(rowCov1).toHaveAttribute("aria-busy", "true");
+    await expect(singleCoverBtn).toBeDisabled();
+    await expect(rowCov1.locator(".jhs-115-chooser__rename")).toBeDisabled();
+    await expect(rowCov1.locator(".jhs-115-chooser__delete")).toBeDisabled();
+    await page.waitForFunction(() => typeof window.__releaseSingleUpload === "function");
+    const fetchCountBeforeBlockedBatch = await page.evaluate(() => window.__coverFetchCalls.length);
+    await batchCoverBtn.click();
+    await expect(chooser.locator(".jhs-115-chooser__status")).toContainText("当前有文件操作进行中，请稍后再试");
+    await expect(chooser).toBeVisible();
+    expect(await page.evaluate(() => window.__coverFetchCalls.length)).toBe(fetchCountBeforeBlockedBatch);
+    await page.evaluate(() => {
+        window.__holdSingleUpload = false;
+        window.__releaseSingleUpload();
+        window.__releaseSingleUpload = undefined;
+    });
+
+    await expect(rowCov1).not.toHaveAttribute("aria-busy", "true");
+    await expect(singleCoverBtn).toBeEnabled();
+    await expect(rowCov1.locator(".jhs-115-chooser__rename")).toBeEnabled();
+    await expect(rowCov1.locator(".jhs-115-chooser__delete")).toBeEnabled();
+    await expect(chooser.locator(".jhs-115-chooser__status")).toContainText("伴生封面已上传：start_657-C.jpg");
+    expect(await page.evaluate(() => window.__coverRenameCalls)).toEqual([]);
+    assertZeroErrors();
+});
+
+test("115 chooser companion cover: missing public cover shows sanitized notice without credentials or raw URL", async ({ page, context }, info) => {
+    test.skip(info.project.name !== "desktop-wide", "desktop-wide covers sanitized missing cover message");
+    const { assertZeroErrors } = await boot(page, context, "detail", [
+        { name: "start_657-C.mp4", fileId: "cov-miss-1", videoId: "pm-1", folderId: "10" },
+    ], true);
+
+    await page.evaluate(() => {
+        const owner = window.unsafeWindow.pluginManager.getBean("OneOneFiveMatchPlugin");
+        window.__missUploads = 0;
+        window.__missDeletes = 0;
+        owner.offline.listDirectory = async () => ({ items: [{ fileId: "cov-miss-1", name: "start_657-C.mp4", isFolder: false }], hasMore: false });
+        owner.offline.uploadAsset = async () => { window.__missUploads += 1; return { fileId: "bad" }; };
+        owner.offline.deleteFiles = async () => { window.__missDeletes += 1; return { success: true }; };
+        owner.scrape.fetchPublicCoverBytes = async () => ({
+            bytes: null,
+            mimeType: null,
+            ext: null,
+            sourceUrl: "",
+            code: "START-657",
+            meta: {},
+            warnings: ["拉取失败 https://secret.example.com/cover.jpg?token=SUPER_SECRET&sid=ABC123 Bearer TOP_SECRET_KEY"],
+        });
+    });
+
+    await page.locator(".jhs-115-manage-all").click();
+    const chooser = page.getByRole("dialog", { name: "START-657 的 115 匹配 (1)" });
+    await expect(chooser).toBeVisible();
+
+    const status = chooser.locator(".jhs-115-chooser__status");
+    await chooser.locator(".jhs-115-chooser__batch-cover").click();
+    await expect(status).toBeVisible();
+    await expect(status).toContainText("未获取到可用公共封面");
+    const batchText = await status.textContent();
+    expect(batchText).not.toContain("SUPER_SECRET");
+    expect(batchText).not.toContain("TOP_SECRET_KEY");
+    expect(batchText).not.toContain("secret.example.com");
+    expect(batchText).not.toContain("https://");
+    expect(batchText).toContain("[URL]");
+    expect(batchText).toContain("[REDACTED]");
+
+    await chooser.locator(".jhs-115-chooser__cover").first().click();
+    await expect(status).toContainText("已跳过伴生封面 start_657-C.jpg");
+    const singleText = await status.textContent();
+    expect(singleText).not.toContain("SUPER_SECRET");
+    expect(singleText).not.toContain("TOP_SECRET_KEY");
+    expect(singleText).not.toContain("secret.example.com");
+    expect(singleText).not.toContain("https://");
+    expect(singleText).toContain("[URL]");
+    expect(singleText).toContain("[REDACTED]");
+
+    expect(await page.evaluate(() => ({ uploads: window.__missUploads, deletes: window.__missDeletes }))).toEqual({ uploads: 0, deletes: 0 });
+    assertZeroErrors();
+});

@@ -1165,9 +1165,16 @@ export class OneOneFiveMatchController {
                 scrollbar: false,
                 ui: { size: "md", body: "table", canShadeClose: () => this.activeFileRenames.size === 0 && !this.batchCoverRunning },
                 cancel: () => (this.batchCoverRunning ? false : undefined),
-                success: (/** @type {any} */ layer) => {
+                success: (/** @type {any} */ layer, /** @type {number} */ id) => {
                     const rootEl = layer?.nodeType === 1 ? layer : layer?.[0];
                     rootEl?.classList?.add?.("jhs-115-chooser-dialog");
+                    this.ui.setupEscClose?.(id, {
+                        requestClose: () => {
+                            if (this.batchCoverRunning || this.activeFileRenames.size > 0) return false;
+                            closeChooser();
+                            return true;
+                        },
+                    });
                 },
             });
         } catch (error) {

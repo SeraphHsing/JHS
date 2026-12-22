@@ -601,3 +601,375 @@ test("mobile organize drawer: inline manual target picker keeps 44px touch targe
     expect(postSubmitOverflow).toBe(false);
     assertZeroErrors();
 });
+
+function createScrapeSampleJobs() {
+    const base = {
+        accountId: "fixture-account",
+        resourceUrl: "magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        infoHash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        targetFolderId: "5193736",
+        targetFolderPath: "/云下载",
+        beforeIds: [],
+        beforeFolderIds: [],
+        blockReason: "",
+        errorMessage: "",
+        resultFolderName: "",
+        resultItemId: "",
+        resultItemName: "",
+        mergedNewIds: [],
+        meta: { metaSource: "javdb" },
+        verified: true,
+        fc2Layout: null,
+        plan: null,
+        folderTargetName: "",
+        warnings: [],
+        finishedAt: 2005,
+    };
+    return [
+        {
+            ...base,
+            id: "job-scrape-done",
+            carNum: "START-651",
+            taskId: "t-scrape-done",
+            status: "Done",
+            kind: "folder",
+            resultFolderId: "9101",
+            resultFolderName: "START-651",
+            scrape: { status: "done", uploadedCount: 4, skippedCount: 0, warnings: [], updatedAt: 2000 },
+            createdAt: 2000,
+            updatedAt: 2000,
+            startedAt: 2000,
+        },
+        {
+            ...base,
+            id: "job-scrape-partial",
+            carNum: "START-657",
+            taskId: "t-scrape-partial",
+            status: "Done",
+            kind: "folder",
+            resultFolderId: "9102",
+            resultFolderName: "START-657",
+            scrape: {
+                status: "partial",
+                uploadedCount: 2,
+                skippedCount: 1,
+                warnings: ["剧照下载失败，已跳过 ([URL])"],
+                updatedAt: 2001,
+            },
+            createdAt: 2001,
+            updatedAt: 2001,
+            startedAt: 2001,
+        },
+        {
+            ...base,
+            id: "job-scrape-failed",
+            carNum: "SSIS-888",
+            taskId: "t-scrape-failed",
+            status: "Done",
+            kind: "folder",
+            resultFolderId: "9103",
+            resultFolderName: "SSIS-888",
+            scrape: {
+                status: "failed",
+                uploadedCount: 0,
+                skippedCount: 0,
+                warnings: ["未找到可用的公共封面地址"],
+                updatedAt: 2002,
+            },
+            createdAt: 2002,
+            updatedAt: 2002,
+            startedAt: 2002,
+        },
+        {
+            ...base,
+            id: "job-failed-no-scrape",
+            carNum: "ABP-404",
+            taskId: "t-failed",
+            status: "Failed",
+            kind: "folder",
+            resultFolderId: "9104",
+            errorMessage: "离线下载失败",
+            createdAt: 2003,
+            updatedAt: 2003,
+            startedAt: 2003,
+        },
+        {
+            ...base,
+            id: "job-blocked-no-scrape",
+            carNum: "ABP-405",
+            taskId: "t-blocked-ns",
+            status: "Blocked",
+            blockReason: "ambiguous",
+            kind: "",
+            resultFolderId: "",
+            createdAt: 2004,
+            updatedAt: 2004,
+            startedAt: 2004,
+        },
+        {
+            ...base,
+            id: "job-done-no-target",
+            carNum: "ABP-406",
+            taskId: "t-done-nt",
+            status: "Done",
+            kind: "folder",
+            resultFolderId: "",
+            createdAt: 2005,
+            updatedAt: 2005,
+            startedAt: 2005,
+        },
+    ];
+}
+
+test("scrape subdialog keeps 14 cloud rows, validates 1..15 integer limit, skips disabled validation, applies draft only, and Esc restores focus", async ({ page, context }, testInfo) => {
+    test.skip(!["desktop-wide", "mobile"].includes(testInfo.project.name), "desktop and mobile cover scrape subdialog");
+    const isMobile = testInfo.project.name === "mobile";
+    const { assertZeroErrors } = await bootOrganizePage(page, context, {
+        theme: "light",
+        jobs: [],
+        realLayer: true,
+    });
+
+    await page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").openSettingDialog("cloud-panel"));
+    const dialog = page.locator(".layui-layer").filter({ has: page.locator("#saveBtn") });
+    await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-settings-ready", "true");
+
+    // 4 new scrape setting keys stay surfaces: [], so main catalog stays at 14 rows.
+    await expect(dialog.locator("#cloud-settings-catalog .jhs-setting-row")).toHaveCount(14);
+
+    const scrapeCard = dialog.locator(".jhs-115-subdialog-card").filter({ has: page.locator('[data-jhs-115-subdialog="scrape"]') });
+    const scrapeTrigger = dialog.locator('[data-jhs-115-subdialog="scrape"]');
+    await expect(scrapeTrigger).toBeVisible();
+    await expect(scrapeCard.locator(".jhs-115-subdialog-card__summary")).toHaveText("未开启");
+    if (isMobile) {
+        await scrapeTrigger.scrollIntoViewIfNeeded();
+        const triggerBox = await scrapeTrigger.boundingBox();
+        expect(triggerBox?.height ?? 0, "scrape subdialog trigger height >= 44px").toBeGreaterThanOrEqual(44);
+        const bodyOverflow = await dialog.locator(".jhs-setting-body").evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+        expect(bodyOverflow).toBe(false);
+    }
+
+    // Disabled state skips limit validation and applies cleanly to draft.
+    await scrapeTrigger.focus();
+    await scrapeTrigger.click();
+    const subdialog = page.locator("[data-jhs-115-subdialog-shell]");
+    await expect(subdialog).toBeVisible();
+    const scrapeSwitch = subdialog.locator('[data-jhs-scrape-field="enable115OfflineScrape"]');
+    const thumbSwitch = subdialog.locator('[data-jhs-scrape-field="enable115ScrapeThumb"]');
+    const extrafanartSwitch = subdialog.locator('[data-jhs-scrape-field="enable115ScrapeExtrafanart"]');
+    const limitInput = subdialog.locator('[data-jhs-scrape-field="oneOneFiveScrapeExtrafanartLimit"]');
+    await expect(scrapeSwitch).not.toBeChecked();
+    await expect(thumbSwitch).toBeDisabled();
+    await expect(extrafanartSwitch).toBeDisabled();
+    await expect(limitInput).toBeDisabled();
+    await subdialog.locator("[data-jhs-115-subdialog-apply]").click();
+    await expect(subdialog).toHaveCount(0);
+
+    // Reopen, enable scrape & extrafanart, verify 1..15 integer validation rejects 0, 16, and decimals.
+    await scrapeTrigger.focus();
+    await scrapeTrigger.click();
+    await expect(subdialog).toBeVisible();
+    if (isMobile) {
+        const subOverflow = await subdialog.locator(".jhs-115-subdialog__body").evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+        expect(subOverflow).toBe(false);
+        for (const selector of ["[data-jhs-115-subdialog-cancel]", "[data-jhs-115-subdialog-apply]"]) {
+            // Wait for real layer-1.0.9 open scale animation to settle before measuring rendered height.
+            await expect.poll(async () => (await subdialog.locator(selector).boundingBox())?.height ?? 0, {
+                message: `${selector} height >= 44px`,
+            }).toBeGreaterThanOrEqual(44);
+        }
+    }
+
+    await scrapeSwitch.check();
+    await expect(thumbSwitch).toBeEnabled();
+    await expect(extrafanartSwitch).toBeEnabled();
+    await expect(limitInput).toBeDisabled();
+
+    await extrafanartSwitch.check();
+    await expect(limitInput).toBeEnabled();
+    const alertBanner = subdialog.locator(".jhs-115-subdialog__error");
+    const applyBtn = subdialog.locator("[data-jhs-115-subdialog-apply]");
+
+    for (const invalidValue of ["0", "16", "3.5"]) {
+        await limitInput.fill(invalidValue);
+        await applyBtn.click();
+        await expect(subdialog).toHaveCount(1);
+        await expect(alertBanner).toBeVisible();
+        await expect(alertBanner).not.toHaveText("");
+    }
+
+    const persistedBeforeApply = await page.evaluate(() => (
+        window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().enable115OfflineScrape
+    ));
+
+    // Valid integer applies to draft only (underlying persisted setting remains unchanged).
+    await limitInput.fill("9");
+    await expect(alertBanner).toBeEmpty();
+    await applyBtn.click();
+    await expect(subdialog).toHaveCount(0);
+    await expect(scrapeCard.locator(".jhs-115-subdialog-card__summary")).toHaveText("已开启 · 含缩略图 · 剧照 9 张");
+    await expect(dialog.locator("#discardSettingsBtn")).toBeVisible();
+    const persistedAfterApply = await page.evaluate(() => (
+        window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().enable115OfflineScrape
+    ));
+    expect(persistedAfterApply).toBe(persistedBeforeApply);
+    expect(persistedAfterApply).not.toBe(true);
+
+    // Reopen, mutate without applying, and press Escape: closes only subdialog, restores focus, discards edits.
+    await scrapeTrigger.focus();
+    await scrapeTrigger.click();
+    await expect(subdialog).toBeVisible();
+    await limitInput.fill("12");
+    await page.keyboard.press("Escape");
+    await expect(subdialog).toHaveCount(0);
+    await expect(dialog.locator("#saveBtn")).toBeVisible();
+    await expect(scrapeTrigger).toBeFocused();
+    await expect(scrapeCard.locator(".jhs-115-subdialog-card__summary")).toHaveText("已开启 · 含缩略图 · 剧照 9 张");
+
+    assertZeroErrors();
+});
+
+test("desktop organize panel: renders scrape summaries, runs overwrite re-scrape with busy lock, and hides action on invalid jobs", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers scrape summary and re-scrape action");
+    const { assertZeroErrors } = await bootOrganizePage(page, context, {
+        theme: "light",
+        jobs: createScrapeSampleJobs(),
+        realLayer: false,
+    });
+
+    await page.evaluate(() => {
+        window.__scrapeCalls = [];
+        const offlinePlugin = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin");
+        offlinePlugin.offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offlinePlugin.offline.listDirectory = async (_provider, folderId) => ({
+            path: `/云下载/${folderId}`,
+            hasMore: false,
+            items: [{ fileId: `v-${folderId}`, name: "START-657.mp4", isFolder: false }],
+        });
+        offlinePlugin.organize.scrape = {
+            scrapeTarget: (input) => new Promise((resolve) => {
+                window.__scrapeCalls.push({
+                    targetFolderId: input.targetFolderId,
+                    conflictMode: input.conflictMode,
+                    videoNames: input.videoNames,
+                    isSharedDir: input.isSharedDir,
+                });
+                window.__resolveScrape = () => resolve({
+                    status: "done",
+                    uploadedCount: 5,
+                    skippedCount: 0,
+                    warnings: [],
+                    updatedAt: Date.now(),
+                });
+            }),
+        };
+    });
+
+    const panel = page.locator("[data-jhs-115-org-panel]");
+    const doneCard = panel.locator('[data-jhs-115-org-job="job-scrape-done"]');
+    const partialCard = panel.locator('[data-jhs-115-org-job="job-scrape-partial"]');
+    const failedScrapeCard = panel.locator('[data-jhs-115-org-job="job-scrape-failed"]');
+
+    await expect(doneCard.locator(".jhs-115-org-scrape")).toHaveAttribute("data-jhs-115-org-scrape", "done");
+    await expect(doneCard.locator(".jhs-115-org-scrape__summary")).toHaveText("刮削完成 4 项");
+    await expect(partialCard.locator(".jhs-115-org-scrape")).toHaveAttribute("data-jhs-115-org-scrape", "partial");
+    await expect(partialCard.locator(".jhs-115-org-scrape__summary")).toHaveText("刮削部分完成 2 项（跳过 1）");
+    await expect(partialCard.locator(".jhs-115-org-scrape__warnings li")).toHaveText(["剧照下载失败，已跳过 ([URL])"]);
+    await expect(failedScrapeCard.locator(".jhs-115-org-scrape")).toHaveAttribute("data-jhs-115-org-scrape", "failed");
+    await expect(failedScrapeCard.locator(".jhs-115-org-scrape__summary")).toHaveText("刮削失败");
+    await expect(failedScrapeCard.locator(".jhs-115-org-scrape__warnings li")).toHaveText(["未找到可用的公共封面地址"]);
+
+    // Failed, Blocked, and no-target Done jobs must not show re-scrape button.
+    for (const jobId of ["job-failed-no-scrape", "job-blocked-no-scrape", "job-done-no-target"]) {
+        const card = panel.locator(`[data-jhs-115-org-job="${jobId}"]`);
+        await expect(card).toBeVisible();
+        await expect(card.locator('[data-jhs-115-org-action="scrape"]')).toHaveCount(0);
+        await expect(card.locator(".jhs-115-org-scrape")).toHaveCount(0);
+    }
+
+    // Trigger overwrite re-scrape, verify busy lock, then resolve and confirm updated summary.
+    const scrapeBtn = partialCard.locator('[data-jhs-115-org-action="scrape"]');
+    await expect(scrapeBtn).toHaveText("重新补刮");
+    await scrapeBtn.click();
+    await expect(scrapeBtn).toBeDisabled();
+    await expect(scrapeBtn).toHaveAttribute("aria-busy", "true");
+    await page.waitForFunction(() => typeof window.__resolveScrape === "function");
+    expect(await page.evaluate(() => window.__scrapeCalls)).toEqual([
+        { targetFolderId: "9102", conflictMode: "overwrite", videoNames: ["START-657.mp4"], isSharedDir: false },
+    ]);
+
+    await page.evaluate(() => window.__resolveScrape());
+    await expect(partialCard.locator(".jhs-115-org-scrape")).toHaveAttribute("data-jhs-115-org-scrape", "done");
+    await expect(partialCard.locator(".jhs-115-org-scrape__summary")).toHaveText("刮削完成 5 项");
+    await expect(partialCard.locator(".jhs-115-org-scrape__warnings")).toHaveCount(0);
+    await expect(scrapeBtn).toBeEnabled();
+    await expect(scrapeBtn).not.toHaveAttribute("aria-busy", "true");
+
+    assertZeroErrors();
+});
+
+test("mobile organize drawer: scrape summary and re-scrape button meet 44px touch height with zero overflow", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile", "mobile project covers drawer scrape summary and touch height");
+    const { assertZeroErrors } = await bootOrganizePage(page, context, {
+        theme: "light",
+        jobs: createScrapeSampleJobs(),
+        realLayer: true,
+    });
+
+    await page.evaluate(() => {
+        const offlinePlugin = window.unsafeWindow.pluginManager.getBean("UnifiedOfflinePlugin");
+        offlinePlugin.offline.getAccountIdentity = async () => ({ accountId: "fixture-account" });
+        offlinePlugin.offline.listDirectory = async (_provider, folderId) => ({
+            path: `/云下载/${folderId}`,
+            hasMore: false,
+            items: [{ fileId: `v-${folderId}`, name: "START-657.mp4", isFolder: false }],
+        });
+        offlinePlugin.organize.scrape = {
+            scrapeTarget: () => new Promise((resolve) => {
+                window.__resolveMobileScrape = () => resolve({
+                    status: "done",
+                    uploadedCount: 3,
+                    skippedCount: 0,
+                    warnings: [],
+                    updatedAt: Date.now(),
+                });
+            }),
+        };
+    });
+
+    await page.locator('[data-jhs-115-org-pill="mobile"]').click();
+    const drawer = page.locator("[data-jhs-115-org-drawer]");
+    await expect(drawer).toBeVisible();
+
+    const partialCard = drawer.locator('[data-jhs-115-org-job="job-scrape-partial"]');
+    await expect(partialCard.locator(".jhs-115-org-scrape")).toBeVisible();
+    for (const jobId of ["job-failed-no-scrape", "job-blocked-no-scrape", "job-done-no-target"]) {
+        await expect(drawer.locator(`[data-jhs-115-org-job="${jobId}"] [data-jhs-115-org-action="scrape"]`)).toHaveCount(0);
+    }
+
+    const overflow = await drawer.evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+    expect(overflow).toBe(false);
+
+    const scrapeButtons = drawer.locator('[data-jhs-115-org-action="scrape"]');
+    const btnCount = await scrapeButtons.count();
+    expect(btnCount).toBe(3);
+    for (let index = 0; index < btnCount; index += 1) {
+        const btn = scrapeButtons.nth(index);
+        await btn.scrollIntoViewIfNeeded();
+        const box = await btn.boundingBox();
+        expect(box?.height ?? 0, `mobile scrape button #${index} height >= 44px`).toBeGreaterThanOrEqual(44);
+    }
+
+    const targetBtn = partialCard.locator('[data-jhs-115-org-action="scrape"]');
+    await targetBtn.click();
+    await expect(targetBtn).toBeDisabled();
+    await expect(targetBtn).toHaveAttribute("aria-busy", "true");
+    await page.waitForFunction(() => typeof window.__resolveMobileScrape === "function");
+    await page.evaluate(() => window.__resolveMobileScrape());
+    await expect(partialCard.locator(".jhs-115-org-scrape__summary")).toHaveText("刮削完成 3 项");
+    await expect(targetBtn).toBeEnabled();
+
+    const postOverflow = await drawer.evaluate((node) => node.scrollWidth > node.clientWidth + 1);
+    expect(postOverflow).toBe(false);
+    assertZeroErrors();
+});
