@@ -3415,7 +3415,7 @@ describe("OneOneFiveOrganizeService", () => {
             expect(h.service.getJob(j2.id)?.resultFolderId).toBe("221");
         });
 
-        it("blocks with before-snapshot-incomplete and stores ambiguousCandidates when before snapshot is truncated or failed", async () => {
+        it("blocks with before-snapshot-truncated and stores ambiguousCandidates with isNew false when before snapshot is truncated", async () => {
             const h = createServiceHarness({
                 offline: {
                     listTasks: vi.fn(async () => ({
@@ -3447,10 +3447,11 @@ describe("OneOneFiveOrganizeService", () => {
 
             await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
             const blocked = h.service.getJob(job.id);
-            expect(blocked?.blockReason).toBe("before-snapshot-incomplete");
+            expect(blocked?.blockReason).toBe("before-snapshot-truncated");
+            expect(blocked?.errorMessage).toBe("目录条目过多导致提交前快照截断，请手动确认目标目录或文件");
             expect(blocked?.ambiguousCandidates).toEqual([
-                expect.objectContaining({ id: "230", name: "SSIS-830", isFolder: true, hint: "match-folder", isNew: true }),
-                expect.objectContaining({ id: "231", name: "OLD-999", isFolder: true, hint: "other-code", isNew: true }),
+                expect.objectContaining({ id: "230", name: "SSIS-830", isFolder: true, hint: "match-folder", isNew: false }),
+                expect.objectContaining({ id: "231", name: "OLD-999", isFolder: true, hint: "other-code", isNew: false }),
             ]);
         });
 
@@ -3815,7 +3816,15 @@ describe("OneOneFiveOrganizeService", () => {
             let foldedDirEntries = [];
             const h = createServiceHarness({
                 offline: {
-                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "tm-manual", status: 2 }] })),
+                    listTasks: vi.fn(async () => ({
+                        page: 1,
+                        total: 3,
+                        items: [
+                            { id: "tm-manual", status: 2 },
+                            { id: "tm-manual-2", status: 2 },
+                            { id: "tm-manual-3", status: 2 },
+                        ],
+                    })),
                     ensureFolderPath: vi.fn(async (_p, path) => ({ folderId: "960", path, created: true, exists: true })),
                     moveItems: vi.fn(async (_p, ids, targetId) => {
                         if (targetId === "960") {
@@ -3869,7 +3878,7 @@ describe("OneOneFiveOrganizeService", () => {
             const j2 = await h.service.enqueue({
                 accountId: "acc-1",
                 carNum: "SSIS-861",
-                taskId: "tm-manual",
+                taskId: "tm-manual-2",
                 targetFolderId: "100",
                 targetFolderPath: "/云下载",
                 beforeIds: ["old-1"],
@@ -3891,7 +3900,7 @@ describe("OneOneFiveOrganizeService", () => {
             const j3 = await h.service.enqueue({
                 accountId: "acc-1",
                 carNum: "SSIS-862",
-                taskId: "tm-manual",
+                taskId: "tm-manual-3",
                 targetFolderId: "100",
                 beforeIds: ["old-1"],
             });
@@ -4069,15 +4078,18 @@ describe("OneOneFiveOrganizeService", () => {
                 beforeSnapshotFailed: true,
             });
             await waitUntil(() => hBlocked.service.getJob(jBlocked.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
-            expect(hBlocked.service.getJob(jBlocked.id)?.blockReason).toBe("before-snapshot-incomplete");
+            expect(hBlocked.service.getJob(jBlocked.id)?.blockReason).toBe("before-snapshot-failed");
+            expect(hBlocked.service.getJob(jBlocked.id)?.errorMessage).toBe("提交前目录快照读取失败，请手动确认目标目录或文件");
             expect(hBlocked.service.getJob(jBlocked.id)?.ambiguousCandidates?.length).toBe(2);
+            expect(hBlocked.service.getJob(jBlocked.id)?.ambiguousCandidates?.every((c) => c.isNew === false)).toBe(true);
 
+            const nowSec = String(Math.floor(Date.now() / 1000));
             const hUnique = createServiceHarness({
                 offline: {
                     listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-bf-2", status: "完成" }] })),
                     listDirectory: vi.fn(async (_p, folderId) => {
                         if (folderId === "100") {
-                            return { items: [{ folderId: "303", name: "SSIS-884", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                            return { items: [{ folderId: "303", name: "SSIS-884", isFolder: true, size: 0, createTime: nowSec }], nextOffset: 1, hasMore: false, total: 1 };
                         }
                         if (folderId === "303") {
                             return { items: [{ fileId: "v-303", name: "SSIS-884.mp4", size: 2_000_000_000, isFolder: false }], nextOffset: 1, hasMore: false, total: 1 };
@@ -4987,6 +4999,853 @@ describe("OneOneFiveOrganizeService", () => {
                 await expect(h.service.runRename("j-auto-fatal")).rejects.toThrow();
                 expect(h.service.getJob("j-auto-fatal")?.status).not.toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
             }
+        });
+    });
+
+    describe("PR 3-R1 large directory window, idempotency, picker priority, and scrape diagnostics", () => {
+        it("deduplicates active/blocked jobs by accountId + infoHash/taskId/normalized resourceUrl while keeping distinct AVSA-472 magnets", async () => {
+            const h = createServiceHarness({ locks: null });
+            activeServices.push(h.service);
+
+            const j1 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "1111111111111111111111111111111111111111",
+                resourceUrl: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=first&tr=udp://a",
+                targetFolderId: "100",
+            });
+            const j1Dup = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                resourceUrl: "  magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=other&tr=udp://b  ",
+                targetFolderId: "100",
+            });
+            expect(j1Dup.id).toBe(j1.id);
+
+            const j2 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "2222222222222222222222222222222222222222",
+                resourceUrl: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=second",
+                targetFolderId: "100",
+            });
+            expect(j2.id).not.toBe(j1.id);
+            expect(h.service.getJobs({ accountId: "acc-1" })).toHaveLength(2);
+
+            const jOtherAcc = await h.service.enqueue({
+                accountId: "acc-2",
+                carNum: "AVSA-472",
+                infoHash: "1111111111111111111111111111111111111111",
+                targetFolderId: "100",
+            });
+            expect(jOtherAcc.id).not.toBe(j1.id);
+
+            const jTask1 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-900",
+                taskId: "task-abc",
+                targetFolderId: "100",
+            });
+            const jTaskDup = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-900",
+                taskId: "TASK-ABC",
+                targetFolderId: "100",
+            });
+            expect(jTaskDup.id).toBe(jTask1.id);
+
+            const jEd2k1 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-901",
+                resourceUrl: "ed2k://|file|a.mp4|1024|ABCDEF0123456789ABCDEF0123456789|/",
+                targetFolderId: "100",
+            });
+            const jEd2kDup = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-901",
+                resourceUrl: "  ed2k://|file|b.mp4|1024|abcdef0123456789abcdef0123456789|h=xyz|/  ",
+                targetFolderId: "100",
+            });
+            expect(jEd2kDup.id).toBe(jEd2k1.id);
+
+            // Terminal Done job allows re-submission of the same magnet.
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                    updatedAt: 1000,
+                    jobs: [{
+                        id: "done-1",
+                        accountId: "acc-1",
+                        carNum: "AVSA-472",
+                        infoHash: "3333333333333333333333333333333333333333",
+                        status: ONE115_ORGANIZE_JOB_STATUS.Done,
+                        targetFolderId: "100",
+                    }],
+                },
+            });
+            const hResubmit = createServiceHarness({ storage, locks: null });
+            activeServices.push(hResubmit.service);
+            const jAfterDone = await hResubmit.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "3333333333333333333333333333333333333333",
+                targetFolderId: "100",
+            });
+            expect(jAfterDone.id).not.toBe("done-1");
+        });
+
+        it("resolves 8606-item directory via 2-page window + searchFilePage without cid under strict 3-gate guard", async () => {
+            const total = 8606;
+            const nowMs = 1_800_000_000_000;
+            const nowSec = String(Math.floor(nowMs / 1000));
+            const oldSec = String(Math.floor((nowMs - 300_000) / 1000));
+            const listCalls = [];
+            const searchCalls = [];
+
+            const make8606Dir = () => async (_p, folderId, opts = {}) => {
+                listCalls.push({ folderId, offset: opts.offset || 0, limit: opts.limit || 100 });
+                if (folderId === "100") {
+                    const offset = opts.offset || 0;
+                    const limit = opts.limit || 100;
+                    const end = Math.min(total, offset + limit);
+                    const items = [];
+                    for (let i = offset; i < end; i++) {
+                        items.push({ folderId: `svr-${i}`, name: `3dsvr-${i}`, isFolder: true, size: 0, createTime: oldSec });
+                    }
+                    return { items, nextOffset: end, hasMore: end < total, total, path: "/云下载" };
+                }
+                if (folderId === "f-avsa-ok") {
+                    return { items: [{ fileId: "v-avsa", name: "AVSA-472.mp4", isFolder: false, size: 2_500_000_000 }], nextOffset: 1, hasMore: false, total: 1 };
+                }
+                return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+            };
+
+            // Case 1: Fresh exact taskName match from searchFilePage (filtered locally from foreign folder) auto-claims in <= 2 list pages.
+            const hClaim = createServiceHarness({
+                serviceOptions: { now: () => nowMs },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-8606-1", name: "AVSA-472-exact-pack", status: "完成" }] })),
+                    listDirectory: vi.fn(make8606Dir()),
+                    searchFilePage: vi.fn(async (_p, keyword, opts = {}) => {
+                        searchCalls.push({ keyword, opts });
+                        return {
+                            folders: [
+                                { folderId: "f-foreign", parentFolderId: "999", name: "AVSA-472-exact-pack", createTime: nowSec, isFolder: true },
+                                { folderId: "f-avsa-ok", parentFolderId: "100", name: "AVSA-472-exact-pack", createTime: nowSec, isFolder: true },
+                            ],
+                            items: [
+                                { fileId: "v-foreign", folderId: "999", name: "AVSA-472.mp4", size: 2_000_000_000, createTime: nowSec },
+                            ],
+                            subtitles: [],
+                            hasMore: false,
+                        };
+                    }),
+                },
+            });
+            activeServices.push(hClaim.service);
+
+            const jClaim = await hClaim.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                taskId: "t-8606-1",
+                taskName: "AVSA-472-exact-pack",
+                targetFolderId: "100",
+                beforeIds: [],
+                beforeSnapshotTruncated: true,
+            });
+            await waitUntil(() => hClaim.service.getJob(jClaim.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hClaim.service.getJob(jClaim.id)?.resultFolderId).toBe("f-avsa-ok");
+            expect(listCalls.filter((c) => c.folderId === "100")).toHaveLength(2);
+            expect(searchCalls.length).toBeGreaterThanOrEqual(1);
+            for (const call of searchCalls) {
+                expect(call.opts).not.toHaveProperty("cid");
+                expect(call.opts.limit).toBe(50);
+            }
+
+            // Case 2: Missing createTime or stale createTime MUST block and surface search candidates on top.
+            for (const [label, createTime] of [["missing", undefined], ["stale", oldSec]]) {
+                const hGuard = createServiceHarness({
+                    serviceOptions: { now: () => nowMs },
+                    offline: {
+                        listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: `t-guard-${label}`, name: "AVSA-472-guard", status: "完成" }] })),
+                        listDirectory: vi.fn(make8606Dir()),
+                        searchFilePage: vi.fn(async () => ({
+                            folders: [{ folderId: `f-guard-${label}`, parentFolderId: "100", name: "AVSA-472-guard", ...(createTime ? { createTime } : {}), isFolder: true }],
+                            items: [],
+                            subtitles: [],
+                            hasMore: false,
+                        })),
+                    },
+                });
+                activeServices.push(hGuard.service);
+                const jGuard = await hGuard.service.enqueue({
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    taskId: `t-guard-${label}`,
+                    taskName: "AVSA-472-guard",
+                    targetFolderId: "100",
+                    beforeIds: [],
+                    beforeSnapshotTruncated: true,
+                });
+                await waitUntil(() => hGuard.service.getJob(jGuard.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+                const blocked = hGuard.service.getJob(jGuard.id);
+                expect(blocked?.blockReason).toBe("before-snapshot-truncated");
+                expect(blocked?.ambiguousCandidates[0]).toMatchObject({ id: `f-guard-${label}`, hint: "match-folder", isNew: false });
+            }
+
+            // Case 3: Competing legacy before-snapshot-incomplete sibling in same dir blocks auto-claim.
+            const storageCompete = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                    updatedAt: nowMs - 1000,
+                    jobs: [{
+                        id: "legacy-incomplete-sibling",
+                        accountId: "acc-1",
+                        carNum: "AVSA-472",
+                        infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        targetFolderId: "100",
+                        status: ONE115_ORGANIZE_JOB_STATUS.Blocked,
+                        blockReason: "before-snapshot-incomplete",
+                    }],
+                },
+            });
+            const hCompete = createServiceHarness({
+                storage: storageCompete,
+                serviceOptions: { now: () => nowMs },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-comp-2", name: "AVSA-472-second", status: "完成" }] })),
+                    listDirectory: vi.fn(make8606Dir()),
+                    searchFilePage: vi.fn(async () => ({
+                        folders: [{ folderId: "f-avsa-comp", parentFolderId: "100", name: "AVSA-472-second", createTime: nowSec, isFolder: true }],
+                        items: [],
+                        subtitles: [],
+                        hasMore: false,
+                    })),
+                },
+            });
+            activeServices.push(hCompete.service);
+            const jComp = await hCompete.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                taskId: "t-comp-2",
+                taskName: "AVSA-472-second",
+                targetFolderId: "100",
+                beforeIds: [],
+                beforeSnapshotTruncated: true,
+            });
+            await waitUntil(() => hCompete.service.getJob(jComp.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(hCompete.service.getJob(jComp.id)?.blockReason).toBe("before-snapshot-truncated");
+            expect(hCompete.service.getJob(jComp.id)?.ambiguousCandidates[0]).toMatchObject({ id: "f-avsa-comp", hint: "match-folder", isNew: false });
+        });
+
+        it("ranks manual candidates by match bucket first (rank115Candidates inside match-file), merges search in picker/selectManualTarget, and heals on retryJob", async () => {
+            const h = createServiceHarness({
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-pick", name: "AVSA-472", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId, opts = {}) => {
+                        if (folderId === "100") {
+                            const offset = opts.offset || 0;
+                            const limit = opts.limit || 100;
+                            const items = [];
+                            for (let i = offset; i < offset + limit; i++) {
+                                items.push({ folderId: `svr-${i}`, name: `3dsvr-${1998 - i}`, isFolder: true, size: 0 });
+                            }
+                            return { items, nextOffset: offset + limit, hasMore: true, total: 8606, path: "/云下载" };
+                        }
+                        if (folderId === "f-pick-avsa") {
+                            return { items: [{ fileId: "v-1", name: "AVSA-472.mp4", isFolder: false, size: 3_000_000_000 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                    searchFilePage: vi.fn(async () => ({
+                        folders: [{ folderId: "f-pick-avsa", parentFolderId: "100", name: "AVSA-472", isFolder: true }],
+                        items: [
+                            { fileId: "f-trailer", folderId: "100", name: "AVSA-472-trailer.mp4", size: 90_000_000 },
+                            { fileId: "f-main", folderId: "100", name: "AVSA-472.mp4", size: 4_000_000_000 },
+                        ],
+                        subtitles: [],
+                        hasMore: false,
+                    })),
+                },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                taskId: "t-pick",
+                targetFolderId: "100",
+                beforeIds: ["f-pick-avsa", "f-main", "f-trailer"],
+                beforeSnapshotTruncated: true,
+            });
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+
+            // Direct buildManualCandidates ordering: match-folder > match-file (ranked by main > trailer) > misc > other-code
+            const builtIncomplete = h.service.buildManualCandidates(
+                [
+                    { folderId: "o1", name: "3dsvr-1998", isFolder: true, size: 0 },
+                    { fileId: "m1", name: "notes.txt", isFolder: false, size: 10 },
+                    { fileId: "f-trailer", name: "AVSA-472-trailer.mp4", isFolder: false, size: 90_000_000 },
+                    { fileId: "f-main", name: "AVSA-472.mp4", isFolder: false, size: 4_000_000_000 },
+                    { folderId: "d-match", name: "AVSA-472", isFolder: true, size: 0 },
+                ],
+                new Set(["d-match", "f-main", "f-trailer"]),
+                job,
+                "AVSA-472",
+                { snapshotIncomplete: true },
+            );
+            expect(builtIncomplete.map((c) => c.id)).toEqual(["d-match", "f-main", "f-trailer", "m1", "o1"]);
+            expect(builtIncomplete.every((c) => c.isNew === false)).toBe(true);
+
+            // listManualTargetCandidates keeps AVSA-472 ahead of 50 3dsvr-* entries.
+            const listed = await h.service.listManualTargetCandidates(job.id);
+            expect(listed).toHaveLength(50);
+            expect(listed.slice(0, 3).map((c) => c.id)).toEqual(["f-pick-avsa", "f-main", "f-trailer"]);
+            expect(listed.every((c) => c.isNew === false)).toBe(true);
+
+            // selectManualTarget finds ID missing from 2-page window via searchDirectoryCandidates without scanning 50 pages.
+            await expect(h.service.selectManualTarget(job.id, { itemIds: ["missing-id"] })).rejects.toMatchObject({ code: "MANUAL_TARGET_NOT_FOUND" });
+            const picked = await h.service.selectManualTarget(job.id, { itemIds: ["f-pick-avsa"] });
+            expect(picked?.resultFolderId).toBe("f-pick-avsa");
+            expect(picked?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Settling);
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+
+            // retryJob clears stale ambiguousCandidates / error fields / finishedAt and re-enters windowed + search resolution.
+            const nowMs = Date.now();
+            let searchReturnsFresh = false;
+            const hRetry = createServiceHarness({
+                serviceOptions: { now: () => nowMs },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-retry-win", name: "AVSA-472-heal", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId, opts = {}) => {
+                        if (folderId === "100") {
+                            const offset = opts.offset || 0;
+                            const limit = opts.limit || 100;
+                            const items = [];
+                            for (let i = offset; i < offset + limit; i++) {
+                                items.push({ folderId: `old-${i}`, name: `3dsvr-${i}`, isFolder: true, size: 0 });
+                            }
+                            return { items, nextOffset: offset + limit, hasMore: true, total: 8606, path: "/云下载" };
+                        }
+                        if (folderId === "f-heal") {
+                            return { items: [{ fileId: "v-heal", name: "AVSA-472.mp4", isFolder: false, size: 3_000_000_000 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                    searchFilePage: vi.fn(async () => ({
+                        folders: searchReturnsFresh
+                            ? [{ folderId: "f-heal", parentFolderId: "100", name: "AVSA-472-heal", createTime: String(Math.floor(nowMs / 1000)), isFolder: true }]
+                            : [],
+                        items: [],
+                        subtitles: [],
+                        hasMore: false,
+                    })),
+                },
+            });
+            activeServices.push(hRetry.service);
+            const jRetry = await hRetry.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                taskId: "t-retry-win",
+                taskName: "AVSA-472-heal",
+                targetFolderId: "100",
+                beforeIds: [],
+                beforeSnapshotTruncated: true,
+            });
+            await waitUntil(() => hRetry.service.getJob(jRetry.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(hRetry.service.getJob(jRetry.id)?.blockReason).toBe("before-snapshot-truncated");
+            searchReturnsFresh = true;
+            const retried = await hRetry.service.retryJob(jRetry.id);
+            expect(retried?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Queued);
+            expect(retried?.ambiguousCandidates).toEqual([]);
+            expect(retried?.blockReason).toBe("");
+            expect(retried?.finishedAt).toBeNull();
+            await waitUntil(() => hRetry.service.getJob(jRetry.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hRetry.service.getJob(jRetry.id)?.resultFolderId).toBe("f-heal");
+        });
+
+        it("formats redacted OSS 403 details and preserves error.scrapeSummary on non-propagating scrape failures", async () => {
+            const ossError = Object.assign(new Error("OSS 签名校验失败（HTTP 403） <StringToSign>SECRET_STS</StringToSign> <SignatureProvided>SIG</SignatureProvided> <OSSAccessKeyId>AKID</OSSAccessKeyId> <Message>raw msg</Message> Basic dXNlcjpwYXNz ?OSSAccessKeyId=AK&Signature=SIG&Expires=999"), {
+                code: "OPERATION_FAILED",
+                details: {
+                    status: 403,
+                    domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com",
+                    step: "upload-oss",
+                    ossCode: "SignatureDoesNotMatch",
+                    ossRequestId: "REQ-1234-ABCD",
+                    responseClass: "xml",
+                },
+                scrapeSummary: Object.freeze({
+                    status: "partial",
+                    uploadedCount: 2,
+                    skippedCount: 1,
+                    warnings: Object.freeze([
+                        "movie.nfo 上传超时（TIMEOUT）",
+                        "poster.jpg OSS 403 Basic dXNlcjpwYXNz https://example.com/p?Signature=SIG&OSSAccessKeyId=AK",
+                    ]),
+                    updatedAt: 1_700_000_000_000,
+                }),
+            });
+
+            const h = createServiceHarness({
+                settings: { snapshot: () => ({ enable115OfflineScrape: true }) },
+                offline: {
+                    listDirectory: vi.fn(async () => ({ items: [{ fileId: "v-1", name: "JQJ-020.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 })),
+                },
+                serviceOptions: {
+                    scrape: {
+                        scrapeTarget: vi.fn(async () => { throw ossError; }),
+                    },
+                },
+            });
+            activeServices.push(h.service);
+
+            const summaryText = h.service.formatOrganizeFailureSummary(ossError);
+            expect(summaryText).toContain("upload-oss");
+            expect(summaryText).toContain("fhnfile.oss-cn-shenzhen.aliyuncs.com");
+            expect(summaryText).toContain("HTTP 403");
+            expect(summaryText).toContain("SignatureDoesNotMatch");
+            expect(summaryText).toContain("req=REQ-1234-ABCD");
+            expect(summaryText).toContain("xml");
+            expect(summaryText).not.toContain("SECRET_STS");
+            expect(summaryText).not.toContain("dXNlcjpwYXNz");
+            expect(summaryText).not.toContain("Signature=SIG");
+            expect(summaryText).not.toContain("raw msg");
+
+            const job = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "JQJ-020",
+                targetFolderId: "100",
+            });
+            await h.service.updateJob(job.id, (draft) => {
+                draft.kind = "folder";
+                draft.resultFolderId = "f-jqj";
+                draft.resultFolderName = "JQJ-020";
+            });
+            const readyJob = h.service.getJob(job.id);
+            expect(readyJob).toBeTruthy();
+            const scrapeOut = await h.service.withExclusiveLeadership((scope) => h.service.runScrapeForJob(readyJob, scope));
+            expect(scrapeOut).toMatchObject({
+                status: "partial",
+                uploadedCount: 2,
+                skippedCount: 1,
+                updatedAt: 1_700_000_000_000,
+            });
+            expect(scrapeOut?.warnings[0]).toContain("TIMEOUT");
+            expect(scrapeOut?.warnings[1]).not.toContain("dXNlcjpwYXNz");
+            expect(scrapeOut?.warnings[1]).not.toContain("Signature=SIG");
+        });
+
+        it("redacts attributed, unclosed, mixed-case, and self-closing XML tags linearly without ReDoS", () => {
+            const h = createServiceHarness({ locks: null });
+            activeServices.push(h.service);
+
+            const cases = [
+                ['<Message attr="x">XMLATTR</Message>', "XMLATTR", "<Message>[REDACTED]</Message>"],
+                ['<StringToSign xmlns="x">ATTR_STS</StringToSign>', "ATTR_STS", "<StringToSign>[REDACTED]</StringToSign>"],
+                ["<STRINGTOSIGN foo=1>RAW</STRINGTOSIGN>", "RAW", "<StringToSign>[REDACTED]</StringToSign>"],
+                ['<Message attr="a>b">GTSEC</Message>', "GTSEC", "<Message>[REDACTED]</Message>"],
+                ["<Message>XMLUNCLOSED", "XMLUNCLOSED", "<Message>[REDACTED]</Message>"],
+                ["<stringtosign>MIXED_UNCLOSED", "MIXED_UNCLOSED", "<StringToSign>[REDACTED]</StringToSign>"],
+                ["err <Message>part1 <Message>part2", "part1", "err <Message>[REDACTED]</Message>"],
+                ['<Message attr="unclosed', "unclosed", "<Message>[REDACTED]</Message>"],
+                ['<OSSAccessKeyId id="AKSECRET"/>', "AKSECRET", "<OSSAccessKeyId>[REDACTED]</OSSAccessKeyId>"],
+                ['<StringToSignBytes>KEEP_ME</StringToSignBytes>', null, "<StringToSignBytes>KEEP_ME</StringToSignBytes>"],
+            ];
+
+            for (const [input, secret, expected] of cases) {
+                const out = h.service.formatOrganizeFailureSummary(new Error(input));
+                expect(out).toBe(expected);
+                if (secret) expect(out).not.toContain(secret);
+            }
+
+            // Ensure repeated unclosed tags complete linearly without catastrophic backtracking.
+            for (const payload of ["<Message>".repeat(4000), "<Message>a".repeat(4000), "<Message>".repeat(20000)]) {
+                const start = performance.now();
+                const out = h.service.formatOrganizeFailureSummary(new Error(payload));
+                const elapsedMs = performance.now() - start;
+                expect(out).toBe("<Message>[REDACTED]</Message>");
+                expect(elapsedMs).toBeLessThan(500);
+            }
+        });
+
+        it("whitelists numeric HTTP status codes in formatOrganizeFailureSummary", () => {
+            const h = createServiceHarness({ locks: null });
+            activeServices.push(h.service);
+
+            const polluted = Object.assign(new Error("OSS 上传被拒绝"), {
+                details: {
+                    step: "upload-oss",
+                    domain: "example.oss.aliyuncs.com",
+                    status: "403 <Message>LEAKED_UNCLOSED",
+                    ossCode: "AccessDenied",
+                    responseClass: "xml",
+                },
+            });
+            const outPolluted = h.service.formatOrganizeFailureSummary(polluted);
+            expect(outPolluted).not.toContain("LEAKED_UNCLOSED");
+            expect(outPolluted).not.toContain("HTTP 403");
+            expect(outPolluted).toContain("AccessDenied");
+
+            const pollutedLegacy = Object.assign(new Error("解析失败"), {
+                details: {
+                    status: "502 <Message>BAD_STATUS",
+                    contentType: "text/html",
+                    bodyLength: 12,
+                },
+            });
+            const outLegacy = h.service.formatOrganizeFailureSummary(pollutedLegacy);
+            expect(outLegacy).not.toContain("BAD_STATUS");
+            expect(outLegacy).toContain("[HTTP ? · text/html · len=12]");
+
+            const validNum = Object.assign(new Error("OSS 拒绝"), {
+                details: { step: "upload-oss", status: 403, responseClass: "xml" },
+            });
+            expect(h.service.formatOrganizeFailureSummary(validNum)).toContain("HTTP 403");
+
+            const validStr = Object.assign(new Error("OSS 拒绝"), {
+                details: { step: "upload-oss", status: " 503 ", responseClass: "xml" },
+            });
+            expect(h.service.formatOrganizeFailureSummary(validStr)).toContain("HTTP 503");
+
+            const invalidRange = Object.assign(new Error("OSS 拒绝"), {
+                details: { step: "upload-oss", status: 999, responseClass: "xml" },
+            });
+            expect(h.service.formatOrganizeFailureSummary(invalidRange)).not.toContain("HTTP 999");
+        });
+
+        it("blocks large-directory auto-claim when job.createdAt is missing, zero, or NaN", async () => {
+            const old2020Sec = String(Math.floor(Date.UTC(2020, 0, 1) / 1000));
+            for (const badCreatedAt of [0, undefined, NaN]) {
+                const storage = createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                        updatedAt: 1000,
+                        jobs: [{
+                            id: `bad-ts-${String(badCreatedAt)}`,
+                            accountId: "acc-1",
+                            carNum: "AVSA-472",
+                            taskId: `t-bad-ts-${String(badCreatedAt)}`,
+                            taskName: "AVSA-472-old",
+                            targetFolderId: "100",
+                            beforeIds: [],
+                            beforeSnapshotTruncated: true,
+                            status: ONE115_ORGANIZE_JOB_STATUS.Queued,
+                            ...(badCreatedAt !== undefined ? { createdAt: badCreatedAt } : {}),
+                        }],
+                    },
+                });
+                const h = createServiceHarness({
+                    storage,
+                    offline: {
+                        listTasks: vi.fn(async () => ({
+                            page: 1,
+                            total: 1,
+                            items: [{ id: `t-bad-ts-${String(badCreatedAt)}`, name: "AVSA-472-old", status: "完成" }],
+                        })),
+                        listDirectory: vi.fn(async () => ({
+                            items: [{ folderId: "old-2020", name: "AVSA-472-old", isFolder: true, size: 0, createTime: old2020Sec }],
+                            nextOffset: 1,
+                            hasMore: true,
+                            total: 8606,
+                        })),
+                        searchFilePage: vi.fn(async () => ({
+                            folders: [{ folderId: "old-2020", parentFolderId: "100", name: "AVSA-472-old", createTime: old2020Sec, isFolder: true }],
+                            items: [],
+                            subtitles: [],
+                            hasMore: false,
+                        })),
+                    },
+                });
+                activeServices.push(h.service);
+
+                const jobId = `bad-ts-${String(badCreatedAt)}`;
+                h.service.start();
+                await waitUntil(() => h.service.getJob(jobId)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+                const blocked = h.service.getJob(jobId);
+                expect(blocked?.blockReason).toBe("before-snapshot-truncated");
+                expect(blocked?.ambiguousCandidates[0]).toMatchObject({ id: "old-2020", hint: "match-folder", isNew: false });
+            }
+        });
+
+        it("normalizes RFC 4648 base32 btih to hex, rejects overlong 42-char hex, and handles ed2k without trailing pipe", async () => {
+            const h = createServiceHarness({ locks: null });
+            activeServices.push(h.service);
+
+            // Independent RFC 4648 test vectors:
+            // hex 0102030405060708090a0b0c0d0e0f1011121314 <-> base32 AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU
+            const jBase32 = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                resourceUrl: "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU&dn=base32",
+                targetFolderId: "100",
+            });
+            expect(jBase32.infoHash).toBe("0102030405060708090a0b0c0d0e0f1011121314");
+
+            const jHexDup = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                resourceUrl: "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&tr=udp://tracker",
+                targetFolderId: "100",
+            });
+            expect(jHexDup.id).toBe(jBase32.id);
+
+            // Overlong 42-char hex must not be truncated to collide with valid 40-char hash.
+            const jOverlong = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                resourceUrl: "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314ff&dn=overlong",
+                targetFolderId: "100",
+            });
+            expect(jOverlong.infoHash).toBe("");
+            expect(jOverlong.id).not.toBe(jBase32.id);
+
+            // ed2k without trailing pipe deduplicates with trailing-pipe form and normalizes case.
+            const jEd2kNoPipe = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-902",
+                resourceUrl: "ed2k://|file|a.mp4|2048|ABCDEF0123456789ABCDEF0123456789",
+                targetFolderId: "100",
+            });
+            const jEd2kWithPipe = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-902",
+                resourceUrl: "ed2k://|file|renamed.mp4|2048|abcdef0123456789abcdef0123456789|/",
+                targetFolderId: "100",
+            });
+            expect(jEd2kWithPipe.id).toBe(jEd2kNoPipe.id);
+        });
+
+        it("blocks auto-claim when competing sibling is blocked with before-snapshot-truncated or before-snapshot-failed", async () => {
+            const nowMs = 1_800_000_000_000;
+            const nowSec = String(Math.floor(nowMs / 1000));
+            for (const siblingReason of ["before-snapshot-truncated", "before-snapshot-failed"]) {
+                const storage = createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                        updatedAt: nowMs - 1000,
+                        jobs: [{
+                            id: `sib-${siblingReason}`,
+                            accountId: "acc-1",
+                            carNum: "AVSA-472",
+                            infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            targetFolderId: "100",
+                            status: ONE115_ORGANIZE_JOB_STATUS.Blocked,
+                            blockReason: siblingReason,
+                        }],
+                    },
+                });
+                const h = createServiceHarness({
+                    storage,
+                    serviceOptions: { now: () => nowMs },
+                    offline: {
+                        listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: `t-sib-${siblingReason}`, name: "AVSA-472-exact", status: "完成" }] })),
+                        listDirectory: vi.fn(async () => ({
+                            items: [{ folderId: "f-exact", name: "AVSA-472-exact", isFolder: true, size: 0, createTime: nowSec }],
+                            nextOffset: 1,
+                            hasMore: true,
+                            total: 8606,
+                        })),
+                        searchFilePage: vi.fn(async () => ({
+                            folders: [{ folderId: "f-exact", parentFolderId: "100", name: "AVSA-472-exact", createTime: nowSec, isFolder: true }],
+                            items: [],
+                            subtitles: [],
+                            hasMore: false,
+                        })),
+                    },
+                });
+                activeServices.push(h.service);
+
+                const job = await h.service.enqueue({
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    infoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    taskId: `t-sib-${siblingReason}`,
+                    taskName: "AVSA-472-exact",
+                    targetFolderId: "100",
+                    beforeIds: [],
+                    beforeSnapshotTruncated: siblingReason === "before-snapshot-truncated",
+                    beforeSnapshotFailed: siblingReason === "before-snapshot-failed",
+                });
+                await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+                expect(h.service.getJob(job.id)?.blockReason).toBe(siblingReason);
+                expect(h.service.getJob(job.id)?.ambiguousCandidates[0]).toMatchObject({ id: "f-exact", hint: "match-folder", isNew: false });
+            }
+        });
+
+        it("excludes IDs already claimed by same-directory siblings from large-directory auto-claim", async () => {
+            const nowMs = 1_800_000_000_000;
+            const nowSec = String(Math.floor(nowMs / 1000));
+
+            const runScenario = async ({ sibling, secondTaskName, folders, items = [] }) => {
+                const storage = createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                        updatedAt: nowMs - 1000,
+                        jobs: [sibling],
+                    },
+                });
+                const h = createServiceHarness({
+                    storage,
+                    serviceOptions: { now: () => nowMs },
+                    offline: {
+                        listTasks: vi.fn(async () => ({
+                            page: 1,
+                            total: 1,
+                            items: [{ id: "t-second", name: secondTaskName, status: "完成" }],
+                        })),
+                        listDirectory: vi.fn(async (_p, folderId) => {
+                            if (folderId === "100") {
+                                return {
+                                    items: [...folders, ...items],
+                                    nextOffset: folders.length + items.length,
+                                    hasMore: true,
+                                    total: 8606,
+                                };
+                            }
+                            if (folderId === "f-b") {
+                                return {
+                                    items: [{ fileId: "v-b", name: "AVSA-472.mp4", isFolder: false, size: 2_500_000_000 }],
+                                    nextOffset: 1,
+                                    hasMore: false,
+                                    total: 1,
+                                };
+                            }
+                            return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                        }),
+                        searchFilePage: vi.fn(async () => ({
+                            folders,
+                            items,
+                            subtitles: [],
+                            hasMore: false,
+                        })),
+                    },
+                });
+                activeServices.push(h.service);
+                const job = await h.service.enqueue({
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    infoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    taskId: "t-second",
+                    taskName: secondTaskName,
+                    targetFolderId: "100",
+                    beforeIds: [],
+                    beforeSnapshotTruncated: true,
+                });
+                await waitUntil(() => {
+                    const status = h.service.getJob(job.id)?.status;
+                    return status === ONE115_ORGANIZE_JOB_STATUS.Blocked || status === ONE115_ORGANIZE_JOB_STATUS.PlanReady;
+                });
+                return h.service.getJob(job.id);
+            };
+
+            const folderA = { folderId: "f-a", parentFolderId: "100", name: "AVSA-472", isFolder: true, size: 0, createTime: nowSec };
+            const folderB = { folderId: "f-b", parentFolderId: "100", name: "AVSA-472-other", isFolder: true, size: 0, createTime: nowSec };
+
+            // 1. Sibling already Done/PlanReady/Settling holding resultFolderId "f-a"; second taskName differs -> Blocked (must not steal f-a).
+            for (const sibStatus of [ONE115_ORGANIZE_JOB_STATUS.Done, ONE115_ORGANIZE_JOB_STATUS.PlanReady, ONE115_ORGANIZE_JOB_STATUS.Settling]) {
+                const job = await runScenario({
+                    sibling: {
+                        id: `sib-folder-${sibStatus}`,
+                        accountId: "acc-1",
+                        carNum: "AVSA-472",
+                        infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        taskName: "AVSA-472",
+                        targetFolderId: "100",
+                        status: sibStatus,
+                        kind: "folder",
+                        resultFolderId: "f-a",
+                        resultFolderName: "AVSA-472",
+                    },
+                    secondTaskName: "AVSA-472-other",
+                    folders: [folderA],
+                });
+                expect(job?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
+                expect(job?.blockReason).toBe("before-snapshot-truncated");
+                expect(job?.resultFolderId).toBe("");
+            }
+
+            // 2. Both taskName strictly equal "AVSA-472" and only "f-a" exists -> Blocked (exactNameHits must not steal f-a).
+            const exactSameBlocked = await runScenario({
+                sibling: {
+                    id: "sib-exact-folder",
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    taskName: "AVSA-472",
+                    targetFolderId: "100",
+                    status: ONE115_ORGANIZE_JOB_STATUS.Done,
+                    kind: "folder",
+                    resultFolderId: "f-a",
+                    resultFolderName: "AVSA-472",
+                },
+                secondTaskName: "AVSA-472",
+                folders: [folderA],
+            });
+            expect(exactSameBlocked?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(exactSameBlocked?.resultFolderId).toBe("");
+
+            // 3. Positive control: unclaimed fresh "f-b" alongside claimed "f-a" -> claims "f-b".
+            const claimedB = await runScenario({
+                sibling: {
+                    id: "sib-claimed-a",
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    taskName: "AVSA-472",
+                    targetFolderId: "100",
+                    status: ONE115_ORGANIZE_JOB_STATUS.Done,
+                    kind: "folder",
+                    resultFolderId: "f-a",
+                    resultFolderName: "AVSA-472",
+                },
+                secondTaskName: "AVSA-472-other",
+                folders: [folderA, folderB],
+            });
+            expect(claimedB?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(claimedB?.resultFolderId).toBe("f-b");
+
+            // 4. Sibling holding resultItemId / bundleItemIds must not be stolen by second exactNameHits.
+            const fileA = { fileId: "file-a", folderId: "100", name: "AVSA-472.mp4", isFolder: false, size: 2_500_000_000, createTime: nowSec };
+            const singleItemBlocked = await runScenario({
+                sibling: {
+                    id: "sib-single-file",
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    taskName: "AVSA-472.mp4",
+                    targetFolderId: "100",
+                    status: ONE115_ORGANIZE_JOB_STATUS.Done,
+                    kind: "flat",
+                    resultItemId: "file-a",
+                    resultItemName: "AVSA-472.mp4",
+                },
+                secondTaskName: "AVSA-472.mp4",
+                folders: [],
+                items: [fileA],
+            });
+            expect(singleItemBlocked?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(singleItemBlocked?.resultItemId).toBe("");
+
+            const bundleItemBlocked = await runScenario({
+                sibling: {
+                    id: "sib-bundle-file",
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    taskName: "AVSA-472.mp4",
+                    targetFolderId: "100",
+                    status: ONE115_ORGANIZE_JOB_STATUS.PlanReady,
+                    kind: "flat-bundle",
+                    bundleItemIds: ["file-a"],
+                },
+                secondTaskName: "AVSA-472.mp4",
+                folders: [],
+                items: [fileA],
+            });
+            expect(bundleItemBlocked?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(bundleItemBlocked?.resultItemId).toBe("");
         });
     });
 });

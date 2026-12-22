@@ -7,6 +7,7 @@ import {
     is115PromoVideoName,
     isAlreadyChineseTitle,
     matches115FileName,
+    rank115Candidates,
     templateUses115Variable,
 } from "../core/one-one-five-file-identity.js";
 import {
@@ -70,6 +71,29 @@ const MAX_TOTAL_JOBS = 100;
 const MAX_BEFORE_FOLDERS = 3;
 const MAX_MANUAL_CANDIDATES = 50;
 const MAX_TASK_LIST_PAGES = 10;
+const RECENT_DIR_WINDOW_PAGES = 2;
+const LARGE_DIR_TIMESTAMP_TOLERANCE_MS = 120_000;
+const BEFORE_SNAPSHOT_BLOCK_REASONS = new Set([
+    "before-snapshot-truncated",
+    "before-snapshot-failed",
+    "before-snapshot-incomplete",
+]);
+const DIAGNOSTIC_STEP_PATTERN = /^[a-z0-9-]{1,32}$/i;
+const DIAGNOSTIC_DOMAIN_PATTERN = /^[a-z0-9.-]{1,128}$/i;
+const DIAGNOSTIC_OSS_CODE_PATTERN = /^[A-Za-z0-9]{1,64}$/;
+const DIAGNOSTIC_OSS_REQUEST_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const DIAGNOSTIC_RESPONSE_CLASSES = new Set(["xml", "json", "html", "other"]);
+const HTTP_STATUS_STRING_PATTERN = /^[1-5]\d{2}$/;
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const BTIH_EXTRACT_PATTERN = /(?:^|[?&])xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?=$|[&#\s])/i;
+const BTIH_XT_PATTERN = /^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i;
+const SENSITIVE_XML_TAGS = new Map([
+    ["stringtosign", "StringToSign"],
+    ["signatureprovided", "SignatureProvided"],
+    ["ossaccesskeyid", "OSSAccessKeyId"],
+    ["awsaccesskeyid", "AWSAccessKeyId"],
+    ["message", "Message"],
+]);
 
 /**
  * @typedef {Object} TimerPort
@@ -254,12 +278,140 @@ function readEntryId(item) {
     return String(record.fileId ?? record.id ?? record.fid ?? "").trim();
 }
 
+/** @param {string} raw @returns {string} */
+function decodeBase32BtihToHex(raw) {
+    const upper = raw.toUpperCase();
+    let bits = 0;
+    let value = 0;
+    let out = "";
+    for (let i = 0; i < upper.length; i += 1) {
+        const idx = BASE32_ALPHABET.indexOf(upper[i]);
+        if (idx < 0) return "";
+        value = (value << 5) | idx;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            out += ((value >>> bits) & 0xff).toString(16).padStart(2, "0");
+        }
+    }
+    return out.length === 40 ? out : "";
+}
+
+/** @param {string} value @returns {string} */
+function normalizeBtihValue(value) {
+    const lower = value.toLowerCase();
+    if (/^[a-f0-9]{40}$/.test(lower)) return lower;
+    if (/^[a-z2-7]{32}$/.test(lower)) return decodeBase32BtihToHex(lower);
+    return lower;
+}
+
 /** @param {unknown} resource @returns {string} */
 function extractInfoHash(resource) {
     const text = String(resource ?? "").trim();
     if (!text) return "";
-    const match = text.match(/urn:btih:([a-z0-9]{32,40})/i);
-    return match ? match[1].toLowerCase() : "";
+    const match = text.match(BTIH_EXTRACT_PATTERN);
+    return match ? normalizeBtihValue(match[1]) : "";
+}
+
+/** @param {unknown} raw @returns {string} */
+function normalizeResourceUrl(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text) return "";
+    if (/^magnet:/i.test(text)) {
+        const queryIndex = text.indexOf("?");
+        if (queryIndex < 0) return text.toLowerCase();
+        const params = new URLSearchParams(text.slice(queryIndex + 1));
+        const xts = params.getAll("xt").map((v) => {
+            const trimmed = v.trim();
+            const btihMatch = trimmed.match(BTIH_XT_PATTERN);
+            if (btihMatch) return `urn:btih:${normalizeBtihValue(btihMatch[1])}`;
+            return trimmed.toLowerCase();
+        }).filter(Boolean).sort();
+        return xts.length ? `magnet:${xts.join("&")}` : text.toLowerCase();
+    }
+    if (/^ed2k:/i.test(text)) {
+        const fileMatch = text.match(/^ed2k:\/\/\|file\|[^|]*\|(\d+)\|([a-f0-9]{32})(?:\||$)/i);
+        if (fileMatch) return `ed2k:${fileMatch[1]}:${fileMatch[2].toLowerCase()}`;
+        return text.replace(/\/+$/, "").toLowerCase();
+    }
+    return text;
+}
+
+/** @param {Pick<OrganizeJob, "accountId" | "infoHash" | "taskId" | "resourceUrl">} job @returns {string} */
+function buildJobIdempotencyKey(job) {
+    const accountId = String(job.accountId ?? "").trim();
+    if (!accountId) return "";
+    const rawInfoHash = String(job.infoHash ?? "").trim();
+    if (rawInfoHash) return `hash:${accountId}:${normalizeBtihValue(rawInfoHash)}`;
+    const taskId = String(job.taskId ?? "").trim().toLowerCase();
+    if (taskId) return `task:${accountId}:${taskId}`;
+    const normalizedUrl = normalizeResourceUrl(job.resourceUrl);
+    if (normalizedUrl) return `url:${accountId}:${normalizedUrl}`;
+    return "";
+}
+
+/** @param {unknown} raw @returns {number} */
+function parse115TimestampMs(raw) {
+    if (raw == null || raw === "" || typeof raw === "boolean") return NaN;
+    if (typeof raw === "number") {
+        if (!Number.isFinite(raw) || raw <= 0) return NaN;
+        return raw < 1e12 ? raw * 1000 : raw;
+    }
+    const text = String(raw).trim();
+    if (!text) return NaN;
+    if (/^\d+(?:\.\d+)?$/.test(text)) {
+        const num = Number(text);
+        if (!Number.isFinite(num) || num <= 0) return NaN;
+        return num < 1e12 ? num * 1000 : num;
+    }
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
+}
+
+/** @param {Readonly<OrganizeJob>} job @returns {{ blockReason: string, message: string }} */
+function resolveBeforeSnapshotBlockMeta(job) {
+    if (job.beforeSnapshotFailed && !job.beforeSnapshotTruncated) {
+        return {
+            blockReason: "before-snapshot-failed",
+            message: "提交前目录快照读取失败，请手动确认目标目录或文件",
+        };
+    }
+    return {
+        blockReason: "before-snapshot-truncated",
+        message: "目录条目过多导致提交前快照截断，请手动确认目标目录或文件",
+    };
+}
+
+/**
+ * Merge window and search directory entries by entry id, preserving richer metadata.
+ * @param {readonly Record<string, any>[]} primaryItems
+ * @param {readonly Record<string, any>[]} secondaryItems
+ * @returns {Record<string, any>[]}
+ */
+function mergeDirectoryEntries(primaryItems, secondaryItems) {
+    /** @type {Map<string, Record<string, any>>} */
+    const byId = new Map();
+    /** @param {Record<string, any>} item */
+    const upsert = (item) => {
+        const id = readEntryId(item);
+        if (!id) return;
+        const existing = byId.get(id);
+        if (!existing) {
+            byId.set(id, item);
+            return;
+        }
+        const merged = { ...existing, ...item };
+        if (!merged.createTime && existing.createTime) merged.createTime = existing.createTime;
+        if ((!Number.isFinite(Number(merged.size)) || Number(merged.size) <= 0) && Number(existing.size) > 0) {
+            merged.size = existing.size;
+        }
+        if (!merged.parentFolderId && existing.parentFolderId) merged.parentFolderId = existing.parentFolderId;
+        if (!merged.folderId && existing.folderId) merged.folderId = existing.folderId;
+        byId.set(id, merged);
+    };
+    for (const item of primaryItems) upsert(item);
+    for (const item of secondaryItems) upsert(item);
+    return [...byId.values()];
 }
 
 /** @param {unknown} value @returns {string} */
@@ -328,13 +480,118 @@ function normalizePendingTargetDirPath(raw) {
         .join("/");
 }
 
+/** @param {unknown} rawStatus @returns {string} */
+function sanitizeHttpStatus(rawStatus) {
+    if (typeof rawStatus === "number") {
+        return Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? String(rawStatus) : "";
+    }
+    if (typeof rawStatus === "string") {
+        const trimmed = rawStatus.trim();
+        return HTTP_STATUS_STRING_PATTERN.test(trimmed) ? trimmed : "";
+    }
+    return "";
+}
+
+/**
+ * Single-pass linear XML tag redactor to avoid regex backtracking and unclosed/attributed bypasses.
+ * @param {string} text
+ * @returns {string}
+ */
+function redactSensitiveXmlTags(text) {
+    if (!text.includes("<")) return text;
+    const lower = text.toLowerCase();
+    const len = text.length;
+    let out = "";
+    let cursor = 0;
+
+    while (cursor < len) {
+        const lt = text.indexOf("<", cursor);
+        if (lt < 0) {
+            out += text.slice(cursor);
+            break;
+        }
+        if (text[lt + 1] === "/") {
+            out += text.slice(cursor, lt + 1);
+            cursor = lt + 1;
+            continue;
+        }
+        let nameEnd = lt + 1;
+        while (nameEnd < len) {
+            const code = lower.charCodeAt(nameEnd);
+            const isNameChar = (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95 || code === 45 || code === 58;
+            if (!isNameChar) break;
+            nameEnd += 1;
+        }
+        const nameLower = lower.slice(lt + 1, nameEnd);
+        const canonical = SENSITIVE_XML_TAGS.get(nameLower);
+        const nextCh = nameEnd < len ? text[nameEnd] : "";
+        const validBoundary = !nextCh || nextCh === ">" || nextCh === "/" || /\s/.test(nextCh);
+        if (!canonical || !validBoundary) {
+            out += text.slice(cursor, lt + 1);
+            cursor = lt + 1;
+            continue;
+        }
+
+        out += text.slice(cursor, lt);
+        // Scan attributes while ignoring '>' and '/' inside quotes.
+        let i = nameEnd;
+        let quote = "";
+        let openTagEnd = -1;
+        while (i < len) {
+            const ch = text[i];
+            if (quote) {
+                if (ch === quote) quote = "";
+            } else if (ch === "\"" || ch === "'") {
+                quote = ch;
+            } else if (ch === ">") {
+                openTagEnd = i;
+                break;
+            }
+            i += 1;
+        }
+        if (openTagEnd < 0) {
+            out += `<${canonical}>[REDACTED]</${canonical}>`;
+            return out;
+        }
+        let k = openTagEnd - 1;
+        while (k >= nameEnd && /\s/.test(text[k])) k -= 1;
+        if (k >= nameEnd && text[k] === "/") {
+            out += `<${canonical}>[REDACTED]</${canonical}>`;
+            cursor = openTagEnd + 1;
+            continue;
+        }
+
+        const closeNeedle = `</${nameLower}`;
+        let searchPos = openTagEnd + 1;
+        let closeTagEnd = -1;
+        while (searchPos < len) {
+            const closeStart = lower.indexOf(closeNeedle, searchPos);
+            if (closeStart < 0) break;
+            let cEnd = closeStart + closeNeedle.length;
+            while (cEnd < len && /\s/.test(text[cEnd])) cEnd += 1;
+            if (cEnd < len && text[cEnd] === ">") {
+                closeTagEnd = cEnd;
+                break;
+            }
+            searchPos = closeStart + 2;
+        }
+        out += `<${canonical}>[REDACTED]</${canonical}>`;
+        if (closeTagEnd < 0) {
+            return out;
+        }
+        cursor = closeTagEnd + 1;
+    }
+    return out;
+}
+
 /** @param {unknown} raw @returns {string} */
 function redactSensitiveText(raw) {
-    return String(raw ?? "")
+    return redactSensitiveXmlTags(String(raw ?? ""))
         .replace(/\?[^"'<>\s#]+/g, "?[REDACTED]")
         .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
-        .replace(/([?&])(cookie|cookies|token|access_token|refresh_token|pick_?code|sid|seid|uid|secret|auth|password|passwd|pwd|session(?:id)?)=([^&#\s"']+)/gi, "$1$2=[REDACTED]")
-        .replace(/"?(cookie|cookies|set-cookie|authorization|token|access_token|refresh_token|pick_?code|sid|seid|uid|secret|auth|password|passwd|pwd|session(?:id)?)"?\s*([:=])\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;,&"'<>}\]]+)/gi, "$1$2[REDACTED]")
+        .replace(/\bBasic\s+[A-Za-z0-9+/=._~-]+/gi, "Basic [REDACTED]")
+        .replace(/([?&])(cookie|cookies|token|access_token|refresh_token|pick_?code|sid|seid|uid|secret|auth|password|passwd|pwd|session(?:id)?|ossaccesskeyid|signature|expires|security-token|x-oss-security-token|x-oss-signature|policy|callback|callback-var)=([^&#\s"']+)/gi, "$1$2=[REDACTED]")
+        .replace(/"?(cookie|cookies|set-cookie|authorization|token|access_token|refresh_token|pick_?code|sid|seid|uid|secret|auth|password|passwd|pwd|session(?:id)?|ossaccesskeyid|signature|expires|security-token|x-oss-security-token|x-oss-signature|policy|callback|callback-var)"?\s*([:=])\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;,&"'<>}\]]+)/gi, "$1$2[REDACTED]")
         .replace(/\s+/g, " ")
         .trim();
 }
@@ -1102,7 +1359,25 @@ export class OneOneFiveOrganizeService {
             finishedAt: missingLocks ? ts : null,
         };
 
-        await this.mutateJobs((jobs) => [...jobs, job]);
+        let existingMatch = /** @type {OrganizeJob | null} */ (null);
+        const idempotencyKey = buildJobIdempotencyKey(job);
+        await this.mutateJobs((jobs) => {
+            if (idempotencyKey) {
+                const matched = jobs.find((existing) => (
+                    existing.accountId === accountId
+                    && (!TERMINAL_STATUSES.has(existing.status) || existing.status === ONE115_ORGANIZE_JOB_STATUS.Blocked)
+                    && buildJobIdempotencyKey(existing) === idempotencyKey
+                ));
+                if (matched) {
+                    existingMatch = matched;
+                    return jobs;
+                }
+            }
+            return [...jobs, job];
+        });
+        if (existingMatch) {
+            return /** @type {Readonly<OrganizeJob>} */ (deepFreeze(cloneSanitizedValue(existingMatch)));
+        }
         if (!missingLocks) {
             this.wakePollWaiters();
             this.scheduleRunner();
@@ -1574,14 +1849,40 @@ export class OneOneFiveOrganizeService {
         const baseMessage = redactSensitiveText(errorMessage(error)) || "未知错误";
         const details = error && typeof error === "object" ? /** @type {Record<string, any>} */ (error).details : null;
         if (!details || typeof details !== "object") return baseMessage;
+
+        const rawStep = typeof details.step === "string" ? details.step.trim() : "";
+        const step = DIAGNOSTIC_STEP_PATTERN.test(rawStep) ? redactSensitiveText(rawStep) : "";
+        const rawDomain = typeof details.domain === "string" ? details.domain.trim().toLowerCase() : "";
+        const domain = DIAGNOSTIC_DOMAIN_PATTERN.test(rawDomain) ? redactSensitiveText(rawDomain) : "";
+        const rawOssCode = typeof details.ossCode === "string" ? details.ossCode.trim() : "";
+        const ossCode = DIAGNOSTIC_OSS_CODE_PATTERN.test(rawOssCode) ? redactSensitiveText(rawOssCode) : "";
+        const rawOssRequestId = typeof details.ossRequestId === "string" ? details.ossRequestId.trim() : "";
+        const ossRequestId = DIAGNOSTIC_OSS_REQUEST_ID_PATTERN.test(rawOssRequestId) ? redactSensitiveText(rawOssRequestId) : "";
+        const rawResponseClass = typeof details.responseClass === "string" ? details.responseClass.trim().toLowerCase() : "";
+        const responseClass = DIAGNOSTIC_RESPONSE_CLASSES.has(rawResponseClass) ? rawResponseClass : "";
+
+        if (step || domain || ossCode || ossRequestId || responseClass) {
+            /** @type {string[]} */
+            const parts = [];
+            if (step) parts.push(step);
+            if (domain) parts.push(domain);
+            const statusText = sanitizeHttpStatus(details.status);
+            if (statusText) parts.push(`HTTP ${statusText}`);
+            if (ossCode) parts.push(ossCode);
+            if (ossRequestId) parts.push(`req=${ossRequestId}`);
+            if (responseClass) parts.push(responseClass);
+            return parts.length ? `${baseMessage} [${parts.join(" · ")}]` : baseMessage;
+        }
+
+        const safeStatus = sanitizeHttpStatus(details.status);
         const hasDiagnosticMeta = (
-            details.status !== undefined
+            Boolean(safeStatus)
             || details.contentType !== undefined
             || details.bodyLength !== undefined
             || details.snippet !== undefined
         );
         if (!hasDiagnosticMeta) return baseMessage;
-        const statusText = details.status == null || details.status === "" ? "?" : String(details.status);
+        const statusText = safeStatus || "?";
         const contentTypeText = redactSensitiveText(details.contentType ?? "") || "unknown";
         const bodyLenNum = Number(details.bodyLength ?? 0);
         const bodyLengthText = Number.isFinite(bodyLenNum) ? bodyLenNum : 0;
@@ -1878,11 +2179,20 @@ export class OneOneFiveOrganizeService {
      * @param {Set<string>} beforeIdSet
      * @param {Readonly<OrganizeJob>} job
      * @param {string} expectedCode
+     * @param {{ snapshotIncomplete?: boolean }} [options]
      * @returns {OrganizeManualCandidate[]}
      */
-    buildManualCandidates(dirItems, beforeIdSet, job, expectedCode) {
+    buildManualCandidates(dirItems, beforeIdSet, job, expectedCode, options = {}) {
+        const snapshotIncomplete = Boolean(options?.snapshotIncomplete ?? (job.beforeSnapshotTruncated || job.beforeSnapshotFailed));
         /** @type {OrganizeManualCandidate[]} */
-        const candidates = [];
+        const matchFolders = [];
+        /** @type {OrganizeManualCandidate[]} */
+        const matchFiles = [];
+        /** @type {OrganizeManualCandidate[]} */
+        const miscItems = [];
+        /** @type {OrganizeManualCandidate[]} */
+        const otherCodeItems = [];
+
         for (const item of dirItems) {
             const id = readEntryId(item);
             if (!id) continue;
@@ -1890,26 +2200,33 @@ export class OneOneFiveOrganizeService {
             const isFolder = Boolean(item?.isFolder);
             const sizeNum = Number(item?.size);
             const size = Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : 0;
-            const isNew = !beforeIdSet.has(id);
+            const isNew = snapshotIncomplete ? false : !beforeIdSet.has(id);
 
-            let hint = "misc";
             if (isHighConfidenceJobEntryMatch(item, job, expectedCode)) {
-                hint = isFolder ? "match-folder" : "match-file";
+                const hint = isFolder ? "match-folder" : "match-file";
+                const entry = { id, name, isFolder, size, isNew, hint };
+                if (isFolder) matchFolders.push(entry);
+                else matchFiles.push(entry);
             } else if (extractLocal115Code(name)) {
-                hint = "other-code";
+                otherCodeItems.push({ id, name, isFolder, size, isNew, hint: "other-code" });
+            } else {
+                miscItems.push({ id, name, isFolder, size, isNew, hint: "misc" });
             }
-
-            candidates.push({ id, name, isFolder, size, isNew, hint });
         }
 
-        /** @param {OrganizeManualCandidate} c */
-        const score = (c) => {
-            const newScore = c.isNew ? 0 : 10;
-            const hintScore = c.hint === "match-folder" ? 0 : c.hint === "match-file" ? 1 : c.hint === "misc" ? 2 : 3;
-            return newScore + hintScore;
-        };
-        candidates.sort((a, b) => score(a) - score(b));
-        return sanitizeManualCandidates(candidates);
+        /** @param {OrganizeManualCandidate[]} bucket */
+        const sortByNew = (bucket) => (snapshotIncomplete
+            ? bucket
+            : [...bucket].sort((a, b) => (b.isNew ? 1 : 0) - (a.isNew ? 1 : 0)));
+
+        const rankedMatchFiles = rank115Candidates(matchFiles).map(({ lowPriorityReason: _lp, ...rest }) => rest);
+        const ordered = [
+            ...sortByNew(matchFolders),
+            ...sortByNew(rankedMatchFiles),
+            ...sortByNew(miscItems),
+            ...sortByNew(otherCodeItems),
+        ];
+        return sanitizeManualCandidates(ordered);
     }
 
     /**
@@ -1920,10 +2237,11 @@ export class OneOneFiveOrganizeService {
      * @param {string} blockReason
      * @param {string} message
      * @param {LifecycleScope} scope
+     * @param {{ snapshotIncomplete?: boolean }} [options]
      * @returns {Promise<false>}
      */
-    async blockWithAmbiguousCandidates(job, dirItems, beforeIdSet, expectedCode, blockReason, message, scope) {
-        const candidates = this.buildManualCandidates(dirItems, beforeIdSet, job, expectedCode);
+    async blockWithAmbiguousCandidates(job, dirItems, beforeIdSet, expectedCode, blockReason, message, scope, options = {}) {
+        const candidates = this.buildManualCandidates(dirItems, beforeIdSet, job, expectedCode, options);
         await this.updateJob(job.id, (draft) => {
             draft.status = ONE115_ORGANIZE_JOB_STATUS.Blocked;
             draft.blockReason = blockReason;
@@ -2088,30 +2406,124 @@ export class OneOneFiveOrganizeService {
         this.assertLeadershipActive(scope);
         await this.assertExpectedAccount(job.accountId, scope);
         this.assertLeadershipActive(scope);
-        const targetDir = await this.listAllDirectory(job.targetFolderId, scope);
+        const recentDir = await this.listRecentDirectoryWindow(job.targetFolderId, RECENT_DIR_WINDOW_PAGES, scope);
         const beforeIdSet = new Set(job.beforeIds);
+        const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+        const resolvedSettings = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
+        const snapshotIncomplete = Boolean(job.beforeSnapshotTruncated || job.beforeSnapshotFailed);
+        const sameTargetSiblings = this.readEnvelope().jobs.filter(
+            (s) => s.id !== job.id && s.accountId === job.accountId && s.targetFolderId === job.targetFolderId,
+        );
+        const hasCompetingTargetJob = sameTargetSiblings.some(
+            (s) => !s.kind && (
+                !TERMINAL_STATUSES.has(s.status)
+                || (
+                    s.status === ONE115_ORGANIZE_JOB_STATUS.Blocked
+                    && (s.blockReason === "ambiguous" || BEFORE_SNAPSHOT_BLOCK_REASONS.has(s.blockReason))
+                )
+            ),
+        );
+
+        if (!recentDir.complete || snapshotIncomplete) {
+            const searchItems = await this.searchDirectoryCandidates(job, expectedCode, scope);
+            const windowNew = recentDir.items.filter((item) => {
+                const id = readEntryId(item);
+                return Boolean(id) && !beforeIdSet.has(id);
+            });
+            const searchNew = searchItems.filter((item) => {
+                const id = readEntryId(item);
+                return Boolean(id) && !beforeIdSet.has(id);
+            });
+            const candidatePool = mergeDirectoryEntries(windowNew, searchNew);
+            const displayItems = mergeDirectoryEntries(recentDir.items, searchItems);
+            const blockMeta = resolveBeforeSnapshotBlockMeta(job);
+
+            const targetFolderId = String(job.targetFolderId ?? "").trim();
+            const jobCreatedAt = Number(job.createdAt);
+            const hasValidCreatedAt = Number.isFinite(jobCreatedAt) && jobCreatedAt > 0;
+            const minCreatedMs = hasValidCreatedAt ? jobCreatedAt - LARGE_DIR_TIMESTAMP_TOLERANCE_MS : Infinity;
+            const freshEligible = hasValidCreatedAt
+                ? candidatePool.filter((item) => {
+                    if (item.isFolder) {
+                        const parentId = String(item.parentFolderId ?? "").trim();
+                        if (parentId && parentId !== targetFolderId) return false;
+                    } else {
+                        const folderId = String(item.folderId ?? "").trim();
+                        if (folderId && folderId !== targetFolderId) return false;
+                    }
+                    const createdMs = parse115TimestampMs(item.createTime);
+                    return Number.isFinite(createdMs) && createdMs >= minCreatedMs;
+                })
+                : [];
+
+            if (!hasCompetingTargetJob) {
+                const claimedIds = new Set();
+                for (const sibling of sameTargetSiblings) {
+                    const siblingFolderId = String(sibling.resultFolderId ?? "").trim();
+                    if (siblingFolderId) claimedIds.add(siblingFolderId);
+                    const siblingItemId = String(sibling.resultItemId ?? "").trim();
+                    if (siblingItemId) claimedIds.add(siblingItemId);
+                    if (Array.isArray(sibling.bundleItemIds)) {
+                        for (const bundleId of sibling.bundleItemIds) {
+                            const cleanBundleId = String(bundleId ?? "").trim();
+                            if (cleanBundleId) claimedIds.add(cleanBundleId);
+                        }
+                    }
+                }
+                const unclaimedFreshEligible = freshEligible.filter((item) => {
+                    const id = readEntryId(item);
+                    return Boolean(id) && !claimedIds.has(id);
+                });
+                const exactNameHits = unclaimedFreshEligible.filter((item) => sameTaskName(item.name, job.taskName));
+                if (exactNameHits.length === 1) {
+                    const hit = exactNameHits[0];
+                    if (hit.isFolder) {
+                        await this.updateJob(job.id, (draft) => {
+                            draft.kind = "folder";
+                            draft.resultFolderId = readEntryId(hit);
+                            draft.resultFolderName = String(hit.name ?? "");
+                            draft.ambiguousCandidates = [];
+                            draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                        }, scope);
+                        return true;
+                    }
+                    return this.claimSingleFlatFile(job, hit, recentDir.path, resolvedSettings, scope);
+                }
+                if (exactNameHits.length === 0) {
+                    const folderHits = unclaimedFreshEligible.filter(
+                        (item) => Boolean(item.isFolder) && isHighConfidenceJobEntryMatch(item, job, expectedCode),
+                    );
+                    if (folderHits.length === 1) {
+                        const folder = folderHits[0];
+                        await this.updateJob(job.id, (draft) => {
+                            draft.kind = "folder";
+                            draft.resultFolderId = readEntryId(folder);
+                            draft.resultFolderName = String(folder.name ?? "");
+                            draft.ambiguousCandidates = [];
+                            draft.status = ONE115_ORGANIZE_JOB_STATUS.Settling;
+                        }, scope);
+                        return true;
+                    }
+                }
+            }
+
+            return this.blockWithAmbiguousCandidates(
+                job,
+                displayItems,
+                beforeIdSet,
+                expectedCode,
+                blockMeta.blockReason,
+                blockMeta.message,
+                scope,
+                { snapshotIncomplete: true },
+            );
+        }
+
+        const targetDir = recentDir;
         const newItems = targetDir.items.filter((item) => {
             const id = readEntryId(item);
             return Boolean(id) && !beforeIdSet.has(id);
         });
-        const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
-        const resolvedSettings = resolveJobSettings(job, this.settings?.snapshot?.() ?? {});
-
-        if (job.beforeSnapshotTruncated || job.beforeSnapshotFailed) {
-            const single = newItems.length === 1 ? newItems[0] : null;
-            const lockedUniqueFolder = Boolean(single && single.isFolder && isHighConfidenceJobEntryMatch(single, job, expectedCode));
-            if (!lockedUniqueFolder) {
-                return this.blockWithAmbiguousCandidates(
-                    job,
-                    targetDir.items,
-                    beforeIdSet,
-                    expectedCode,
-                    "before-snapshot-incomplete",
-                    "离线提交前目录快照不完整，请手动确认整理目标目录或文件",
-                    scope,
-                );
-            }
-        }
 
         if (newItems.length === 1) {
             const single = newItems[0];
@@ -2170,19 +2582,6 @@ export class OneOneFiveOrganizeService {
                     scope,
                 );
             }
-
-            const sameTargetSiblings = this.readEnvelope().jobs.filter(
-                (s) => s.id !== job.id && s.accountId === job.accountId && s.targetFolderId === job.targetFolderId,
-            );
-            const hasCompetingTargetJob = sameTargetSiblings.some(
-                (s) => !s.kind && (
-                    !TERMINAL_STATUSES.has(s.status)
-                    || (
-                        s.status === ONE115_ORGANIZE_JOB_STATUS.Blocked
-                        && (s.blockReason === "ambiguous" || s.blockReason === "before-snapshot-incomplete")
-                    )
-                ),
-            );
 
             const matchedFileIdSet = new Set(matchedFiles.map(readEntryId));
             const otherNewItems = newItems.filter((item) => !matchedFileIdSet.has(readEntryId(item)));
@@ -3096,16 +3495,17 @@ export class OneOneFiveOrganizeService {
         return scanNode(job.resultFolderId, job.resultFolderName, 0, true);
     }
 
-    /** @param {string} folderId @param {LifecycleScope} scope */
-    async listAllDirectory(folderId, scope) {
+    /** @param {string} folderId @param {number} maxPages @param {LifecycleScope} scope */
+    async listDirectoryPages(folderId, maxPages, scope) {
         /** @type {any[]} */
         const allItems = [];
         const visited = new Set();
+        const pageLimit = Math.max(1, Math.trunc(Number(maxPages) || 1));
         let offset = 0;
         let dirPath = "";
         let total = 0;
         let complete = true;
-        for (let page = 0; page < 50; page++) {
+        for (let page = 0; page < pageLimit; page++) {
             scope?.assertActive?.();
             const res = await this.callReadWithRetry(
                 () => this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope }),
@@ -3132,9 +3532,73 @@ export class OneOneFiveOrganizeService {
                 break;
             }
             offset = nextOffset;
-            if (page === 49) complete = false;
+            if (page === pageLimit - 1) complete = false;
         }
         return { items: allItems, path: dirPath, total: total || allItems.length, complete };
+    }
+
+    /** @param {string} folderId @param {number} [maxPages] @param {LifecycleScope} [scope] */
+    async listRecentDirectoryWindow(folderId, maxPages = RECENT_DIR_WINDOW_PAGES, scope) {
+        return this.listDirectoryPages(folderId, maxPages, /** @type {LifecycleScope} */ (scope));
+    }
+
+    /**
+     * Search target directory candidates by taskName / expectedCode without passing unverified cid param.
+     * Filters locally by folder.parentFolderId or file.folderId === job.targetFolderId.
+     * @param {Readonly<OrganizeJob>} job
+     * @param {string} expectedCode
+     * @param {LifecycleScope} scope
+     * @returns {Promise<Record<string, any>[]>}
+     */
+    async searchDirectoryCandidates(job, expectedCode, scope) {
+        if (typeof this.offline?.searchFilePage !== "function") return [];
+        const targetFolderId = String(job.targetFolderId ?? "").trim();
+        const keywords = [...new Set([String(job.taskName ?? "").trim(), String(expectedCode ?? "").trim()].filter(Boolean))];
+        if (!keywords.length) return [];
+
+        /** @type {Record<string, any>[]} */
+        const matched = [];
+        for (const keyword of keywords) {
+            try {
+                const res = await this.callReadWithRetry(
+                    () => this.offline.searchFilePage("one115", keyword, { limit: 50, scope }),
+                    scope,
+                );
+                const folders = Array.isArray(res?.folders) ? res.folders : [];
+                const videos = Array.isArray(res?.items) ? res.items : [];
+                const subtitles = Array.isArray(res?.subtitles) ? res.subtitles : [];
+                for (const item of folders) {
+                    if (!item || typeof item !== "object") continue;
+                    const parentId = String(item.parentFolderId ?? "").trim();
+                    if (parentId !== targetFolderId) continue;
+                    const folderId = String(item.folderId ?? item.id ?? item.cid ?? "").trim();
+                    if (!folderId) continue;
+                    matched.push({ ...item, isFolder: true, folderId, parentFolderId: parentId });
+                }
+                for (const item of [...videos, ...subtitles]) {
+                    if (!item || typeof item !== "object") continue;
+                    const folderId = String(item.folderId ?? "").trim();
+                    if (folderId !== targetFolderId) continue;
+                    const fileId = String(item.fileId ?? item.id ?? item.fid ?? "").trim();
+                    if (!fileId) continue;
+                    matched.push({ ...item, isFolder: false, fileId, folderId });
+                }
+            } catch (error) {
+                if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) {
+                    throw error;
+                }
+                this.logger?.warn?.("[115-organize] search fallback degraded", {
+                    jobId: job.id,
+                    message: redactSensitiveText(errorMessage(error)),
+                });
+            }
+        }
+        return mergeDirectoryEntries(matched, []);
+    }
+
+    /** @param {string} folderId @param {LifecycleScope} scope */
+    async listAllDirectory(folderId, scope) {
+        return this.listDirectoryPages(folderId, 50, scope);
     }
 
     /** @param {Readonly<OrganizeJob> | null | undefined} job @returns {boolean} */
@@ -3297,12 +3761,17 @@ export class OneOneFiveOrganizeService {
             };
         } catch (error) {
             if (shouldPropagateScrapeError(error, { manual })) throw error;
-            this.logger?.warn?.("[115-organize] scrape degraded", { jobId: job.id, message: sanitizeScrapeWarning(errorMessage(error)) });
+            const formatted = this.formatOrganizeFailureSummary(error);
+            this.logger?.warn?.("[115-organize] scrape degraded", { jobId: job.id, message: sanitizeScrapeWarning(formatted) });
+            if (error && typeof error === "object" && "scrapeSummary" in error) {
+                const preserved = sanitizeJobScrape(/** @type {Record<string, any>} */ (error).scrapeSummary);
+                if (preserved) return preserved;
+            }
             return {
                 status: "failed",
                 uploadedCount: 0,
                 skippedCount: 0,
-                warnings: [sanitizeScrapeWarning(`刮削失败：${errorMessage(error)}`)],
+                warnings: [sanitizeScrapeWarning(`刮削失败：${formatted}`)],
                 updatedAt: this.now(),
             };
         }
@@ -3807,10 +4276,14 @@ export class OneOneFiveOrganizeService {
             try {
                 this.assertLeadershipActive(scope);
                 await this.assertExpectedAccount(job.accountId, scope);
-                const dir = await this.listAllDirectory(job.targetFolderId, scope);
+                const recentDir = await this.listRecentDirectoryWindow(job.targetFolderId, RECENT_DIR_WINDOW_PAGES, scope);
                 const beforeIdSet = new Set(job.beforeIds);
                 const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
-                const candidates = this.buildManualCandidates(dir.items, beforeIdSet, job, expectedCode);
+                const snapshotIncomplete = !recentDir.complete || Boolean(job.beforeSnapshotTruncated || job.beforeSnapshotFailed);
+                const dirItems = snapshotIncomplete
+                    ? mergeDirectoryEntries(recentDir.items, await this.searchDirectoryCandidates(job, expectedCode, scope))
+                    : recentDir.items;
+                const candidates = this.buildManualCandidates(dirItems, beforeIdSet, job, expectedCode, { snapshotIncomplete });
                 await this.updateJob(job.id, (draft) => {
                     draft.ambiguousCandidates = candidates;
                 }, scope);
@@ -3852,12 +4325,21 @@ export class OneOneFiveOrganizeService {
             }
             try {
                 await this.assertSafeToWrite(job, scope);
-                const dir = await this.listAllDirectory(job.targetFolderId, scope);
+                const dir = await this.listRecentDirectoryWindow(job.targetFolderId, RECENT_DIR_WINDOW_PAGES, scope);
                 /** @type {Map<string, Record<string, any>>} */
                 const entryMap = new Map();
                 for (const item of dir.items) {
                     const id = readEntryId(item);
                     if (id) entryMap.set(id, item);
+                }
+                const hasMissingId = selectedIds.some((id) => !entryMap.has(id));
+                if (hasMissingId && (!dir.complete || job.beforeSnapshotTruncated || job.beforeSnapshotFailed)) {
+                    const expectedCode = normalizeCodeSafe(job.carNum || job.meta?.code || "");
+                    const searchItems = await this.searchDirectoryCandidates(job, expectedCode, scope);
+                    for (const item of searchItems) {
+                        const id = readEntryId(item);
+                        if (id && !entryMap.has(id)) entryMap.set(id, item);
+                    }
                 }
                 /** @type {Record<string, any>[]} */
                 const chosenItems = [];
