@@ -1356,4 +1356,151 @@ describe("115 organize floating panel & controller", () => {
             }
         }
     });
+
+    it("excludes picker items from global label rules and locks grid auto rows and checkbox shrink", async () => {
+        const { buildUiPrimitivesCss } = await import("../src/core/ui-primitives-styles.js");
+        const { ONE115_ORGANIZE_PANEL_STYLES } = await import("../src/ui/detail/one115-organize-panel.js");
+
+        const primitivesCss = buildUiPrimitivesCss();
+        const matches = primitivesCss.match(
+            /label:not\(\.jhs-setting-row,\.jhs-115-org-picker__item\):has\(/g,
+        ) || [];
+        expect(matches).toHaveLength(2);
+        expect(primitivesCss).not.toMatch(/label:not\(\.jhs-setting-row\):has\(/);
+
+        expect(ONE115_ORGANIZE_PANEL_STYLES).toMatch(/\.jhs-115-org-picker__list\s*\{[^}]*grid-auto-rows:\s*max-content;/s);
+        expect(ONE115_ORGANIZE_PANEL_STYLES).toMatch(/\.jhs-115-org-picker__list\s*\{[^}]*align-content:\s*start;/s);
+        expect(ONE115_ORGANIZE_PANEL_STYLES).toMatch(/\.jhs-115-org-picker__item\s*\{[^}]*margin:\s*0;/s);
+        expect(ONE115_ORGANIZE_PANEL_STYLES).toMatch(/\.jhs-115-org-picker__check\s*\{[^}]*flex-shrink:\s*0;/s);
+        expect(ONE115_ORGANIZE_PANEL_STYLES).toMatch(
+            /\.jhs-115-org-drawer\s+\.jhs-115-org-picker__item\s*\{[^}]*min-height:\s*var\(--jhs-touch-target\);/s,
+        );
+    });
+
+    it("enables manual picker for truncated/failed snapshot reasons and disambiguates multi-magnet cards", async () => {
+        const { OneOneFiveOrganizePanel } = await import("../src/ui/detail/one115-organize-panel.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        const panel = new OneOneFiveOrganizePanel({ document: doc, window: dom.window });
+        cleanups.push(() => panel.dispose());
+
+        const longTaskName = "第一會所新片@SIS001@(SOD)(AVSA-472)超长标题用于测试截断摘要刚好超过四十八个字符边界123456";
+        panel.setJobs([
+            makeJob({
+                id: "job-mag-1",
+                carNum: "AVSA-472",
+                status: "Blocked",
+                blockReason: "before-snapshot-truncated",
+                beforeSnapshotTruncated: true,
+                taskName: longTaskName,
+                infoHash: "a1b2c3d4e5f69f0e",
+                taskId: "task-999999",
+                ambiguousCandidates: [],
+                plan: null,
+            }),
+            makeJob({
+                id: "job-mag-2",
+                carNum: "AVSA-472",
+                status: "Blocked",
+                blockReason: "before-snapshot-failed",
+                beforeSnapshotFailed: true,
+                taskName: '<img src=x onerror="window.__xss=1">AVSA-472.2160p',
+                infoHash: "",
+                taskId: "9988123456",
+                ambiguousCandidates: [],
+                plan: null,
+            }),
+            makeJob({
+                id: "job-no-meta",
+                carNum: "SSIS-009",
+                status: "Done",
+                taskName: "",
+                infoHash: "",
+                taskId: "",
+            }),
+        ]);
+
+        const card1 = doc.querySelector('[data-jhs-115-org-job="job-mag-1"]');
+        const card2 = doc.querySelector('[data-jhs-115-org-job="job-mag-2"]');
+        const card3 = doc.querySelector('[data-jhs-115-org-job="job-no-meta"]');
+
+        expect(card1.querySelector('[data-jhs-115-org-action="pick-target"]')).not.toBeNull();
+        expect(card2.querySelector('[data-jhs-115-org-action="pick-target"]')).not.toBeNull();
+
+        const meta1 = card1.querySelector(".jhs-115-org-card__meta");
+        const meta2 = card2.querySelector(".jhs-115-org-card__meta");
+        expect(meta1).not.toBeNull();
+        expect(meta2).not.toBeNull();
+        expect(meta1.textContent).toContain("hash a1b2…9f0e");
+        const [summary1] = meta1.textContent.split(" · ");
+        expect(Array.from(summary1).length).toBeLessThanOrEqual(48);
+        expect(summary1.endsWith("…")).toBe(true);
+
+        expect(meta2.textContent).toContain("id …123456");
+        expect(meta2.textContent).toContain('<img src=x onerror="window.__xss=1">AVSA-472.21…');
+        expect(card2.querySelectorAll("img, script, svg")).toHaveLength(0);
+        expect(meta1.textContent).not.toBe(meta2.textContent);
+
+        expect(card3.querySelector(".jhs-115-org-card__meta")).toBeNull();
+    });
+
+    it("disables new-only preset and narrows match-misc preset when snapshot is truncated or failed", async () => {
+        const { OneOneFiveOrganizePanel } = await import("../src/ui/detail/one115-organize-panel.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        const panel = new OneOneFiveOrganizePanel({ document: doc, window: dom.window });
+        cleanups.push(() => panel.dispose());
+
+        panel.setJobs([
+            makeJob({
+                id: "job-trunc-files",
+                status: "Blocked",
+                blockReason: "before-snapshot-truncated",
+                beforeSnapshotTruncated: true,
+                plan: null,
+                ambiguousCandidates: [
+                    { id: "d-match", name: "AVSA-472", isFolder: true, size: 0, isNew: false, hint: "match-folder" },
+                    { id: "f-match-old", name: "AVSA-472.mp4", isFolder: false, size: 2_000_000, isNew: false, hint: "match-file" },
+                    { id: "f-misc-new", name: "promo.srt", isFolder: false, size: 1024, isNew: true, hint: "misc" },
+                    { id: "f-other-new", name: "OTHER-1.mp4", isFolder: false, size: 1_000_000, isNew: true, hint: "other-code" },
+                ],
+            }),
+            makeJob({
+                id: "job-fail-folder",
+                status: "Blocked",
+                blockReason: "before-snapshot-failed",
+                beforeSnapshotFailed: true,
+                plan: null,
+                ambiguousCandidates: [
+                    { id: "d-match-only", name: "AVSA-472", isFolder: true, size: 0, isNew: false, hint: "match-folder" },
+                    { id: "f-misc-only", name: "readme.txt", isFolder: false, size: 512, isNew: true, hint: "misc" },
+                ],
+            }),
+        ]);
+
+        const cardFiles = () => doc.querySelector('[data-jhs-115-org-job="job-trunc-files"]');
+        cardFiles().querySelector('[data-jhs-115-org-action="pick-target"]').click();
+        const pickerFiles = () => cardFiles().querySelector(".jhs-115-org-picker");
+        const newBtnFiles = pickerFiles().querySelector('[data-jhs-115-org-picker-preset="new"]');
+        expect(newBtnFiles.disabled).toBe(true);
+        expect(newBtnFiles.getAttribute("title")).toBe("快照不完整，已禁用按新增盲选");
+        expect(pickerFiles().textContent).toContain("快照不完整，已禁用按新增盲选");
+
+        panel.applyPickerPreset("new");
+        expect(pickerFiles().querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(0);
+
+        pickerFiles().querySelector('[data-jhs-115-org-picker-preset="match-misc"]').click();
+        expect(pickerFiles().querySelector('[data-jhs-115-org-picker-item="f-match-old"] input').checked).toBe(true);
+        expect(pickerFiles().querySelector('[data-jhs-115-org-picker-item="f-misc-new"] input').checked).toBe(false);
+        expect(pickerFiles().querySelector('[data-jhs-115-org-picker-item="d-match"] input').checked).toBe(false);
+        expect(pickerFiles().querySelector('[data-jhs-115-org-picker-item="f-other-new"] input').checked).toBe(false);
+
+        const cardFolder = () => doc.querySelector('[data-jhs-115-org-job="job-fail-folder"]');
+        cardFolder().querySelector('[data-jhs-115-org-action="pick-target"]').click();
+        const pickerFolder = () => cardFolder().querySelector(".jhs-115-org-picker");
+        expect(pickerFolder().querySelector('[data-jhs-115-org-picker-preset="new"]').disabled).toBe(true);
+        pickerFolder().querySelector('[data-jhs-115-org-picker-preset="match-misc"]').click();
+        expect(pickerFolder().querySelector('[data-jhs-115-org-picker-item="d-match-only"] input').checked).toBe(true);
+        expect(pickerFolder().querySelector('[data-jhs-115-org-picker-item="f-misc-only"] input').checked).toBe(false);
+    });
 });

@@ -959,12 +959,12 @@ export function buildUiPrimitivesCss() {
     :is(.jhs-detail-owned-slot,.jhs-review-panel,.jhs-related-panel) { background:var(--jhs-surface); color:var(--jhs-text); }
     .jhs-detail-btn-row > :not(.jhs-state-actions) { gap:var(--jhs-space-2); }
     .jhs-table .tabulator-cell .jhs-btn { min-height:var(--jhs-control-height-sm); font-size:var(--jhs-font-size-xs); padding:0 var(--jhs-space-2); }
-    :is(.jhs-ui,.jhs-dialog) label:not(.jhs-setting-row):has(> :is(input[type="checkbox"],.jhs-switch,.mini-switch)) { display:inline-flex; align-items:center; min-height:var(--jhs-control-height); gap:var(--jhs-space-2); }
+    :is(.jhs-ui,.jhs-dialog) label:not(.jhs-setting-row,.jhs-115-org-picker__item):has(> :is(input[type="checkbox"],.jhs-switch,.mini-switch)) { display:inline-flex; align-items:center; min-height:var(--jhs-control-height); gap:var(--jhs-space-2); }
     @media (max-width:767px), (pointer:coarse) {
         ${fieldSelector}:not(textarea),
         :is(.jhs-btn,.jhs-filter-btn,.site-btn,.magnet-hub-btn,.pagination-btn,.jhs-select-trigger,.jhs-icon-btn,.card-btn,.jhs-option-row,.jhs-remark-badge):not(:where(.jhs-metric)), .jhs-table .tabulator-cell .jhs-btn,
         .jhs-dialog > .layui-layer-btn > a { min-height:var(--jhs-touch-target); }
-        :is(.jhs-ui,.jhs-dialog) label:not(.jhs-setting-row):has(> :is(input[type="checkbox"],.jhs-switch,.mini-switch)) { min-height:var(--jhs-touch-target); }
+        :is(.jhs-ui,.jhs-dialog) label:not(.jhs-setting-row,.jhs-115-org-picker__item):has(> :is(input[type="checkbox"],.jhs-switch,.mini-switch)) { min-height:var(--jhs-touch-target); }
         :where(.jhs-icon-btn, .card-btn) { width:var(--jhs-touch-target); min-width:var(--jhs-touch-target); height:var(--jhs-touch-target); }
     }
     ${buildFeedbackCss()}

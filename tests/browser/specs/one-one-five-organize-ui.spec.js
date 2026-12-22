@@ -406,6 +406,30 @@ function createBlockedJobForPicker() {
                 isNew: true,
                 hint: "other-code",
             },
+            {
+                id: "file-cjk-long",
+                name: "第一會所新片@SIS001@(SOD)(3DSVR-0395)お姉さんの高級ランジェリーに魅せられて…超长多行标题测试_本庄鈴_1.mp4",
+                isFolder: false,
+                size: 3_221_225_472,
+                isNew: true,
+                hint: "other-code",
+            },
+            {
+                id: "file-extra-1",
+                name: "3dsvr-1967-very-long-candidate-row-for-scroll-overflow-verification-part1.mp4",
+                isFolder: false,
+                size: 1_610_612_736,
+                isNew: true,
+                hint: "other-code",
+            },
+            {
+                id: "file-extra-2",
+                name: "3dsvr-1955-very-long-candidate-row-for-scroll-overflow-verification-part2.mp4",
+                isFolder: false,
+                size: 1_288_490_188,
+                isNew: true,
+                hint: "other-code",
+            },
         ],
         meta: { metaSource: "page", code: "112726-001" },
         verified: true,
@@ -418,6 +442,71 @@ function createBlockedJobForPicker() {
         startedAt: 1002,
         finishedAt: 1003,
     };
+}
+
+/** @param {import("@playwright/test").Locator} picker @param {{ expectMobileTouch?: boolean }} [options] */
+async function assertPickerGeometry(picker, { expectMobileTouch = false } = {}) {
+    const metrics = await picker.evaluate((pickerEl) => {
+        const list = pickerEl.querySelector(".jhs-115-org-picker__list");
+        const rows = [...pickerEl.querySelectorAll(".jhs-115-org-picker__item")];
+        const items = rows.map((row) => {
+            const style = getComputedStyle(row);
+            const rowRect = row.getBoundingClientRect();
+            const body = row.querySelector(".jhs-115-org-picker__body");
+            const meta = row.querySelector(".jhs-115-org-picker__meta");
+            const check = row.querySelector('input[type="checkbox"]');
+            const bodyRect = body?.getBoundingClientRect();
+            const metaRect = meta?.getBoundingClientRect();
+            const checkRect = check?.getBoundingClientRect();
+            return {
+                id: row.getAttribute("data-jhs-115-org-picker-item") || "",
+                display: style.display,
+                marginBottom: style.marginBottom,
+                scrollHeight: row.scrollHeight,
+                clientHeight: row.clientHeight,
+                rowTop: rowRect.top,
+                rowBottom: rowRect.bottom,
+                rowHeight: rowRect.height,
+                bodyTop: bodyRect?.top ?? 0,
+                bodyBottom: bodyRect?.bottom ?? 0,
+                metaTop: metaRect?.top ?? 0,
+                metaBottom: metaRect?.bottom ?? 0,
+                checkWidth: checkRect?.width ?? 0,
+            };
+        });
+        return {
+            listScrollHeight: list?.scrollHeight ?? 0,
+            listClientHeight: list?.clientHeight ?? 0,
+            items,
+        };
+    });
+
+    expect(metrics.items.length).toBeGreaterThanOrEqual(6);
+    expect(metrics.listScrollHeight, "picker list scrolls instead of compressing rows").toBeGreaterThan(metrics.listClientHeight);
+
+    for (let i = 0; i < metrics.items.length; i += 1) {
+        const item = metrics.items[i];
+        expect(item.display, `${item.id} display`).toBe("grid");
+        expect(item.marginBottom, `${item.id} marginBottom`).toBe("0px");
+        expect(item.scrollHeight, `${item.id} scrollHeight <= clientHeight + 1`).toBeLessThanOrEqual(item.clientHeight + 1);
+        expect(item.bodyTop, `${item.id} bodyTop inside row`).toBeGreaterThanOrEqual(item.rowTop - 0.5);
+        expect(item.bodyBottom, `${item.id} bodyBottom inside row`).toBeLessThanOrEqual(item.rowBottom + 0.5);
+        expect(item.metaTop, `${item.id} metaTop inside row`).toBeGreaterThanOrEqual(item.rowTop - 0.5);
+        expect(item.metaBottom, `${item.id} metaBottom inside row`).toBeLessThanOrEqual(item.rowBottom + 0.5);
+        expect(item.checkWidth, `${item.id} checkbox width >= 17`).toBeGreaterThanOrEqual(17);
+        if (expectMobileTouch) {
+            expect(item.rowHeight, `${item.id} mobile row height >= 44`).toBeGreaterThanOrEqual(44);
+        }
+        if (i > 0) {
+            const prev = metrics.items[i - 1];
+            const prevContentBottom = Math.max(prev.bodyBottom, prev.metaBottom);
+            const nextContentTop = Math.min(item.bodyTop, item.metaTop);
+            expect(
+                prevContentBottom,
+                `${prev.id} content bottom <= ${item.id} content top + 0.5`,
+            ).toBeLessThanOrEqual(nextContentTop + 0.5);
+        }
+    }
 }
 
 test("desktop organize panel: inline manual target picker toggles selection, refreshes candidates, submits cleanly without overflow", async ({ page, context }, testInfo) => {
@@ -463,6 +552,24 @@ test("desktop organize panel: inline manual target picker toggles selection, ref
                             isFolder: false,
                             size: 1024,
                         },
+                        {
+                            fileId: "file-cjk-long",
+                            name: "第一會所新片@SIS001@(SOD)(3DSVR-0395)お姉さんの高級ランジェリーに魅せられて…超长多行标题测试_本庄鈴_1.mp4",
+                            isFolder: false,
+                            size: 3_221_225_472,
+                        },
+                        {
+                            fileId: "file-extra-1",
+                            name: "3dsvr-1967-very-long-candidate-row-for-scroll-overflow-verification-part1.mp4",
+                            isFolder: false,
+                            size: 1_610_612_736,
+                        },
+                        {
+                            fileId: "file-extra-2",
+                            name: "3dsvr-1955-very-long-candidate-row-for-scroll-overflow-verification-part2.mp4",
+                            isFolder: false,
+                            size: 1_288_490_188,
+                        },
                     ],
                 };
             }
@@ -495,6 +602,16 @@ test("desktop organize panel: inline manual target picker toggles selection, ref
     expect(hasOverflow).toBe(false);
     const bodyOverflow = await panel.locator(".jhs-115-org-panel__body").evaluate((node) => node.scrollWidth > node.clientWidth + 1);
     expect(bodyOverflow).toBe(false);
+
+    // Simulate Bootstrap label { margin-bottom: 5px; } and assert all 7 geometry invariants
+    await page.evaluate(() => {
+        const style = document.createElement("style");
+        style.id = "jhs-test-bootstrap-label";
+        style.textContent = "label { margin-bottom: 5px; }";
+        document.head.append(style);
+    });
+    await assertPickerGeometry(picker);
+    await page.evaluate(() => document.getElementById("jhs-test-bootstrap-label")?.remove());
 
     // Preset multi-file selection, then mutually exclusive folder click
     await picker.locator('[data-jhs-115-org-picker-preset="match-misc"]').click();
@@ -555,6 +672,24 @@ test("mobile organize drawer: inline manual target picker keeps 44px touch targe
                             isFolder: false,
                             size: 48_128,
                         },
+                        {
+                            fileId: "file-cjk-long",
+                            name: "第一會所新片@SIS001@(SOD)(3DSVR-0395)お姉さんの高級ランジェリーに魅せられて…超长多行标题测试_本庄鈴_1.mp4",
+                            isFolder: false,
+                            size: 3_221_225_472,
+                        },
+                        {
+                            fileId: "file-extra-1",
+                            name: "3dsvr-1967-very-long-candidate-row-for-scroll-overflow-verification-part1.mp4",
+                            isFolder: false,
+                            size: 1_610_612_736,
+                        },
+                        {
+                            fileId: "file-extra-2",
+                            name: "3dsvr-1955-very-long-candidate-row-for-scroll-overflow-verification-part2.mp4",
+                            isFolder: false,
+                            size: 1_288_490_188,
+                        },
                     ],
                 };
             }
@@ -574,6 +709,16 @@ test("mobile organize drawer: inline manual target picker keeps 44px touch targe
     // Zero horizontal overflow in mobile drawer
     const drawerOverflow = await drawer.evaluate((node) => node.scrollWidth > node.clientWidth + 1);
     expect(drawerOverflow).toBe(false);
+
+    // Simulate Bootstrap label { margin-bottom: 5px; } and assert all 7 geometry invariants on mobile
+    await page.evaluate(() => {
+        const style = document.createElement("style");
+        style.id = "jhs-test-bootstrap-label";
+        style.textContent = "label { margin-bottom: 5px; }";
+        document.head.append(style);
+    });
+    await assertPickerGeometry(picker, { expectMobileTouch: true });
+    await page.evaluate(() => document.getElementById("jhs-test-bootstrap-label")?.remove());
 
     // Every visible touch target (buttons and candidate rows) meets >= 44px
     const touchTargets = picker.locator("button.jhs-btn, .jhs-115-org-picker__item");

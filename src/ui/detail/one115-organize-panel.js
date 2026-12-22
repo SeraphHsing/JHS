@@ -7,13 +7,21 @@ export const ONE115_ORGANIZE_PANEL_STYLE_ID = "jhs-115-organize-panel-style";
 
 const DEFAULT_AUTO_COLLAPSE_MS = 2000;
 const MAX_FILENAME_LENGTH = 255;
+const MAX_TASK_NAME_META_LENGTH = 48;
+const SNAPSHOT_INCOMPLETE_NEW_DISABLED_HINT = "快照不完整，已禁用按新增盲选";
 const INVALID_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INVALID_FILENAME_CHARS = /[\\/:*?"<>|]/;
 
 const TERMINAL_STATUSES = new Set(["Done", "TimedOut", "Blocked", "Failed"]);
 const IN_PROGRESS_STATUSES = new Set(["Queued", "Polling", "Settling", "Executing"]);
 const RETRYABLE_STATUSES = new Set(["Failed", "TimedOut", "Blocked"]);
-const MANUAL_PICKABLE_REASONS = new Set(["ambiguous", "result-not-found", "before-snapshot-incomplete"]);
+const MANUAL_PICKABLE_REASONS = new Set([
+    "ambiguous",
+    "result-not-found",
+    "before-snapshot-incomplete",
+    "before-snapshot-truncated",
+    "before-snapshot-failed",
+]);
 
 const STATUS_META = Object.freeze({
     Queued: Object.freeze({ label: "排队中", tone: "neutral" }),
@@ -183,6 +191,14 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
     font-size: var(--jhs-font-size-sm);
     font-weight: var(--jhs-font-weight-semibold);
     line-height: var(--jhs-line-height-tight);
+}
+.jhs-115-org-card__meta {
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 .jhs-115-org-badge {
     display: inline-flex;
@@ -406,6 +422,8 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
 }
 .jhs-115-org-picker__list {
     display: grid;
+    grid-auto-rows: max-content;
+    align-content: start;
     gap: var(--jhs-space-1);
     max-height: 220px;
     overflow-y: auto;
@@ -418,6 +436,7 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
     grid-template-columns: auto minmax(0, 1fr);
     align-items: start;
     gap: var(--jhs-space-2);
+    margin: 0;
     padding: var(--jhs-space-1) var(--jhs-space-2);
     border: 1px solid var(--jhs-border);
     border-radius: var(--jhs-radius-xs);
@@ -435,6 +454,7 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
 }
 .jhs-115-org-picker__check {
     margin: 2px 0 0;
+    flex-shrink: 0;
     accent-color: var(--jhs-accent);
 }
 .jhs-115-org-picker__body {
@@ -565,6 +585,36 @@ function isJobManualPickable(job) {
     if (!job || job.status !== "Blocked") return false;
     return (Array.isArray(job.ambiguousCandidates) && job.ambiguousCandidates.length > 0)
         || MANUAL_PICKABLE_REASONS.has(job.blockReason);
+}
+
+/** @param {Record<string, any> | null | undefined} job */
+function isJobSnapshotIncomplete(job) {
+    return Boolean(job?.beforeSnapshotTruncated || job?.beforeSnapshotFailed);
+}
+
+/** @param {Record<string, any> | null | undefined} job @returns {string} */
+function formatJobCardMeta(job) {
+    if (!job || typeof job !== "object") return "";
+    const parts = [];
+    const taskName = String(job.taskName ?? "").trim();
+    if (taskName) {
+        const chars = Array.from(taskName);
+        parts.push(
+            chars.length > MAX_TASK_NAME_META_LENGTH
+                ? `${chars.slice(0, MAX_TASK_NAME_META_LENGTH - 1).join("")}…`
+                : taskName,
+        );
+    }
+    const infoHash = String(job.infoHash ?? "").trim();
+    const taskId = String(job.taskId ?? "").trim();
+    if (infoHash) {
+        const fp = infoHash.length > 8 ? `${infoHash.slice(0, 4)}…${infoHash.slice(-4)}` : infoHash;
+        parts.push(`hash ${fp}`);
+    } else if (taskId) {
+        const fp = taskId.length > 6 ? `…${taskId.slice(-6)}` : taskId;
+        parts.push(`id ${fp}`);
+    }
+    return parts.join(" · ");
 }
 
 /** @param {Record<string, any>} job @returns {boolean} */
@@ -1020,6 +1070,14 @@ export class OneOneFiveOrganizePanel {
         statusBadge.textContent = statusMeta.label;
         head.append(titleGroup, statusBadge);
         card.append(head);
+
+        const cardMetaText = formatJobCardMeta(job);
+        if (cardMetaText) {
+            const cardMetaEl = doc.createElement("div");
+            cardMetaEl.className = "jhs-115-org-card__meta";
+            cardMetaEl.textContent = cardMetaText;
+            card.append(cardMetaEl);
+        }
 
         const plan = job.plan && typeof job.plan === "object" ? job.plan : null;
         const cleanupBlocked = Boolean(plan?.cleanupBlocked);
@@ -1533,9 +1591,12 @@ export class OneOneFiveOrganizePanel {
     /** @param {"new" | "match-misc"} preset */
     applyPickerPreset(preset) {
         if (!this.pickingState || this.pickingState.submitting || this.pickingState.loading) return;
+        const job = this.jobs.find((entry) => String(entry?.id ?? "") === this.pickingState?.jobId);
+        const snapshotIncomplete = isJobSnapshotIncomplete(job);
         const { candidates, selectedIds } = this.pickingState;
-        selectedIds.clear();
         if (preset === "new") {
+            if (snapshotIncomplete) return;
+            selectedIds.clear();
             const newFiles = candidates.filter((c) => Boolean(c?.isNew) && !c?.isFolder);
             if (newFiles.length) {
                 for (const file of newFiles) {
@@ -1549,21 +1610,37 @@ export class OneOneFiveOrganizePanel {
                 if (id) selectedIds.add(id);
             }
         } else if (preset === "match-misc") {
-            const hasNewItems = candidates.some((c) => Boolean(c?.isNew));
-            const matchingFiles = candidates.filter((c) => {
-                if (!c || c.isFolder) return false;
-                if (hasNewItems && !c.isNew) return false;
-                return c.hint === "match-file" || c.hint === "misc";
-            });
-            if (matchingFiles.length) {
-                for (const file of matchingFiles) {
-                    const id = readCandidateId(file);
+            selectedIds.clear();
+            if (snapshotIncomplete) {
+                // 快照残缺时忽略 isNew 过滤，仅勾选明确匹配文件/目录，避免盲勾 misc 杂项。
+                const matchFiles = candidates.filter((c) => Boolean(c) && !c.isFolder && c.hint === "match-file");
+                if (matchFiles.length) {
+                    for (const file of matchFiles) {
+                        const id = readCandidateId(file);
+                        if (id) selectedIds.add(id);
+                    }
+                } else {
+                    const matchFolder = candidates.find((c) => Boolean(c?.isFolder) && c?.hint === "match-folder");
+                    const id = readCandidateId(matchFolder || {});
                     if (id) selectedIds.add(id);
                 }
             } else {
-                const matchFolder = candidates.find((c) => Boolean(c?.isFolder) && c?.hint === "match-folder");
-                const id = readCandidateId(matchFolder || {});
-                if (id) selectedIds.add(id);
+                const hasNewItems = candidates.some((c) => Boolean(c?.isNew));
+                const matchingFiles = candidates.filter((c) => {
+                    if (!c || c.isFolder) return false;
+                    if (hasNewItems && !c.isNew) return false;
+                    return c.hint === "match-file" || c.hint === "misc";
+                });
+                if (matchingFiles.length) {
+                    for (const file of matchingFiles) {
+                        const id = readCandidateId(file);
+                        if (id) selectedIds.add(id);
+                    }
+                } else {
+                    const matchFolder = candidates.find((c) => Boolean(c?.isFolder) && c?.hint === "match-folder");
+                    const id = readCandidateId(matchFolder || {});
+                    if (id) selectedIds.add(id);
+                }
             }
         }
         this.pickingState.error = "";
@@ -1609,6 +1686,7 @@ export class OneOneFiveOrganizePanel {
         picker.className = "jhs-115-org-picker";
         picker.setAttribute("data-jhs-115-org-picker", jobId);
 
+        const snapshotIncomplete = isJobSnapshotIncomplete(job);
         const presets = doc.createElement("div");
         presets.className = "jhs-115-org-picker__presets";
 
@@ -1617,7 +1695,13 @@ export class OneOneFiveOrganizePanel {
         selectNewBtn.className = "jhs-btn jhs-btn--ghost jhs-btn--sm";
         selectNewBtn.setAttribute("data-jhs-115-org-picker-preset", "new");
         selectNewBtn.textContent = "全选新增";
-        selectNewBtn.disabled = Boolean(state?.loading || state?.submitting || !state?.candidates.length);
+        selectNewBtn.disabled = Boolean(
+            snapshotIncomplete || state?.loading || state?.submitting || !state?.candidates.length,
+        );
+        if (snapshotIncomplete) {
+            selectNewBtn.setAttribute("aria-disabled", "true");
+            selectNewBtn.title = SNAPSHOT_INCOMPLETE_NEW_DISABLED_HINT;
+        }
         selectNewBtn.addEventListener("click", () => this.applyPickerPreset("new"));
 
         const selectMatchMiscBtn = doc.createElement("button");
@@ -1630,6 +1714,13 @@ export class OneOneFiveOrganizePanel {
 
         presets.append(selectNewBtn, selectMatchMiscBtn);
         picker.append(presets);
+
+        if (snapshotIncomplete) {
+            const hintEl = doc.createElement("div");
+            hintEl.className = "jhs-115-org-picker__status";
+            hintEl.textContent = SNAPSHOT_INCOMPLETE_NEW_DISABLED_HINT;
+            picker.append(hintEl);
+        }
 
         if (state?.loading) {
             const loadingEl = doc.createElement("div");
