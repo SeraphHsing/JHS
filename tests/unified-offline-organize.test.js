@@ -1549,7 +1549,7 @@ describe("unified offline organize wiring", () => {
         expect(codeOnly.movie.detail).not.toHaveBeenCalled();
     });
 
-    it("marks snapshotTruncated on 20-page limit, snapshotFailed on listing error, and forwards taskName/infoHash on enqueue", async () => {
+    it("marks snapshotTruncated on 2-page limit, snapshotFailed on listing error, and forwards taskName/infoHash on enqueue", async () => {
         const truncatedHarness = createHarness({
             settings: {
                 enable115OfflineOrganize: true,
@@ -1574,15 +1574,9 @@ describe("unified offline organize wiring", () => {
             infoHash: "0123456789abcdef0123456789abcdef01234567",
         });
 
-        const paged = await truncatedHarness.controller.listDirectoryPages("5193736", 20, () => true);
-        expect(paged.truncated).toBe(true);
-        expect(paged.items).toHaveLength(20);
-        expect(truncatedHarness.offline.listDirectory).toHaveBeenCalledTimes(20);
-
-        truncatedHarness.offline.listDirectory.mockClear();
         await truncatedHarness.controller.submitResource({}, MAGNET_SSIS, truncatedHarness.button);
 
-        expect(truncatedHarness.offline.listDirectory).toHaveBeenCalledTimes(20);
+        expect(truncatedHarness.offline.listDirectory).toHaveBeenCalledTimes(2);
         expect(truncatedHarness.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({
             taskId: "task-trunc-1",
             taskName: "SSIS-001 云端任务名",
@@ -1622,6 +1616,161 @@ describe("unified offline organize wiring", () => {
             beforeSnapshotTruncated: false,
             beforeSnapshotFailed: true,
         }));
+    });
+
+    it("retries transient directory read errors once, respects active() cancellation, and stops on duplicate page fingerprints", async () => {
+        for (const transientCode of ["RATE_LIMITED", "TIMEOUT", "NETWORK_ERROR"]) {
+            const retryOk = createHarness();
+            retryOk.offline.listDirectory
+                .mockRejectedValueOnce(Object.assign(new Error(`transient ${transientCode}`), { code: transientCode }))
+                .mockResolvedValueOnce({
+                    items: [{ fileId: "ok_1", name: "SSIS-001.mp4", isFolder: false }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    total: 1,
+                    path: "/云下载",
+                });
+
+            const snap = await retryOk.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+            expect(retryOk.offline.listDirectory).toHaveBeenCalledTimes(2);
+            expect(snap).toEqual({
+                beforeIds: ["ok_1"],
+                beforeFolderIds: [],
+                folderPath: "/云下载",
+                snapshotTruncated: false,
+                snapshotFailed: false,
+            });
+        }
+
+        const retryExhausted = createHarness();
+        retryExhausted.offline.listDirectory
+            .mockRejectedValueOnce(Object.assign(new Error("rate limited 1"), { code: "RATE_LIMITED" }))
+            .mockRejectedValueOnce(Object.assign(new Error("rate limited 2"), { code: "RATE_LIMITED" }));
+        const exhaustedSnap = await retryExhausted.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+        expect(retryExhausted.offline.listDirectory).toHaveBeenCalledTimes(2);
+        expect(exhaustedSnap).toEqual({
+            beforeIds: [],
+            beforeFolderIds: [],
+            folderPath: "",
+            snapshotTruncated: false,
+            snapshotFailed: true,
+        });
+
+        const nonTransient = createHarness();
+        nonTransient.offline.listDirectory.mockRejectedValueOnce(Object.assign(new Error("auth required"), { code: "AUTH_REQUIRED" }));
+        const authSnap = await nonTransient.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+        expect(nonTransient.offline.listDirectory).toHaveBeenCalledTimes(1);
+        expect(authSnap.snapshotFailed).toBe(true);
+
+        const cancelled = createHarness();
+        let isActive = true;
+        cancelled.offline.listDirectory.mockImplementationOnce(async () => {
+            isActive = false;
+            throw Object.assign(new Error("temporary timeout"), { code: "TIMEOUT" });
+        });
+        await expect(cancelled.controller.listDirectoryPages("5193736", 2, () => isActive)).rejects.toMatchObject({ code: "ABORTED" });
+        expect(cancelled.offline.listDirectory).toHaveBeenCalledTimes(1);
+
+        const dupHarness = createHarness();
+        dupHarness.offline.listDirectory.mockImplementation(async (_id, _folderId, opts = {}) => ({
+            items: [{ fileId: "dup_1", name: "same.mp4", isFolder: false }],
+            hasMore: true,
+            nextOffset: (opts.offset ?? 0) + 1,
+            total: 999,
+            path: "/云下载",
+        }));
+        const dupPaged = await dupHarness.controller.listDirectoryPages("5193736", 5, () => true);
+        expect(dupHarness.offline.listDirectory).toHaveBeenCalledTimes(2);
+        expect(dupPaged.items).toHaveLength(1);
+        expect(dupPaged.truncated).toBe(true);
+    });
+
+    it("does not retry TypeError, cancels retry backoff on active() flip or scope.dispose() without dangling timers, and keeps distinct pages", async () => {
+        const typeErrorHarness = createHarness();
+        typeErrorHarness.offline.listDirectory.mockRejectedValueOnce(new TypeError("115 目录分页信息无效"));
+        const typeErrorSnap = await typeErrorHarness.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+        expect(typeErrorHarness.offline.listDirectory).toHaveBeenCalledTimes(1);
+        expect(typeErrorSnap).toEqual({
+            beforeIds: [],
+            beforeFolderIds: [],
+            folderPath: "",
+            snapshotTruncated: false,
+            snapshotFailed: true,
+        });
+
+        const backoffActiveHarness = createHarness();
+        const backoffActiveTimers = new Map();
+        let nextTimerId = 100;
+        const activeSetTimeoutSpy = vi.spyOn(backoffActiveHarness.controller.window, "setTimeout").mockImplementation((fn) => {
+            const id = nextTimerId++;
+            backoffActiveTimers.set(id, fn);
+            return id;
+        });
+        const activeClearTimeoutSpy = vi.spyOn(backoffActiveHarness.controller.window, "clearTimeout").mockImplementation((id) => {
+            backoffActiveTimers.delete(id);
+        });
+        const initialActiveCleanups = backoffActiveHarness.controller.scope.cleanups.size;
+        let isBackoffActive = true;
+        backoffActiveHarness.offline.listDirectory.mockRejectedValueOnce(Object.assign(new Error("timeout"), { code: "TIMEOUT" }));
+        const activeFlipPromise = backoffActiveHarness.controller.listDirectoryPages("5193736", 2, () => isBackoffActive);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(backoffActiveTimers.size).toBe(1);
+        const [activeTimerId, activeTimerCb] = [...backoffActiveTimers.entries()][0];
+        isBackoffActive = false;
+        activeTimerCb();
+        await expect(activeFlipPromise).rejects.toMatchObject({ code: "ABORTED" });
+        expect(backoffActiveHarness.offline.listDirectory).toHaveBeenCalledTimes(1);
+        expect(activeClearTimeoutSpy).toHaveBeenCalledWith(activeTimerId);
+        expect(backoffActiveTimers.size).toBe(0);
+        expect(backoffActiveHarness.controller.scope.cleanups.size).toBe(initialActiveCleanups);
+        activeSetTimeoutSpy.mockRestore();
+        activeClearTimeoutSpy.mockRestore();
+
+        const backoffDisposeHarness = createHarness();
+        const backoffDisposeTimers = new Map();
+        const disposeSetTimeoutSpy = vi.spyOn(backoffDisposeHarness.controller.window, "setTimeout").mockImplementation((fn) => {
+            const id = nextTimerId++;
+            backoffDisposeTimers.set(id, fn);
+            return id;
+        });
+        const disposeClearTimeoutSpy = vi.spyOn(backoffDisposeHarness.controller.window, "clearTimeout").mockImplementation((id) => {
+            backoffDisposeTimers.delete(id);
+        });
+        backoffDisposeHarness.offline.listDirectory.mockRejectedValueOnce(Object.assign(new Error("rate limited"), { code: "RATE_LIMITED" }));
+        const disposePromise = backoffDisposeHarness.controller.listDirectoryPages("5193736", 2, () => true);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(backoffDisposeTimers.size).toBe(1);
+        const [disposeTimerId] = [...backoffDisposeTimers.keys()];
+        backoffDisposeHarness.controller.scope.dispose();
+        await expect(disposePromise).rejects.toMatchObject({ code: "ABORTED" });
+        expect(backoffDisposeHarness.offline.listDirectory).toHaveBeenCalledTimes(1);
+        expect(disposeClearTimeoutSpy).toHaveBeenCalledWith(disposeTimerId);
+        expect(backoffDisposeTimers.size).toBe(0);
+        disposeSetTimeoutSpy.mockRestore();
+        disposeClearTimeoutSpy.mockRestore();
+
+        const distinctPagesHarness = createHarness();
+        distinctPagesHarness.offline.listDirectory
+            .mockResolvedValueOnce({
+                items: [{ fileId: "p1_1", folderId: "5193736", name: "alpha.mp4", isFolder: false }],
+                hasMore: true,
+                nextOffset: 1,
+                total: 2,
+                path: "/云下载",
+            })
+            .mockResolvedValueOnce({
+                items: [{ fileId: "p2_1", folderId: "5193736", name: "beta.mp4", isFolder: false }],
+                hasMore: false,
+                nextOffset: 2,
+                total: 2,
+                path: "/云下载",
+            });
+        const distinctPaged = await distinctPagesHarness.controller.listDirectoryPages("5193736", 2, () => true);
+        expect(distinctPagesHarness.offline.listDirectory).toHaveBeenCalledTimes(2);
+        expect(distinctPaged.items.map((item) => item.fileId)).toEqual(["p1_1", "p2_1"]);
+        expect(distinctPaged.truncated).toBe(false);
     });
 
     it("collects coverUrl, originalTitle, duration, score, and stills without network calls and enriches them only when template enrichment runs", async () => {

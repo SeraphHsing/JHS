@@ -39,9 +39,12 @@ import { OfflineProviderRegistry } from "./offline-provider-registry.js";
 
 const ORGANIZE_BUTTON_HINT = "左键推送并整理 / 右键直接推送";
 const DEFAULT_META_ENRICH_TIMEOUT_MS = 8000;
-const MAX_BEFORE_DIR_PAGES = 20;
+const MAX_BEFORE_DIR_PAGES = 2;
 const MAX_BEFORE_SUBFOLDER_PAGES = 10;
 const MAX_BEFORE_FOLDERS = 3;
+const TRANSIENT_BEFORE_READ_ERROR_CODES = new Set(["RATE_LIMITED", "TIMEOUT", "NETWORK_ERROR"]);
+const BEFORE_READ_MAX_RETRIES = 1;
+const BEFORE_READ_RETRY_DELAY_MS = 250;
 const TEMPLATE_META_FIELDS = new Set(["title", "actor", "actors", "maker", "series", "date", "year"]);
 const FATAL_OFFLINE_ROUTING_CODES = new Set([
     "PAN115_ACCOUNT_MISMATCH",
@@ -58,6 +61,15 @@ const FATAL_OFFLINE_ROUTING_CODES = new Set([
     "SERVICE_DISABLED",
 ]);
 const UNVERIFIED_CODE_PLACEHOLDERS = /^(?:N\/?A|NONE|UNKNOWN|UNDEFINED|NULL|未知|暂无|无|[-?]+)$/i;
+
+/** @param {unknown} error @returns {boolean} */
+function isTransientBeforeReadError(error) {
+    if (!error || typeof error !== "object") return false;
+    const record = /** @type {{code?: unknown, name?: unknown}} */ (error);
+    if (record.name === "AbortError") return false;
+    const code = String(record.code ?? "").trim().toUpperCase();
+    return TRANSIENT_BEFORE_READ_ERROR_CODES.has(code);
+}
 
 /** @param {unknown} error @returns {boolean} */
 function isFatalOfflineRoutingError(error) {
@@ -1173,18 +1185,76 @@ export class UnifiedOfflineController {
     async listDirectoryPages(folderId, maxPages, active) {
         /** @type {any[]} */
         const items = [];
+        const visited = new Set();
+        const setTimeoutFn = this.window?.setTimeout ? this.window.setTimeout.bind(this.window) : globalThis.setTimeout;
+        const clearTimeoutFn = this.window?.clearTimeout ? this.window.clearTimeout.bind(this.window) : globalThis.clearTimeout;
         let offset = 0;
         let path = "";
         let truncated = false;
         for (let page = 0; page < maxPages; page++) {
-            if (!active()) throw new JhsError("ABORTED", "界面已关闭，停止目录快照");
-            const res = await this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope: this.scope });
+            /** @type {any} */
+            let res;
+            let attempt = 0;
+            while (true) {
+                if (!active()) throw new JhsError("ABORTED", "界面已关闭，停止目录快照");
+                try {
+                    res = await this.offline.listDirectory("one115", folderId, { offset, limit: 100, scope: this.scope });
+                    break;
+                } catch (error) {
+                    if (!active()) throw new JhsError("ABORTED", "界面已关闭，停止目录快照");
+                    if (!isTransientBeforeReadError(error) || attempt >= BEFORE_READ_MAX_RETRIES) {
+                        throw error;
+                    }
+                    attempt += 1;
+                    await new Promise((resolve, reject) => {
+                        if (!active()) {
+                            reject(new JhsError("ABORTED", "界面已关闭，停止目录快照"));
+                            return;
+                        }
+                        let settled = false;
+                        /** @type {any} */
+                        let timerId = null;
+                        /** @type {(() => void) | null} */
+                        let release = null;
+                        const finish = (/** @type {() => void} */ cb) => {
+                            if (settled) return;
+                            settled = true;
+                            if (timerId !== null) {
+                                clearTimeoutFn(timerId);
+                                timerId = null;
+                            }
+                            const drop = release;
+                            release = null;
+                            drop?.();
+                            cb();
+                        };
+                        timerId = setTimeoutFn(() => {
+                            if (!active()) {
+                                finish(() => reject(new JhsError("ABORTED", "界面已关闭，停止目录快照")));
+                                return;
+                            }
+                            finish(() => resolve(undefined));
+                        }, BEFORE_READ_RETRY_DELAY_MS);
+                        if (this.scope?.addCleanup && !this.scope.disposed) {
+                            release = this.ownCleanup(() => finish(() => reject(new JhsError("ABORTED", "界面已关闭，停止目录快照"))));
+                        }
+                    });
+                }
+            }
             if (!path && typeof res?.path === "string" && res.path) {
                 path = res.path;
             } else if (!path && Array.isArray(res?.breadcrumbs) && res.breadcrumbs.length) {
                 path = `/${res.breadcrumbs.map((/** @type {any} */ crumb) => String(crumb?.name ?? "").trim()).filter(Boolean).join("/")}`;
             }
             const pageItems = Array.isArray(res?.items) ? res.items : [];
+            const fingerprint = pageItems
+                .map((/** @type {any} */ item) => `${item?.fileId ?? ""}/${item?.folderId ?? ""}/${item?.name ?? ""}`)
+                .join("|");
+            if (fingerprint && visited.has(fingerprint)) {
+                truncated = true;
+                break;
+            }
+            if (fingerprint) visited.add(fingerprint);
             items.push(...pageItems);
             const nextOffset = typeof res?.nextOffset === "number" ? res.nextOffset : offset + pageItems.length;
             const hasMore = Boolean(res?.hasMore);

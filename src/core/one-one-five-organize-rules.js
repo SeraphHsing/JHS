@@ -54,6 +54,7 @@ const NON_CODE_PREFIXES = new Set([
 ]);
 
 const RESOLUTION_NUMBERS = new Set(["2160", "1440", "1080", "720", "480"]);
+const SINGLE_DIGIT_PSEUDO_PREFIX = /^(?:[KD](?:UHD|FHD|HD|SD|VR|MP4|MKV|AVC|HEVC|AV)|[KD]?(?:HD|FHD|UHD|SD|VR))$/;
 const MEDIA_OR_ARCHIVE_EXTS = new Set([
     ...ONE115_VIDEO_EXTENSIONS,
     ...ONE115_SUBTITLE_EXTENSIONS,
@@ -158,9 +159,17 @@ export function extractLocal115Code(fileName) {
         if (bareMatch) return `${mappedPrefix}-${bareMatch[1]}`;
     }
 
-    const numericPrefixed = upper.match(/(?<![A-Z0-9])(\d{2,4})([A-Z]{2,10})[-_\s.]*(\d{2,6})(?=$|[^0-9])/);
-    if (numericPrefixed && !NON_CODE_PREFIXES.has(numericPrefixed[2])) {
-        return `${numericPrefixed[1]}${numericPrefixed[2]}-${numericPrefixed[3]}`;
+    const numericPrefixedPattern = /(?<![A-Z0-9])(\d{1,4})([A-Z]{2,10})[-_\s.]*(\d{2,6})(?=$|[^0-9])/g;
+    for (const match of upper.matchAll(numericPrefixedPattern)) {
+        const numPrefix = match[1];
+        const prefix = match[2];
+        const digits = match[3];
+        if (NON_CODE_PREFIXES.has(prefix)) continue;
+        if (numPrefix.length === 1 && SINGLE_DIGIT_PSEUDO_PREFIX.test(prefix)) continue;
+        if (numPrefix.length === 1 && /^[KD][XH]$/.test(prefix) && (digits === "264" || digits === "265")) continue;
+        const tail = upper.slice((match.index ?? 0) + match[0].length, (match.index ?? 0) + match[0].length + 3);
+        if (RESOLUTION_NUMBERS.has(String(Number(digits))) && /^(?:P|I|FPS)/i.test(tail)) continue;
+        return `${numPrefix}${prefix}-${digits}`;
     }
 
     const genericPattern = /(?<![A-Z0-9])([A-Z]{2,12})[-_\s.]*(\d{2,7})(?=$|[^0-9])/g;

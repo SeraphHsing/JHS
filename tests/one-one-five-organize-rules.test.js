@@ -295,6 +295,66 @@ describe("regression tests for round-1 defects", () => {
         expect(extractLocal115Code("STH-123.mp4")).toBe("420STH-123");
     });
 
+    it("4b) extractLocal115Code recognizes single-digit numeric-prefixed codes while rejecting resolution and quality false positives", () => {
+        expect(extractLocal115Code("3dsvr-1998")).toBe("3DSVR-1998");
+        expect(extractLocal115Code("3DSVR-0395.mp4")).toBe("3DSVR-0395");
+        expect(extractLocal115Code("第一會所新片@SIS001@(SOD)(3DSVR-0395)标题.mp4")).toBe("3DSVR-0395");
+        expect(extractLocal115Code("4KUHD-1080P 3dsvr-1998.mp4")).toBe("3DSVR-1998");
+
+        for (const noise of [
+            "4K-1080P",
+            "4K688",
+            "4KUHD-1080P",
+            "4KUHD-123",
+            "4KHEVC-123",
+            "4KAV-123",
+            "3DHD-1080P",
+            "2DVR-720P",
+            "2DVR-2024",
+            "1080P-2024",
+            "3D-1080P",
+            "4K.2160P",
+            "60FPS-1080",
+            "100ABC-1080P",
+        ]) {
+            expect(extractLocal115Code(noise), noise).toBe("");
+        }
+    });
+
+    it("4c) extractLocal115Code guards additional quality prefixes while preserving legitimate single-digit prefixed codes", () => {
+        expect(extractLocal115Code("3DSVR-0395")).toBe("3DSVR-0395");
+        expect(extractLocal115Code("1STH-123.mp4")).toBe("1STH-123");
+        expect(extractLocal115Code("1PONDO-123.mp4")).toBe("1PONDO-123");
+        expect(extractLocal115Code("1PON-123.mp4")).toBe("1PON-123");
+
+        for (const noise of [
+            "1X265-1080P",
+            "8K-2160",
+            "1HD-123",
+            "2FHD-123",
+            "3UHD-123",
+            "4SD-123",
+            "5VR-123",
+            "4KMKV-123",
+            "4KAVC-123",
+        ]) {
+            expect(extractLocal115Code(noise), noise).toBe("");
+        }
+    });
+
+    it("4d) extractLocal115Code skips compact 4K/3D codec tags (x264/x265/h264/h265) without shadowing real codes", () => {
+        expect(extractLocal115Code("SSIS-402.4Kx264.mp4")).toBe("SSIS-402");
+        expect(extractLocal115Code("SSIS-402-4Kx264.mp4")).toBe("SSIS-402");
+        expect(extractLocal115Code("SSIS-402 [4Kx264].mp4")).toBe("SSIS-402");
+        expect(extractLocal115Code("AVSA-472.4Kx264.mp4")).toBe("AVSA-472");
+        expect(extractLocal115Code("SSIS-402.4Kx265.1080p.mp4")).toBe("SSIS-402");
+        expect(extractLocal115Code("SSIS-402.4Kh264.mp4")).toBe("SSIS-402");
+        expect(extractLocal115Code("SSIS-402.4Kh265.mp4")).toBe("SSIS-402");
+        expect(extractLocal115Code("4Kx264-1080P")).toBe("");
+        expect(extractLocal115Code("3dsvr-1998.4Kx264.mp4")).toBe("3DSVR-1998");
+        expect(extractLocal115Code("4KUHD-1080P 3dsvr-1998.mp4")).toBe("3DSVR-1998");
+    });
+
     it("5) detect115SuffixTags enforces word boundaries for English tokens and parses compact resolution + UC/CU/CHS tags", () => {
         expect(detect115SuffixTags("SSIS-402 8GB Love Shack Bleak.mp4", "SSIS-402")).toEqual([]);
         expect(detect115SuffixTags("SSIS-402-4KUC.mp4", "SSIS-402")).toEqual(["C", "4K", "破解"]);
