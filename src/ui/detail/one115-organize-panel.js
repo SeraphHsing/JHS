@@ -339,6 +339,41 @@ export const ONE115_ORGANIZE_PANEL_STYLES = `
     overflow-wrap: anywhere;
     word-break: break-word;
 }
+.jhs-115-org-scrape {
+    display: grid;
+    gap: var(--jhs-space-1);
+    padding: var(--jhs-space-1) var(--jhs-space-2);
+    border: 1px solid var(--jhs-border);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface);
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.jhs-115-org-scrape__summary {
+    color: var(--jhs-text);
+    font-weight: var(--jhs-font-weight-semibold);
+}
+.jhs-115-org-scrape--done .jhs-115-org-scrape__summary {
+    color: var(--jhs-success-text);
+}
+.jhs-115-org-scrape--partial .jhs-115-org-scrape__summary {
+    color: var(--jhs-warning-text);
+}
+.jhs-115-org-scrape--failed .jhs-115-org-scrape__summary {
+    color: var(--jhs-danger-text);
+}
+.jhs-115-org-scrape__warnings {
+    margin: 0;
+    padding-left: var(--jhs-space-4);
+    display: grid;
+    gap: var(--jhs-space-1);
+    color: var(--jhs-warning-text);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
 .jhs-115-org-drawer {
     display: grid;
     gap: var(--jhs-space-3);
@@ -532,6 +567,40 @@ function isJobManualPickable(job) {
         || MANUAL_PICKABLE_REASONS.has(job.blockReason);
 }
 
+/** @param {Record<string, any>} job @returns {boolean} */
+function hasJobScrapeTarget(job) {
+    if (!job || typeof job !== "object") return false;
+    const targetFolderId = String(job.targetFolderId ?? "").trim();
+    if (job.plan?.flattenPlan?.enabled && targetFolderId) return true;
+    if (job.kind === "flat") return Boolean(targetFolderId && String(job.resultItemId ?? "").trim());
+    if (job.kind === "flat-bundle") return Boolean(targetFolderId && Array.isArray(job.bundleItemIds) && job.bundleItemIds.length > 0);
+    if (job.kind === "folder" || job.kind === "fc2-cd" || job.kind === "merged" || !job.kind) {
+        return Boolean(String(job.resultFolderId ?? "").trim());
+    }
+    return false;
+}
+
+/** @param {Record<string, any>} scrape @returns {string} */
+function formatScrapeSummaryText(scrape) {
+    const status = String(scrape?.status ?? "");
+    const uploadedRaw = Number(scrape?.uploadedCount);
+    const skippedRaw = Number(scrape?.skippedCount);
+    const uploaded = Number.isFinite(uploadedRaw) ? Math.max(0, Math.trunc(uploadedRaw)) : 0;
+    const skipped = Number.isFinite(skippedRaw) ? Math.max(0, Math.trunc(skippedRaw)) : 0;
+    if (status === "done") {
+        if (uploaded > 0) return `刮削完成 ${uploaded} 项`;
+        if (skipped > 0) return `刮削已存在 ${skipped} 项`;
+        return "刮削完成";
+    }
+    if (status === "partial") {
+        if (uploaded > 0 || skipped > 0) return `刮削部分完成 ${uploaded} 项（跳过 ${skipped}）`;
+        return "刮削部分完成";
+    }
+    if (status === "skipped") return "刮削已跳过";
+    if (status === "failed") return "刮削失败";
+    return "刮削状态未知";
+}
+
 /** @param {unknown} rawBytes @param {boolean} isFolder */
 function formatCandidateSize(rawBytes, isFolder) {
     const bytes = Number(rawBytes);
@@ -561,6 +630,7 @@ export class OneOneFiveOrganizePanel {
      *   onRename?: (jobId: string) => Promise<unknown> | unknown,
      *   onSingleRename?: (jobId: string, fileId: string, newName: string) => Promise<unknown> | unknown,
      *   onRetry?: (jobId: string) => Promise<unknown> | unknown,
+     *   onScrape?: (jobId: string) => Promise<unknown> | unknown,
      *   onDismiss?: (jobId: string) => Promise<unknown> | unknown,
      *   onLoadManualCandidates?: (jobId: string) => Promise<readonly Record<string, any>[]> | readonly Record<string, any>[],
      *   onPickManualTarget?: (jobId: string, selection: { itemIds: string[] }) => Promise<unknown> | unknown,
@@ -586,6 +656,7 @@ export class OneOneFiveOrganizePanel {
         this.onRename = options.onRename ?? null;
         this.onSingleRename = options.onSingleRename ?? null;
         this.onRetry = options.onRetry ?? null;
+        this.onScrape = options.onScrape ?? null;
         this.onDismiss = options.onDismiss ?? null;
         this.onLoadManualCandidates = options.onLoadManualCandidates ?? null;
         this.onPickManualTarget = options.onPickManualTarget ?? null;
@@ -1162,6 +1233,33 @@ export class OneOneFiveOrganizePanel {
             card.append(details);
         }
 
+        const hasScrapeTarget = job.status === "Done" && hasJobScrapeTarget(job);
+        const scrapeInfo = hasScrapeTarget && job.scrape && typeof job.scrape === "object" ? job.scrape : null;
+        if (scrapeInfo) {
+            const scrapeStatus = String(scrapeInfo.status ?? "");
+            const scrapeBox = doc.createElement("div");
+            scrapeBox.className = `jhs-115-org-scrape jhs-115-org-scrape--${scrapeStatus || "skipped"}`;
+            scrapeBox.setAttribute("data-jhs-115-org-scrape", scrapeStatus);
+            const summaryLine = doc.createElement("div");
+            summaryLine.className = "jhs-115-org-scrape__summary";
+            summaryLine.textContent = formatScrapeSummaryText(scrapeInfo);
+            scrapeBox.append(summaryLine);
+            const scrapeWarnings = Array.isArray(scrapeInfo.warnings)
+                ? scrapeInfo.warnings.map((/** @type {unknown} */ w) => String(w ?? "").trim()).filter(Boolean)
+                : [];
+            if (scrapeWarnings.length) {
+                const warnList = doc.createElement("ul");
+                warnList.className = "jhs-115-org-scrape__warnings";
+                for (const warningText of scrapeWarnings) {
+                    const warnItem = doc.createElement("li");
+                    warnItem.textContent = warningText;
+                    warnList.append(warnItem);
+                }
+                scrapeBox.append(warnList);
+            }
+            card.append(scrapeBox);
+        }
+
         const actions = doc.createElement("div");
         actions.className = "jhs-115-org-actions";
 
@@ -1224,6 +1322,27 @@ export class OneOneFiveOrganizePanel {
             folderLink.rel = "noopener noreferrer";
             folderLink.textContent = "打开目录";
             actions.append(folderLink);
+        }
+
+        if (hasScrapeTarget && !isBusyStage) {
+            const scrapeBtn = doc.createElement("button");
+            scrapeBtn.type = "button";
+            scrapeBtn.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+            scrapeBtn.setAttribute("data-jhs-115-org-action", "scrape");
+            scrapeBtn.textContent = "重新补刮";
+            if (this.isActionInFlight(jobId, "scrape")) {
+                applyButtonBusyState(scrapeBtn, true);
+            }
+            scrapeBtn.addEventListener("click", () => {
+                void this.runJobAction(
+                    jobId,
+                    "scrape",
+                    '[data-jhs-115-org-action="scrape"]',
+                    scrapeBtn,
+                    () => this.onScrape?.(job.id),
+                );
+            });
+            actions.append(scrapeBtn);
         }
 
         if (RETRYABLE_STATUSES.has(job.status)) {

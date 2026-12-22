@@ -1002,6 +1002,8 @@ describe("OneOneFiveOrganizeService", () => {
                 const offlineSvc = ctx.container.resolveDeclared([SERVICE.offline])[SERVICE.offline];
                 expect(offlineSvc.organize).toBeInstanceOf(OneOneFiveOrganizeService);
                 expect(ctx.services.one115Organize).toBe(offlineSvc.organize);
+                expect(offlineSvc.organize.scrape).toBe(ctx.services.one115Scrape);
+                expect(offlineSvc.scrape).toBe(ctx.services.one115Scrape);
                 expect(offlineSvc.organize.diagnostics).toBe(ctx.services.diagnostics);
                 expect(gmRequest).not.toHaveBeenCalled();
 
@@ -4315,6 +4317,676 @@ describe("OneOneFiveOrganizeService", () => {
 
             siblingReady = true;
             await waitUntil(() => h.service.getJob(j1.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+        });
+    });
+
+    describe("auto-scrape on completion & manual runScrape", () => {
+        it("triggers auto-scrape before Done in runExecutionStage when enable115OfflineScrape is enabled", async () => {
+            const scrapeTarget = vi.fn(async () => ({
+                status: "done", uploadedCount: 4, skippedCount: 0, warnings: [], updatedAt: 200_000,
+            }));
+            const h = createServiceHarness({
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: true,
+                        enable115OfflineScrape: true,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveRenameTemplate: "${code}",
+                        oneOneFiveOfflineFolderTemplate: "${code}",
+                    }),
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-500", name: "SSIS-500", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "500", name: "SSIS-500", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        if (folderId === "500") return { items: [{ fileId: "f-500", name: "SSIS-500.mp4", isFolder: false, size: 2_000_000_000 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-500", taskId: "t-500", targetFolderId: "100", verified: true });
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+
+            expect(scrapeTarget).toHaveBeenCalledTimes(1);
+            expect(scrapeTarget).toHaveBeenCalledWith(expect.objectContaining({
+                targetFolderId: "500",
+                videoNames: ["SSIS-500.mp4"],
+                isSharedDir: false,
+                flattened: false,
+                verified: true,
+                conflictMode: "skip",
+                forceRefreshMeta: false,
+            }));
+            expect(h.service.getJob(job.id)?.scrape).toEqual({
+                status: "done", uploadedCount: 4, skippedCount: 0, warnings: [], updatedAt: 200_000,
+            });
+        });
+
+        it("sanitizes and persists job.scrape summary without leaking raw URLs or credentials", async () => {
+            const storage = createMemoryStorage();
+            const h1 = createServiceHarness({ storage, locks: null });
+            activeServices.push(h1.service);
+
+            const job = await h1.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-501",
+                targetFolderId: "100",
+                scrape: {
+                    status: "partial",
+                    uploadedCount: 3.9,
+                    skippedCount: -2,
+                    warnings: [
+                        "下载失败 https://cdn.example.com/poster.jpg?token=secret123",
+                        "   ",
+                        "auth cookie=abc123 failed",
+                    ],
+                    updatedAt: 123_456,
+                },
+            });
+            expect(job.scrape).toEqual({
+                status: "partial",
+                uploadedCount: 3,
+                skippedCount: 0,
+                warnings: [
+                    "下载失败 [URL]",
+                    "auth cookie=[REDACTED] failed",
+                ],
+                updatedAt: 123_456,
+            });
+            expect(job.scrape.warnings.join(" ")).not.toContain("secret123");
+            expect(job.scrape.warnings.join(" ")).not.toContain("https://cdn.example.com");
+
+            const invalidJob = await h1.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-502",
+                targetFolderId: "100",
+                scrape: { status: "unknown-state", uploadedCount: 1 },
+            });
+            expect(invalidJob.scrape).toBeNull();
+
+            const h2 = createServiceHarness({ storage, locks: null });
+            activeServices.push(h2.service);
+            expect(h2.service.getJob(job.id)?.scrape?.status).toBe("partial");
+            expect(h2.service.getJob(invalidJob.id)?.scrape).toBeNull();
+        });
+
+        it("skips auto-scrape when enable115OfflineScrape is disabled", async () => {
+            const scrapeTarget = vi.fn(async () => ({
+                status: "done", uploadedCount: 3, skippedCount: 0, warnings: [], updatedAt: 200_000,
+            }));
+            const h = createServiceHarness({
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: true,
+                        enable115OfflineScrape: false,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveRenameTemplate: "${code}${suffix}",
+                        oneOneFiveOfflineFolderTemplate: "${code}${suffix}",
+                    }),
+                },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-503", name: "SSIS-503", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") return { items: [{ folderId: "503", name: "SSIS-503", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                        if (folderId === "503") return { items: [{ fileId: "f-503", name: "SSIS-503.mp4", isFolder: false, size: 2_000_000_000 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const job = await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-503", taskId: "t-503", targetFolderId: "100" });
+            await waitUntil(() => h.service.getJob(job.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Done);
+
+            expect(scrapeTarget).not.toHaveBeenCalled();
+            expect(h.service.getJob(job.id)?.scrape).toBeNull();
+        });
+
+        it("resolves targetFolderId, videoNames, isSharedDir, and flattened across all job.kind branches", async () => {
+            const scrapeTarget = vi.fn(async () => ({
+                status: "done", uploadedCount: 4, skippedCount: 0, warnings: [], updatedAt: 200_000,
+            }));
+            const dirMap = new Map([
+                ["f-folder", [{ fileId: "v1", name: "SSIS-601.mp4", isFolder: false, size: 2e9 }, { fileId: "n1", name: "note.txt", isFolder: false, size: 10 }]],
+                ["f-fc2", [{ fileId: "v2a", name: "FC2-PPV-123456-cd1.mp4", isFolder: false, size: 1e9 }, { fileId: "v2b", name: "FC2-PPV-123456-cd2.mkv", isFolder: false, size: 1e9 }]],
+                ["f-merged", [{ fileId: "v3", name: "SSIS-603.mp4", isFolder: false, size: 2e9 }, { fileId: "p3", name: "poster.jpg", isFolder: false, size: 1000 }]],
+                ["shared-root", [
+                    { fileId: "v-flat-move", name: "SSIS-604 (1).mp4", isFolder: false, size: 2e9 },
+                    { fileId: "v-flat-single", name: "SSIS-605-C.mp4", isFolder: false, size: 2e9 },
+                    { fileId: "v-bundle-1", name: "FC2-PPV-606-part1.mp4", isFolder: false, size: 1e9 },
+                    { fileId: "v-bundle-2", name: "FC2-PPV-606-part2.mp4", isFolder: false, size: 1e9 },
+                    { fileId: "v-bundle-sub", name: "FC2-PPV-606.srt", isFolder: false, size: 500 },
+                    { fileId: "v-other", name: "OTHER-999.mp4", isFolder: false, size: 2e9 },
+                ]],
+            ]);
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [
+                        { id: "j-folder", accountId: "acc-1", carNum: "SSIS-601", targetFolderId: "100", status: "Done", kind: "folder", resultFolderId: "f-folder", verified: true, meta: { code: "SSIS-601" } },
+                        { id: "j-fc2", accountId: "acc-1", carNum: "FC2-PPV-123456", targetFolderId: "100", status: "Done", kind: "fc2-cd", resultFolderId: "f-fc2", verified: true, meta: { code: "FC2-PPV-123456" } },
+                        { id: "j-merged", accountId: "acc-1", carNum: "SSIS-603", targetFolderId: "100", status: "Done", kind: "merged", resultFolderId: "f-merged", verified: true, meta: { code: "SSIS-603" } },
+                        {
+                            id: "j-flatten",
+                            accountId: "acc-1",
+                            carNum: "SSIS-604",
+                            targetFolderId: "shared-root",
+                            status: "Done",
+                            kind: "folder",
+                            resultFolderId: "old-src",
+                            verified: true,
+                            meta: { code: "SSIS-604" },
+                            plan: {
+                                flattenPlan: { enabled: true, moves: [{ fileId: "v-flat-move", name: "SSIS-604.mp4", isFolder: false }] },
+                                renames: [{ fileId: "v-flat-move", originalName: "SSIS-604.mp4", targetName: "SSIS-604.mp4", rename: false }],
+                            },
+                        },
+                        { id: "j-flat", accountId: "acc-1", carNum: "SSIS-605", targetFolderId: "shared-root", status: "Done", kind: "flat", resultItemId: "v-flat-single", verified: true, meta: { code: "SSIS-605" } },
+                        { id: "j-bundle", accountId: "acc-1", carNum: "FC2-PPV-606", targetFolderId: "shared-root", status: "Done", kind: "flat-bundle", bundleItemIds: ["v-bundle-1", "v-bundle-2", "v-bundle-sub"], verified: true, meta: { code: "FC2-PPV-606" } },
+                    ],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                settings: { snapshot: () => ({ enable115OfflineScrape: false }) },
+                offline: {
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        const items = dirMap.get(folderId) || [];
+                        return { items, nextOffset: items.length, hasMore: false, total: items.length };
+                    }),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            for (const id of ["j-folder", "j-fc2", "j-merged", "j-flatten", "j-flat", "j-bundle"]) {
+                const updated = await h.service.runScrape(id);
+                expect(updated?.scrape?.status).toBe("done");
+            }
+
+            expect(scrapeTarget).toHaveBeenCalledTimes(6);
+            expect(scrapeTarget.mock.calls[0][0]).toMatchObject({ targetFolderId: "f-folder", isSharedDir: false, flattened: false, videoNames: ["SSIS-601.mp4"], conflictMode: "overwrite", forceRefreshMeta: true });
+            expect(scrapeTarget.mock.calls[1][0]).toMatchObject({ targetFolderId: "f-fc2", isSharedDir: false, flattened: false, videoNames: ["FC2-PPV-123456-cd1.mp4", "FC2-PPV-123456-cd2.mkv"] });
+            expect(scrapeTarget.mock.calls[2][0]).toMatchObject({ targetFolderId: "f-merged", isSharedDir: false, flattened: false, videoNames: ["SSIS-603.mp4"] });
+            expect(scrapeTarget.mock.calls[3][0]).toMatchObject({ targetFolderId: "shared-root", isSharedDir: true, flattened: true, videoNames: ["SSIS-604 (1).mp4"] });
+            expect(scrapeTarget.mock.calls[4][0]).toMatchObject({ targetFolderId: "shared-root", isSharedDir: true, flattened: false, videoNames: ["SSIS-605-C.mp4"] });
+            expect(scrapeTarget.mock.calls[5][0]).toMatchObject({ targetFolderId: "shared-root", isSharedDir: true, flattened: false, videoNames: ["FC2-PPV-606-part1.mp4", "FC2-PPV-606-part2.mp4"] });
+            expect(h.onMovieMutated).toHaveBeenCalledTimes(6);
+        });
+
+        it("skips scraping when listAllDirectory pagination is incomplete", async () => {
+            const scrapeTarget = vi.fn();
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [{ id: "j-trunc", accountId: "acc-1", carNum: "SSIS-610", targetFolderId: "100", status: "Done", kind: "folder", resultFolderId: "f-trunc", verified: true, meta: { code: "SSIS-610" } }],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                offline: {
+                    listDirectory: vi.fn(async () => ({
+                        items: [{ fileId: "dup-1", name: "SSIS-610.mp4", isFolder: false, size: 2e9 }],
+                        hasMore: true,
+                        nextOffset: 0,
+                        total: 200,
+                    })),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const dir = await h.service.withExclusiveLeadership((scope) => h.service.listAllDirectory("f-trunc", scope));
+            expect(dir.complete).toBe(false);
+
+            const updated = await h.service.runScrape("j-trunc");
+            expect(scrapeTarget).not.toHaveBeenCalled();
+            expect(updated?.scrape?.status).toBe("skipped");
+            expect(updated?.scrape?.warnings.join(" ")).toContain("分页");
+        });
+
+        it("triggers auto-scrape before marking Done in runCleanup and runRename, and degrades non-fatal failures", async () => {
+            const scrapeTarget = vi.fn()
+                .mockRejectedValueOnce(new Error("fetch failed https://img.example.com/a.jpg?token=xyz"))
+                .mockResolvedValueOnce({ status: "done", uploadedCount: 2, skippedCount: 0, warnings: [], updatedAt: 200_000 });
+
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [
+                        { id: "j-clean", accountId: "acc-1", carNum: "SSIS-701", targetFolderId: "100", status: "PlanReady", kind: "folder", resultFolderId: "f-701", resultFolderName: "SSIS-701", verified: true, meta: { code: "SSIS-701" }, plan: { junk: [{ fileId: "j1", name: "ad.txt", isFolder: false }], renames: [] } },
+                        { id: "j-rename", accountId: "acc-1", carNum: "SSIS-702", targetFolderId: "100", status: "PlanReady", kind: "folder", resultFolderId: "f-702", resultFolderName: "SSIS-702", verified: true, meta: { code: "SSIS-702" }, plan: { junk: [], renames: [{ fileId: "r2", originalName: "raw.mp4", targetName: "SSIS-702.mp4", rename: true }] } },
+                    ],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: false,
+                        enable115OfflineScrape: true,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveRenameTemplate: "${code}",
+                        oneOneFiveOfflineFolderTemplate: "${code}",
+                    }),
+                },
+                offline: {
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "f-701") return { items: [{ fileId: "v701", name: "SSIS-701.mp4", isFolder: false, size: 2e9 }, { fileId: "j1", name: "ad.txt", isFolder: false, size: 10 }], nextOffset: 2, hasMore: false, total: 2 };
+                        if (folderId === "f-702") return { items: [{ fileId: "r2", name: "SSIS-702.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 };
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const cleaned = await h.service.runCleanup("j-clean");
+            expect(cleaned?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(cleaned?.scrape?.status).toBe("failed");
+            expect(cleaned?.scrape?.warnings.join(" ")).not.toContain("token=xyz");
+            expect(cleaned?.scrape?.warnings.join(" ")).not.toContain("https://img.example.com");
+
+            const renamed = await h.service.runRename("j-rename");
+            expect(renamed?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(renamed?.scrape?.status).toBe("done");
+            expect(scrapeTarget).toHaveBeenCalledTimes(2);
+            expect(scrapeTarget.mock.calls[0][0].conflictMode).toBe("skip");
+            expect(scrapeTarget.mock.calls[1][0].conflictMode).toBe("skip");
+        });
+
+        it("propagates fatal errors from scrapeTarget without marking job Done and enforces runScrape guards", async () => {
+            const scrapeTarget = vi.fn(async () => {
+                throw Object.assign(new Error("115 账号已切换"), { code: "PAN115_ACCOUNT_MISMATCH" });
+            });
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [
+                        { id: "j-fatal", accountId: "acc-1", carNum: "SSIS-801", targetFolderId: "100", status: "PlanReady", kind: "folder", resultFolderId: "f-801", resultFolderName: "SSIS-801", verified: true, meta: { code: "SSIS-801" }, plan: { junk: [], renames: [] } },
+                        { id: "j-not-done", accountId: "acc-1", carNum: "SSIS-802", targetFolderId: "100", status: "PlanReady", kind: "folder", resultFolderId: "f-802", verified: true, meta: { code: "SSIS-802" } },
+                        { id: "j-no-target", accountId: "acc-1", carNum: "SSIS-803", targetFolderId: "", status: "Done", kind: "folder", resultFolderId: "", verified: true, meta: { code: "SSIS-803" } },
+                    ],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: false,
+                        enable115OfflineScrape: true,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveRenameTemplate: "${code}",
+                        oneOneFiveOfflineFolderTemplate: "${code}",
+                    }),
+                },
+                offline: {
+                    listDirectory: vi.fn(async () => ({ items: [{ fileId: "v801", name: "SSIS-801.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 })),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            await expect(h.service.runRename("j-fatal")).rejects.toThrow(/账号/);
+            expect(h.service.getJob("j-fatal")?.status).not.toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+
+            await expect(h.service.runScrape("j-not-done")).rejects.toThrow(/Done|已完成/);
+            await expect(h.service.runScrape("j-no-target")).rejects.toThrow(/目标/);
+        });
+
+        it("passes verified=false to scrapeTarget safely on unverified jobs", async () => {
+            const scrapeTarget = vi.fn(async () => ({
+                status: "skipped", uploadedCount: 0, skippedCount: 0, warnings: ["来源未核验"], updatedAt: 200_000,
+            }));
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [
+                        { id: "j-unverified", accountId: "acc-1", carNum: "SSIS-810", targetFolderId: "100", status: "Done", kind: "folder", resultFolderId: "f-810", verified: false, meta: { code: "SSIS-810" } },
+                    ],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const updated = await h.service.runScrape("j-unverified");
+            expect(scrapeTarget).toHaveBeenCalledWith(expect.objectContaining({
+                targetFolderId: "f-810",
+                verified: false,
+                isSharedDir: false,
+                flattened: false,
+            }));
+            expect(updated?.scrape?.status).toBe("skipped");
+        });
+
+        it("keeps Done status and existing scrape summary when manual runScrape hits account mismatch, and propagates fatal codes", async () => {
+            const existingScrape = { status: "done", uploadedCount: 2, skippedCount: 0, warnings: [], updatedAt: 150_000 };
+            const fatalCases = [
+                { code: "PAN115_ACCOUNT_MISMATCH", message: "115 账号已切换" },
+                { code: "SUBMISSION_ACCOUNT_CHANGED", message: "提交账号已变更" },
+                { code: "AUTH_REQUIRED", message: "需要重新登录" },
+                { code: "RATE_LIMITED", message: "请求过于频繁" },
+                { code: "LEADERSHIP_LOST", message: "已失去领导权" },
+                { code: "ABORTED", message: "操作已取消" },
+            ];
+            for (const fatal of fatalCases) {
+                const storage = createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: 1,
+                        updatedAt: 100_000,
+                        jobs: [
+                            { id: "j-done-fatal", accountId: "acc-1", carNum: "SSIS-820", targetFolderId: "100", status: "Done", kind: "folder", resultFolderId: "f-820", verified: true, meta: { code: "SSIS-820" }, scrape: existingScrape },
+                        ],
+                    },
+                });
+                const scrapeTarget = vi.fn(async () => {
+                    throw Object.assign(new Error(fatal.message), { code: fatal.code });
+                });
+                const h = createServiceHarness({
+                    storage,
+                    offline: {
+                        listDirectory: vi.fn(async () => ({ items: [{ fileId: "v820", name: "SSIS-820.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 })),
+                    },
+                    serviceOptions: { scrape: { scrapeTarget } },
+                });
+                activeServices.push(h.service);
+
+                await expect(h.service.runScrape("j-done-fatal")).rejects.toThrow();
+                const after = h.service.getJob("j-done-fatal");
+                expect(after?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+                expect(after?.scrape).toEqual(existingScrape);
+            }
+        });
+
+        it("falls back to flattenPlan.moves when plan.renames is empty", async () => {
+            const scrapeTarget = vi.fn(async () => ({
+                status: "done", uploadedCount: 2, skippedCount: 0, warnings: [], updatedAt: 200_000,
+            }));
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [
+                        {
+                            id: "j-moves-fallback",
+                            accountId: "acc-1",
+                            carNum: "SSIS-830",
+                            targetFolderId: "shared-root",
+                            status: "Done",
+                            kind: "folder",
+                            resultFolderId: "old-src",
+                            verified: true,
+                            meta: { code: "SSIS-830" },
+                            plan: {
+                                flattenPlan: {
+                                    enabled: true,
+                                    moves: [
+                                        { fileId: "m-vid", name: "SSIS-830.mp4", isFolder: false },
+                                        { fileId: "m-sub", name: "SSIS-830.srt", isFolder: false },
+                                        { fileId: "m-dir", name: "subs", isFolder: true },
+                                    ],
+                                },
+                                renames: [],
+                            },
+                        },
+                    ],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                offline: {
+                    listDirectory: vi.fn(async () => ({
+                        items: [
+                            { fileId: "m-vid", name: "SSIS-830 (1).mp4", isFolder: false, size: 2e9 },
+                            { fileId: "m-other", name: "OTHER-111.mp4", isFolder: false, size: 2e9 },
+                        ],
+                        nextOffset: 2,
+                        hasMore: false,
+                        total: 2,
+                    })),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const updated = await h.service.runScrape("j-moves-fallback");
+            expect(updated?.scrape?.status).toBe("done");
+            expect(scrapeTarget).toHaveBeenCalledWith(expect.objectContaining({
+                targetFolderId: "shared-root",
+                isSharedDir: true,
+                flattened: true,
+                videoNames: ["SSIS-830 (1).mp4"],
+            }));
+        });
+
+        it("preserves existing job.scrape when auto-scrape is disabled, redacts multi-protocol URLs, and clamps Infinity counts to 0", async () => {
+            const existingScrape = { status: "partial", uploadedCount: 1, skippedCount: 0, warnings: ["旧警告"], updatedAt: 111_111 };
+            const scrapeTarget = vi.fn();
+            const storage = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: 1,
+                    updatedAt: 100_000,
+                    jobs: [
+                        {
+                            id: "j-keep-scrape",
+                            accountId: "acc-1",
+                            carNum: "SSIS-840",
+                            targetFolderId: "100",
+                            status: "PlanReady",
+                            kind: "folder",
+                            resultFolderId: "f-840",
+                            resultFolderName: "SSIS-840",
+                            verified: true,
+                            meta: { code: "SSIS-840" },
+                            scrape: existingScrape,
+                            plan: { junk: [], renames: [{ fileId: "v840", originalName: "raw.mp4", targetName: "SSIS-840.mp4", rename: true }] },
+                        },
+                    ],
+                },
+            });
+            const h = createServiceHarness({
+                storage,
+                settings: {
+                    snapshot: () => ({
+                        enable115OfflineAutoOrganize: false,
+                        enable115OfflineScrape: false,
+                        enable115OfflineFlatten: false,
+                        oneOneFiveOfflineMinSizeMb: 150,
+                        oneOneFiveRenameTemplate: "${code}",
+                        oneOneFiveOfflineFolderTemplate: "${code}",
+                    }),
+                },
+                offline: {
+                    listDirectory: vi.fn(async () => ({ items: [{ fileId: "v840", name: "SSIS-840.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 })),
+                },
+                serviceOptions: { scrape: { scrapeTarget } },
+            });
+            activeServices.push(h.service);
+
+            const done = await h.service.runRename("j-keep-scrape");
+            expect(scrapeTarget).not.toHaveBeenCalled();
+            expect(done?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+            expect(done?.scrape).toEqual(existingScrape);
+
+            const sanitized = await h.service.enqueue({
+                accountId: "acc-1",
+                carNum: "SSIS-841",
+                targetFolderId: "100",
+                scrape: {
+                    status: "failed",
+                    uploadedCount: Infinity,
+                    skippedCount: -Infinity,
+                    warnings: [
+                        "ftp 失败 ftp://user:pass@host/file.jpg",
+                        "ftps 失败 ftps://user:pass@host/file.jpg",
+                        "file 失败 file:///etc/passwd",
+                        "data 失败 data://text/plain,secret",
+                        "data 无斜杠 data:image/jpeg;base64,AAAA",
+                        "blob 失败 blob://origin/id",
+                        "blob 无斜杠 blob:https://origin/uuid-1",
+                        "Basic dXNlcjpwYXNz",
+                        "authorization: Basic dXNlcjpwYXNz",
+                        "保留斜杠 1 // 2",
+                    ],
+                    updatedAt: 222_222,
+                },
+            });
+            expect(sanitized.scrape).toEqual({
+                status: "failed",
+                uploadedCount: 0,
+                skippedCount: 0,
+                warnings: [
+                    "ftp 失败 [URL]",
+                    "ftps 失败 [URL]",
+                    "file 失败 [URL]",
+                    "data 失败 [URL]",
+                    "data 无斜杠 [URL]",
+                    "blob 失败 [URL]",
+                    "blob 无斜杠 [URL]",
+                    "Basic [REDACTED]",
+                    "authorization:[REDACTED] [REDACTED]",
+                    "保留斜杠 1 // 2",
+                ],
+                updatedAt: 222_222,
+            });
+        });
+
+        it("degrades RATE_LIMITED and non-mismatch AUTH_REQUIRED to Done on auto-scrape paths while propagating account/abort/leadership errors", async () => {
+            const degradeCases = [
+                { mode: "execution", code: "RATE_LIMITED", message: "请求过于频繁" },
+                { mode: "rename", code: "RATE_LIMITED", message: "请求过于频繁" },
+                { mode: "execution", code: "AUTH_REQUIRED", message: "需要重新登录" },
+                { mode: "rename", code: "AUTH_REQUIRED", message: "需要重新登录" },
+            ];
+            for (const item of degradeCases) {
+                const scrapeTarget = vi.fn(async () => {
+                    throw Object.assign(new Error(item.message), { code: item.code });
+                });
+                const initialJobs = item.mode === "rename"
+                    ? [{
+                        id: "j-degrade",
+                        accountId: "acc-1",
+                        carNum: "SSIS-850",
+                        targetFolderId: "100",
+                        status: "PlanReady",
+                        kind: "folder",
+                        resultFolderId: "f-850",
+                        resultFolderName: "SSIS-850",
+                        verified: true,
+                        meta: { code: "SSIS-850" },
+                        plan: { junk: [], renames: [{ fileId: "v850", originalName: "raw.mp4", targetName: "SSIS-850.mp4", rename: true }] },
+                    }]
+                    : [];
+                const storage = createMemoryStorage(initialJobs.length ? {
+                    [ONE115_ORGANIZE_JOBS_KEY]: { version: 1, updatedAt: 100_000, jobs: initialJobs },
+                } : {});
+                const h = createServiceHarness({
+                    storage,
+                    settings: {
+                        snapshot: () => ({
+                            enable115OfflineAutoOrganize: item.mode === "execution",
+                            enable115OfflineScrape: true,
+                            enable115OfflineFlatten: false,
+                            oneOneFiveOfflineMinSizeMb: 150,
+                            oneOneFiveRenameTemplate: "${code}",
+                            oneOneFiveOfflineFolderTemplate: "${code}",
+                        }),
+                    },
+                    offline: {
+                        listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-850", name: "SSIS-850", status: "完成" }] })),
+                        listDirectory: vi.fn(async (_p, folderId) => {
+                            if (folderId === "100") return { items: [{ folderId: "f-850", name: "SSIS-850", isFolder: true, size: 0 }], nextOffset: 1, hasMore: false, total: 1 };
+                            return { items: [{ fileId: "v850", name: "SSIS-850.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 };
+                        }),
+                    },
+                    serviceOptions: { scrape: { scrapeTarget } },
+                });
+                activeServices.push(h.service);
+
+                let finalJob;
+                if (item.mode === "rename") {
+                    finalJob = await h.service.runRename("j-degrade");
+                } else {
+                    const enqueued = await h.service.enqueue({ accountId: "acc-1", carNum: "SSIS-850", taskId: "t-850", targetFolderId: "100", verified: true });
+                    await waitUntil(() => {
+                        const j = h.service.getJob(enqueued.id);
+                        return Boolean(j && ["Done", "Failed", "Blocked", "TimedOut"].includes(j.status));
+                    });
+                    finalJob = h.service.getJob(enqueued.id);
+                }
+
+                expect(scrapeTarget).toHaveBeenCalledTimes(1);
+                expect(finalJob?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+                expect(finalJob?.scrape?.status).toBe("failed");
+                expect(h.service.hasScrapeTarget(finalJob)).toBe(true);
+            }
+
+            const propagateCases = [
+                { code: "AUTH_REQUIRED", message: "未检测到有效的 115 登录账号" },
+                { code: "ABORTED", message: "操作已取消" },
+                { code: "LEADERSHIP_LOST", message: "当前标签页已失去整理领导权" },
+            ];
+            for (const fatal of propagateCases) {
+                const storage = createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: 1,
+                        updatedAt: 100_000,
+                        jobs: [{
+                            id: "j-auto-fatal",
+                            accountId: "acc-1",
+                            carNum: "SSIS-851",
+                            targetFolderId: "100",
+                            status: "PlanReady",
+                            kind: "folder",
+                            resultFolderId: "f-851",
+                            resultFolderName: "SSIS-851",
+                            verified: true,
+                            meta: { code: "SSIS-851" },
+                            plan: { junk: [], renames: [] },
+                        }],
+                    },
+                });
+                const scrapeTarget = vi.fn(async () => {
+                    throw Object.assign(new Error(fatal.message), { code: fatal.code });
+                });
+                const h = createServiceHarness({
+                    storage,
+                    settings: {
+                        snapshot: () => ({
+                            enable115OfflineAutoOrganize: false,
+                            enable115OfflineScrape: true,
+                            enable115OfflineFlatten: false,
+                            oneOneFiveOfflineMinSizeMb: 150,
+                            oneOneFiveRenameTemplate: "${code}",
+                            oneOneFiveOfflineFolderTemplate: "${code}",
+                        }),
+                    },
+                    offline: {
+                        listDirectory: vi.fn(async () => ({ items: [{ fileId: "v851", name: "SSIS-851.mp4", isFolder: false, size: 2e9 }], nextOffset: 1, hasMore: false, total: 1 })),
+                    },
+                    serviceOptions: { scrape: { scrapeTarget } },
+                });
+                activeServices.push(h.service);
+
+                await expect(h.service.runRename("j-auto-fatal")).rejects.toThrow();
+                expect(h.service.getJob("j-auto-fatal")?.status).not.toBe(ONE115_ORGANIZE_JOB_STATUS.Done);
+            }
         });
     });
 });

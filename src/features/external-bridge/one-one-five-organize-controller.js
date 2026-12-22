@@ -158,6 +158,7 @@ export class OneOneFiveOrganizeController {
                 { rethrow: true },
             ),
             onRetry: (jobId) => this.runSafeAction("retry", "已重新排队整理", () => this.organize.retryJob(jobId)),
+            onScrape: (jobId) => this.handleScrape(jobId),
             onDismiss: (jobId) => this.runSafeAction("dismiss", "", () => this.organize.dismissJob(jobId)),
             onLoadManualCandidates: (jobId) => this.organize.listManualTargetCandidates(jobId),
             onPickManualTarget: (jobId, selection) => this.runSafeAction(
@@ -189,6 +190,32 @@ export class OneOneFiveOrganizeController {
         const folderId = String(job?.resultFolderId || job?.targetFolderId || "").trim();
         if (!folderId || typeof this.organize?.getFolderUrl !== "function") return null;
         return sanitize115FolderUrl(this.organize.getFolderUrl(folderId));
+    }
+
+    /** @param {string} jobId */
+    async handleScrape(jobId) {
+        try {
+            const result = await this.organize.runScrape(jobId);
+            const status = String(result?.scrape?.status ?? "done");
+            if (status === "failed") {
+                this.notifications?.error?.("重新补刮失败，请查看卡片警告");
+            } else if (status === "skipped") {
+                this.notifications?.info?.("已跳过重新补刮，请查看卡片原因");
+            } else if (status === "partial") {
+                this.notifications?.info?.("重新补刮部分完成，请查看卡片警告");
+            } else {
+                this.notifications?.ok?.("已完成重新补刮");
+            }
+        } catch (error) {
+            const message = toErrorMessage(error);
+            this.notifications?.error?.(message);
+            this.diagnostics?.recordError?.({
+                source: "115-organize-controller",
+                featureId: "external-bridge",
+                action: "scrape",
+                message,
+            });
+        }
     }
 
     /**

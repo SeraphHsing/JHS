@@ -1125,4 +1125,235 @@ describe("115 organize floating panel & controller", () => {
         expect(drawer.querySelector(".jhs-115-org-picker")).toBeNull();
         expect(doc.activeElement).toBe(drawerPickBtn());
     });
+
+    it("renders scrape summary and re-scrape button on Done jobs with valid target, enforces busy guard, and wires controller onScrape", async () => {
+        const { OneOneFiveOrganizePanel } = await import("../src/ui/detail/one115-organize-panel.js");
+        const { OneOneFiveOrganizeController } = await import("../src/features/external-bridge/one-one-five-organize-controller.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+
+        let resolveScrape = () => {};
+        const onScrape = vi.fn(() => new Promise((resolve) => { resolveScrape = resolve; }));
+        const panel = new OneOneFiveOrganizePanel({
+            document: doc,
+            window: dom.window,
+            onScrape,
+        });
+        cleanups.push(() => panel.dispose());
+
+        const doneWithScrape = makeJob({
+            id: "job-done-ok",
+            status: "Done",
+            resultFolderId: "9001",
+            scrape: {
+                status: "partial",
+                uploadedCount: 3,
+                skippedCount: 1,
+                warnings: ['<img src=x onerror="window.__xss=1">缺剧照'],
+                updatedAt: 1000,
+            },
+        });
+        const doneNoTarget = makeJob({
+            id: "job-done-empty",
+            status: "Done",
+            kind: "folder",
+            resultFolderId: "",
+            resultItemId: "",
+            bundleItemIds: [],
+            targetFolderId: "",
+            plan: null,
+        });
+        const runningJob = makeJob({
+            id: "job-running",
+            status: "Executing",
+            resultFolderId: "9002",
+        });
+        panel.setJobs([doneWithScrape, doneNoTarget, runningJob]);
+
+        const okCard = () => doc.querySelector('[data-jhs-115-org-job="job-done-ok"]');
+        const emptyCard = doc.querySelector('[data-jhs-115-org-job="job-done-empty"]');
+        const runningCard = doc.querySelector('[data-jhs-115-org-job="job-running"]');
+
+        const scrapeSummary = okCard().querySelector(".jhs-115-org-scrape");
+        expect(scrapeSummary).not.toBeNull();
+        expect(scrapeSummary.textContent).toContain("3");
+        expect(scrapeSummary.textContent).toContain("缺剧照");
+        expect(scrapeSummary.querySelector("img")).toBeNull();
+        expect(scrapeSummary.querySelector("[style]")).toBeNull();
+
+        const scrapeBtn = () => okCard().querySelector('[data-jhs-115-org-action="scrape"]');
+        expect(scrapeBtn()).not.toBeNull();
+        expect(scrapeBtn().textContent).toBe("重新补刮");
+        expect(scrapeBtn().getAttribute("style")).toBeNull();
+
+        expect(emptyCard.querySelector('[data-jhs-115-org-action="scrape"]')).toBeNull();
+        expect(runningCard.querySelector('[data-jhs-115-org-action="scrape"]')).toBeNull();
+
+        // Busy guard across redraws
+        scrapeBtn().click();
+        expect(onScrape).toHaveBeenCalledTimes(1);
+        expect(onScrape).toHaveBeenCalledWith("job-done-ok");
+        expect(scrapeBtn().disabled).toBe(true);
+        expect(scrapeBtn().getAttribute("aria-busy")).toBe("true");
+
+        panel.setJobs([doneWithScrape, doneNoTarget, runningJob]);
+        expect(scrapeBtn().disabled).toBe(true);
+        expect(scrapeBtn().getAttribute("aria-busy")).toBe("true");
+        scrapeBtn().click();
+        expect(onScrape).toHaveBeenCalledTimes(1);
+
+        resolveScrape();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(scrapeBtn().disabled).toBe(false);
+
+        // Controller wiring
+        const dom2 = createTestDom();
+        const runScrape = vi.fn(async () => {});
+        const notifications = { ok: vi.fn(), error: vi.fn() };
+        const controller = new OneOneFiveOrganizeController({
+            document: dom2.window.document,
+            window: dom2.window,
+            organize: {
+                getJobs: () => [doneWithScrape],
+                getFolderUrl: (id) => `https://115.com/?cid=${id}`,
+                subscribe: () => () => {},
+                start: () => {},
+                runScrape,
+            },
+            settings: { snapshot: () => ({ enable115OfflineOrganize: true }) },
+            notifications,
+        });
+        cleanups.push(() => controller.dispose());
+        controller.start();
+
+        const ctrlBtn = dom2.window.document.querySelector('[data-jhs-115-org-job="job-done-ok"] [data-jhs-115-org-action="scrape"]');
+        expect(ctrlBtn).not.toBeNull();
+        ctrlBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runScrape).toHaveBeenCalledWith("job-done-ok");
+        expect(notifications.ok).toHaveBeenCalled();
+    });
+
+    it("renders all 4 scrape statuses, clamps Infinity counts, aligns hasJobScrapeTarget with job.kind, and uses token gap", async () => {
+        const { OneOneFiveOrganizePanel, ONE115_ORGANIZE_PANEL_STYLES } = await import("../src/ui/detail/one115-organize-panel.js");
+        expect(ONE115_ORGANIZE_PANEL_STYLES).toMatch(/\.jhs-115-org-scrape__warnings\s*\{[^}]*gap:\s*var\(--jhs-space-1\)/);
+        expect(ONE115_ORGANIZE_PANEL_STYLES).not.toMatch(/\.jhs-115-org-scrape__warnings\s*\{[^}]*gap:\s*2px/);
+
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        const panel = new OneOneFiveOrganizePanel({ document: doc, window: dom.window });
+        cleanups.push(() => panel.dispose());
+
+        const jobs = [
+            makeJob({ id: "s-done", status: "Done", kind: "folder", resultFolderId: "9001", scrape: { status: "done", uploadedCount: 4, skippedCount: 0, warnings: [], updatedAt: 1 } }),
+            makeJob({ id: "s-partial", status: "Done", kind: "folder", resultFolderId: "9002", scrape: { status: "partial", uploadedCount: Infinity, skippedCount: -Infinity, warnings: ["部分失败"], updatedAt: 2 } }),
+            makeJob({ id: "s-skipped", status: "Done", kind: "folder", resultFolderId: "9003", scrape: { status: "skipped", uploadedCount: 0, skippedCount: 0, warnings: [], updatedAt: 3 } }),
+            makeJob({ id: "s-failed", status: "Done", kind: "folder", resultFolderId: "9004", scrape: { status: "failed", uploadedCount: 0, skippedCount: 0, warnings: ["网络异常"], updatedAt: 4 } }),
+            // Mismatched kind/id pairs that must NOT show re-scrape
+            makeJob({ id: "k-flat-bad", status: "Done", kind: "flat", targetFolderId: "100", resultFolderId: "9005", resultItemId: "", plan: null }),
+            makeJob({ id: "k-bundle-bad", status: "Done", kind: "flat-bundle", targetFolderId: "100", resultFolderId: "9006", bundleItemIds: [], plan: null }),
+            makeJob({ id: "k-folder-bad", status: "Done", kind: "folder", targetFolderId: "100", resultFolderId: "", resultItemId: "item-1", plan: null }),
+            makeJob({ id: "k-unknown-bad", status: "Done", kind: "unknown-kind", targetFolderId: "100", resultFolderId: "9007", plan: null }),
+            // Valid kind/id pairs that MUST show re-scrape
+            makeJob({ id: "k-flat-ok", status: "Done", kind: "flat", targetFolderId: "100", resultFolderId: "", resultItemId: "item-ok", plan: null }),
+            makeJob({ id: "k-bundle-ok", status: "Done", kind: "flat-bundle", targetFolderId: "100", resultFolderId: "", bundleItemIds: ["b1"], plan: null }),
+            makeJob({ id: "k-flatten-ok", status: "Done", kind: "folder", targetFolderId: "100", resultFolderId: "", plan: { flattenPlan: { enabled: true } } }),
+        ];
+        panel.setJobs(jobs);
+
+        expect(doc.querySelector('[data-jhs-115-org-job="s-done"] [data-jhs-115-org-scrape="done"]')?.textContent).toContain("刮削完成 4 项");
+        const partialText = doc.querySelector('[data-jhs-115-org-job="s-partial"] [data-jhs-115-org-scrape="partial"]')?.textContent ?? "";
+        expect(partialText).toContain("刮削部分完成");
+        expect(partialText).not.toContain("Infinity");
+        expect(doc.querySelector('[data-jhs-115-org-job="s-skipped"] [data-jhs-115-org-scrape="skipped"]')?.textContent).toContain("刮削已跳过");
+        expect(doc.querySelector('[data-jhs-115-org-job="s-failed"] [data-jhs-115-org-scrape="failed"]')?.textContent).toContain("刮削失败");
+
+        for (const id of ["k-flat-bad", "k-bundle-bad", "k-folder-bad", "k-unknown-bad"]) {
+            expect(doc.querySelector(`[data-jhs-115-org-job="${id}"] [data-jhs-115-org-action="scrape"]`)).toBeNull();
+        }
+        for (const id of ["k-flat-ok", "k-bundle-ok", "k-flatten-ok"]) {
+            expect(doc.querySelector(`[data-jhs-115-org-job="${id}"] [data-jhs-115-org-action="scrape"]`)).not.toBeNull();
+        }
+    });
+
+    it("unlocks re-scrape button and reports error when controller runScrape rejects", async () => {
+        const { OneOneFiveOrganizeController } = await import("../src/features/external-bridge/one-one-five-organize-controller.js");
+        const dom = createTestDom();
+        const doc = dom.window.document;
+        const job = makeJob({ id: "job-reject-scrape", status: "Done", kind: "folder", resultFolderId: "9010" });
+        let rejectScrape = () => {};
+        const runScrape = vi.fn(() => new Promise((_resolve, reject) => { rejectScrape = reject; }));
+        const notifications = { ok: vi.fn(), error: vi.fn() };
+        const controller = new OneOneFiveOrganizeController({
+            document: doc,
+            window: dom.window,
+            organize: {
+                getJobs: () => [job],
+                getFolderUrl: (id) => `https://115.com/?cid=${id}`,
+                subscribe: () => () => {},
+                start: () => {},
+                runScrape,
+            },
+            settings: { snapshot: () => ({ enable115OfflineOrganize: true }) },
+            notifications,
+        });
+        cleanups.push(() => controller.dispose());
+        controller.start();
+
+        const btn = () => doc.querySelector('[data-jhs-115-org-job="job-reject-scrape"] [data-jhs-115-org-action="scrape"]');
+        btn().click();
+        expect(btn().disabled).toBe(true);
+        expect(btn().getAttribute("aria-busy")).toBe("true");
+
+        rejectScrape(new Error("115 账号已切换"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(notifications.error).toHaveBeenCalledWith("115 账号已切换");
+        expect(btn().disabled).toBe(false);
+        expect(btn().getAttribute("aria-busy")).toBeNull();
+    });
+
+    it("reports controller notifications matching returned job.scrape.status for soft results", async () => {
+        const { OneOneFiveOrganizeController } = await import("../src/features/external-bridge/one-one-five-organize-controller.js");
+        const cases = [
+            { status: "done", expectChannel: "ok", expectText: "已完成重新补刮" },
+            { status: "partial", expectChannel: "info", expectText: "部分完成" },
+            { status: "skipped", expectChannel: "info", expectText: "跳过" },
+            { status: "failed", expectChannel: "error", expectText: "失败" },
+        ];
+        for (const c of cases) {
+            const dom = createTestDom();
+            const doc = dom.window.document;
+            const job = makeJob({ id: `job-status-${c.status}`, status: "Done", kind: "folder", resultFolderId: "9020" });
+            const notifications = { ok: vi.fn(), info: vi.fn(), error: vi.fn() };
+            const controller = new OneOneFiveOrganizeController({
+                document: doc,
+                window: dom.window,
+                organize: {
+                    getJobs: () => [job],
+                    getFolderUrl: (id) => `https://115.com/?cid=${id}`,
+                    subscribe: () => () => {},
+                    start: () => {},
+                    runScrape: vi.fn(async () => ({ ...job, scrape: { status: c.status, uploadedCount: 0, skippedCount: 0, warnings: [], updatedAt: 1 } })),
+                },
+                settings: { snapshot: () => ({ enable115OfflineOrganize: true }) },
+                notifications,
+            });
+            cleanups.push(() => controller.dispose());
+            controller.start();
+
+            doc.querySelector(`[data-jhs-115-org-job="${job.id}"] [data-jhs-115-org-action="scrape"]`).click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(notifications[c.expectChannel]).toHaveBeenCalledTimes(1);
+            expect(notifications[c.expectChannel].mock.calls[0][0]).toContain(c.expectText);
+            for (const ch of ["ok", "info", "error"]) {
+                if (ch !== c.expectChannel) expect(notifications[ch]).not.toHaveBeenCalled();
+            }
+        }
+    });
 });

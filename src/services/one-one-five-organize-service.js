@@ -3,6 +3,7 @@
 import { normalizeCarNum } from "../core/constants.js";
 import { LifecycleScope } from "../core/lifecycle-scope.js";
 import {
+    ONE115_VIDEO_EXTENSIONS,
     is115PromoVideoName,
     isAlreadyChineseTitle,
     matches115FileName,
@@ -97,6 +98,15 @@ const MAX_TASK_LIST_PAGES = 10;
  */
 
 /**
+ * @typedef {Object} OrganizeJobScrapeSummary
+ * @property {"done" | "partial" | "skipped" | "failed"} status
+ * @property {number} uploadedCount
+ * @property {number} skippedCount
+ * @property {string[]} warnings
+ * @property {number} updatedAt
+ */
+
+/**
  * @typedef {Object} OrganizeJob
  * @property {string} id
  * @property {string} accountId
@@ -134,6 +144,7 @@ const MAX_TASK_LIST_PAGES = 10;
  * @property {boolean} verified
  * @property {Record<string, any> | null} fc2Layout
  * @property {Record<string, any> | null} plan
+ * @property {OrganizeJobScrapeSummary | null} scrape
  * @property {string} folderTargetName
  * @property {string[]} warnings
  * @property {number} createdAt
@@ -148,6 +159,7 @@ const MAX_TASK_LIST_PAGES = 10;
  * @property {any} storage
  * @property {{snapshot?: () => Record<string, any>} | null} [settings]
  * @property {{recordError?: (error: unknown) => void} | null} [diagnostics]
+ * @property {any} [scrape]
  * @property {(info: {carNum: string, accountId: string, jobId: string}) => void} [onMovieMutated]
  * @property {LockManager | null} [locks]
  * @property {string} [origin]
@@ -441,6 +453,73 @@ function sanitizeManualCandidates(rawCandidates) {
     return out;
 }
 
+const VIDEO_EXTENSION_SET = new Set(ONE115_VIDEO_EXTENSIONS);
+const SCRAPE_STATUSES = new Set(["done", "partial", "skipped", "failed"]);
+const SCRAPE_ALWAYS_PROPAGATE_ERROR_CODES = new Set([
+    "ABORTED",
+    "SUBMISSION_ACCOUNT_CHANGED",
+    "PAN115_ACCOUNT_MISMATCH",
+    "LEADERSHIP_LOST",
+]);
+const SCRAPE_MANUAL_PROPAGATE_ERROR_CODES = new Set([
+    "AUTH_REQUIRED",
+    "RATE_LIMITED",
+]);
+
+/** @param {unknown} name @returns {boolean} */
+function isVideoFilename(name) {
+    const raw = String(name ?? "").trim();
+    const dot = raw.lastIndexOf(".");
+    if (dot <= 0 || dot >= raw.length - 1) return false;
+    return VIDEO_EXTENSION_SET.has(raw.slice(dot + 1).toLowerCase());
+}
+
+/**
+ * @param {unknown} error
+ * @param {{ manual?: boolean }} [options]
+ * @returns {boolean}
+ */
+function shouldPropagateScrapeError(error, options = {}) {
+    if (isAbortError(error) || isLeadershipLostError(error) || isAccountMismatchError(error)) return true;
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const code = String(record?.code ?? "").trim().toUpperCase();
+    if (SCRAPE_ALWAYS_PROPAGATE_ERROR_CODES.has(code)) return true;
+    if (options.manual && SCRAPE_MANUAL_PROPAGATE_ERROR_CODES.has(code)) return true;
+    return /115\s*账号已切换/.test(String(record?.message ?? ""));
+}
+
+/** @param {unknown} raw @returns {string} */
+function sanitizeScrapeWarning(raw) {
+    const cleaned = String(raw ?? "")
+        .replace(/(?:https?|ftp|ftps|file|data|blob):\/\/[^\s"'<>]+/gi, "[URL]")
+        .replace(/\b(?:data|blob):[^\s"'<>]+/gi, "[URL]")
+        .replace(/\bBasic\s+[A-Za-z0-9+/=._~-]+/gi, "Basic [REDACTED]");
+    return redactSensitiveText(cleaned);
+}
+
+/** @param {unknown} raw @returns {OrganizeJobScrapeSummary | null} */
+function sanitizeJobScrape(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const record = /** @type {Record<string, any>} */ (raw);
+    const status = String(record.status ?? "").trim();
+    if (!SCRAPE_STATUSES.has(status)) return null;
+    const uploadedRaw = Number(record.uploadedCount);
+    const skippedRaw = Number(record.skippedCount);
+    const uploadedCount = Number.isFinite(uploadedRaw) ? Math.max(0, Math.trunc(uploadedRaw)) : 0;
+    const skippedCount = Number.isFinite(skippedRaw) ? Math.max(0, Math.trunc(skippedRaw)) : 0;
+    const warnings = Array.isArray(record.warnings)
+        ? record.warnings.map(sanitizeScrapeWarning).filter(Boolean)
+        : [];
+    const updatedAt = Number.isFinite(Number(record.updatedAt)) ? Number(record.updatedAt) : 0;
+    return {
+        status: /** @type {OrganizeJobScrapeSummary["status"]} */ (status),
+        uploadedCount,
+        skippedCount,
+        warnings,
+        updatedAt,
+    };
+}
+
 /** @param {unknown} rawMeta @returns {Record<string, any>} */
 function sanitizeJobMeta(rawMeta) {
     // Strip any accidental sensitive keys recursively from persisted metadata.
@@ -500,6 +579,7 @@ function sanitizeJob(raw) {
         verified: record.verified !== false,
         fc2Layout: record.fc2Layout && typeof record.fc2Layout === "object" ? cloneSanitizedValue(record.fc2Layout) : null,
         plan: record.plan && typeof record.plan === "object" ? sanitizePlanSnapshot(record.plan) : null,
+        scrape: sanitizeJobScrape(record.scrape),
         folderTargetName: String(record.folderTargetName ?? ""),
         warnings: Array.isArray(record.warnings) ? record.warnings.map((/** @type {unknown} */ w) => String(w)) : [],
         createdAt: Number(record.createdAt) || 0,
@@ -644,6 +724,7 @@ export class OneOneFiveOrganizeService {
         this.storage = options.storage;
         this.settings = options.settings ?? null;
         this.diagnostics = options.diagnostics ?? null;
+        this.scrape = options.scrape ?? null;
         this.onMovieMutated = options.onMovieMutated ?? null;
         this.locks = options.locks === undefined ? globalThis.navigator?.locks ?? null : options.locks;
         this.origin = String(options.origin ?? globalThis.location?.origin ?? "");
@@ -1012,6 +1093,7 @@ export class OneOneFiveOrganizeService {
             verified: input?.verified !== false,
             fc2Layout: input?.fc2Layout && typeof input.fc2Layout === "object" ? cloneSanitizedValue(input.fc2Layout) : null,
             plan: null,
+            scrape: sanitizeJobScrape(input?.scrape),
             folderTargetName: "",
             warnings: [],
             createdAt: ts,
@@ -3018,9 +3100,11 @@ export class OneOneFiveOrganizeService {
     async listAllDirectory(folderId, scope) {
         /** @type {any[]} */
         const allItems = [];
+        const visited = new Set();
         let offset = 0;
         let dirPath = "";
         let total = 0;
+        let complete = true;
         for (let page = 0; page < 50; page++) {
             scope?.assertActive?.();
             const res = await this.callReadWithRetry(
@@ -3033,12 +3117,195 @@ export class OneOneFiveOrganizeService {
                 dirPath = `/${res.breadcrumbs.map((/** @type {any} */ b) => String(b?.name ?? "").trim()).filter(Boolean).join("/")}`;
             }
             const items = Array.isArray(res?.items) ? res.items : [];
+            const fingerprint = items.map((/** @type {any} */ item) => `${item?.fileId ?? ""}/${item?.folderId ?? ""}/${item?.name ?? ""}`).join("|");
+            if (fingerprint && visited.has(fingerprint)) {
+                complete = false;
+                break;
+            }
+            if (fingerprint) visited.add(fingerprint);
             allItems.push(...items);
             if (typeof res?.total === "number") total = res.total;
-            if (!res?.hasMore || !items.length || (typeof res.nextOffset === "number" && res.nextOffset <= offset)) break;
-            offset = typeof res.nextOffset === "number" ? res.nextOffset : offset + items.length;
+            if (!res?.hasMore || !items.length) break;
+            const nextOffset = typeof res.nextOffset === "number" ? res.nextOffset : offset + items.length;
+            if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset) {
+                complete = false;
+                break;
+            }
+            offset = nextOffset;
+            if (page === 49) complete = false;
         }
-        return { items: allItems, path: dirPath, total: total || allItems.length };
+        return { items: allItems, path: dirPath, total: total || allItems.length, complete };
+    }
+
+    /** @param {Readonly<OrganizeJob> | null | undefined} job @returns {boolean} */
+    hasScrapeTarget(job) {
+        if (!job) return false;
+        if (job.plan?.flattenPlan?.enabled && String(job.targetFolderId ?? "").trim()) return true;
+        if (job.kind === "flat") return Boolean(String(job.targetFolderId ?? "").trim() && String(job.resultItemId ?? "").trim());
+        if (job.kind === "flat-bundle") return Boolean(String(job.targetFolderId ?? "").trim() && Array.isArray(job.bundleItemIds) && job.bundleItemIds.length > 0);
+        if (job.kind === "folder" || job.kind === "fc2-cd" || job.kind === "merged" || !job.kind) {
+            return Boolean(String(job.resultFolderId ?? "").trim());
+        }
+        return false;
+    }
+
+    /** @param {Readonly<OrganizeJob>} job @param {LifecycleScope} scope */
+    async resolveScrapeTarget(job, scope) {
+        const isFlattened = Boolean(job.plan?.flattenPlan?.enabled);
+        if (isFlattened) {
+            const targetFolderId = String(job.targetFolderId ?? "").trim();
+            if (!targetFolderId) return { ok: false, warning: "未找到有效的落盘目录，已跳过刮削" };
+            if (job.verified === false) {
+                return { ok: true, targetFolderId, videoNames: /** @type {string[]} */ ([]), isSharedDir: true, flattened: true };
+            }
+            const dir = await this.listAllDirectory(targetFolderId, scope);
+            if (!dir.complete) return { ok: false, warning: "目标目录分页未完整，已安全跳过刮削" };
+            const movedIds = new Set();
+            const renames = Array.isArray(job.plan?.renames) ? job.plan.renames : [];
+            for (const entry of renames) {
+                if (!entry || entry.isFolder) continue;
+                const entryName = entry.targetName || entry.originalName || entry.name;
+                if (entry.category === "video" || isVideoFilename(entryName)) {
+                    const id = readEntryId(entry);
+                    if (id) movedIds.add(id);
+                }
+            }
+            if (!movedIds.size && Array.isArray(job.plan?.flattenPlan?.moves)) {
+                for (const entry of job.plan.flattenPlan.moves) {
+                    if (!entry || entry.isFolder) continue;
+                    if (isVideoFilename(entry.name)) {
+                        const id = readEntryId(entry);
+                        if (id) movedIds.add(id);
+                    }
+                }
+            }
+            const videoNames = dir.items
+                .filter((item) => !item?.isFolder && movedIds.has(readEntryId(item)) && isVideoFilename(item?.name))
+                .map((item) => String(item.name).trim());
+            if (!videoNames.length) return { ok: false, warning: "未定位到已移动的视频文件，已跳过刮削" };
+            return { ok: true, targetFolderId, videoNames, isSharedDir: true, flattened: true };
+        }
+
+        if (job.kind === "flat") {
+            const targetFolderId = String(job.targetFolderId ?? "").trim();
+            const itemId = String(job.resultItemId ?? "").trim();
+            if (!targetFolderId || !itemId) return { ok: false, warning: "未找到有效的单文件落盘目标，已跳过刮削" };
+            if (job.verified === false) {
+                return { ok: true, targetFolderId, videoNames: /** @type {string[]} */ ([]), isSharedDir: true, flattened: false };
+            }
+            const dir = await this.listAllDirectory(targetFolderId, scope);
+            if (!dir.complete) return { ok: false, warning: "目标目录分页未完整，已安全跳过刮削" };
+            const matched = dir.items.find((item) => !item?.isFolder && readEntryId(item) === itemId && isVideoFilename(item?.name));
+            if (!matched) return { ok: false, warning: "未定位到目标视频文件，已跳过刮削" };
+            return { ok: true, targetFolderId, videoNames: [String(matched.name).trim()], isSharedDir: true, flattened: false };
+        }
+
+        if (job.kind === "flat-bundle") {
+            const targetFolderId = String(job.targetFolderId ?? "").trim();
+            const allowIds = new Set(Array.isArray(job.bundleItemIds) ? job.bundleItemIds : []);
+            if (!targetFolderId || !allowIds.size) return { ok: false, warning: "未找到有效的平铺多文件落盘目标，已跳过刮削" };
+            if (job.verified === false) {
+                return { ok: true, targetFolderId, videoNames: /** @type {string[]} */ ([]), isSharedDir: true, flattened: false };
+            }
+            const dir = await this.listAllDirectory(targetFolderId, scope);
+            if (!dir.complete) return { ok: false, warning: "目标目录分页未完整，已安全跳过刮削" };
+            const videoNames = dir.items
+                .filter((item) => !item?.isFolder && allowIds.has(readEntryId(item)) && isVideoFilename(item?.name))
+                .map((item) => String(item.name).trim());
+            if (!videoNames.length) return { ok: false, warning: "未定位到目标视频文件，已跳过刮削" };
+            return { ok: true, targetFolderId, videoNames, isSharedDir: true, flattened: false };
+        }
+
+        if (job.kind === "folder" || job.kind === "fc2-cd" || job.kind === "merged" || !job.kind) {
+            const targetFolderId = String(job.resultFolderId ?? "").trim();
+            if (!targetFolderId) return { ok: false, warning: "未找到有效的落盘目录，已跳过刮削" };
+            if (job.verified === false) {
+                return { ok: true, targetFolderId, videoNames: /** @type {string[]} */ ([]), isSharedDir: false, flattened: false };
+            }
+            const dir = await this.listAllDirectory(targetFolderId, scope);
+            if (!dir.complete) return { ok: false, warning: "目标目录分页未完整，已安全跳过刮削" };
+            const videoNames = dir.items
+                .filter((item) => !item?.isFolder && isVideoFilename(item?.name))
+                .map((item) => String(item.name).trim());
+            if (!videoNames.length) return { ok: false, warning: "未在目标目录找到视频文件，已跳过刮削" };
+            return { ok: true, targetFolderId, videoNames, isSharedDir: false, flattened: false };
+        }
+
+        return { ok: false, warning: "未找到有效的落盘目标，已跳过刮削" };
+    }
+
+    /**
+     * @param {Readonly<OrganizeJob>} job
+     * @param {LifecycleScope} scope
+     * @param {{ conflictMode?: "skip" | "overwrite", forceRefreshMeta?: boolean, manual?: boolean }} [options]
+     * @returns {Promise<OrganizeJobScrapeSummary | null>}
+     */
+    async runScrapeForJob(job, scope, options = {}) {
+        const conflictMode = options.conflictMode ?? "skip";
+        const forceRefreshMeta = Boolean(options.forceRefreshMeta);
+        const manual = Boolean(options.manual);
+
+        if (!this.scrape || typeof this.scrape.scrapeTarget !== "function") {
+            if (manual) {
+                throw Object.assign(new Error("刮削服务不可用"), { code: "SCRAPE_SERVICE_UNAVAILABLE" });
+            }
+            return null;
+        }
+
+        const settingsSnapshot = this.settings?.snapshot?.() ?? {};
+        if (!manual && !settingsSnapshot.enable115OfflineScrape) {
+            return null;
+        }
+
+        try {
+            const target = await this.resolveScrapeTarget(job, scope);
+            if (!target.ok) {
+                return {
+                    status: "skipped",
+                    uploadedCount: 0,
+                    skippedCount: 0,
+                    warnings: [sanitizeScrapeWarning(target.warning)],
+                    updatedAt: this.now(),
+                };
+            }
+            const movieRef = {
+                carNum: job.carNum || job.meta?.code || "",
+                movieId: String(job.meta?.movieId ?? ""),
+                url: String(job.meta?.url ?? ""),
+            };
+            const rawResult = await this.scrape.scrapeTarget({
+                accountId: job.accountId,
+                targetFolderId: target.targetFolderId,
+                videoNames: target.videoNames,
+                isSharedDir: target.isSharedDir,
+                flattened: target.flattened,
+                verified: job.verified !== false,
+                movieRef,
+                meta: job.meta,
+                conflictMode,
+                settings: settingsSnapshot,
+                needExtrafanartImages: true,
+                forceRefreshMeta,
+                scope,
+            });
+            return sanitizeJobScrape(rawResult) ?? {
+                status: "failed",
+                uploadedCount: 0,
+                skippedCount: 0,
+                warnings: ["刮削返回无效摘要"],
+                updatedAt: this.now(),
+            };
+        } catch (error) {
+            if (shouldPropagateScrapeError(error, { manual })) throw error;
+            this.logger?.warn?.("[115-organize] scrape degraded", { jobId: job.id, message: sanitizeScrapeWarning(errorMessage(error)) });
+            return {
+                status: "failed",
+                uploadedCount: 0,
+                skippedCount: 0,
+                warnings: [sanitizeScrapeWarning(`刮削失败：${errorMessage(error)}`)],
+                updatedAt: this.now(),
+            };
+        }
     }
 
     /** @param {Readonly<OrganizeJob>} initialJob @param {LifecycleScope} scope */
@@ -3070,7 +3337,9 @@ export class OneOneFiveOrganizeService {
         current = this.getJob(initialJob.id);
         if (!current || TERMINAL_STATUSES.has(current.status)) return;
 
+        const scrapeSummary = await this.runScrapeForJob(current, scope, { conflictMode: "skip", forceRefreshMeta: false });
         await this.updateJob(current.id, (draft) => {
+            if (scrapeSummary) draft.scrape = scrapeSummary;
             draft.status = ONE115_ORGANIZE_JOB_STATUS.Done;
             draft.finishedAt = this.now();
         }, scope);
@@ -3422,7 +3691,9 @@ export class OneOneFiveOrganizeService {
                     const hasPendingFolderRename = Boolean(after.folderTargetName);
                     const hasFlatten = Boolean(after.plan?.flattenPlan?.enabled);
                     if (!hasPendingRenames && !hasPendingFolderRename && !hasFlatten && !(after.plan?.junk?.length)) {
+                        const scrapeSummary = await this.runScrapeForJob(after, scope, { conflictMode: "skip", forceRefreshMeta: false });
                         await this.updateJob(after.id, (draft) => {
+                            if (scrapeSummary) draft.scrape = scrapeSummary;
                             draft.status = ONE115_ORGANIZE_JOB_STATUS.Done;
                             draft.finishedAt = this.now();
                         }, scope);
@@ -3457,7 +3728,9 @@ export class OneOneFiveOrganizeService {
                 }
                 const after = this.getJob(jobId);
                 if (after && !TERMINAL_STATUSES.has(after.status) && !(after.plan?.junk?.length)) {
+                    const scrapeSummary = await this.runScrapeForJob(after, scope, { conflictMode: "skip", forceRefreshMeta: false });
                     await this.updateJob(after.id, (draft) => {
+                        if (scrapeSummary) draft.scrape = scrapeSummary;
                         draft.status = ONE115_ORGANIZE_JOB_STATUS.Done;
                         draft.finishedAt = this.now();
                     }, scope);
@@ -3655,6 +3928,53 @@ export class OneOneFiveOrganizeService {
             this.scheduleRunner();
         }
         return updated ? deepFreeze(cloneSanitizedValue(updated)) : null;
+    }
+
+    /** Manually re-scrape a completed job in overwrite mode with refreshed public metadata.
+     * @param {string} jobId
+     * @returns {Promise<Readonly<OrganizeJob> | null>}
+     */
+    async runScrape(jobId) {
+        this.assertNotSchemaBlocked();
+        const preCheck = this.getJob(jobId);
+        if (!preCheck) return null;
+        this.assertManualOperationAllowed(preCheck);
+        if (preCheck.status !== ONE115_ORGANIZE_JOB_STATUS.Done) {
+            throw Object.assign(new Error("仅支持对已完成（Done）的任务执行重新补刮"), {
+                code: "ORGANIZE_JOB_NOT_DONE",
+            });
+        }
+        if (!this.hasScrapeTarget(preCheck)) {
+            throw Object.assign(new Error("未找到有效的落盘目标，无法执行重新补刮"), {
+                code: "SCRAPE_TARGET_MISSING",
+            });
+        }
+        return this.withExclusiveLeadership(async (scope) => {
+            const job = this.getJob(jobId);
+            if (!job) return null;
+            this.assertManualOperationAllowed(job);
+            if (job.status !== ONE115_ORGANIZE_JOB_STATUS.Done) {
+                throw Object.assign(new Error("仅支持对已完成（Done）的任务执行重新补刮"), {
+                    code: "ORGANIZE_JOB_NOT_DONE",
+                });
+            }
+            if (!this.hasScrapeTarget(job)) {
+                throw Object.assign(new Error("未找到有效的落盘目标，无法执行重新补刮"), {
+                    code: "SCRAPE_TARGET_MISSING",
+                });
+            }
+            await this.assertSafeToWrite(job, scope);
+            const summary = await this.runScrapeForJob(job, scope, {
+                conflictMode: "overwrite",
+                forceRefreshMeta: true,
+                manual: true,
+            });
+            await this.updateJob(job.id, (draft) => {
+                draft.scrape = summary;
+            }, scope);
+            this.notifyMovieMutated(job);
+            return this.getJob(jobId);
+        });
     }
 
     /** @param {string} jobId @returns {Promise<Readonly<OrganizeJob> | null>} */

@@ -222,17 +222,18 @@ export function createAppContext(runtime) {
         },
     } : null;
     const one115Match = new OneOneFiveMatchService(offline, one115SessionStore ? { sessionStore: one115SessionStore } : undefined);
+    const one115Scrape = new OneOneFiveScrapeService({ http, offline, movie, translation, settings, diagnostics, logger: feedback.clog });
     const one115Organize = new OneOneFiveOrganizeService({
         offline,
         storage,
         settings,
         diagnostics,
         translation,
+        scrape: one115Scrape,
         onMovieMutated: ({ carNum }) => { if (carNum) one115Match.invalidateMovies([carNum]); },
         logger: feedback.clog,
     });
     rootScope.addCleanup(() => one115Organize.dispose());
-    const one115Scrape = new OneOneFiveScrapeService({ http, offline, movie, translation, settings, diagnostics, logger: feedback.clog });
     const subtitleUpload = new SubtitleUploadService({ offline, storage, matching: one115Match, events: runtime.eventBus });
     const offlineSubmissionReceipts = platform.receipts ?? new OfflineSubmissionReceiptService(runtime.localStorage);
     const busImageLayout = new BusImageLayoutService();
