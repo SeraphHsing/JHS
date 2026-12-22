@@ -17,6 +17,13 @@ import {
 
 const MAX_ASSET_BYTES = 5 * 1024 * 1024;
 const MAX_DIRECTORY_PAGES = 50;
+const DEFAULT_ASSET_UPLOAD_INTERVAL_MS = 150;
+const OSS_CODE_PATTERN = /^[A-Za-z0-9]{1,64}$/;
+const OSS_REQUEST_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const UPLOAD_STEPS = new Set(["upload-init", "upload-oss"]);
+const RESPONSE_CLASSES = new Set(["xml", "json", "html", "other"]);
+const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const SENSITIVE_XML_TAG_HEAD_PATTERN = /^<(StringToSign|SignatureProvided|OSSAccessKeyId|Message)(?=[\s>/]|$)/i;
 const SENTINEL_TITLE_PATTERN = /^(?:无标题|loading(?:\.\.\.|…)?|加载中(?:\.\.\.|…)?)$/i;
 const PLACEHOLDER_URL_PATTERN = /\/(?:loading|placeholder|no[-_]?image|actor_unknow|default[-_]?cover)(?:[._/?#-]|$)/i;
 const PRIVATE_IPV4_PATTERNS = [
@@ -375,20 +382,190 @@ async function renderCroppedJpeg(source, rect, doc, quality) {
     return null;
 }
 
+/** @param {unknown} error @returns {boolean} */
+function isOss403Error(error) {
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const details = record?.details && typeof record.details === "object" ? record.details : null;
+    return Boolean(details && details.step === "upload-oss" && Number(details.status) === 403);
+}
+
+/** @param {unknown} error @param {{status: "failed", uploadedCount: number, skippedCount: number, warnings: readonly string[], updatedAt: number}} summary @returns {unknown} */
+function attachScrapeSummary(error, summary) {
+    const frozenSummary = Object.freeze({
+        status: /** @type {const} */ ("failed"),
+        uploadedCount: summary.uploadedCount,
+        skippedCount: summary.skippedCount,
+        warnings: Object.freeze([...summary.warnings]),
+        updatedAt: summary.updatedAt,
+    });
+    if (error && typeof error === "object" && Object.isExtensible(error)) {
+        try {
+            /** @type {Record<string, any>} */ (error).scrapeSummary = frozenSummary;
+            return error;
+        } catch {
+            // Fall through to wrapped copy when scrapeSummary is non-writable.
+        }
+    }
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const message = error instanceof Error ? error.message : String(error ?? "刮削中止");
+    const wrapped = /** @type {Error & Record<string, any>} */ (new Error(message, error instanceof Error ? { cause: error } : undefined));
+    if (error instanceof Error && error.name) wrapped.name = error.name;
+    if (record && "code" in record) wrapped.code = record.code;
+    if (record && "retryable" in record) wrapped.retryable = record.retryable;
+    if (record && "source" in record) wrapped.source = record.source;
+    if (record && "details" in record) wrapped.details = record.details;
+    wrapped.scrapeSummary = frozenSummary;
+    return wrapped;
+}
+
+/** @param {unknown} reason @returns {Error} */
+function toAbortError(reason) {
+    if (isAbortError(reason)) return /** @type {Error} */ (reason);
+    return new JhsError("ABORTED", "操作已取消", {
+        source: "one115",
+        retryable: false,
+        cause: reason,
+    });
+}
+
+/** Linear single-pass redaction for sensitive OSS XML tags (attributed, closed, or unclosed).
+ * @param {string} text
+ * @returns {string}
+ */
+function redactSensitiveXmlTags(text) {
+    if (!text.includes("<")) return text;
+    const lower = text.toLowerCase();
+    let out = "";
+    let cursor = 0;
+    while (cursor < text.length) {
+        const openIdx = text.indexOf("<", cursor);
+        if (openIdx === -1) {
+            out += text.slice(cursor);
+            break;
+        }
+        const match = SENSITIVE_XML_TAG_HEAD_PATTERN.exec(text.slice(openIdx, openIdx + 24));
+        if (!match) {
+            out += text.slice(cursor, openIdx + 1);
+            cursor = openIdx + 1;
+            continue;
+        }
+        const tagName = match[1];
+        const openEnd = text.indexOf(">", openIdx + 1 + tagName.length);
+        out += text.slice(cursor, openIdx);
+        if (openEnd === -1) {
+            out += `<${tagName}>[REDACTED]</${tagName}>`;
+            cursor = text.length;
+            break;
+        }
+        if (text[openEnd - 1] === "/") {
+            out += text.slice(openIdx, openEnd + 1);
+            cursor = openEnd + 1;
+            continue;
+        }
+        const closeNeedle = `</${tagName.toLowerCase()}`;
+        let searchFrom = openEnd + 1;
+        let closeEnd = -1;
+        while (searchFrom < lower.length) {
+            const closeIdx = lower.indexOf(closeNeedle, searchFrom);
+            if (closeIdx === -1) break;
+            let afterName = closeIdx + closeNeedle.length;
+            while (afterName < lower.length && /\s/.test(lower[afterName])) afterName += 1;
+            if (lower[afterName] === ">") {
+                closeEnd = afterName;
+                break;
+            }
+            searchFrom = closeIdx + closeNeedle.length;
+        }
+        out += `<${tagName}>[REDACTED]</${tagName}>`;
+        if (closeEnd === -1) {
+            cursor = text.length;
+            break;
+        }
+        cursor = closeEnd + 1;
+    }
+    return out;
+}
+
+/** @param {number} ms @param {any} scope @returns {Promise<void>} */
+function waitWithAbort(ms, scope) {
+    scope?.assertActive?.();
+    if (!(ms > 0)) return Promise.resolve();
+    const signal = /** @type {AbortSignal | null | undefined} */ (scope?.signal);
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timer = null;
+        const cleanup = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (signal) signal.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(toAbortError(signal?.reason));
+        };
+        if (signal?.aborted) {
+            onAbort();
+            return;
+        }
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            try {
+                scope?.assertActive?.();
+                resolve();
+            } catch (error) {
+                reject(error);
+            }
+        }, ms);
+    });
+}
+
 /** @param {unknown} raw @returns {string} */
 function sanitizeWarningDetail(raw) {
-    return String(raw ?? "")
+    return redactSensitiveXmlTags(String(raw ?? ""))
         .replace(/\b(?:https?|ftp|file|data|blob):\/\/[^\s"'<>]+/gi, "[URL]")
         .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
-        .replace(/([?&])(cookie|cookies|token|access_token|refresh_token|pick_?code|sid|seid|uid|sig|signature|auth|password|passwd|pwd|secret|session(?:id)?)=([^&#\s"']+)/gi, "$1$2=[REDACTED]")
+        .replace(/\bBasic\s+[A-Za-z0-9+/=._~-]+/gi, "Basic [REDACTED]")
+        .replace(/([?&])(cookie|cookies|token|access_token|refresh_token|pick_?code|sid|seid|uid|sig|signature|ossaccesskeyid|x-oss-security-token|policy|auth|password|passwd|pwd|secret|session(?:id)?)=([^&#\s"']+)/gi, "$1$2=[REDACTED]")
         .replace(/\s+/g, " ")
         .trim();
+}
+
+/** @param {unknown} error @returns {string} */
+function formatWarningMeta(error) {
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    const details = record?.details && typeof record.details === "object" ? record.details : null;
+    if (!details) return "";
+    /** @type {string[]} */
+    const parts = [];
+    const step = typeof details.step === "string" ? details.step.trim() : "";
+    if (UPLOAD_STEPS.has(step)) parts.push(step);
+    const domain = typeof details.domain === "string" ? details.domain.trim() : "";
+    if (domain && SAFE_DOMAIN_PATTERN.test(domain) && !isPrivateHost(domain)) parts.push(domain);
+    const status = Number(details.status);
+    if (Number.isInteger(status) && status >= 100 && status <= 599) parts.push(`HTTP ${status}`);
+    const ossCode = typeof details.ossCode === "string" ? details.ossCode.trim() : "";
+    if (ossCode && OSS_CODE_PATTERN.test(ossCode)) parts.push(ossCode);
+    const ossRequestId = typeof details.ossRequestId === "string" ? details.ossRequestId.trim() : "";
+    if (ossRequestId && OSS_REQUEST_ID_PATTERN.test(ossRequestId)) parts.push(`req=${ossRequestId}`);
+    const responseClass = typeof details.responseClass === "string" ? details.responseClass.trim() : "";
+    if (responseClass && RESPONSE_CLASSES.has(responseClass)) parts.push(responseClass);
+    return parts.length ? `[${parts.join(" · ")}]` : "";
 }
 
 /** @param {unknown} message @param {unknown} error @returns {string} */
 function formatWarning(message, error) {
     const detail = sanitizeWarningDetail(error instanceof Error ? error.message : error);
-    return detail ? `${message}: ${detail}` : String(message);
+    const meta = formatWarningMeta(error);
+    const tail = [detail, meta].filter(Boolean).join(" ");
+    return tail ? `${message}: ${tail}` : String(message);
 }
 
 /** Service for resolving public movie metadata, cropping/validating artwork, and uploading verified 115 scrape assets. */
@@ -402,6 +579,7 @@ export class OneOneFiveScrapeService {
      *   diagnostics?: any,
      *   logger?: any,
      *   cropPortraitPoster?: ((input: {bytes: ArrayBuffer, mimeType: string, code: string, rectHint: typeof computePortraitCropRect}) => Promise<{bytes: ArrayBuffer | ArrayBufferView, mimeType?: string, cropped?: boolean} | null>) | null,
+     *   assetUploadIntervalMs?: number,
      *   document?: Document | null,
      * }} deps */
     constructor(deps) {
@@ -411,6 +589,10 @@ export class OneOneFiveScrapeService {
         this.translation = deps.translation ?? null;
         this.settings = deps.settings ?? null;
         this.cropPortraitPoster = deps.cropPortraitPoster ?? null;
+        const rawInterval = deps.assetUploadIntervalMs;
+        this.assetUploadIntervalMs = Number.isFinite(rawInterval) && Number(rawInterval) >= 0
+            ? Number(rawInterval)
+            : DEFAULT_ASSET_UPLOAD_INTERVAL_MS;
         this.document = deps.document ?? (typeof globalThis.document !== "undefined" ? globalThis.document : null);
     }
 
@@ -779,6 +961,7 @@ export class OneOneFiveScrapeService {
      *   bytes: ArrayBuffer,
      *   conflictMode?: "skip" | "overwrite",
      *   prelistedItems?: readonly any[] | null,
+     *   skipAccountPrecheck?: boolean,
      *   scope?: any,
      * }} input
      */
@@ -790,6 +973,7 @@ export class OneOneFiveScrapeService {
             bytes,
             conflictMode = "skip",
             prelistedItems = null,
+            skipAccountPrecheck = false,
             scope,
         } = input;
 
@@ -800,7 +984,10 @@ export class OneOneFiveScrapeService {
             throw new TypeError("115 上传资产字节无效或超出 5 MiB 上限");
         }
 
-        const activeAccountId = await this.verifyAccount(accountId, scope);
+        const normalizedAccountId = String(accountId ?? "").trim();
+        const activeAccountId = (skipAccountPrecheck && normalizedAccountId)
+            ? normalizedAccountId
+            : await this.verifyAccount(accountId, scope);
         const localSha1 = await sha1Hex(bytes);
 
         let initialItems;
@@ -1000,10 +1187,17 @@ export class OneOneFiveScrapeService {
         let uploadedCount = 0;
         let skippedCount = 0;
         let failedCount = 0;
+        let ossDeniedAbort = false;
+        let uploadAttemptIndex = 0;
 
         /** @param {string} folderId @param {string} filename @param {ArrayBuffer} bytes @param {readonly any[] | null} items */
         const uploadAndRecord = async (folderId, filename, bytes, items) => {
+            if (ossDeniedAbort) return;
             try {
+                if (uploadAttemptIndex > 0 && this.assetUploadIntervalMs > 0) {
+                    await waitWithAbort(this.assetUploadIntervalMs, scope);
+                }
+                uploadAttemptIndex += 1;
                 const res = await this.uploadVerifiedAsset({
                     accountId: activeAccountId,
                     folderId,
@@ -1011,15 +1205,27 @@ export class OneOneFiveScrapeService {
                     bytes,
                     conflictMode,
                     prelistedItems: items,
+                    skipAccountPrecheck: true,
                     scope,
                 });
                 warnings.push(...res.warnings);
                 if (res.status === "uploaded") uploadedCount += 1;
                 else skippedCount += 1;
             } catch (error) {
-                if (shouldPropagate115Error(error)) throw error;
+                if (shouldPropagate115Error(error)) {
+                    throw attachScrapeSummary(error, {
+                        status: "failed",
+                        uploadedCount,
+                        skippedCount,
+                        warnings: [...warnings, formatWarning(`上传 ${filename} 失败`, error)],
+                        updatedAt: Date.now(),
+                    });
+                }
                 failedCount += 1;
                 warnings.push(formatWarning(`上传 ${filename} 失败`, error));
+                if (isOss403Error(error)) {
+                    ossDeniedAbort = true;
+                }
             }
         };
 
@@ -1027,6 +1233,7 @@ export class OneOneFiveScrapeService {
         let missingNfoWarned = false;
         const encoder = new TextEncoder();
         for (let index = 0; index < plan.nfo.length; index += 1) {
+            if (ossDeniedAbort) break;
             const nfoFilename = plan.nfo[index];
             const artwork = {
                 poster: plan.poster[index] || "",
@@ -1050,7 +1257,7 @@ export class OneOneFiveScrapeService {
         // 2. Fetch cover / fallback still once and reuse processed bytes across stems
         /** @type {{bytes: ArrayBuffer, mimeType: "image/jpeg" | "image/png" | "image/webp"} | null} */
         let coverRaw = null;
-        if (bundle.coverUrl) {
+        if (!ossDeniedAbort && bundle.coverUrl) {
             const fetched = await this.fetchPublicImageBytes(bundle.coverUrl, { scope });
             if (fetched.ok) coverRaw = { bytes: fetched.bytes, mimeType: fetched.mimeType };
             else warnings.push(fetched.warning);
@@ -1074,10 +1281,10 @@ export class OneOneFiveScrapeService {
 
         const ensureFirstStill = () => (bundle.stills.length ? fetchStillCached(bundle.stills[0]) : Promise.resolve(null));
 
-        const fanartSource = coverRaw ?? (plan.fanart.length > 0 ? await ensureFirstStill() : null);
+        const fanartSource = ossDeniedAbort ? null : (coverRaw ?? (plan.fanart.length > 0 ? await ensureFirstStill() : null));
         const posterSource = coverRaw ?? fanartSource;
 
-        if (plan.poster.length > 0) {
+        if (!ossDeniedAbort && plan.poster.length > 0) {
             if (posterSource) {
                 const preparedPoster = await this.prepareImageAsset({
                     bytes: posterSource.bytes,
@@ -1088,6 +1295,7 @@ export class OneOneFiveScrapeService {
                     warnings,
                 });
                 for (const filename of plan.poster) {
+                    if (ossDeniedAbort) break;
                     await uploadAndRecord(targetFolderId, filename, preparedPoster.bytes, prelisted);
                 }
             } else {
@@ -1095,7 +1303,7 @@ export class OneOneFiveScrapeService {
             }
         }
 
-        if (plan.fanart.length > 0) {
+        if (!ossDeniedAbort && plan.fanart.length > 0) {
             if (fanartSource) {
                 const preparedFanart = await this.prepareImageAsset({
                     bytes: fanartSource.bytes,
@@ -1106,6 +1314,7 @@ export class OneOneFiveScrapeService {
                     warnings,
                 });
                 for (const filename of plan.fanart) {
+                    if (ossDeniedAbort) break;
                     await uploadAndRecord(targetFolderId, filename, preparedFanart.bytes, prelisted);
                 }
             } else {
@@ -1113,7 +1322,7 @@ export class OneOneFiveScrapeService {
             }
         }
 
-        if (plan.thumb.length > 0) {
+        if (!ossDeniedAbort && plan.thumb.length > 0) {
             const thumbSource = (await ensureFirstStill()) ?? fanartSource;
             if (thumbSource) {
                 const preparedThumb = await this.prepareImageAsset({
@@ -1125,6 +1334,7 @@ export class OneOneFiveScrapeService {
                     warnings,
                 });
                 for (const filename of plan.thumb) {
+                    if (ossDeniedAbort) break;
                     await uploadAndRecord(targetFolderId, filename, preparedThumb.bytes, prelisted);
                 }
             } else {
@@ -1133,7 +1343,7 @@ export class OneOneFiveScrapeService {
         }
 
         // 3. Extrafanart (standalone dir only; fetch valid stills BEFORE creating extrafanart folder)
-        if (wantExtrafanart && bundle.stills.length > 0) {
+        if (!ossDeniedAbort && wantExtrafanart && bundle.stills.length > 0) {
             /** @type {Array<{bytes: ArrayBuffer, mimeType: "image/jpeg" | "image/png" | "image/webp"}>} */
             const downloadedStills = [];
             for (const url of bundle.stills) {
@@ -1165,6 +1375,7 @@ export class OneOneFiveScrapeService {
                     } else {
                         const extrafanartItems = extrafanartDir.items;
                         for (let index = 0; index < downloadedStills.length; index += 1) {
+                            if (ossDeniedAbort) break;
                             const still = downloadedStills[index];
                             const preparedStill = await this.prepareImageAsset({
                                 bytes: still.bytes,

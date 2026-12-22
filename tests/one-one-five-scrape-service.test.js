@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import { createAppContext } from "../src/app/create-app-context.js";
 import { SERVICE } from "../src/contracts/tokens.js";
+import { JhsError } from "../src/core/jhs-error.js";
 import { OneOneFiveScrapeService } from "../src/services/one-one-five-scrape-service.js";
 
 function makeJpegBytes(extra = [1, 2, 3, 4]) {
@@ -1117,6 +1118,567 @@ describe("OneOneFiveScrapeService", () => {
                 { meta: { code: "ssis801", coverUrl: "https://img.example.com/c.jpg" } },
             );
             expect(coverRes.filename).toBe("SSIS-801.jpg");
+        });
+    });
+
+    describe("PR 3-R1 C3.R1.4 scrape guards", () => {
+        it("skips redundant account precheck inside scrapeTarget while keeping public default and pre-delete verify", async () => {
+            const bytes = makeJpegBytes([1, 2, 3]);
+            const sha1 = await computeSha1(bytes);
+            const oldItem = { fileId: "old-1", name: "poster.jpg", size: 5, sha1: "oldsha", isFolder: false };
+
+            // 1. Public uploadVerifiedAsset keeps account precheck enabled by default
+            const offlineDefault = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+                uploadAsset: vi.fn(async () => ({ success: true, fileId: "f-1" })),
+                deleteFiles: vi.fn(),
+            };
+            const svcDefault = new OneOneFiveScrapeService({ http: {}, offline: offlineDefault, movie: {} });
+            await expect(svcDefault.uploadVerifiedAsset({
+                accountId: "1001",
+                folderId: "200",
+                filename: "poster.jpg",
+                bytes,
+                prelistedItems: [],
+            })).rejects.toThrow(/核实落地/);
+            expect(offlineDefault.getAccountIdentity).toHaveBeenCalledTimes(1);
+
+            // 2. skipAccountPrecheck skips only the initial precheck; overwrite pre-delete verification still runs
+            let uploaded = false;
+            const offlineOverwrite = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({
+                    items: uploaded
+                        ? [oldItem, { fileId: "new-1", name: "poster.jpg", size: bytes.byteLength, sha1, isFolder: false }]
+                        : [oldItem],
+                    hasMore: false,
+                })),
+                uploadAsset: vi.fn(async () => {
+                    uploaded = true;
+                    return { success: true, fileId: "new-1" };
+                }),
+                deleteFiles: vi.fn(async () => ({ success: true })),
+            };
+            const svcOverwrite = new OneOneFiveScrapeService({ http: {}, offline: offlineOverwrite, movie: {} });
+            const owRes = await svcOverwrite.uploadVerifiedAsset({
+                accountId: "1001",
+                folderId: "200",
+                filename: "poster.jpg",
+                bytes,
+                conflictMode: "overwrite",
+                prelistedItems: [oldItem],
+                skipAccountPrecheck: true,
+            });
+            expect(owRes.status).toBe("uploaded");
+            expect(offlineOverwrite.getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(offlineOverwrite.deleteFiles).toHaveBeenCalledTimes(1);
+
+            // 3. scrapeTarget checks account once upfront across multiple asset uploads (no per-asset redundancy)
+            const dirItems = [];
+            let seq = 1;
+            const offlineBatch = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: dirItems, hasMore: false })),
+                uploadAsset: vi.fn(async (_id, file) => {
+                    const fileId = `up-${seq++}`;
+                    dirItems.push({ fileId, name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
+                    return { success: true, fileId };
+                }),
+                deleteFiles: vi.fn(),
+            };
+            const http = { request: vi.fn(async () => ({ data: bytes, responseHeaders: "content-type: image/jpeg" })) };
+            const cropStub = vi.fn(async () => ({ bytes, mimeType: "image/jpeg", cropped: true }));
+            const svcBatch = new OneOneFiveScrapeService({ http, offline: offlineBatch, movie: {}, cropPortraitPoster: cropStub, assetUploadIntervalMs: 0 });
+            const batchRes = await svcBatch.scrapeTarget({
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["SSIS-900.mp4"],
+                movieRef: { carNum: "SSIS-900" },
+                meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                settings: { enableThumb: true, enableExtrafanart: false },
+            });
+            expect(batchRes.status).toBe("done");
+            expect(batchRes.uploadedCount).toBe(4);
+            expect(offlineBatch.getAccountIdentity).toHaveBeenCalledTimes(1);
+        });
+
+        it("throttles consecutive scrapeTarget uploads with assetUploadIntervalMs and clears timer on abort", async () => {
+            vi.useFakeTimers();
+            const timerArmed = [];
+            let onTimerArmed = null;
+            const origSetTimeout = globalThis.setTimeout;
+            const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation((fn, delay, ...args) => {
+                timerArmed.push(delay);
+                const handle = origSetTimeout(fn, delay, ...args);
+                onTimerArmed?.(delay);
+                return handle;
+            });
+            const waitForTimerArmed = () => new Promise((resolve) => {
+                onTimerArmed = (delay) => {
+                    onTimerArmed = null;
+                    resolve(delay);
+                };
+            });
+            try {
+                const bytes = makeJpegBytes([4, 5, 6]);
+                const dirItems = [];
+                let seq = 1;
+                const uploadTimes = [];
+                const cropStub = vi.fn(async () => ({ bytes, mimeType: "image/jpeg", cropped: true }));
+                const offline = {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async () => ({ items: dirItems, hasMore: false })),
+                    uploadAsset: vi.fn(async (_id, file) => {
+                        uploadTimes.push({ name: file.filename, at: Date.now() });
+                        const fileId = `t-${seq++}`;
+                        dirItems.push({ fileId, name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
+                        return { success: true, fileId };
+                    }),
+                };
+                const http = { request: vi.fn(async () => ({ data: bytes, responseHeaders: "content-type: image/jpeg" })) };
+                const svc = new OneOneFiveScrapeService({ http, offline, movie: {}, cropPortraitPoster: cropStub, assetUploadIntervalMs: 150 });
+
+                const startAt = Date.now();
+                const secondTimer = waitForTimerArmed();
+                const promise = svc.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["SSIS-901.mp4"],
+                    movieRef: { carNum: "SSIS-901" },
+                    meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                    settings: { enableThumb: false, enableExtrafanart: false },
+                });
+
+                // First upload starts with zero delay and arms the 150ms timer before the second upload
+                expect(await secondTimer).toBe(150);
+                expect(uploadTimes).toHaveLength(1);
+                expect(uploadTimes[0].at - startAt).toBe(0);
+
+                await vi.advanceTimersByTimeAsync(149);
+                expect(uploadTimes).toHaveLength(1);
+
+                const thirdTimer = waitForTimerArmed();
+                await vi.advanceTimersByTimeAsync(1);
+                expect(await thirdTimer).toBe(150);
+                expect(uploadTimes).toHaveLength(2);
+                expect(uploadTimes[1].at - uploadTimes[0].at).toBe(150);
+
+                await vi.advanceTimersByTimeAsync(150);
+                const res = await promise;
+                expect(res.uploadedCount).toBe(3);
+                expect(uploadTimes[2].at - uploadTimes[1].at).toBe(150);
+                expect(timerArmed).toEqual([150, 150]);
+
+                // Abort while waiting on throttle timer clears timer immediately and attaches summary
+                const controller = new AbortController();
+                const abortDir = [];
+                let abortSeq = 1;
+                const offlineAbort = {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async () => ({ items: abortDir, hasMore: false })),
+                    uploadAsset: vi.fn(async (_id, file) => {
+                        const fileId = `a-${abortSeq++}`;
+                        abortDir.push({ fileId, name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
+                        return { success: true, fileId };
+                    }),
+                };
+                const svcAbort = new OneOneFiveScrapeService({ http, offline: offlineAbort, movie: {}, cropPortraitPoster: cropStub, assetUploadIntervalMs: 500 });
+                const abortTimer = waitForTimerArmed();
+                const abortPromise = svcAbort.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["SSIS-902.mp4"],
+                    movieRef: { carNum: "SSIS-902" },
+                    meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                    settings: { enableThumb: false, enableExtrafanart: false },
+                    scope: {
+                        signal: controller.signal,
+                        assertActive() {
+                            if (controller.signal.aborted) throw controller.signal.reason;
+                        },
+                    },
+                });
+                const abortAssertion = expect(abortPromise).rejects.toMatchObject({
+                    name: "AbortError",
+                    scrapeSummary: {
+                        status: "failed",
+                        uploadedCount: 1,
+                        skippedCount: 0,
+                    },
+                });
+                expect(await abortTimer).toBe(500);
+                expect(offlineAbort.uploadAsset).toHaveBeenCalledTimes(1);
+                expect(vi.getTimerCount()).toBe(1);
+                controller.abort(Object.assign(new Error("user cancelled"), { name: "AbortError", code: "ABORTED" }));
+                expect(vi.getTimerCount()).toBe(0);
+                await abortAssertion;
+            } finally {
+                setTimeoutSpy.mockRestore();
+                vi.useRealTimers();
+            }
+        });
+
+        it("short-circuits remaining uploads on OSS 403 while preserving prior TIMEOUT warning, counts, and strict whitelist redaction", async () => {
+            const bytes = makeJpegBytes([7, 8, 9]);
+            const oss403 = new JhsError("OPERATION_FAILED", "OSS 签名校验失败（HTTP 403）", {
+                source: "one115",
+                retryable: false,
+                details: {
+                    status: 403,
+                    domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com",
+                    step: "upload-oss",
+                    ossCode: "SignatureDoesNotMatch",
+                    ossRequestId: "66A1-2B3C",
+                    responseClass: "xml",
+                    stringToSign: "SECRET_STRING_TO_SIGN",
+                    signatureProvided: "SECRET_SIG",
+                    ossAccessKeyId: "SECRET_AK",
+                    rawMessage: "forbidden xml detail",
+                },
+            });
+
+            // Case A: movie.nfo TIMEOUT -> poster.jpg OSS 403 -> status "failed", preserves both warnings, skips fanart/thumb/extrafanart
+            const attemptedA = [];
+            const offlineA = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+                createFolder: vi.fn(),
+                uploadAsset: vi.fn(async (_id, file) => {
+                    attemptedA.push(file.filename);
+                    if (file.filename === "movie.nfo") {
+                        throw new JhsError("TIMEOUT", "上传超时", { source: "one115", retryable: true });
+                    }
+                    throw oss403;
+                }),
+            };
+            const http = { request: vi.fn(async () => ({ data: bytes, responseHeaders: "content-type: image/jpeg" })) };
+            const svcA = new OneOneFiveScrapeService({ http, offline: offlineA, movie: {}, assetUploadIntervalMs: 0 });
+            const resA = await svcA.scrapeTarget({
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["JQJ-020.mp4"],
+                movieRef: { carNum: "JQJ-020" },
+                meta: {
+                    title: "Title",
+                    coverUrl: "https://img.example.com/cover.jpg",
+                    stills: ["https://img.example.com/s1.jpg"],
+                },
+                settings: { enableThumb: true, enableExtrafanart: true },
+            });
+            expect(attemptedA).toEqual(["movie.nfo", "poster.jpg"]);
+            expect(offlineA.createFolder).not.toHaveBeenCalled();
+            expect(resA.status).toBe("failed");
+            expect(resA.uploadedCount).toBe(0);
+            expect(resA.skippedCount).toBe(0);
+            expect(resA.warnings.some((w) => w.includes("movie.nfo") && w.includes("上传超时"))).toBe(true);
+            const ossWarn = resA.warnings.find((w) => w.includes("poster.jpg")) ?? "";
+            expect(ossWarn).toContain("upload-oss");
+            expect(ossWarn).toContain("fhnfile.oss-cn-shenzhen.aliyuncs.com");
+            expect(ossWarn).toContain("HTTP 403");
+            expect(ossWarn).toContain("SignatureDoesNotMatch");
+            expect(ossWarn).toContain("req=66A1-2B3C");
+            expect(ossWarn).toContain("xml");
+            expect(ossWarn).not.toMatch(/SECRET_STRING_TO_SIGN|SECRET_SIG|SECRET_AK|forbidden xml detail/);
+
+            // Case B: movie.nfo uploaded -> poster.jpg OSS 403 -> status "partial", preserves uploadedCount=1
+            const dirB = [];
+            const attemptedB = [];
+            const offlineB = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: dirB, hasMore: false })),
+                createFolder: vi.fn(),
+                uploadAsset: vi.fn(async (_id, file) => {
+                    attemptedB.push(file.filename);
+                    if (file.filename === "movie.nfo") {
+                        dirB.push({ fileId: "nfo-1", name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
+                        return { success: true, fileId: "nfo-1" };
+                    }
+                    throw oss403;
+                }),
+            };
+            const svcB = new OneOneFiveScrapeService({ http, offline: offlineB, movie: {}, assetUploadIntervalMs: 0 });
+            const resB = await svcB.scrapeTarget({
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["JQJ-021.mp4"],
+                movieRef: { carNum: "JQJ-021" },
+                meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                settings: { enableThumb: true, enableExtrafanart: true },
+            });
+            expect(attemptedB).toEqual(["movie.nfo", "poster.jpg"]);
+            expect(offlineB.createFolder).not.toHaveBeenCalled();
+            expect(resB.status).toBe("partial");
+            expect(resB.uploadedCount).toBe(1);
+            expect(resB.skippedCount).toBe(0);
+            expect(resB.warnings.some((w) => w.includes("SignatureDoesNotMatch"))).toBe(true);
+
+            // Case C: formatWarning strips malicious details and XML tag secrets
+            const dirtyErr = new JhsError(
+                "OPERATION_FAILED",
+                "fail <StringToSign>LEAK1</StringToSign> <SignatureProvided>LEAK2</SignatureProvided> <OSSAccessKeyId>LEAK3</OSSAccessKeyId> <Message>LEAK4</Message>",
+                {
+                    details: {
+                        step: "bad-step",
+                        domain: "evil.com/path?sig=LEAK5",
+                        status: 999,
+                        ossCode: "Bad_Code!",
+                        ossRequestId: "bad req id!",
+                        responseClass: "script",
+                    },
+                },
+            );
+            const offlineC = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+                uploadAsset: vi.fn(async () => { throw dirtyErr; }),
+            };
+            const svcC = new OneOneFiveScrapeService({ http, offline: offlineC, movie: {}, assetUploadIntervalMs: 0 });
+            const resC = await svcC.scrapeTarget({
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["JQJ-022.mp4"],
+                movieRef: { carNum: "JQJ-022" },
+                meta: { title: "Title" },
+                settings: { enableThumb: false },
+            });
+            const joinedC = resC.warnings.join("\n");
+            expect(joinedC).not.toMatch(/LEAK1|LEAK2|LEAK3|LEAK4|LEAK5|bad-step|Bad_Code|bad req id|script|999/);
+        });
+
+        it("attaches frozen scrapeSummary to propagated errors and wraps non-extensible errors without losing fields", async () => {
+            const bytes = makeJpegBytes([2, 4, 6]);
+            const http = { request: vi.fn(async () => ({ data: bytes, responseHeaders: "content-type: image/jpeg" })) };
+
+            // Case 1: extensible error gets frozen scrapeSummary attached in place
+            const authErr = new JhsError("AUTH_REQUIRED", "登录态失效", {
+                source: "one115",
+                retryable: false,
+                details: { status: 401, step: "upload-init" },
+            });
+            const offlineAuth = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+                uploadAsset: vi.fn(async (_id, file) => {
+                    if (file.filename === "movie.nfo") {
+                        throw new JhsError("TIMEOUT", "NFO 超时", { source: "one115", retryable: true });
+                    }
+                    throw authErr;
+                }),
+            };
+            const svcAuth = new OneOneFiveScrapeService({ http, offline: offlineAuth, movie: {}, assetUploadIntervalMs: 0 });
+            let caughtAuth;
+            try {
+                await svcAuth.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["SSIS-903.mp4"],
+                    movieRef: { carNum: "SSIS-903" },
+                    meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                    settings: { enableThumb: false },
+                });
+            } catch (err) {
+                caughtAuth = err;
+            }
+            expect(caughtAuth).toBe(authErr);
+            expect(Object.isFrozen(caughtAuth.scrapeSummary)).toBe(true);
+            expect(Object.isFrozen(caughtAuth.scrapeSummary.warnings)).toBe(true);
+            expect(caughtAuth.scrapeSummary.status).toBe("failed");
+            expect(caughtAuth.scrapeSummary.uploadedCount).toBe(0);
+            expect(caughtAuth.scrapeSummary.skippedCount).toBe(0);
+            expect(caughtAuth.scrapeSummary.warnings.some((w) => w.includes("movie.nfo") && w.includes("NFO 超时"))).toBe(true);
+            expect(caughtAuth.scrapeSummary.warnings.some((w) => w.includes("poster.jpg") && w.includes("upload-init"))).toBe(true);
+
+            // Case 2: non-extensible frozen error is wrapped while preserving code, retryable, details
+            const dirItems = [];
+            const frozenErr = Object.freeze(Object.assign(new Error("频控限制"), {
+                name: "RateLimitError",
+                code: "RATE_LIMITED",
+                retryable: true,
+                source: "one115",
+                details: Object.freeze({ status: 429, step: "upload-oss" }),
+            }));
+            const offlineFrozen = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async () => ({ items: dirItems, hasMore: false })),
+                uploadAsset: vi.fn(async (_id, file) => {
+                    if (file.filename === "movie.nfo") {
+                        dirItems.push({ fileId: "nfo-ok", name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
+                        return { success: true, fileId: "nfo-ok" };
+                    }
+                    throw frozenErr;
+                }),
+            };
+            const svcFrozen = new OneOneFiveScrapeService({ http, offline: offlineFrozen, movie: {}, assetUploadIntervalMs: 0 });
+            let caughtFrozen;
+            try {
+                await svcFrozen.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["SSIS-904.mp4"],
+                    movieRef: { carNum: "SSIS-904" },
+                    meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                    settings: { enableThumb: false },
+                });
+            } catch (err) {
+                caughtFrozen = err;
+            }
+            expect(caughtFrozen).toBeInstanceOf(Error);
+            expect(caughtFrozen).not.toBe(frozenErr);
+            expect(caughtFrozen.code).toBe("RATE_LIMITED");
+            expect(caughtFrozen.retryable).toBe(true);
+            expect(caughtFrozen.source).toBe("one115");
+            expect(caughtFrozen.details).toEqual({ status: 429, step: "upload-oss" });
+            expect(Object.isFrozen(caughtFrozen.scrapeSummary)).toBe(true);
+            expect(caughtFrozen.scrapeSummary.status).toBe("failed");
+            expect(caughtFrozen.scrapeSummary.uploadedCount).toBe(1);
+            expect(caughtFrozen.scrapeSummary.skippedCount).toBe(0);
+            expect(caughtFrozen.scrapeSummary.warnings.some((w) => w.includes("poster.jpg") && w.includes("upload-oss"))).toBe(true);
+        });
+
+        it("redacts Basic auth, relative OSS query secrets, attributed/unclosed XML tags linearly, and handles 2000 unclosed tags quickly", async () => {
+            const runScrapeWithError = async (message) => {
+                const offline = {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+                    uploadAsset: vi.fn(async () => {
+                        throw new JhsError("OPERATION_FAILED", message, { source: "one115" });
+                    }),
+                };
+                const svc = new OneOneFiveScrapeService({ http: {}, offline, movie: {}, assetUploadIntervalMs: 0 });
+                const res = await svc.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["JQJ-030.mp4"],
+                    movieRef: { carNum: "JQJ-030" },
+                    meta: { title: "Title" },
+                    settings: { enableThumb: false },
+                });
+                return res.warnings.join("\n");
+            };
+
+            const basicWarn = await runScrapeWithError("auth failed Basic dXNlcjpzZWNyZXQ=");
+            expect(basicWarn).toContain("Basic [REDACTED]");
+            expect(basicWarn).not.toContain("dXNlcjpzZWNyZXQ=");
+
+            const queryWarn = await runScrapeWithError(
+                "POST /upload?OSSAccessKeyId=AKSECRET&x-oss-security-token=TOKSECRET&policy=POLSECRET&Signature=SIGSECRET failed",
+            );
+            expect(queryWarn).not.toMatch(/AKSECRET|TOKSECRET|POLSECRET|SIGSECRET/);
+            expect(queryWarn).toContain("OSSAccessKeyId=[REDACTED]");
+            expect(queryWarn).toContain("x-oss-security-token=[REDACTED]");
+            expect(queryWarn).toContain("policy=[REDACTED]");
+            expect(queryWarn).toContain("Signature=[REDACTED]");
+
+            const attrXmlWarn = await runScrapeWithError('oss <Message attr="x">XMLATTR</Message> tail');
+            expect(attrXmlWarn).not.toContain("XMLATTR");
+            expect(attrXmlWarn).toContain("tail");
+
+            const unclosedXmlWarn = await runScrapeWithError("oss <Message>XMLUNCLOSED");
+            expect(unclosedXmlWarn).not.toContain("XMLUNCLOSED");
+
+            const manyUnclosed = "<Message>".repeat(2000) + "UNCLOSED_SECRET";
+            const startMs = Date.now();
+            const manyWarn = await runScrapeWithError(manyUnclosed);
+            expect(Date.now() - startMs).toBeLessThan(500);
+            expect(manyWarn).not.toContain("UNCLOSED_SECRET");
+
+            const manyOpenNoClose = "<Message ".repeat(2000) + "OPEN_SECRET";
+            const startOpenMs = Date.now();
+            const manyOpenWarn = await runScrapeWithError(manyOpenNoClose);
+            expect(Date.now() - startOpenMs).toBeLessThan(500);
+            expect(manyOpenWarn).not.toContain("OPEN_SECRET");
+        });
+
+        it("wraps non-AbortError signal.reason as ABORTED, defaults assetUploadIntervalMs to 150, and still verifies blank accountId", async () => {
+            // 1. Blank accountId with skipAccountPrecheck: true still calls verifyAccount and rejects AUTH_REQUIRED
+            const offlineBlank = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "" })),
+                listDirectory: vi.fn(),
+                uploadAsset: vi.fn(),
+                deleteFiles: vi.fn(),
+            };
+            const svcBlank = new OneOneFiveScrapeService({ http: {}, offline: offlineBlank, movie: {} });
+            await expect(svcBlank.uploadVerifiedAsset({
+                accountId: "   ",
+                folderId: "200",
+                filename: "poster.jpg",
+                bytes: makeJpegBytes([1]),
+                prelistedItems: [],
+                skipAccountPrecheck: true,
+            })).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+            expect(offlineBlank.getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(offlineBlank.uploadAsset).not.toHaveBeenCalled();
+
+            // 2. Omitting assetUploadIntervalMs defaults to 150ms, and non-AbortError signal.reason aborts immediately as ABORTED
+            vi.useFakeTimers();
+            const timerArmed = [];
+            let onTimerArmed = null;
+            const origSetTimeout = globalThis.setTimeout;
+            const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation((fn, delay, ...args) => {
+                timerArmed.push(delay);
+                const handle = origSetTimeout(fn, delay, ...args);
+                onTimerArmed?.(delay);
+                return handle;
+            });
+            const waitForTimerArmed = () => new Promise((resolve) => {
+                onTimerArmed = (delay) => {
+                    onTimerArmed = null;
+                    resolve(delay);
+                };
+            });
+            try {
+                const bytes = makeJpegBytes([3, 5, 7]);
+                const dirItems = [];
+                let seq = 1;
+                const controller = new AbortController();
+                const offline = {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async () => ({ items: dirItems, hasMore: false })),
+                    uploadAsset: vi.fn(async (_id, file) => {
+                        const fileId = `c-${seq++}`;
+                        dirItems.push({ fileId, name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
+                        return { success: true, fileId };
+                    }),
+                };
+                const http = { request: vi.fn(async () => ({ data: bytes, responseHeaders: "content-type: image/jpeg" })) };
+                const cropStub = vi.fn(async () => ({ bytes, mimeType: "image/jpeg", cropped: true }));
+                const svcDefault = new OneOneFiveScrapeService({ http, offline, movie: {}, cropPortraitPoster: cropStub });
+
+                const firstTimer = waitForTimerArmed();
+                const promise = svcDefault.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["SSIS-905.mp4"],
+                    movieRef: { carNum: "SSIS-905" },
+                    meta: { title: "Title", coverUrl: "https://img.example.com/cover.jpg" },
+                    settings: { enableThumb: false, enableExtrafanart: false },
+                    scope: {
+                        signal: controller.signal,
+                        assertActive() {
+                            if (controller.signal.aborted) throw controller.signal.reason;
+                        },
+                    },
+                });
+                const abortAssertion = expect(promise).rejects.toMatchObject({
+                    code: "ABORTED",
+                    scrapeSummary: {
+                        status: "failed",
+                        uploadedCount: 1,
+                        skippedCount: 0,
+                    },
+                });
+                expect(await firstTimer).toBe(150);
+                expect(timerArmed).toEqual([150]);
+                expect(offline.uploadAsset).toHaveBeenCalledTimes(1);
+                controller.abort(new Error("custom-cancel"));
+                expect(vi.getTimerCount()).toBe(0);
+                await abortAssertion;
+                expect(offline.uploadAsset).toHaveBeenCalledTimes(1);
+            } finally {
+                setTimeoutSpy.mockRestore();
+                vi.useRealTimers();
+            }
         });
     });
 });
