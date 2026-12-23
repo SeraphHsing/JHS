@@ -2,6 +2,7 @@
 
 import { isAbortError, JhsError } from "../core/jhs-error.js";
 import { normalizeMovieCarNum } from "../core/movie-identity.js";
+import { redactSensitiveXmlTags } from "../core/one-one-five-diagnostic-redact.js";
 import { is115Fc2Code } from "../core/one-one-five-organize-rules.js";
 import {
     build115MovieNfoXml,
@@ -23,7 +24,6 @@ const OSS_REQUEST_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
 const UPLOAD_STEPS = new Set(["upload-init", "upload-oss"]);
 const RESPONSE_CLASSES = new Set(["xml", "json", "html", "other"]);
 const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
-const SENSITIVE_XML_TAG_HEAD_PATTERN = /^<(StringToSign|SignatureProvided|OSSAccessKeyId|Message)(?=[\s>/]|$)/i;
 const SENTINEL_TITLE_PATTERN = /^(?:无标题|loading(?:\.\.\.|…)?|加载中(?:\.\.\.|…)?)$/i;
 const PLACEHOLDER_URL_PATTERN = /\/(?:loading|placeholder|no[-_]?image|actor_unknow|default[-_]?cover)(?:[._/?#-]|$)/i;
 const PRIVATE_IPV4_PATTERNS = [
@@ -426,64 +426,6 @@ function toAbortError(reason) {
         retryable: false,
         cause: reason,
     });
-}
-
-/** Linear single-pass redaction for sensitive OSS XML tags (attributed, closed, or unclosed).
- * @param {string} text
- * @returns {string}
- */
-function redactSensitiveXmlTags(text) {
-    if (!text.includes("<")) return text;
-    const lower = text.toLowerCase();
-    let out = "";
-    let cursor = 0;
-    while (cursor < text.length) {
-        const openIdx = text.indexOf("<", cursor);
-        if (openIdx === -1) {
-            out += text.slice(cursor);
-            break;
-        }
-        const match = SENSITIVE_XML_TAG_HEAD_PATTERN.exec(text.slice(openIdx, openIdx + 24));
-        if (!match) {
-            out += text.slice(cursor, openIdx + 1);
-            cursor = openIdx + 1;
-            continue;
-        }
-        const tagName = match[1];
-        const openEnd = text.indexOf(">", openIdx + 1 + tagName.length);
-        out += text.slice(cursor, openIdx);
-        if (openEnd === -1) {
-            out += `<${tagName}>[REDACTED]</${tagName}>`;
-            cursor = text.length;
-            break;
-        }
-        if (text[openEnd - 1] === "/") {
-            out += text.slice(openIdx, openEnd + 1);
-            cursor = openEnd + 1;
-            continue;
-        }
-        const closeNeedle = `</${tagName.toLowerCase()}`;
-        let searchFrom = openEnd + 1;
-        let closeEnd = -1;
-        while (searchFrom < lower.length) {
-            const closeIdx = lower.indexOf(closeNeedle, searchFrom);
-            if (closeIdx === -1) break;
-            let afterName = closeIdx + closeNeedle.length;
-            while (afterName < lower.length && /\s/.test(lower[afterName])) afterName += 1;
-            if (lower[afterName] === ">") {
-                closeEnd = afterName;
-                break;
-            }
-            searchFrom = closeIdx + closeNeedle.length;
-        }
-        out += `<${tagName}>[REDACTED]</${tagName}>`;
-        if (closeEnd === -1) {
-            cursor = text.length;
-            break;
-        }
-        cursor = closeEnd + 1;
-    }
-    return out;
 }
 
 /** @param {number} ms @param {any} scope @returns {Promise<void>} */

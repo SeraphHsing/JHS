@@ -1590,6 +1590,43 @@ describe("OneOneFiveScrapeService", () => {
             expect(manyOpenWarn).not.toContain("OPEN_SECRET");
         });
 
+        it("redacts AWSAccessKeyId, self-closing attributed tags, and nested same-name XML tags while preserving non-target tags", async () => {
+            const runScrapeWithError = async (message) => {
+                const offline = {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+                    uploadAsset: vi.fn(async () => {
+                        throw new JhsError("OPERATION_FAILED", message, { source: "one115" });
+                    }),
+                };
+                const svc = new OneOneFiveScrapeService({ http: {}, offline, movie: {}, assetUploadIntervalMs: 0 });
+                const res = await svc.scrapeTarget({
+                    accountId: "1001",
+                    targetFolderId: "200",
+                    videoNames: ["JQJ-031.mp4"],
+                    movieRef: { carNum: "JQJ-031" },
+                    meta: { title: "Title" },
+                    settings: { enableThumb: false },
+                });
+                return res.warnings.join("\n");
+            };
+
+            const awsWarn = await runScrapeWithError("<AWSAccessKeyId>SECRET</AWSAccessKeyId>");
+            expect(awsWarn).toContain("<AWSAccessKeyId>[REDACTED]</AWSAccessKeyId>");
+            expect(awsWarn).not.toContain("SECRET");
+
+            const selfClosingWarn = await runScrapeWithError('<OSSAccessKeyId id="SECRET"/>');
+            expect(selfClosingWarn).toContain("<OSSAccessKeyId>[REDACTED]</OSSAccessKeyId>");
+            expect(selfClosingWarn).not.toContain("SECRET");
+
+            const nonTargetWarn = await runScrapeWithError("<StringToSignBytes>KEEP</StringToSignBytes>");
+            expect(nonTargetWarn).toContain("<StringToSignBytes>KEEP</StringToSignBytes>");
+
+            const nestedWarn = await runScrapeWithError("<Message>outer<Message>inner</Message>SECRET_OUTER</Message>");
+            expect(nestedWarn).toContain("<Message>[REDACTED]</Message>");
+            expect(nestedWarn).not.toContain("SECRET_OUTER");
+        });
+
         it("wraps non-AbortError signal.reason as ABORTED, defaults assetUploadIntervalMs to 150, and still verifies blank accountId", async () => {
             // 1. Blank accountId with skipAccountPrecheck: true still calls verifyAccount and rejects AUTH_REQUIRED
             const offlineBlank = {
