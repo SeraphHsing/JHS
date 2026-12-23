@@ -574,3 +574,50 @@ it("converges searchFolders offset>0 empty page safely to hasMore=false", async 
         scanned: 0,
     });
 });
+
+it("prefers exact Unix tp/te timestamps over formatted t/create_time in search entries and searchFolders", async () => {
+    const entries = normalize115SearchEntries({
+        data: [
+            { fid: "1", pid: "10", pc: "pc-1", n: "A.mp4", tp: "1797928911", te: "1797929446", t: "2026-12-22 16:36" },
+            { fid: "2", pid: "10", n: "A.srt", tp: "0", te: " 1797929446 ", t: "2026-12-22" },
+            { fid: "0", pid: "10", cid: "20", n: "DIR-A", tp: "", te: "1797929500", t: "2026-12-22" },
+            { fid: "3", pid: "10", n: "B.srt", tp: "0", te: "0", t: "0", create_time: "0" },
+        ],
+    });
+    expect(entries.videos[0].createTime).toBe("1797928911");
+    expect(entries.subtitles[0].createTime).toBe("1797929446");
+    expect(entries.folders[0].createTime).toBe("1797929500");
+    expect(entries.subtitles[1].createTime).toBe("");
+
+    const adapter = createOne115Adapter({
+        request: vi.fn(async () => ({
+            status: 200,
+            data: {
+                count: 2,
+                data: [
+                    { cid: "30", pid: "10", n: "F1", tp: "1797928911", te: "1797929446", t: "2026-12-22 16:36" },
+                    { cid: "31", pid: "10", n: "F2", tp: "0", t: "2026-12-22", create_time: "1734850100" },
+                ],
+            },
+        })),
+    });
+    const folders = await adapter.searchFolders("F");
+    expect(folders.items.map((item) => item.createTime)).toEqual(["1797928911", "1734850100"]);
+});
+
+it("forwards only valid numeric cid options in searchFilePage", async () => {
+    const request = vi.fn(async () => ({ status: 200, data: { count: 0, data: [] } }));
+    const adapter = createOne115Adapter({ request }, { searchMinIntervalMs: 0 });
+
+    await adapter.searchFilePage("ABC-1", { cid: "12345" });
+    await adapter.searchFilePage("ABC-1", { cid: " 123 " });
+    await adapter.searchFilePage("ABC-1", { cid: 67890 });
+    await adapter.searchFilePage("ABC-1", { cid: 0 });
+    for (const invalidCid of ["", "   ", "abc", "-1", "12.5", 12.5, undefined, null]) {
+        await adapter.searchFilePage("ABC-1", { cid: invalidCid });
+    }
+    await adapter.searchFolders("F", { cid: "12345" });
+
+    const cids = request.mock.calls.map(([options]) => new URL(options.url).searchParams.get("cid"));
+    expect(cids).toEqual(["12345", "123", "67890", "0", null, null, null, null, null, null, null, null, null]);
+});

@@ -11,6 +11,7 @@ const AUTH_HTML_PAGE_PATTERN = /(?:<title[^>]*>[^<]*(?:登录|login)|passport\.1
 const CAPTCHA_HTML_PATTERN = /<script\b[^>]*>[\s\S]*?captcha[\s\S]*?<\/script>|captchaapi\.115\.com/i;
 const OSS_CODE_PATTERN = /^[A-Za-z0-9]{1,64}$/;
 const OSS_REQUEST_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const UNIX_TIMESTAMP_PATTERN = /^\d{9,13}$/;
 /** @type {Readonly<Record<string, string>>} */
 const OSS_403_SAFE_MESSAGES = Object.freeze({
     SignatureDoesNotMatch: "OSS 签名校验失败（HTTP 403）",
@@ -166,6 +167,25 @@ export function parse115ResponseOrThrow(response) {
         throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
     }
     return /** @type {any} */ (response.data);
+}
+
+/** Pick the most precise 115 creation timestamp, preferring Unix tp/te over formatted t/create_time.
+ * @param {any} item
+ * @returns {string}
+ */
+export function pick115CreateTime(item) {
+    const candidates = [item?.tp, item?.te, item?.t, item?.create_time];
+    for (const raw of candidates) {
+        if (raw == null || typeof raw === "boolean") continue;
+        const text = String(raw).trim();
+        if (UNIX_TIMESTAMP_PATTERN.test(text) && Number(text) > 0) return text;
+    }
+    for (const raw of candidates) {
+        if (raw == null || typeof raw === "boolean") continue;
+        const text = String(raw).trim();
+        if (text && text !== "0") return text;
+    }
+    return "";
 }
 
 /** @param {any} response @param {string} targetUrl */

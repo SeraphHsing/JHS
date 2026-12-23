@@ -1,7 +1,7 @@
 // @ts-check
 import { JhsError } from "../../core/jhs-error.js";
 import { SUBTITLE_EXTENSIONS, SUBTITLE_MAX_BYTES, subtitleFilename } from "../../core/subtitle-asset.js";
-import { classify115OfflineError, extractErrorMessage, isErrorPayload, parse115ResponseOrThrow, parseOss403Error } from "./response-parser.js";
+import { classify115OfflineError, extractErrorMessage, isErrorPayload, parse115ResponseOrThrow, parseOss403Error, pick115CreateTime } from "./response-parser.js";
 
 /** @param {unknown} error @param {"upload-init" | "upload-oss"} step */
 function withUploadStep(error, step) {
@@ -102,8 +102,7 @@ export async function list115Directory(http, folderId, options = {}) {
     if (!data || !Array.isArray(data.data) || data.data.length > limit) throw new TypeError("115 目录读取失败");
     const items = data.data.map((/** @type {any} */ item) => {
         const isFolder = !item.fid;
-        const rawTime = item.t ?? item.create_time;
-        const createTime = rawTime != null && String(rawTime).trim() !== "" ? String(rawTime) : "";
+        const createTime = pick115CreateTime(item);
         return {
             fileId: String(item.fid || ""),
             folderId: String(isFolder ? (item.cid || item.pid || folderId) : (item.pid || item.cid || folderId)),
@@ -115,7 +114,7 @@ export async function list115Directory(http, folderId, options = {}) {
             ...(createTime ? { createTime } : {}),
         };
     });
-    if (data.count == null || data.count === "" || typeof data.count === "boolean") throw new TypeError("115 目录分页信息无效");
+    if (data.count == null || typeof data.count === "boolean" || (typeof data.count === "string" && !data.count.trim())) throw new TypeError("115 目录分页信息无效");
     const nextOffset = offset + items.length, total = Number(data.count);
     if (!Number.isSafeInteger(total) || total < 0 || nextOffset < total && !items.length) throw new TypeError("115 目录分页信息无效");
     const { path, breadcrumbs } = parseBreadcrumbs(data.path, folderId);

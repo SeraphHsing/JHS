@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { JhsError } from "../../src/core/jhs-error.js";
 import { list115Directory, upload115Asset, upload115Subtitle } from "../../src/integrations/one115/file-transfers.js";
 import { classify115OfflineError, createOne115Adapter, normalize115SearchEntries, normalize115SearchResults } from "../../src/integrations/one115/manifest.js";
-import { parseOss403Error } from "../../src/integrations/one115/response-parser.js";
+import { parseOss403Error, pick115CreateTime } from "../../src/integrations/one115/response-parser.js";
 import { ExternalUrlPolicy } from "../../src/services/external-url-policy.js";
 import { HttpService } from "../../src/services/http-service.js";
 import { SubtitleUploadService } from "../../src/services/subtitle-upload-service.js";
@@ -29,6 +29,21 @@ it("ignores malformed, directory, or non-subtitle entries when normalizing searc
         { folderId: "", fileId: "12", name: "ABC-123.SRT", size: 0, createTime: "", isSubtitle: true },
         { folderId: "0", fileId: "13", name: "ABC-123.vtt", size: 0, createTime: "12345", isSubtitle: true },
     ]);
+});
+
+it("picks exact Unix tp/te timestamps before falling back to formatted or legacy fields", () => {
+    expect(pick115CreateTime({ tp: "1797928911", te: "1797929446", t: "2026-12-22 16:36", create_time: "2026-12-22" })).toBe("1797928911");
+    expect(pick115CreateTime({ tp: 1797928436, t: "2026-12-22 16:36" })).toBe("1797928436");
+    expect(pick115CreateTime({ tp: " 1797928436 ", t: "2026-12-22" })).toBe("1797928436");
+    expect(pick115CreateTime({ tp: "0", te: " 1797929446 ", t: "2026-12-22 16:36" })).toBe("1797929446");
+    expect(pick115CreateTime({ tp: "17979284361234", te: "1797928436", t: "2026-12-22" })).toBe("1797928436");
+    expect(pick115CreateTime({ tp: "0000000000", te: "-1", t: "1797928436" })).toBe("1797928436");
+    expect(pick115CreateTime({ tp: "   ", t: "2026-12-22", create_time: 1734850100123 })).toBe("1734850100123");
+    expect(pick115CreateTime({ tp: "0", te: "   ", t: "2026-12-22" })).toBe("2026-12-22");
+    expect(pick115CreateTime({ t: "2026-12-22 16:36" })).toBe("2026-12-22 16:36");
+    expect(pick115CreateTime({ create_time: 12345 })).toBe("12345");
+    expect(pick115CreateTime({ tp: "0", te: "   ", t: "0", create_time: null })).toBe("");
+    expect(pick115CreateTime(null)).toBe("");
 });
 
 it("normalizes duplicate and login-required offline responses", async () => {

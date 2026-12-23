@@ -212,8 +212,8 @@ it("uses responseType text for Step 1 and Step 2 and sets acceptableStatuses [40
     expect([...step2.body.keys()]).toEqual(["name", "key", "policy", "OSSAccessKeyId", "callback", "signature", "success_action_status", "file"]);
 });
 
-it("rejects null, empty, or boolean directory count and attaches optional createTime only when non-empty", async () => {
-    for (const badCount of [null, undefined, "", false, true]) {
+it("rejects null, empty, whitespace, or boolean directory count and attaches optional createTime only when non-empty", async () => {
+    for (const badCount of [null, undefined, "", "   ", "\t\n", false, true]) {
         const request = vi.fn(async () => ({
             data: { state: true, count: badCount, data: [] },
         }));
@@ -223,12 +223,15 @@ it("rejects null, empty, or boolean directory count and attaches optional create
     const request = vi.fn(async () => ({
         data: {
             state: true,
-            count: 4,
+            count: 7,
             data: [
                 { fid: "1", n: "a.mp4", t: 1734850000 },
                 { fid: "2", n: "b.mp4", create_time: "1734850100" },
                 { fid: "3", n: "c.mp4", t: "", create_time: null },
                 { fid: "4", n: "d.mp4" },
+                { fid: "5", n: "e.mp4", tp: "1797928911", te: "1797929446", t: "2026-12-22 16:36" },
+                { fid: "6", n: "f.mp4", tp: "0", te: "1797929446", t: "2026-12-22" },
+                { fid: "7", n: "g.mp4", tp: "0", t: "0", create_time: "0" },
             ],
         },
     }));
@@ -237,6 +240,9 @@ it("rejects null, empty, or boolean directory count and attaches optional create
     expect(result.items[1].createTime).toBe("1734850100");
     expect("createTime" in result.items[2]).toBe(false);
     expect("createTime" in result.items[3]).toBe(false);
+    expect(result.items[4].createTime).toBe("1797928911");
+    expect(result.items[5].createTime).toBe("1797929446");
+    expect("createTime" in result.items[6]).toBe(false);
 
     const stringCountRequest = vi.fn(async () => ({
         data: {

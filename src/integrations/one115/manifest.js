@@ -14,6 +14,7 @@ import {
     extractErrorMessage,
     isErrorPayload,
     parse115ResponseOrThrow,
+    pick115CreateTime,
 } from "./response-parser.js";
 
 export { classify115OfflineError };
@@ -88,7 +89,7 @@ export function normalize115SearchEntries(payload) {
                     folderId,
                     parentFolderId: String(item.pid ?? ""),
                     name,
-                    createTime: String(item.t || item.create_time || ""),
+                    createTime: pick115CreateTime(item),
                     isFolder: true,
                 }));
             }
@@ -101,7 +102,7 @@ export function normalize115SearchEntries(payload) {
                 videoId: String(item.pc || item.pick_code || ""),
                 name,
                 size: Number(item.s || item.size) || 0,
-                createTime: String(item.t || item.create_time || ""),
+                createTime: pick115CreateTime(item),
                 isVideo: true,
             }));
             continue;
@@ -112,7 +113,7 @@ export function normalize115SearchEntries(payload) {
                 fileId: rawFileId,
                 name,
                 size: Number(item.s || item.size) || 0,
-                createTime: String(item.t || item.create_time || ""),
+                createTime: pick115CreateTime(item),
                 isSubtitle: true,
             }));
         }
@@ -356,7 +357,7 @@ export function createOne115Adapter(http, adapterOptions = {}) {
             }
             throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
         },
-        /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean, mediaType?: "video" | string}} [options] */
+        /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean, mediaType?: "video" | string, cid?: string | number}} [options] */
         async searchFilePage(keyword, options = {}) {
             const offset = Math.max(0, Math.trunc(Number(options.offset) || 0));
             const limit = Math.max(1, Math.min(100, Math.trunc(Number(options.limit) || 50)));
@@ -364,6 +365,10 @@ export function createOne115Adapter(http, adapterOptions = {}) {
             url.searchParams.set("search_value", keyword);
             url.searchParams.set("offset", String(offset));
             url.searchParams.set("limit", String(limit));
+            if (options.cid != null) {
+                const cid = String(options.cid).trim();
+                if (/^\d+$/.test(cid)) url.searchParams.set("cid", cid);
+            }
             if (options.mediaType === "video") url.searchParams.set("type", "4");
             await acquireSearchSlot(options.scope);
             const response = await request(url.href, {
@@ -418,7 +423,7 @@ export function createOne115Adapter(http, adapterOptions = {}) {
                     folderId: String(item.cid ?? item.category_id ?? ""),
                     parentFolderId: String(item.pid ?? ""),
                     name: String(item.n || item.file_name || ""),
-                    createTime: String(item.t || item.create_time || ""),
+                    createTime: pick115CreateTime(item),
                 }))
                 .filter((/** @type {{folderId: string, name: string}} */ item) => /^\d+$/.test(item.folderId) && Boolean(item.name)));
             const count = payload.count == null ? null : Number(payload.count);
