@@ -3,6 +3,7 @@ import { JSDOM } from "jsdom";
 import { createAppContext } from "../src/app/create-app-context.js";
 import { SERVICE } from "../src/contracts/tokens.js";
 import { JhsError } from "../src/core/jhs-error.js";
+import { OfflineService } from "../src/services/offline-service.js";
 import { OneOneFiveScrapeService } from "../src/services/one-one-five-scrape-service.js";
 
 function makeJpegBytes(extra = [1, 2, 3, 4]) {
@@ -541,9 +542,11 @@ describe("OneOneFiveScrapeService", () => {
                     items: folderFiles.get(folderId) ?? [],
                     hasMore: false,
                 })),
-                createFolder: vi.fn(async (name, parentId) => {
+                createFolder: vi.fn(async (integrationId, name, parentId, options) => {
+                    expect(integrationId).toBe("one115");
                     expect(name).toBe("extrafanart");
                     expect(parentId).toBe("200");
+                    expect(options?.expectedAccountId).toBe("1001");
                     return { success: true, folderId: "201", name };
                 }),
                 uploadAsset: vi.fn(async (_id, file) => {
@@ -1068,7 +1071,13 @@ describe("OneOneFiveScrapeService", () => {
             const offline = {
                 getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
                 listDirectory: vi.fn(async () => ({ items: dirItems, hasMore: false })),
-                createFolder: vi.fn(async () => ({ success: true, folderId: "501", name: "extrafanart" })),
+                createFolder: vi.fn(async (integrationId, name, parentId, options) => {
+                    expect(integrationId).toBe("one115");
+                    expect(name).toBe("extrafanart");
+                    expect(parentId).toBe("500");
+                    expect(options?.expectedAccountId).toBe("1001");
+                    return { success: true, folderId: "501", name: "extrafanart" };
+                }),
                 uploadAsset: vi.fn(async (_id, file) => {
                     const fileId = `id-${seq++}`;
                     dirItems.push({ fileId, name: file.filename, size: file.bytes.byteLength, sha1: await computeSha1(file.bytes), isFolder: false });
@@ -1716,6 +1725,365 @@ describe("OneOneFiveScrapeService", () => {
                 setTimeoutSpy.mockRestore();
                 vi.useRealTimers();
             }
+        });
+    });
+
+    describe("PR 3-R1 C3.R1.H1 extrafanart createFolder and summary preservation", () => {
+        it("creates extrafanart folder and uploads fanart1.jpg through real OfflineService integration contract", async () => {
+            const jpeg = makeJpegBytes([1, 2, 3]);
+            const croppedPoster = makeJpegBytes([9, 9, 9]);
+            const folderFiles = new Map([["200", []], ["201", []]]);
+            let seq = 1;
+
+            const adapter = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                listDirectory: vi.fn(async (folderId) => ({
+                    items: folderFiles.get(folderId) ?? [],
+                    hasMore: false,
+                })),
+                createFolder: vi.fn(async (name, parentId, context) => {
+                    expect(name).toBe("extrafanart");
+                    expect(parentId).toBe("200");
+                    expect(context?.expectedAccountId).toBe("1001");
+                    return { success: true, folderId: "201", name };
+                }),
+                uploadAsset: vi.fn(async (file) => {
+                    const fileId = `real-${seq++}`;
+                    const list = folderFiles.get(file.folderId) ?? [];
+                    list.push({
+                        fileId,
+                        name: file.filename,
+                        size: file.bytes.byteLength,
+                        sha1: await computeSha1(file.bytes),
+                        isFolder: false,
+                    });
+                    folderFiles.set(file.folderId, list);
+                    return { success: true, fileId };
+                }),
+                deleteFiles: vi.fn(),
+            };
+            const offline = new OfflineService({
+                getAdapter(id) {
+                    if (id !== "one115") throw new Error(`Unknown integration: ${id}`);
+                    return adapter;
+                },
+            });
+            const http = {
+                request: vi.fn(async () => ({ data: jpeg, responseHeaders: "content-type: image/jpeg" })),
+            };
+            const cropStub = vi.fn(async () => ({ bytes: croppedPoster, mimeType: "image/jpeg", cropped: true }));
+            const service = new OneOneFiveScrapeService({ http, offline, movie: {}, cropPortraitPoster: cropStub, assetUploadIntervalMs: 0 });
+
+            const res = await service.scrapeTarget({
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["SSIS-001.mp4"],
+                verified: true,
+                movieRef: { carNum: "SSIS-001" },
+                meta: {
+                    title: "Title",
+                    coverUrl: "https://img.example.com/cover.jpg",
+                    stills: ["https://img.example.com/s1.jpg"],
+                },
+                settings: { enableThumb: true, enableExtrafanart: true, extrafanartCount: 3 },
+            });
+
+            expect(adapter.createFolder).toHaveBeenCalledTimes(1);
+            expect(res.status).toBe("done");
+            expect(res.uploadedCount).toBe(5);
+            expect(folderFiles.get("201").map((i) => i.name)).toEqual(["fanart1.jpg"]);
+        });
+
+        it("preserves prior scrape summary and avoids duplicate warnings when Step 3 fails", async () => {
+            const jpeg = makeJpegBytes([4, 5, 6]);
+            const croppedPoster = makeJpegBytes([7, 8, 9]);
+            const createBaseFixture = ({ getAccountIdentity, createFolder, listDirectory }) => {
+                const folderFiles = new Map([["200", []], ["201", []]]);
+                let seq = 1;
+                const offline = {
+                    getAccountIdentity: getAccountIdentity ?? vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async (id, folderId, ctx) => {
+                        if (listDirectory) return listDirectory(folderId, folderFiles, id, ctx);
+                        return { items: folderFiles.get(folderId) ?? [], hasMore: false };
+                    }),
+                    createFolder,
+                    uploadAsset: vi.fn(async (_id, file) => {
+                        const fileId = `s-${seq++}`;
+                        const list = folderFiles.get(file.folderId) ?? [];
+                        list.push({
+                            fileId,
+                            name: file.filename,
+                            size: file.bytes.byteLength,
+                            sha1: await computeSha1(file.bytes),
+                            isFolder: false,
+                        });
+                        folderFiles.set(file.folderId, list);
+                        return { success: true, fileId };
+                    }),
+                    deleteFiles: vi.fn(),
+                };
+                const http = {
+                    request: vi.fn(async (opts) => {
+                        if (opts.url.includes("broken-cover")) {
+                            return { data: new TextEncoder().encode("<html>404</html>").buffer, responseHeaders: "content-type: text/html" };
+                        }
+                        return { data: jpeg, responseHeaders: "content-type: image/jpeg" };
+                    }),
+                };
+                const cropStub = vi.fn(async () => ({ bytes: croppedPoster, mimeType: "image/jpeg", cropped: true }));
+                return new OneOneFiveScrapeService({ http, offline, movie: {}, cropPortraitPoster: cropStub, assetUploadIntervalMs: 0 });
+            };
+            const targetInput = {
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["SSIS-001.mp4"],
+                verified: true,
+                movieRef: { carNum: "SSIS-001" },
+                meta: {
+                    title: "Title",
+                    coverUrl: "https://img.example.com/broken-cover.jpg",
+                    stills: ["https://img.example.com/s1.jpg"],
+                },
+                settings: { enableThumb: true, enableExtrafanart: true, extrafanartCount: 3 },
+            };
+
+            // Non-fatal branch: createFolder throws ordinary Error -> partial with prior warning, no duplicate fallback warning
+            const svcCreateBoom = createBaseFixture({
+                createFolder: vi.fn(async () => {
+                    throw new Error("boom");
+                }),
+            });
+            const resCreateBoom = await svcCreateBoom.scrapeTarget(targetInput);
+            expect(resCreateBoom.status).toBe("partial");
+            expect(resCreateBoom.uploadedCount).toBe(4);
+            expect(resCreateBoom.warnings.some((w) => !w.includes("extrafanart"))).toBe(true);
+            expect(resCreateBoom.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("boom"))).toBe(true);
+            expect(resCreateBoom.warnings.some((w) => w.includes("未能创建或定位 extrafanart 目录"))).toBe(false);
+
+            // Non-fatal branch: listDirectory throws ordinary Error -> partial with prior warning, no duplicate fallback warning
+            const svcListBoom = createBaseFixture({
+                createFolder: vi.fn(async () => ({ success: true, folderId: "201", name: "extrafanart" })),
+                listDirectory: (folderId, folderFiles) => {
+                    if (folderId === "201") throw new Error("list boom");
+                    return { items: folderFiles.get(folderId) ?? [], hasMore: false };
+                },
+            });
+            const resListBoom = await svcListBoom.scrapeTarget(targetInput);
+            expect(resListBoom.status).toBe("partial");
+            expect(resListBoom.uploadedCount).toBe(4);
+            expect(resListBoom.warnings.some((w) => !w.includes("extrafanart"))).toBe(true);
+            expect(resListBoom.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("list boom"))).toBe(true);
+            expect(resListBoom.warnings.some((w) => w.includes("未能创建或定位 extrafanart 目录"))).toBe(false);
+
+            // Propagatable branch: createFolder throws AUTH_REQUIRED -> rethrows with frozen scrapeSummary
+            const svcAuth = createBaseFixture({
+                createFolder: vi.fn(async () => {
+                    throw new JhsError("AUTH_REQUIRED", "登录态失效");
+                }),
+            });
+            let authError = null;
+            try {
+                await svcAuth.scrapeTarget(targetInput);
+            } catch (err) {
+                authError = err;
+            }
+            expect(authError).toMatchObject({ code: "AUTH_REQUIRED" });
+            expect(Object.isFrozen(authError.scrapeSummary)).toBe(true);
+            expect(Object.isFrozen(authError.scrapeSummary.warnings)).toBe(true);
+            expect(authError.scrapeSummary.status).toBe("failed");
+            expect(authError.scrapeSummary.uploadedCount).toBe(4);
+            expect(authError.scrapeSummary.warnings.some((w) => !w.includes("extrafanart"))).toBe(true);
+            expect(authError.scrapeSummary.warnings.some((w) => w.includes("准备 extrafanart 目录失败"))).toBe(true);
+
+            // Propagatable branch: Step 3 verifyAccount detects account switch -> rethrows with frozen scrapeSummary
+            let idCalls = 0;
+            const svcSwitched = createBaseFixture({
+                getAccountIdentity: vi.fn(async () => {
+                    idCalls += 1;
+                    return { accountId: idCalls === 1 ? "1001" : "2002" };
+                }),
+                createFolder: vi.fn(),
+            });
+            let switchError = null;
+            try {
+                await svcSwitched.scrapeTarget(targetInput);
+            } catch (err) {
+                switchError = err;
+            }
+            expect(switchError).toMatchObject({ code: "SUBMISSION_ACCOUNT_CHANGED" });
+            expect(Object.isFrozen(switchError.scrapeSummary)).toBe(true);
+            expect(Object.isFrozen(switchError.scrapeSummary.warnings)).toBe(true);
+            expect(switchError.scrapeSummary.status).toBe("failed");
+            expect(switchError.scrapeSummary.uploadedCount).toBe(4);
+            expect(switchError.scrapeSummary.warnings.some((w) => !w.includes("extrafanart"))).toBe(true);
+            expect(switchError.scrapeSummary.warnings.some((w) => w.includes("准备 extrafanart 目录失败"))).toBe(true);
+        });
+
+        it("keeps Step 3 branches mutually exclusive for invalid folderId, incomplete pagination, existing folder errors, propagation codes, and redaction", async () => {
+            const jpeg = makeJpegBytes([4, 5, 6]);
+            const croppedPoster = makeJpegBytes([7, 8, 9]);
+            const createFixture = ({ prelisted = [], getAccountIdentity, createFolder, listDirectory, uploadAsset } = {}) => {
+                const folderFiles = new Map([["200", prelisted], ["201", []]]);
+                let seq = 1;
+                const offline = {
+                    getAccountIdentity: getAccountIdentity ?? vi.fn(async () => ({ accountId: "1001" })),
+                    listDirectory: vi.fn(async (id, folderId, ctx) => {
+                        if (listDirectory) return listDirectory(folderId, folderFiles, id, ctx);
+                        return { items: folderFiles.get(folderId) ?? [], hasMore: false };
+                    }),
+                    createFolder: createFolder ?? vi.fn(async () => ({ success: true, folderId: "201", name: "extrafanart" })),
+                    uploadAsset: uploadAsset ?? vi.fn(async (_id, file) => {
+                        const fileId = `e-${seq++}`;
+                        const list = folderFiles.get(file.folderId) ?? [];
+                        list.push({
+                            fileId,
+                            name: file.filename,
+                            size: file.bytes.byteLength,
+                            sha1: await computeSha1(file.bytes),
+                            isFolder: false,
+                        });
+                        folderFiles.set(file.folderId, list);
+                        return { success: true, fileId };
+                    }),
+                    deleteFiles: vi.fn(),
+                };
+                const http = {
+                    request: vi.fn(async (opts) => {
+                        if (opts.url.includes("broken")) {
+                            return { data: new TextEncoder().encode("<html>404</html>").buffer, responseHeaders: "content-type: text/html" };
+                        }
+                        return { data: jpeg, responseHeaders: "content-type: image/jpeg" };
+                    }),
+                };
+                const movie = { resolve: vi.fn(async () => null), detail: vi.fn(async () => null) };
+                const cropStub = vi.fn(async () => ({ bytes: croppedPoster, mimeType: "image/jpeg", cropped: true }));
+                return {
+                    offline,
+                    service: new OneOneFiveScrapeService({ http, offline, movie, cropPortraitPoster: cropStub, assetUploadIntervalMs: 0 }),
+                };
+            };
+            const baseInput = {
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["SSIS-001.mp4"],
+                verified: true,
+                movieRef: { carNum: "SSIS-001" },
+                meta: {
+                    title: "Title",
+                    coverUrl: "https://img.example.com/broken-cover.jpg",
+                    stills: ["https://img.example.com/s1.jpg"],
+                },
+                settings: { enableThumb: true, enableExtrafanart: true, extrafanartCount: 3 },
+            };
+
+            // 1. Non-numeric folderId enters only the else branch
+            const invalidFolder = createFixture({
+                createFolder: vi.fn(async () => ({ success: true, folderId: "abc", name: "extrafanart" })),
+            });
+            const resInvalid = await invalidFolder.service.scrapeTarget(baseInput);
+            expect(resInvalid.status).toBe("partial");
+            expect(resInvalid.uploadedCount).toBe(4);
+            expect(resInvalid.warnings.some((w) => w.includes("未能创建或定位 extrafanart 目录"))).toBe(true);
+            expect(resInvalid.warnings.some((w) => w.includes("准备 extrafanart 目录失败"))).toBe(false);
+            expect(invalidFolder.offline.listDirectory).not.toHaveBeenCalledWith("one115", "abc", expect.anything());
+
+            // 2. Existing extrafanart folder skips second verifyAccount & createFolder, and catch still guards listAllDirectory throw
+            const existingBoom = createFixture({
+                prelisted: [{ folderId: "201", name: "extrafanart", isFolder: true }],
+                listDirectory: (folderId, folderFiles) => {
+                    if (folderId === "201") throw new Error("existing list boom");
+                    return { items: folderFiles.get(folderId) ?? [], hasMore: false };
+                },
+            });
+            const resExisting = await existingBoom.service.scrapeTarget(baseInput);
+            expect(existingBoom.offline.getAccountIdentity).toHaveBeenCalledTimes(1);
+            expect(existingBoom.offline.createFolder).not.toHaveBeenCalled();
+            expect(resExisting.status).toBe("partial");
+            expect(resExisting.uploadedCount).toBe(4);
+            expect(resExisting.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("existing list boom"))).toBe(true);
+            expect(resExisting.warnings.some((w) => w.includes("未能创建或定位 extrafanart 目录"))).toBe(false);
+
+            // 3. Zero prior uploads/skips: incomplete pagination yields "skipped" (failedCount unchanged), non-fatal throw yields "failed"
+            const zeroPriorInput = {
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["SSIS-001.mp4"],
+                verified: true,
+                movieRef: { carNum: "SSIS-001" },
+                meta: {
+                    title: "",
+                    stills: ["https://img.example.com/broken-s0.jpg", "https://img.example.com/s1.jpg"],
+                },
+                settings: { enableThumb: false, enableExtrafanart: true, extrafanartCount: 3 },
+            };
+            const incompleteDir = createFixture({
+                listDirectory: (folderId, folderFiles) => {
+                    if (folderId === "201") {
+                        return {
+                            items: [{ fileId: "old-1", name: "existing.jpg", size: 1, isFolder: false }],
+                            hasMore: true,
+                            nextOffset: 0,
+                        };
+                    }
+                    return { items: folderFiles.get(folderId) ?? [], hasMore: false };
+                },
+            });
+            const resIncomplete = await incompleteDir.service.scrapeTarget(zeroPriorInput);
+            expect(resIncomplete.status).toBe("skipped");
+            expect(resIncomplete.uploadedCount).toBe(0);
+            expect(resIncomplete.skippedCount).toBe(0);
+            expect(resIncomplete.warnings.some((w) => w.includes("extrafanart 目录分页未完整，已跳过剧照上传"))).toBe(true);
+            expect(incompleteDir.offline.uploadAsset).not.toHaveBeenCalled();
+
+            const zeroPriorBoom = createFixture({
+                createFolder: vi.fn(async () => {
+                    throw new Error("zero prior boom");
+                }),
+            });
+            const resZeroBoom = await zeroPriorBoom.service.scrapeTarget(zeroPriorInput);
+            expect(resZeroBoom.status).toBe("failed");
+            expect(resZeroBoom.uploadedCount).toBe(0);
+            expect(resZeroBoom.skippedCount).toBe(0);
+            expect(resZeroBoom.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("zero prior boom"))).toBe(true);
+            expect(resZeroBoom.warnings.some((w) => w.includes("未能创建或定位 extrafanart 目录"))).toBe(false);
+
+            // 4. RATE_LIMITED and ABORTED propagate with frozen scrapeSummary
+            for (const code of ["RATE_LIMITED", "ABORTED"]) {
+                const prop = createFixture({
+                    createFolder: vi.fn(async () => {
+                        throw new JhsError(code, `err ${code}`);
+                    }),
+                });
+                let caught = null;
+                try {
+                    await prop.service.scrapeTarget(baseInput);
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught).toMatchObject({ code });
+                expect(Object.isFrozen(caught.scrapeSummary)).toBe(true);
+                expect(Object.isFrozen(caught.scrapeSummary.warnings)).toBe(true);
+                expect(caught.scrapeSummary.status).toBe("failed");
+                expect(caught.scrapeSummary.uploadedCount).toBe(4);
+                expect(caught.scrapeSummary.warnings.some((w) => w.includes("准备 extrafanart 目录失败"))).toBe(true);
+            }
+
+            // 5. Sensitive XML tags, Bearer tokens, and signed URLs are redacted in Step 3 warnings
+            const leak = createFixture({
+                createFolder: vi.fn(async () => {
+                    throw new Error(
+                        "<OSSAccessKeyId>AKID-SECRET</OSSAccessKeyId> Bearer token-SECRET https://oss.example.com/p?x-oss-security-token=STS-SECRET",
+                    );
+                }),
+            });
+            const resLeak = await leak.service.scrapeTarget(baseInput);
+            const prepWarning = resLeak.warnings.find((w) => w.includes("准备 extrafanart 目录失败")) ?? "";
+            expect(prepWarning).toContain("准备 extrafanart 目录失败");
+            expect(prepWarning).toContain("[REDACTED]");
+            expect(prepWarning).toContain("[URL]");
+            expect(prepWarning).not.toContain("AKID-SECRET");
+            expect(prepWarning).not.toContain("token-SECRET");
+            expect(prepWarning).not.toContain("STS-SECRET");
         });
     });
 });

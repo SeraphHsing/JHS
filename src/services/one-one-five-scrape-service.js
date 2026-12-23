@@ -1298,41 +1298,60 @@ export class OneOneFiveScrapeService {
 
             if (downloadedStills.length > 0) {
                 let extrafanartFolderId = "";
-                const existingFolder = prelisted.find((item) => item && item.isFolder && item.name === "extrafanart");
-                if (existingFolder?.folderId) {
-                    extrafanartFolderId = String(existingFolder.folderId);
-                } else {
-                    await this.verifyAccount(activeAccountId, scope);
-                    const created = await this.offline.createFolder("extrafanart", targetFolderId, {
-                        scope,
-                        expectedAccountId: activeAccountId,
-                    });
-                    extrafanartFolderId = String(created?.folderId ?? "").trim();
+                /** @type {readonly any[] | null} */
+                let extrafanartItems = null;
+                try {
+                    const existingFolder = prelisted.find((item) => item && item.isFolder && item.name === "extrafanart");
+                    if (existingFolder?.folderId) {
+                        extrafanartFolderId = String(existingFolder.folderId);
+                    } else {
+                        await this.verifyAccount(activeAccountId, scope);
+                        const created = await this.offline.createFolder("one115", "extrafanart", targetFolderId, {
+                            scope,
+                            expectedAccountId: activeAccountId,
+                        });
+                        extrafanartFolderId = String(created?.folderId ?? "").trim();
+                    }
+
+                    if (/^\d+$/.test(extrafanartFolderId)) {
+                        const extrafanartDir = await this.listAllDirectory(extrafanartFolderId, scope);
+                        if (!extrafanartDir.complete) {
+                            warnings.push("extrafanart 目录分页未完整，已跳过剧照上传");
+                        } else {
+                            extrafanartItems = extrafanartDir.items;
+                        }
+                    } else {
+                        failedCount += downloadedStills.length;
+                        warnings.push("未能创建或定位 extrafanart 目录");
+                    }
+                } catch (error) {
+                    if (shouldPropagate115Error(error)) {
+                        throw attachScrapeSummary(error, {
+                            status: "failed",
+                            uploadedCount,
+                            skippedCount,
+                            warnings: [...warnings, formatWarning("准备 extrafanart 目录失败", error)],
+                            updatedAt: Date.now(),
+                        });
+                    }
+                    failedCount += downloadedStills.length;
+                    warnings.push(formatWarning("准备 extrafanart 目录失败", error));
                 }
 
-                if (/^\d+$/.test(extrafanartFolderId)) {
-                    const extrafanartDir = await this.listAllDirectory(extrafanartFolderId, scope);
-                    if (!extrafanartDir.complete) {
-                        warnings.push("extrafanart 目录分页未完整，已跳过剧照上传");
-                    } else {
-                        const extrafanartItems = extrafanartDir.items;
-                        for (let index = 0; index < downloadedStills.length; index += 1) {
-                            if (ossDeniedAbort) break;
-                            const still = downloadedStills[index];
-                            const preparedStill = await this.prepareImageAsset({
-                                bytes: still.bytes,
-                                mimeType: still.mimeType,
-                                code: bundle.code,
-                                portrait: false,
-                                requireJpeg: true,
-                                warnings,
-                            });
-                            await uploadAndRecord(extrafanartFolderId, `fanart${index + 1}.jpg`, preparedStill.bytes, extrafanartItems);
-                        }
+                if (extrafanartItems !== null) {
+                    for (let index = 0; index < downloadedStills.length; index += 1) {
+                        if (ossDeniedAbort) break;
+                        const still = downloadedStills[index];
+                        const preparedStill = await this.prepareImageAsset({
+                            bytes: still.bytes,
+                            mimeType: still.mimeType,
+                            code: bundle.code,
+                            portrait: false,
+                            requireJpeg: true,
+                            warnings,
+                        });
+                        await uploadAndRecord(extrafanartFolderId, `fanart${index + 1}.jpg`, preparedStill.bytes, extrafanartItems);
                     }
-                } else {
-                    failedCount += downloadedStills.length;
-                    warnings.push("未能创建或定位 extrafanart 目录");
                 }
             }
         }
