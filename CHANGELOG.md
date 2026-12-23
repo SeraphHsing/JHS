@@ -58,6 +58,7 @@
 - **115 整理时间水印解析 Fail-Closed 收紧与目录搜索过滤**。收紧 `parse115TimestampMs` 仅放行正数时间戳与带显式时区的完整 ISO-8601 字符串，拒绝纯日期、无时区时间、`"-1"` 与 `"0000000000"`（无法解析时返回 `NaN` 回退人工确认）；`files/search` 对合法纯数字目录 ID 透传 `cid` 参数，同时保留本地 `parentFolderId`/`folderId` 复检以防子目录穿透。
 - **115 提交前快照防碰撞与兄弟认领精确去重**。整理服务与离线控制器的目录分页非空指纹统一改为 `JSON.stringify` 三元数组，消除文件名含 `/` 或 `|` 时的分隔符碰撞；同目录兄弟认领集合拆分为 `claimedRootIds` 与 `claimedMergedChildIds`，避免重复认领新增子文件且不误杀共享目录本身，保障同番号多磁力任务并存。
 - **115 统一线性 XML 敏感标签脱敏**。抽取纯核心函数 `redactSensitiveXmlTags` 并在刮削服务与整理服务统一复用，单趟线性扫描覆盖 `StringToSign`、`SignatureProvided`、`OSSAccessKeyId`、`AWSAccessKeyId` 与 `Message` 五个标签及自闭合标签形态（修复刮削链路原先遗漏 `AWSAccessKeyId` 与自闭合属性脱敏的差异）。
+- **115 刮削创建 `extrafanart` 目录漏传集成 ID 修复与前序摘要保留**。修复 115 自动刮削与手动补刮创建 `extrafanart` 目录时漏传首个集成 ID 参数导致的 `Unknown integration: extrafanart` 故障，改为 4 参调用 `offline.createFolder("one115", "extrafanart", parentId, context)`（避免误按省略首参的简写调用）；同时收紧 `extrafanart` 目录准备阶段（已有目录定位、账号校验、建夹、纯数字目录 ID 校验与目录分页读取）的异常边界，非致命错误记录失败计数与脱敏警告后保留前序 NFO 与封面已上传计数并返回 `partial`/`failed` 汇总，认证失效、频控、取消、切号或租约丢失等可传播错误则附挂冻结的前序摘要后再向上抛出，并补充真实 `OfflineService` 集成契约与全分支防回归单测。
 
 ## [7.0.0](../../compare/v6.5.2...v7.0.0) - 2026-12-06
 
