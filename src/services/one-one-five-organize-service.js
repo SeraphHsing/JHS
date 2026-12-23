@@ -2,6 +2,7 @@
 
 import { normalizeCarNum } from "../core/constants.js";
 import { LifecycleScope } from "../core/lifecycle-scope.js";
+import { redactSensitiveXmlTags } from "../core/one-one-five-diagnostic-redact.js";
 import {
     ONE115_VIDEO_EXTENSIONS,
     is115PromoVideoName,
@@ -87,13 +88,7 @@ const HTTP_STATUS_STRING_PATTERN = /^[1-5]\d{2}$/;
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const BTIH_EXTRACT_PATTERN = /(?:^|[?&])xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?=$|[&#\s])/i;
 const BTIH_XT_PATTERN = /^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i;
-const SENSITIVE_XML_TAGS = new Map([
-    ["stringtosign", "StringToSign"],
-    ["signatureprovided", "SignatureProvided"],
-    ["ossaccesskeyid", "OSSAccessKeyId"],
-    ["awsaccesskeyid", "AWSAccessKeyId"],
-    ["message", "Message"],
-]);
+const ISO_8601_WITH_TZ_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
 
 /**
  * @typedef {Object} TimerPort
@@ -357,13 +352,15 @@ function parse115TimestampMs(raw) {
         if (!Number.isFinite(raw) || raw <= 0) return NaN;
         return raw < 1e12 ? raw * 1000 : raw;
     }
-    const text = String(raw).trim();
+    if (typeof raw !== "string") return NaN;
+    const text = raw.trim();
     if (!text) return NaN;
     if (/^\d+(?:\.\d+)?$/.test(text)) {
         const num = Number(text);
         if (!Number.isFinite(num) || num <= 0) return NaN;
         return num < 1e12 ? num * 1000 : num;
     }
+    if (!ISO_8601_WITH_TZ_PATTERN.test(text)) return NaN;
     const parsed = Date.parse(text);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
 }
@@ -490,98 +487,6 @@ function sanitizeHttpStatus(rawStatus) {
         return HTTP_STATUS_STRING_PATTERN.test(trimmed) ? trimmed : "";
     }
     return "";
-}
-
-/**
- * Single-pass linear XML tag redactor to avoid regex backtracking and unclosed/attributed bypasses.
- * @param {string} text
- * @returns {string}
- */
-function redactSensitiveXmlTags(text) {
-    if (!text.includes("<")) return text;
-    const lower = text.toLowerCase();
-    const len = text.length;
-    let out = "";
-    let cursor = 0;
-
-    while (cursor < len) {
-        const lt = text.indexOf("<", cursor);
-        if (lt < 0) {
-            out += text.slice(cursor);
-            break;
-        }
-        if (text[lt + 1] === "/") {
-            out += text.slice(cursor, lt + 1);
-            cursor = lt + 1;
-            continue;
-        }
-        let nameEnd = lt + 1;
-        while (nameEnd < len) {
-            const code = lower.charCodeAt(nameEnd);
-            const isNameChar = (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95 || code === 45 || code === 58;
-            if (!isNameChar) break;
-            nameEnd += 1;
-        }
-        const nameLower = lower.slice(lt + 1, nameEnd);
-        const canonical = SENSITIVE_XML_TAGS.get(nameLower);
-        const nextCh = nameEnd < len ? text[nameEnd] : "";
-        const validBoundary = !nextCh || nextCh === ">" || nextCh === "/" || /\s/.test(nextCh);
-        if (!canonical || !validBoundary) {
-            out += text.slice(cursor, lt + 1);
-            cursor = lt + 1;
-            continue;
-        }
-
-        out += text.slice(cursor, lt);
-        // Scan attributes while ignoring '>' and '/' inside quotes.
-        let i = nameEnd;
-        let quote = "";
-        let openTagEnd = -1;
-        while (i < len) {
-            const ch = text[i];
-            if (quote) {
-                if (ch === quote) quote = "";
-            } else if (ch === "\"" || ch === "'") {
-                quote = ch;
-            } else if (ch === ">") {
-                openTagEnd = i;
-                break;
-            }
-            i += 1;
-        }
-        if (openTagEnd < 0) {
-            out += `<${canonical}>[REDACTED]</${canonical}>`;
-            return out;
-        }
-        let k = openTagEnd - 1;
-        while (k >= nameEnd && /\s/.test(text[k])) k -= 1;
-        if (k >= nameEnd && text[k] === "/") {
-            out += `<${canonical}>[REDACTED]</${canonical}>`;
-            cursor = openTagEnd + 1;
-            continue;
-        }
-
-        const closeNeedle = `</${nameLower}`;
-        let searchPos = openTagEnd + 1;
-        let closeTagEnd = -1;
-        while (searchPos < len) {
-            const closeStart = lower.indexOf(closeNeedle, searchPos);
-            if (closeStart < 0) break;
-            let cEnd = closeStart + closeNeedle.length;
-            while (cEnd < len && /\s/.test(text[cEnd])) cEnd += 1;
-            if (cEnd < len && text[cEnd] === ">") {
-                closeTagEnd = cEnd;
-                break;
-            }
-            searchPos = closeStart + 2;
-        }
-        out += `<${canonical}>[REDACTED]</${canonical}>`;
-        if (closeTagEnd < 0) {
-            return out;
-        }
-        cursor = closeTagEnd + 1;
-    }
-    return out;
 }
 
 /** @param {unknown} raw @returns {string} */
@@ -2423,6 +2328,30 @@ export class OneOneFiveOrganizeService {
                 )
             ),
         );
+        /** @type {Set<string>} */
+        const claimedRootIds = new Set();
+        /** @type {Set<string>} */
+        const claimedMergedChildIds = new Set();
+        for (const sibling of sameTargetSiblings) {
+            const siblingFolderId = String(sibling.resultFolderId ?? "").trim();
+            if (siblingFolderId && sibling.kind !== "merged") {
+                claimedRootIds.add(siblingFolderId);
+            }
+            const siblingItemId = String(sibling.resultItemId ?? "").trim();
+            if (siblingItemId) claimedRootIds.add(siblingItemId);
+            if (Array.isArray(sibling.bundleItemIds)) {
+                for (const bundleId of sibling.bundleItemIds) {
+                    const cleanBundleId = String(bundleId ?? "").trim();
+                    if (cleanBundleId) claimedRootIds.add(cleanBundleId);
+                }
+            }
+            if (sibling.kind === "merged" && Array.isArray(sibling.mergedNewIds)) {
+                for (const mergedId of sibling.mergedNewIds) {
+                    const cleanMergedId = String(mergedId ?? "").trim();
+                    if (cleanMergedId) claimedMergedChildIds.add(cleanMergedId);
+                }
+            }
+        }
 
         if (!recentDir.complete || snapshotIncomplete) {
             const searchItems = await this.searchDirectoryCandidates(job, expectedCode, scope);
@@ -2457,22 +2386,9 @@ export class OneOneFiveOrganizeService {
                 : [];
 
             if (!hasCompetingTargetJob) {
-                const claimedIds = new Set();
-                for (const sibling of sameTargetSiblings) {
-                    const siblingFolderId = String(sibling.resultFolderId ?? "").trim();
-                    if (siblingFolderId) claimedIds.add(siblingFolderId);
-                    const siblingItemId = String(sibling.resultItemId ?? "").trim();
-                    if (siblingItemId) claimedIds.add(siblingItemId);
-                    if (Array.isArray(sibling.bundleItemIds)) {
-                        for (const bundleId of sibling.bundleItemIds) {
-                            const cleanBundleId = String(bundleId ?? "").trim();
-                            if (cleanBundleId) claimedIds.add(cleanBundleId);
-                        }
-                    }
-                }
                 const unclaimedFreshEligible = freshEligible.filter((item) => {
                     const id = readEntryId(item);
-                    return Boolean(id) && !claimedIds.has(id);
+                    return Boolean(id) && !claimedRootIds.has(id);
                 });
                 const exactNameHits = unclaimedFreshEligible.filter((item) => sameTaskName(item.name, job.taskName));
                 if (exactNameHits.length === 1) {
@@ -2522,7 +2438,7 @@ export class OneOneFiveOrganizeService {
         const targetDir = recentDir;
         const newItems = targetDir.items.filter((item) => {
             const id = readEntryId(item);
-            return Boolean(id) && !beforeIdSet.has(id);
+            return Boolean(id) && !beforeIdSet.has(id) && !claimedRootIds.has(id);
         });
 
         if (newItems.length === 1) {
@@ -2656,7 +2572,9 @@ export class OneOneFiveOrganizeService {
             this.assertLeadershipActive(scope);
             const baselineSet = new Set(snap.childIds);
             const subDir = await this.listAllDirectory(snap.folderId, scope);
-            const added = subDir.items.map(readEntryId).filter((id) => Boolean(id) && !baselineSet.has(id));
+            const added = subDir.items
+                .map(readEntryId)
+                .filter((id) => Boolean(id) && !baselineSet.has(id) && !claimedMergedChildIds.has(id));
             if (added.length > 0) {
                 matchedMerged.push({
                     snapshot: snap,
@@ -3517,7 +3435,13 @@ export class OneOneFiveOrganizeService {
                 dirPath = `/${res.breadcrumbs.map((/** @type {any} */ b) => String(b?.name ?? "").trim()).filter(Boolean).join("/")}`;
             }
             const items = Array.isArray(res?.items) ? res.items : [];
-            const fingerprint = items.map((/** @type {any} */ item) => `${item?.fileId ?? ""}/${item?.folderId ?? ""}/${item?.name ?? ""}`).join("|");
+            const fingerprint = items.length
+                ? JSON.stringify(items.map((/** @type {any} */ item) => [
+                    String(item?.fileId ?? ""),
+                    String(item?.folderId ?? ""),
+                    String(item?.name ?? ""),
+                ]))
+                : "";
             if (fingerprint && visited.has(fingerprint)) {
                 complete = false;
                 break;
@@ -3543,8 +3467,8 @@ export class OneOneFiveOrganizeService {
     }
 
     /**
-     * Search target directory candidates by taskName / expectedCode without passing unverified cid param.
-     * Filters locally by folder.parentFolderId or file.folderId === job.targetFolderId.
+     * Search target directory candidates by taskName / expectedCode, passing numeric cid when valid.
+     * Retains local filtering by folder.parentFolderId or file.folderId === job.targetFolderId.
      * @param {Readonly<OrganizeJob>} job
      * @param {string} expectedCode
      * @param {LifecycleScope} scope
@@ -3561,7 +3485,11 @@ export class OneOneFiveOrganizeService {
         for (const keyword of keywords) {
             try {
                 const res = await this.callReadWithRetry(
-                    () => this.offline.searchFilePage("one115", keyword, { limit: 50, scope }),
+                    () => this.offline.searchFilePage("one115", keyword, {
+                        limit: 50,
+                        ...(/^\d+$/.test(targetFolderId) ? { cid: targetFolderId } : {}),
+                        scope,
+                    }),
                     scope,
                 );
                 const folders = Array.isArray(res?.folders) ? res.folders : [];

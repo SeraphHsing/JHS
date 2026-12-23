@@ -3837,7 +3837,7 @@ describe("OneOneFiveOrganizeService", () => {
                     }),
                     listDirectory: vi.fn(async (_p, folderId) => {
                         if (folderId === "100") return { items: [...dirEntries], nextOffset: dirEntries.length, hasMore: false, total: dirEntries.length, path: "/云下载" };
-                        if (folderId === "cand-dir-1") return { items: [...subDirEntries], nextOffset: subDirEntries.length, hasMore: false, total: subDirEntries.length };
+                        if (folderId === "cand-dir-1" || folderId === "cand-dir-3") return { items: [...subDirEntries], nextOffset: subDirEntries.length, hasMore: false, total: subDirEntries.length };
                         if (folderId === "960") return { items: [...foldedDirEntries], nextOffset: foldedDirEntries.length, hasMore: false, total: foldedDirEntries.length };
                         return { items: [], nextOffset: 0, hasMore: false, total: 0 };
                     }),
@@ -3897,6 +3897,10 @@ describe("OneOneFiveOrganizeService", () => {
             expect(h.service.getJob(j2.id)?.plan?.junk?.map((i) => i.fileId)).toEqual(["cand-junk"]);
 
             // 6. retryJob clears ambiguousCandidates & wakes runner to recover after external cleanup
+            dirEntries = [
+                ...dirEntries,
+                { folderId: "cand-dir-extra", name: "EXTRA-200", isFolder: true, size: 0 },
+            ];
             const j3 = await h.service.enqueue({
                 accountId: "acc-1",
                 carNum: "SSIS-862",
@@ -3909,7 +3913,7 @@ describe("OneOneFiveOrganizeService", () => {
 
             dirEntries = [
                 { fileId: "old-1", name: "existing.mp4", isFolder: false, size: 1_000_000_000 },
-                { folderId: "cand-dir-1", name: "SSIS-862", isFolder: true, size: 0 },
+                { folderId: "cand-dir-3", name: "SSIS-862", isFolder: true, size: 0 },
             ];
             subDirEntries = [{ fileId: "sub-v2", name: "SSIS-862.mp4", isFolder: false, size: 2_000_000_000 }];
             const retried = await h.service.retryJob(j3.id);
@@ -5094,7 +5098,7 @@ describe("OneOneFiveOrganizeService", () => {
             expect(jAfterDone.id).not.toBe("done-1");
         });
 
-        it("resolves 8606-item directory via 2-page window + searchFilePage without cid under strict 3-gate guard", async () => {
+        it("resolves 8606-item directory via 2-page window + searchFilePage with numeric cid under strict 3-gate guard", async () => {
             const total = 8606;
             const nowMs = 1_800_000_000_000;
             const nowSec = String(Math.floor(nowMs / 1000));
@@ -5126,8 +5130,8 @@ describe("OneOneFiveOrganizeService", () => {
                 offline: {
                     listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-8606-1", name: "AVSA-472-exact-pack", status: "完成" }] })),
                     listDirectory: vi.fn(make8606Dir()),
-                    searchFilePage: vi.fn(async (_p, keyword, opts = {}) => {
-                        searchCalls.push({ keyword, opts });
+                    searchFilePage: vi.fn(async (provider, keyword, opts = {}) => {
+                        searchCalls.push({ provider, keyword, opts });
                         return {
                             folders: [
                                 { folderId: "f-foreign", parentFolderId: "999", name: "AVSA-472-exact-pack", createTime: nowSec, isFolder: true },
@@ -5158,7 +5162,8 @@ describe("OneOneFiveOrganizeService", () => {
             expect(listCalls.filter((c) => c.folderId === "100")).toHaveLength(2);
             expect(searchCalls.length).toBeGreaterThanOrEqual(1);
             for (const call of searchCalls) {
-                expect(call.opts).not.toHaveProperty("cid");
+                expect(call.provider).toBe("one115");
+                expect(call.opts.cid).toBe("100");
                 expect(call.opts.limit).toBe(50);
             }
 
@@ -5451,6 +5456,9 @@ describe("OneOneFiveOrganizeService", () => {
                 ["err <Message>part1 <Message>part2", "part1", "err <Message>[REDACTED]</Message>"],
                 ['<Message attr="unclosed', "unclosed", "<Message>[REDACTED]</Message>"],
                 ['<OSSAccessKeyId id="AKSECRET"/>', "AKSECRET", "<OSSAccessKeyId>[REDACTED]</OSSAccessKeyId>"],
+                ['<AWSAccessKeyId>AWS_SECRET</AWSAccessKeyId>', "AWS_SECRET", "<AWSAccessKeyId>[REDACTED]</AWSAccessKeyId>"],
+                ['<AWSAccessKeyId id="AWS_ATTR"/>', "AWS_ATTR", "<AWSAccessKeyId>[REDACTED]</AWSAccessKeyId>"],
+                ['<Message id="M_SELF"/>', "M_SELF", "<Message>[REDACTED]</Message>"],
                 ['<StringToSignBytes>KEEP_ME</StringToSignBytes>', null, "<StringToSignBytes>KEEP_ME</StringToSignBytes>"],
             ];
 
@@ -5846,6 +5854,365 @@ describe("OneOneFiveOrganizeService", () => {
             });
             expect(bundleItemBlocked?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
             expect(bundleItemBlocked?.resultItemId).toBe("");
+        });
+
+        it("enforces fail-closed timestamp parsing in large-directory auto-claim", async () => {
+            const runTimestampCase = async ({ nowMs, createTime, suffix }) => {
+                const h = createServiceHarness({
+                    serviceOptions: { now: () => nowMs },
+                    offline: {
+                        listTasks: vi.fn(async () => ({
+                            page: 1,
+                            total: 1,
+                            items: [{ id: `t-ts-${suffix}`, name: `AVSA-472-${suffix}`, status: "完成" }],
+                        })),
+                        listDirectory: vi.fn(async (_p, folderId) => {
+                            if (folderId === "100") {
+                                return {
+                                    items: [{ folderId: `old-${suffix}`, name: "3dsvr-0", isFolder: true, size: 0, createTime: "1000" }],
+                                    nextOffset: 1,
+                                    hasMore: true,
+                                    total: 8606,
+                                };
+                            }
+                            if (folderId === `f-${suffix}`) {
+                                return {
+                                    items: [{ fileId: `v-${suffix}`, name: "AVSA-472.mp4", isFolder: false, size: 2_500_000_000 }],
+                                    nextOffset: 1,
+                                    hasMore: false,
+                                    total: 1,
+                                };
+                            }
+                            return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                        }),
+                        searchFilePage: vi.fn(async () => ({
+                            folders: [{ folderId: `f-${suffix}`, parentFolderId: "100", name: `AVSA-472-${suffix}`, createTime, isFolder: true }],
+                            items: [],
+                            subtitles: [],
+                            hasMore: false,
+                        })),
+                    },
+                });
+                activeServices.push(h.service);
+                const job = await h.service.enqueue({
+                    accountId: "acc-1",
+                    carNum: "AVSA-472",
+                    taskId: `t-ts-${suffix}`,
+                    taskName: `AVSA-472-${suffix}`,
+                    targetFolderId: "100",
+                    beforeIds: [],
+                    beforeSnapshotTruncated: true,
+                });
+                await waitUntil(() => {
+                    const status = h.service.getJob(job.id)?.status;
+                    return status === ONE115_ORGANIZE_JOB_STATUS.Blocked || status === ONE115_ORGANIZE_JOB_STATUS.PlanReady;
+                });
+                return h.service.getJob(job.id);
+            };
+
+            // Reject date-only string, timezone-less datetime string, negative sentinel, and zero sentinel.
+            const rejectedCases = [
+                { suffix: "date-only", nowMs: Date.UTC(2026, 11, 22, 0, 1, 0), createTime: "2026-12-22" },
+                { suffix: "local-dt", nowMs: new Date(2026, 11, 22, 16, 36, 10).getTime(), createTime: "2026-12-22 16:36" },
+                { suffix: "negative", nowMs: 1_800_000_000_000, createTime: "-1" },
+                { suffix: "zero-pad", nowMs: 1_800_000_000_000, createTime: "0000000000" },
+            ];
+            for (const c of rejectedCases) {
+                const job = await runTimestampCase(c);
+                expect(job?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
+                expect(job?.blockReason).toBe("before-snapshot-truncated");
+            }
+
+            // Accept explicit-timezone ISO-8601 and Unix seconds/milliseconds (numeric & string).
+            const baseIsoMs = Date.UTC(2026, 11, 22, 8, 36, 0);
+            const acceptedCases = [
+                { suffix: "iso-z", nowMs: baseIsoMs + 10_000, createTime: "2026-12-22T08:36:00Z" },
+                { suffix: "iso-offset", nowMs: baseIsoMs + 10_000, createTime: "2026-12-22T16:36+08:00" },
+                { suffix: "unix-sec-num", nowMs: 1_800_000_000_000, createTime: 1_799_999_990 },
+                { suffix: "unix-ms-str", nowMs: 1_800_000_000_000, createTime: "1799999990000" },
+            ];
+            for (const c of acceptedCases) {
+                const job = await runTimestampCase(c);
+                expect(job?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+                expect(job?.resultFolderId).toBe(`f-${c.suffix}`);
+            }
+        });
+
+        it("passes numeric cid only for numeric targetFolderId and keeps local parentFolderId/folderId filtering", async () => {
+            const searchCalls = [];
+            const h = createServiceHarness({
+                offline: {
+                    searchFilePage: vi.fn(async (provider, keyword, opts = {}) => {
+                        searchCalls.push({ provider, keyword, opts });
+                        return {
+                            folders: [
+                                { folderId: "f-foreign", parentFolderId: "999", name: "AVSA-472", isFolder: true },
+                                { folderId: "f-num-ok", parentFolderId: "100", name: "AVSA-472", isFolder: true },
+                                { folderId: "f-alpha-ok", parentFolderId: "dir-alpha", name: "AVSA-472", isFolder: true },
+                            ],
+                            items: [
+                                { fileId: "v-foreign", folderId: "999", name: "AVSA-472.mp4", size: 2_000_000_000 },
+                                { fileId: "v-num-ok", folderId: "100", name: "AVSA-472.mp4", size: 2_000_000_000 },
+                            ],
+                            subtitles: [],
+                            hasMore: false,
+                        };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const numericHits = await h.service.withExclusiveLeadership((scope) => h.service.searchDirectoryCandidates(
+                { id: "j-num", targetFolderId: "100", taskName: "AVSA-472" },
+                "AVSA-472",
+                scope,
+            ));
+            expect(searchCalls[0].provider).toBe("one115");
+            expect(searchCalls[0].opts.cid).toBe("100");
+            expect(numericHits.map((x) => (x.isFolder ? x.folderId : x.fileId))).toEqual(["f-num-ok", "v-num-ok"]);
+
+            searchCalls.length = 0;
+            const alphaHits = await h.service.withExclusiveLeadership((scope) => h.service.searchDirectoryCandidates(
+                { id: "j-alpha", targetFolderId: "dir-alpha", taskName: "AVSA-472" },
+                "AVSA-472",
+                scope,
+            ));
+            expect(searchCalls[0].provider).toBe("one115");
+            expect(searchCalls[0].opts).not.toHaveProperty("cid");
+            expect(alphaHits.map((x) => (x.isFolder ? x.folderId : x.fileId))).toEqual(["f-alpha-ok"]);
+        });
+
+        it("avoids pagination fingerprint collisions when filenames contain slash and pipe characters", async () => {
+            const page0 = [{ fileId: "1", folderId: "2", name: "a|b/c/d" }];
+            const page1 = [
+                { fileId: "1", folderId: "2", name: "a" },
+                { fileId: "b", folderId: "c", name: "d" },
+            ];
+            const h = createServiceHarness({
+                offline: {
+                    listDirectory: vi.fn(async (_p, _folderId, opts = {}) => {
+                        if ((opts.offset || 0) === 0) {
+                            return { items: page0, nextOffset: 1, hasMore: true, total: 3, path: "/云下载" };
+                        }
+                        return { items: page1, nextOffset: 3, hasMore: false, total: 3, path: "/云下载" };
+                    }),
+                },
+            });
+            activeServices.push(h.service);
+
+            const res = await h.service.withExclusiveLeadership((scope) => h.service.listDirectoryPages("100", 5, scope));
+            expect(res.complete).toBe(true);
+            expect(res.items).toHaveLength(3);
+            expect(res.items.map((item) => item.name)).toEqual(["a|b/c/d", "a", "d"]);
+        });
+
+        it("splits claimedRootIds and claimedMergedChildIds in full-snapshot resolution without killing shared merged folders", async () => {
+            const nowMs = 1_800_000_000_000;
+
+            // 1. Full snapshot: sibling (non-merged) holds f-a; second AVSA-472 magnet must not steal f-a.
+            const storageFullRoot = createMemoryStorage({
+                [ONE115_ORGANIZE_JOBS_KEY]: {
+                    version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                    updatedAt: nowMs - 1000,
+                    jobs: [{
+                        id: "sib-full-folder",
+                        accountId: "acc-1",
+                        carNum: "AVSA-472",
+                        infoHash: "1111111111111111111111111111111111111111",
+                        taskName: "AVSA-472",
+                        targetFolderId: "100",
+                        status: ONE115_ORGANIZE_JOB_STATUS.PlanReady,
+                        kind: "folder",
+                        resultFolderId: "f-a",
+                        resultFolderName: "AVSA-472",
+                    }],
+                },
+            });
+            const hFullRoot = createServiceHarness({
+                storage: storageFullRoot,
+                serviceOptions: { now: () => nowMs },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-2", name: "AVSA-472", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [{ folderId: "f-a", name: "AVSA-472", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        if (folderId === "f-a") {
+                            return {
+                                items: [{ fileId: "v-a", name: "AVSA-472.mp4", isFolder: false, size: 2_500_000_000 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hFullRoot.service);
+            const jFullRoot = await hFullRoot.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "2222222222222222222222222222222222222222",
+                taskId: "t-2",
+                taskName: "AVSA-472",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            await waitUntil(() => {
+                const status = hFullRoot.service.getJob(jFullRoot.id)?.status;
+                return status === ONE115_ORGANIZE_JOB_STATUS.Blocked || status === ONE115_ORGANIZE_JOB_STATUS.PlanReady;
+            });
+            expect(hFullRoot.service.getJob(jFullRoot.id)?.status).toBe(ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(hFullRoot.service.getJob(jFullRoot.id)?.blockReason).toBe("result-not-found");
+            expect(hFullRoot.service.getJob(jFullRoot.id)?.resultFolderId).toBe("");
+
+            // 1b. Positive control in full snapshot: when f-a (claimed) and f-b (unclaimed) coexist for two AVSA-472 magnets, second job claims f-b.
+            const hFullClaimB = createServiceHarness({
+                storage: createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                        updatedAt: nowMs - 1000,
+                        jobs: [{
+                            id: "sib-full-folder-a",
+                            accountId: "acc-1",
+                            carNum: "AVSA-472",
+                            infoHash: "1111111111111111111111111111111111111111",
+                            taskName: "AVSA-472",
+                            targetFolderId: "100",
+                            status: ONE115_ORGANIZE_JOB_STATUS.PlanReady,
+                            kind: "folder",
+                            resultFolderId: "f-a",
+                            resultFolderName: "AVSA-472",
+                        }],
+                    },
+                }),
+                serviceOptions: { now: () => nowMs },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-2b", name: "AVSA-472-alt", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [
+                                    { folderId: "f-a", name: "AVSA-472", isFolder: true, size: 0 },
+                                    { folderId: "f-b", name: "AVSA-472-alt", isFolder: true, size: 0 },
+                                ],
+                                nextOffset: 2,
+                                hasMore: false,
+                                total: 2,
+                            };
+                        }
+                        if (folderId === "f-b") {
+                            return {
+                                items: [{ fileId: "v-b", name: "AVSA-472.mp4", isFolder: false, size: 2_500_000_000 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+            activeServices.push(hFullClaimB.service);
+            const jFullClaimB = await hFullClaimB.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "6666666666666666666666666666666666666666",
+                taskId: "t-2b",
+                taskName: "AVSA-472-alt",
+                targetFolderId: "100",
+                beforeIds: [],
+            });
+            await waitUntil(() => hFullClaimB.service.getJob(jFullClaimB.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hFullClaimB.service.getJob(jFullClaimB.id)?.resultFolderId).toBe("f-b");
+
+            // 2. Merged sibling in shared folder: excludes sibling's mergedNewIds while still allowing another job to claim its own new file in the same shared folder.
+            const makeMergedHarness = (subItems) => createServiceHarness({
+                storage: createMemoryStorage({
+                    [ONE115_ORGANIZE_JOBS_KEY]: {
+                        version: ONE115_ORGANIZE_SCHEMA_VERSION,
+                        updatedAt: nowMs - 1000,
+                        jobs: [{
+                            id: "sib-merged-1",
+                            accountId: "acc-1",
+                            carNum: "AVSA-472",
+                            infoHash: "3333333333333333333333333333333333333333",
+                            taskName: "AVSA-472-part1",
+                            targetFolderId: "100",
+                            status: ONE115_ORGANIZE_JOB_STATUS.PlanReady,
+                            kind: "merged",
+                            resultFolderId: "f-shared",
+                            resultFolderName: "AVSA-472",
+                            mergedNewIds: ["child-sib-1"],
+                        }],
+                    },
+                }),
+                serviceOptions: { now: () => nowMs },
+                offline: {
+                    listTasks: vi.fn(async () => ({ page: 1, total: 1, items: [{ id: "t-m2", name: "AVSA-472-part2", status: "完成" }] })),
+                    listDirectory: vi.fn(async (_p, folderId) => {
+                        if (folderId === "100") {
+                            return {
+                                items: [{ folderId: "f-shared", name: "AVSA-472", isFolder: true, size: 0 }],
+                                nextOffset: 1,
+                                hasMore: false,
+                                total: 1,
+                            };
+                        }
+                        if (folderId === "f-shared") {
+                            return { items: subItems, nextOffset: subItems.length, hasMore: false, total: subItems.length };
+                        }
+                        return { items: [], nextOffset: 0, hasMore: false, total: 0 };
+                    }),
+                },
+            });
+
+            // 2a: Only sibling's child-sib-1 exists -> must NOT double-claim child-sib-1.
+            const hMergedNoNew = makeMergedHarness([
+                { fileId: "base-1", name: "AVSA-472-base.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "child-sib-1", name: "AVSA-472-cd1.mp4", isFolder: false, size: 2_000_000_000 },
+            ]);
+            activeServices.push(hMergedNoNew.service);
+            const jMergedNoNew = await hMergedNoNew.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "4444444444444444444444444444444444444444",
+                taskId: "t-m2",
+                taskName: "AVSA-472-part2",
+                targetFolderId: "100",
+                beforeIds: ["f-shared"],
+                beforeFolderIds: [{ folderId: "f-shared", name: "AVSA-472", code: "AVSA-472", childIds: ["base-1"] }],
+            });
+            await waitUntil(() => hMergedNoNew.service.getJob(jMergedNoNew.id)?.status === ONE115_ORGANIZE_JOB_STATUS.Blocked);
+            expect(hMergedNoNew.service.getJob(jMergedNoNew.id)?.blockReason).toBe("result-not-found");
+
+            // 2b: Both child-sib-1 and new child-own-2 exist -> claims shared folder f-shared with only mergedNewIds: ["child-own-2"].
+            const hMergedWithOwn = makeMergedHarness([
+                { fileId: "base-1", name: "AVSA-472-base.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "child-sib-1", name: "AVSA-472-cd1.mp4", isFolder: false, size: 2_000_000_000 },
+                { fileId: "child-own-2", name: "AVSA-472-cd2.mp4", isFolder: false, size: 2_000_000_000 },
+            ]);
+            activeServices.push(hMergedWithOwn.service);
+            const jMergedOwn = await hMergedWithOwn.service.enqueue({
+                accountId: "acc-1",
+                carNum: "AVSA-472",
+                infoHash: "5555555555555555555555555555555555555555",
+                taskId: "t-m2",
+                taskName: "AVSA-472-part2",
+                targetFolderId: "100",
+                beforeIds: ["f-shared"],
+                beforeFolderIds: [{ folderId: "f-shared", name: "AVSA-472", code: "AVSA-472", childIds: ["base-1"] }],
+            });
+            await waitUntil(() => hMergedWithOwn.service.getJob(jMergedOwn.id)?.status === ONE115_ORGANIZE_JOB_STATUS.PlanReady);
+            expect(hMergedWithOwn.service.getJob(jMergedOwn.id)?.kind).toBe("merged");
+            expect(hMergedWithOwn.service.getJob(jMergedOwn.id)?.resultFolderId).toBe("f-shared");
+            expect(hMergedWithOwn.service.getJob(jMergedOwn.id)?.mergedNewIds).toEqual(["child-own-2"]);
         });
     });
 });
