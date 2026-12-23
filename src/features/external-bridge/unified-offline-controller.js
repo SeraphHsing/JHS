@@ -1247,9 +1247,9 @@ export class UnifiedOfflineController {
                 path = `/${res.breadcrumbs.map((/** @type {any} */ crumb) => String(crumb?.name ?? "").trim()).filter(Boolean).join("/")}`;
             }
             const pageItems = Array.isArray(res?.items) ? res.items : [];
-            const fingerprint = pageItems
-                .map((/** @type {any} */ item) => `${item?.fileId ?? ""}/${item?.folderId ?? ""}/${item?.name ?? ""}`)
-                .join("|");
+            const fingerprint = JSON.stringify(
+                pageItems.map((/** @type {any} */ item) => [String(item?.fileId ?? ""), String(item?.folderId ?? ""), String(item?.name ?? "")]),
+            );
             if (fingerprint && visited.has(fingerprint)) {
                 truncated = true;
                 break;

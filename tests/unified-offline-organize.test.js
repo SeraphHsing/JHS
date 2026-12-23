@@ -1773,6 +1773,91 @@ describe("unified offline organize wiring", () => {
         expect(distinctPaged.truncated).toBe(false);
     });
 
+    it("does not treat distinct pages as duplicates when item names contain '/' and '|' that collide under raw concatenation", async () => {
+        // Under raw `${fileId}/${folderId}/${name}` joined by `|`, both pages produce:
+        // "f1/10/a|f2/10/b|f3/10/c"
+        const page1 = [
+            { fileId: "f1", folderId: "10", name: "a|f2/10/b", isFolder: false },
+            { fileId: "f3", folderId: "10", name: "c", isFolder: false },
+        ];
+        const page2 = [
+            { fileId: "f1", folderId: "10", name: "a", isFolder: false },
+            { fileId: "f2", folderId: "10", name: "b|f3/10/c", isFolder: false },
+        ];
+
+        const finishedHarness = createHarness();
+        finishedHarness.offline.listDirectory
+            .mockResolvedValueOnce({
+                items: page1,
+                hasMore: true,
+                nextOffset: 2,
+                total: 4,
+                path: "/云下载",
+            })
+            .mockResolvedValueOnce({
+                items: page2,
+                hasMore: false,
+                nextOffset: 4,
+                total: 4,
+                path: "/云下载",
+            });
+        const finishedPaged = await finishedHarness.controller.listDirectoryPages("5193736", 2, () => true);
+        expect(finishedHarness.offline.listDirectory).toHaveBeenCalledTimes(2);
+        expect(finishedPaged.items).toEqual([...page1, ...page2]);
+        expect(finishedPaged.truncated).toBe(false);
+
+        const finishedSnapHarness = createHarness();
+        finishedSnapHarness.offline.listDirectory
+            .mockResolvedValueOnce({
+                items: page1,
+                hasMore: true,
+                nextOffset: 2,
+                total: 4,
+                path: "/云下载",
+            })
+            .mockResolvedValueOnce({
+                items: page2,
+                hasMore: false,
+                nextOffset: 4,
+                total: 4,
+                path: "/云下载",
+            });
+        const finishedSnap = await finishedSnapHarness.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+        expect(finishedSnap).toEqual({
+            beforeIds: ["f1", "f3", "f2"],
+            beforeFolderIds: [],
+            folderPath: "/云下载",
+            snapshotTruncated: false,
+            snapshotFailed: false,
+        });
+
+        const hasMoreHarness = createHarness();
+        hasMoreHarness.offline.listDirectory
+            .mockResolvedValueOnce({
+                items: page1,
+                hasMore: true,
+                nextOffset: 2,
+                total: 6,
+                path: "/云下载",
+            })
+            .mockResolvedValueOnce({
+                items: page2,
+                hasMore: true,
+                nextOffset: 4,
+                total: 6,
+                path: "/云下载",
+            });
+        const hasMoreSnap = await hasMoreHarness.controller.captureBeforeOrganizeSnapshot("5193736", "SSIS-001", () => true);
+        expect(hasMoreHarness.offline.listDirectory).toHaveBeenCalledTimes(2);
+        expect(hasMoreSnap).toEqual({
+            beforeIds: ["f1", "f3", "f2"],
+            beforeFolderIds: [],
+            folderPath: "/云下载",
+            snapshotTruncated: true,
+            snapshotFailed: false,
+        });
+    });
+
     it("collects coverUrl, originalTitle, duration, score, and stills without network calls and enriches them only when template enrichment runs", async () => {
         const h = createHarness({
             settings: {
