@@ -128,6 +128,21 @@ describe("SettingsRegistry canonical descriptors", () => {
         }
         expect(() => registry.validateSync("oneOneFiveSubtitleLangSuffix", ".CHS")).toThrow("oneOneFiveSubtitleLangSuffix");
         expect(() => registry.validateSync("oneOneFiveSubtitleLangSuffix", ".kor")).toThrow("oneOneFiveSubtitleLangSuffix");
+
+        for (const actorKey of [
+            "enable115ActorFolderMatch",
+            "oneOneFiveActorFolderRoot",
+            "oneOneFiveActorCustomDir",
+            "enable115ActorAutoSelect",
+            "enable115ActorMergeFolder",
+            "oneOneFiveActorMaxResults",
+            "enable115ActorParseInfo",
+            "oneOneFiveActorAliases",
+            "oneOneFiveActorOrder",
+        ]) {
+            expect(registry.get(actorKey).surfaces).toEqual([]);
+            expect(registry.get(actorKey).section).toBe("cloud");
+        }
     });
 
     it("reports an invalid synchronized setting as a field-specific TypeError", () => {

@@ -31,6 +31,10 @@ import {
     ONE115_SCRAPE_EXTRAFANART_DEFAULT,
     ONE115_SCRAPE_EXTRAFANART_MAX,
     ONE115_SCRAPE_EXTRAFANART_MIN,
+    ONE115_ACTOR_MAX_RESULTS_DEFAULT,
+    ONE115_ACTOR_MAX_RESULTS_MAX,
+    ONE115_ACTOR_MAX_RESULTS_MIN,
+    ONE115_ACTOR_ORDER_DEFAULT,
     ONE115_PLAYER_MODES,
     ONE115_SEARCH_SCOPE_MODES,
     SUBTITLE_LANG_SUFFIXES,
@@ -381,5 +385,87 @@ export function registerDefaultSettings(registry) {
         effect: "live", surfaces: [], section: "cloud",
         normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveScrapeExtrafanartLimit", value),
         validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= ONE115_SCRAPE_EXTRAFANART_MIN && Number(value) <= ONE115_SCRAPE_EXTRAFANART_MAX,
+    });
+
+    // ---- 115 演员文件夹匹配（UI-02③ 二级弹窗承载，不平铺主设置页） ----
+    registry.register({
+        key: "enable115ActorFolderMatch", owner: "OfflineFeature", label: "演员文件夹匹配",
+        description: "离线前自动匹配 115 网盘中的演员目录",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115ActorFolderMatch", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "oneOneFiveActorFolderRoot", owner: "OfflineFeature", label: "演员目录根路径",
+        description: "指定仅在该 115 目录内检索演员夹，留空则全盘搜索",
+        type: "text", defaultValue: "", effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveActorFolderRoot", value),
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveActorFolderRoot", value);
+            return true;
+        },
+    });
+    registry.register({
+        key: "oneOneFiveActorCustomDir", owner: "OfflineFeature", label: "演员自定义目录",
+        description: "作为优先级列表中的 custom 兜底目标目录",
+        type: "text", defaultValue: "", effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveActorCustomDir", value),
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveActorCustomDir", value);
+            return true;
+        },
+    });
+    registry.register({
+        key: "enable115ActorAutoSelect", owner: "OfflineFeature", label: "强匹配自动免窗",
+        description: "命中强匹配演员目录时自动选择并跳过确认弹窗",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115ActorAutoSelect", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "enable115ActorMergeFolder", owner: "OfflineFeature", label: "并入演员目录",
+        description: "命中演员目录时将视频直接并入该目录",
+        type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115ActorMergeFolder", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "oneOneFiveActorMaxResults", owner: "OfflineFeature", label: "最大候选数",
+        description: "单次演员目录匹配最多返回的候选数量（1–20）",
+        type: "number", defaultValue: ONE115_ACTOR_MAX_RESULTS_DEFAULT, min: ONE115_ACTOR_MAX_RESULTS_MIN, max: ONE115_ACTOR_MAX_RESULTS_MAX, step: 1, integer: true,
+        effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveActorMaxResults", value),
+        validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= ONE115_ACTOR_MAX_RESULTS_MIN && Number(value) <= ONE115_ACTOR_MAX_RESULTS_MAX,
+    });
+    registry.register({
+        key: "enable115ActorParseInfo", owner: "OfflineFeature", label: "解析详情页演员信息",
+        description: "从详情页文本提取演员名并置顶参与目录匹配",
+        type: "boolean", defaultValue: true, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("enable115ActorParseInfo", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
+    registry.register({
+        key: "oneOneFiveActorAliases", owner: "OfflineFeature", label: "演员自定义别名",
+        description: "支持多行别名映射与 # 注释，长度上限 16000 字符",
+        type: "text", defaultValue: "", effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveActorAliases", value),
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveActorAliases", value);
+            return true;
+        },
+    });
+    registry.register({
+        key: "oneOneFiveActorOrder", owner: "OfflineFeature", label: "匹配优先级顺序",
+        description: "actor、manual、custom 三项不重复的逗号分隔顺序",
+        type: "text", defaultValue: ONE115_ACTOR_ORDER_DEFAULT, effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveActorOrder", value),
+        validateSync: (/** @type {unknown} */ value) => {
+            if (typeof value !== "string") return false;
+            normalizeCloudSetting("oneOneFiveActorOrder", value);
+            return true;
+        },
     });
 }

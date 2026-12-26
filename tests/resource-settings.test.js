@@ -91,6 +91,15 @@ describe("resource settings granular writes", () => {
             oneOneFivePlayerMode: "official",
             oneOneFiveSubtitleDefaultDir: "",
             oneOneFiveSubtitleLangSuffix: "",
+            enable115ActorFolderMatch: false,
+            oneOneFiveActorFolderRoot: "",
+            oneOneFiveActorCustomDir: "",
+            enable115ActorAutoSelect: false,
+            enable115ActorMergeFolder: false,
+            oneOneFiveActorMaxResults: 6,
+            enable115ActorParseInfo: true,
+            oneOneFiveActorAliases: "",
+            oneOneFiveActorOrder: "actor,manual,custom",
         });
         await expect(instance.saveCloudSetting("oneOneFiveOfflineFolderId", "1.2")).rejects.toThrow("115 离线目录 ID");
         await expect(instance.saveCloudSetting("oneOneFiveSubtitleDefaultDir", "../secret")).rejects.toThrow("115 字幕默认目录");

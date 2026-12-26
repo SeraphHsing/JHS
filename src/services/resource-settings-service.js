@@ -23,7 +23,14 @@ export const ONE115_OFFLINE_MIN_SIZE_MAX = 100000;
 export const ONE115_SCRAPE_EXTRAFANART_DEFAULT = 6;
 export const ONE115_SCRAPE_EXTRAFANART_MIN = 1;
 export const ONE115_SCRAPE_EXTRAFANART_MAX = 15;
+export const ONE115_ACTOR_MAX_RESULTS_DEFAULT = 6;
+export const ONE115_ACTOR_MAX_RESULTS_MIN = 1;
+export const ONE115_ACTOR_MAX_RESULTS_MAX = 20;
+export const ONE115_ACTOR_ALIASES_MAX_LENGTH = 16000;
+export const ONE115_ACTOR_ORDER_ITEMS = Object.freeze(["actor", "manual", "custom"]);
+export const ONE115_ACTOR_ORDER_DEFAULT = "actor,manual,custom";
 const INVALID_115_DIR_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const INVALID_115_ALIASES_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const INVALID_115_DIR_NAME_CHARS = /[\\:*?"<>|]/;
 
 export const BUILT_IN_NATIVE_MAGNET_SOURCES = Object.freeze([
@@ -136,11 +143,62 @@ export function normalizeOneOneFiveScrapeExtrafanartLimit(value) {
     });
 }
 
+/** Normalize and validate the optional 115 actor folder root path.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveActorFolderRoot(value) {
+    return normalizeOneOneFivePathValue(value, "115 演员目录根路径", { allowSlash: true, defaultValue: "" });
+}
+
+/** Normalize and validate the optional 115 actor custom directory path.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveActorCustomDir(value) {
+    return normalizeOneOneFivePathValue(value, "115 演员自定义目录", { allowSlash: true, defaultValue: "" });
+}
+
+/** Normalize the maximum actor folder candidates (1..20).
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveActorMaxResults(value) {
+    if (value == null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")) {
+        return ONE115_ACTOR_MAX_RESULTS_DEFAULT;
+    }
+    return parseFiniteNumberSetting(value, ONE115_ACTOR_MAX_RESULTS_DEFAULT, {
+        min: ONE115_ACTOR_MAX_RESULTS_MIN,
+        max: ONE115_ACTOR_MAX_RESULTS_MAX,
+    });
+}
+
+/** Normalize and validate multiline custom actor aliases (allows CRLF/LF/tab, forbids other control chars).
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveActorAliases(value) {
+    if (value == null) return "";
+    if (typeof value !== "string") throw new TypeError("115 演员自定义别名必须是文本");
+    if (INVALID_115_ALIASES_CONTROL_CHARS.test(value)) throw new TypeError("115 演员自定义别名不能包含控制字符");
+    if (value.length > ONE115_ACTOR_ALIASES_MAX_LENGTH) throw new TypeError(`115 演员自定义别名长度不能超过 ${ONE115_ACTOR_ALIASES_MAX_LENGTH} 个字符`);
+    return value;
+}
+
+/** Normalize and strictly validate the actor folder priority order permutation.
+ * @param {unknown} value
+ */
+export function normalizeOneOneFiveActorOrder(value) {
+    if (value == null) return ONE115_ACTOR_ORDER_DEFAULT;
+    if (typeof value !== "string") throw new TypeError("115 演员匹配优先级必须是文本");
+    const parts = value.split(",").map((part) => part.trim());
+    if (parts.length !== ONE115_ACTOR_ORDER_ITEMS.length || new Set(parts).size !== ONE115_ACTOR_ORDER_ITEMS.length || parts.some((part) => !ONE115_ACTOR_ORDER_ITEMS.includes(part))) {
+        throw new TypeError("115 演员匹配优先级必须完整包含 actor、manual、custom 且不可重复");
+    }
+    return parts.join(",");
+}
+
 /** Normalize one canonical cloud setting before it reaches storage. */
 /** @param {string} key @param {unknown} value */
 export function normalizeCloudSetting(key, value) {
-    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten", "enable115OfflineScrape", "enable115ScrapeExtrafanart"].includes(key)) return parseBooleanSetting(value, false);
-    if (key === "enable115ScrapeThumb") return parseBooleanSetting(value, true);
+    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten", "enable115OfflineScrape", "enable115ScrapeExtrafanart", "enable115ActorFolderMatch", "enable115ActorAutoSelect", "enable115ActorMergeFolder"].includes(key)) return parseBooleanSetting(value, false);
+    if (key === "enable115ScrapeThumb" || key === "enable115ActorParseInfo") return parseBooleanSetting(value, true);
     if (key === "offlineProviderMode") return ["ask", "123", "115"].includes(String(value)) ? String(value) : "ask";
     if (key === "oneOneFiveConcurrency") return parseFiniteNumberSetting(value, 6, { min: 1, max: 10 });
     if (key === "oneOneFiveCacheMinutes") return parseFiniteNumberSetting(value, 60, { min: 1, max: 1440 });
@@ -158,6 +216,11 @@ export function normalizeCloudSetting(key, value) {
     if (key === "oneOneFiveOfflineFolderTemplate") return normalizeOneOneFiveOfflineFolderTemplate(value);
     if (key === "oneOneFiveOfflineMinSizeMb") return normalizeOneOneFiveOfflineMinSizeMb(value);
     if (key === "oneOneFiveScrapeExtrafanartLimit") return normalizeOneOneFiveScrapeExtrafanartLimit(value);
+    if (key === "oneOneFiveActorFolderRoot") return normalizeOneOneFiveActorFolderRoot(value);
+    if (key === "oneOneFiveActorCustomDir") return normalizeOneOneFiveActorCustomDir(value);
+    if (key === "oneOneFiveActorMaxResults") return normalizeOneOneFiveActorMaxResults(value);
+    if (key === "oneOneFiveActorAliases") return normalizeOneOneFiveActorAliases(value);
+    if (key === "oneOneFiveActorOrder") return normalizeOneOneFiveActorOrder(value);
     throw new TypeError(`未知云盘设置: ${key}`);
 }
 
@@ -290,6 +353,15 @@ export class ResourceSettingsService {
             enable115ScrapeThumb: parseBooleanSetting(settings.enable115ScrapeThumb, true),
             enable115ScrapeExtrafanart: parseBooleanSetting(settings.enable115ScrapeExtrafanart, false),
             oneOneFiveScrapeExtrafanartLimit: normalizeOneOneFiveScrapeExtrafanartLimit(settings.oneOneFiveScrapeExtrafanartLimit),
+            enable115ActorFolderMatch: parseBooleanSetting(settings.enable115ActorFolderMatch, false),
+            oneOneFiveActorFolderRoot: readSafe(() => normalizeOneOneFiveActorFolderRoot(settings.oneOneFiveActorFolderRoot), ""),
+            oneOneFiveActorCustomDir: readSafe(() => normalizeOneOneFiveActorCustomDir(settings.oneOneFiveActorCustomDir), ""),
+            enable115ActorAutoSelect: parseBooleanSetting(settings.enable115ActorAutoSelect, false),
+            enable115ActorMergeFolder: parseBooleanSetting(settings.enable115ActorMergeFolder, false),
+            oneOneFiveActorMaxResults: normalizeOneOneFiveActorMaxResults(settings.oneOneFiveActorMaxResults),
+            enable115ActorParseInfo: parseBooleanSetting(settings.enable115ActorParseInfo, true),
+            oneOneFiveActorAliases: readSafe(() => normalizeOneOneFiveActorAliases(settings.oneOneFiveActorAliases), ""),
+            oneOneFiveActorOrder: readSafe(() => normalizeOneOneFiveActorOrder(settings.oneOneFiveActorOrder), ONE115_ACTOR_ORDER_DEFAULT),
         };
     }
     async saveCloudSetting(/** @type {string} */ key, /** @type {unknown} */ value) {
@@ -305,6 +377,9 @@ export class ResourceSettingsService {
             "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "oneOneFiveOfflineDirTemplate",
             "oneOneFiveOfflineFolderTemplate", "enable115OfflineFlatten", "oneOneFiveOfflineMinSizeMb",
             "enable115OfflineScrape", "enable115ScrapeThumb", "enable115ScrapeExtrafanart", "oneOneFiveScrapeExtrafanartLimit",
+            "enable115ActorFolderMatch", "oneOneFiveActorFolderRoot", "oneOneFiveActorCustomDir",
+            "enable115ActorAutoSelect", "enable115ActorMergeFolder", "oneOneFiveActorMaxResults",
+            "enable115ActorParseInfo", "oneOneFiveActorAliases", "oneOneFiveActorOrder",
         ])) {
             if (Object.hasOwn(value, key)) Object.assign(normalized, { [key]: normalizeCloudSetting(key, value[key]) });
         }
