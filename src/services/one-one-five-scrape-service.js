@@ -510,6 +510,20 @@ function formatWarning(message, error) {
     return tail ? `${message}: ${tail}` : String(message);
 }
 
+/** Build a minimal provider-scoped movie reference without leaking cross-origin URLs or foreign IDs.
+ * @param {string} carNum
+ * @param {string} [providerId]
+ * @param {string} [movieId]
+ * @returns {Record<string, string>}
+ */
+function buildPublicProviderRef(carNum, providerId = "", movieId = "") {
+    /** @type {Record<string, string>} */
+    const ref = { carNum };
+    if (providerId) ref.providerId = providerId;
+    if (providerId === "javdb" && movieId) ref.movieId = movieId;
+    return ref;
+}
+
 /** Service for resolving public movie metadata, cropping/validating artwork, and uploading verified 115 scrape assets. */
 export class OneOneFiveScrapeService {
     /** @param {{
@@ -609,14 +623,14 @@ export class OneOneFiveScrapeService {
                 if (!merged.movieId && typeof this.movie?.resolve === "function") {
                     let resolved = null;
                     try {
-                        resolved = await this.movie.resolve({ ...movieRef, carNum: code, providerId: "javdb" }, { scope });
+                        resolved = await this.movie.resolve(buildPublicProviderRef(code, "javdb"), { scope });
                     } catch (error) {
                         if (isAbortError(error)) throw error;
                         const errCode = String(/** @type {any} */ (error)?.code ?? "").trim().toUpperCase();
                         if (errCode === "AUTH_REQUIRED" || errCode === "RATE_LIMITED") throw error;
                     }
                     if (!resolved?.movieId) {
-                        resolved = await this.movie.resolve({ ...movieRef, carNum: code }, { scope });
+                        resolved = await this.movie.resolve(buildPublicProviderRef(code), { scope });
                     }
                     if (resolved?.movieId) {
                         merged.movieId = cleanText(resolved.movieId);
@@ -628,7 +642,7 @@ export class OneOneFiveScrapeService {
                     }
                 }
                 if (merged.movieId && typeof this.movie?.detail === "function") {
-                    const detail = await this.movie.detail({ ...movieRef, carNum: code, movieId: merged.movieId, providerId: "javdb" }, { scope });
+                    const detail = await this.movie.detail(buildPublicProviderRef(code, "javdb", merged.movieId), { scope });
                     if (detail) {
                         const detailCode = normalizeMovieCarNum(detail.carNum);
                         if (detailCode && isSameMovieCode(detailCode.replace(/-/g, ""), code.replace(/-/g, ""))) {
@@ -647,7 +661,7 @@ export class OneOneFiveScrapeService {
             if (!isFc2 && (forceRefresh || !hasUsableScrapeMetadata({ ...merged, code }) || !merged.coverUrl || (wantStills && !merged.stills.length))) {
                 try {
                     if (typeof this.movie?.detail === "function") {
-                        const busDetail = await this.movie.detail({ ...movieRef, carNum: code, providerId: "javbus" }, { scope });
+                        const busDetail = await this.movie.detail(buildPublicProviderRef(code, "javbus"), { scope });
                         if (busDetail) mergeScrapeMeta(merged, busDetail, code);
                     }
                 } catch (error) {

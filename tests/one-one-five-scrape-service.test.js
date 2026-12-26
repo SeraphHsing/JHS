@@ -3,6 +3,8 @@ import { JSDOM } from "jsdom";
 import { createAppContext } from "../src/app/create-app-context.js";
 import { SERVICE } from "../src/contracts/tokens.js";
 import { JhsError } from "../src/core/jhs-error.js";
+import { createJavBusAdapter } from "../src/integrations/javbus/manifest.js";
+import { ExternalUrlPolicy } from "../src/services/external-url-policy.js";
 import { OfflineService } from "../src/services/offline-service.js";
 import { OneOneFiveScrapeService } from "../src/services/one-one-five-scrape-service.js";
 
@@ -183,6 +185,146 @@ describe("OneOneFiveScrapeService", () => {
                 movie: { resolve: vi.fn(async () => { throw abortErr; }) },
             });
             await expect(service.resolvePublicScrapeBundle({ carNum: "SSIS-009" })).rejects.toThrow("aborted");
+        });
+
+        it("isolates resolve movieRef calls without movieId from cross-origin URL and mirror fields", async () => {
+            const resolve = vi.fn(async () => null);
+            const detail = vi.fn(async () => null);
+            const service = new OneOneFiveScrapeService({
+                http: { request: vi.fn() },
+                offline: {},
+                movie: { resolve, detail },
+            });
+            const pollutedRef = {
+                carNum: "SSIS-698",
+                url: "https://javdb.com/v/jdb-698",
+                detailUrl: "https://javdb.com/v/jdb-698",
+                baseUrl: "https://mirror.example",
+                origin: "https://mirror.example",
+            };
+
+            await service.resolvePublicScrapeBundle(pollutedRef, {}, {
+                scope: { assertActive() {} },
+                forceRefresh: true,
+            });
+
+            expect(resolve).toHaveBeenCalledTimes(2);
+            expect(resolve.mock.calls[0][0]).toEqual({ carNum: "SSIS-698", providerId: "javdb" });
+            expect(resolve.mock.calls[1][0]).toEqual({ carNum: "SSIS-698" });
+            for (const call of resolve.mock.calls) {
+                for (const key of ["url", "detailUrl", "baseUrl", "origin", "movieId"]) {
+                    expect(call[0]).not.toHaveProperty(key);
+                }
+            }
+        });
+
+        it("isolates javdb and javbus detail movieRef calls when movieId and cross-origin fields are present", async () => {
+            const resolve = vi.fn(async () => null);
+            const detail = vi.fn(async () => null);
+            const service = new OneOneFiveScrapeService({
+                http: { request: vi.fn() },
+                offline: {},
+                movie: { resolve, detail },
+            });
+            const pollutedRef = {
+                carNum: "SSIS-698",
+                movieId: "jdb-698",
+                url: "https://javdb.com/v/jdb-698",
+                detailUrl: "https://javdb.com/v/jdb-698",
+                baseUrl: "https://mirror.example",
+                origin: "https://mirror.example",
+            };
+
+            await service.resolvePublicScrapeBundle(pollutedRef, {}, {
+                scope: { assertActive() {} },
+                forceRefresh: true,
+            });
+
+            const javdbCall = detail.mock.calls.find((call) => call[0]?.providerId === "javdb");
+            const javbusCall = detail.mock.calls.find((call) => call[0]?.providerId === "javbus");
+            expect(javdbCall).toBeDefined();
+            expect(javdbCall[0]).toEqual({ carNum: "SSIS-698", providerId: "javdb", movieId: "jdb-698" });
+            expect(javbusCall).toBeDefined();
+            expect(javbusCall[0]).toEqual({ carNum: "SSIS-698", providerId: "javbus" });
+            for (const key of ["url", "detailUrl", "baseUrl", "origin", "movieId"]) {
+                expect(javbusCall[0]).not.toHaveProperty(key);
+            }
+        });
+
+        it("uses canonical JavBus URL through real createJavBusAdapter and ExternalUrlPolicy when movieRef carries JavDB url", async () => {
+            const sampleTrigger = {
+                closest: () => null,
+                getAttribute: (name) => (name === "href" ? "/pics/sample/ssis698_1.jpg" : null),
+                querySelector: (selector) => (
+                    selector === "img"
+                        ? { getAttribute: (name) => (name === "src" ? "/pics/sample/ssis698_1_s.jpg" : null) }
+                        : null
+                ),
+            };
+            const sampleContainer = {
+                querySelectorAll: (selector) => (selector === "#sample-waterfall a.sample-box" ? [sampleTrigger] : []),
+            };
+            const minimalJavBusDocument = {
+                querySelectorAll: (selector) => (
+                    selector === "span.header"
+                        ? [{ textContent: "識別碼:", parentElement: { textContent: "識別碼: SSIS-698" } }]
+                        : []
+                ),
+                querySelector: (selector) => {
+                    if (selector === "h3") return { textContent: "SSIS-698 JavBus Title" };
+                    if (selector === ".bigImage img[src], a.bigImage img[src]") {
+                        return { getAttribute: (name) => (name === "src" ? "/pics/cover/ssis698.jpg" : null) };
+                    }
+                    if (selector === "#magnet-table") {
+                        return { closest: (closestSelector) => (closestSelector === ".container" ? sampleContainer : null) };
+                    }
+                    return null;
+                },
+            };
+            const urlPolicy = new ExternalUrlPolicy();
+            const http = {
+                request: vi.fn(async (options) => {
+                    urlPolicy.assertAllowed(options.url, options.urlPolicy);
+                    return { data: minimalJavBusDocument, finalUrl: options.url };
+                }),
+            };
+            const javbusAdapter = createJavBusAdapter(http);
+            const movie = {
+                resolve: vi.fn(async () => null),
+                detail: vi.fn(async (ref, opts) => {
+                    if (ref.providerId === "javbus") return javbusAdapter.getDetail(ref, opts);
+                    return null;
+                }),
+            };
+            const service = new OneOneFiveScrapeService({
+                http: { request: vi.fn() },
+                offline: {},
+                movie,
+                settings: { snapshot: () => ({ enable115ScrapeExtrafanart: true }) },
+            });
+
+            const bundle = await service.resolvePublicScrapeBundle(
+                {
+                    carNum: "SSIS-698",
+                    movieId: "jdb-698",
+                    url: "https://javdb.com/v/jdb-698",
+                    detailUrl: "https://javdb.com/v/jdb-698",
+                    baseUrl: "https://mirror.example",
+                    origin: "https://mirror.example",
+                },
+                {},
+                { scope: { assertActive() {} }, forceRefresh: true },
+            );
+
+            expect(http.request).toHaveBeenCalledTimes(1);
+            const requestedUrl = new URL(http.request.mock.calls[0][0].url);
+            expect(requestedUrl.hostname).toBe("www.javbus.com");
+            expect(requestedUrl.pathname).toContain("SSIS-698");
+            expect(bundle.warnings).toEqual([]);
+            expect(bundle.warnings.join("\n")).not.toContain("地址不在 Integration manifest 允许范围");
+            expect(bundle.meta.title).toBe("SSIS-698 JavBus Title");
+            expect(bundle.coverUrl).toBe("https://www.javbus.com/pics/cover/ssis698.jpg");
+            expect(bundle.stills).toEqual(["https://www.javbus.com/pics/sample/ssis698_1.jpg"]);
         });
     });
 
