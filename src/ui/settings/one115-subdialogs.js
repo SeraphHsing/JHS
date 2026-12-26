@@ -53,7 +53,7 @@ export const ONE115_SUBDIALOG_STYLES = `
 }
 .jhs-115-subdialog-grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--jhs-space-1) var(--jhs-space-2);
     margin-top: var(--jhs-space-1);
 }
@@ -81,6 +81,9 @@ export const ONE115_SUBDIALOG_STYLES = `
     font-size: var(--jhs-font-size-sm);
     font-weight: var(--jhs-font-weight-semibold);
     line-height: var(--jhs-line-height-tight);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .jhs-115-subdialog-card__summary {
     color: var(--jhs-text-muted);
@@ -89,6 +92,9 @@ export const ONE115_SUBDIALOG_STYLES = `
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+.jhs-115-subdialog-card .jhs-btn {
+    flex: 0 0 auto;
 }
 .jhs-115-subdialog {
     display: flex;

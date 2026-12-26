@@ -12,7 +12,7 @@ const fieldSelector = `:is(.jhs-field, .jhs-input, .jhs-select, .jhs-textarea, .
 export function buildUiPrimitivesCss() {
     return `
 <style id="jhs-ui-primitives">
-    :where(.jhs-ui, .jhs-dialog) [hidden] { display: none !important; }
+    :where(.jhs-ui, .jhs-dialog) [hidden], .jhs-btn[hidden] { display: none !important; }
 
     :where(.jhs-ui, .jhs-dialog .layui-layer-content, .menu-box, .jhs-fab-menu) {
         color: var(--jhs-text);

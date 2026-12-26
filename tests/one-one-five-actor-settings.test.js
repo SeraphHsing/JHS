@@ -563,4 +563,19 @@ describe("115 actor folder match subdialog", () => {
             dom.window.close();
         }
     });
+
+    it("hides host-mounted .jhs-btn[hidden] buttons and keeps 3-column desktop subdialog grid with mobile fallback", async () => {
+        const { buildUiPrimitivesCss } = await import("../src/core/ui-primitives-styles.js");
+        const { ONE115_SUBDIALOG_STYLES } = await import("../src/ui/settings/one115-subdialogs.js");
+
+        const primitivesCss = buildUiPrimitivesCss();
+        expect(primitivesCss).toMatch(/\.jhs-btn\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important/);
+
+        const desktopGridMatch = ONE115_SUBDIALOG_STYLES.match(/\.jhs-115-subdialog-grid\s*\{([^}]*)\}/);
+        expect(desktopGridMatch?.[1] || "").toContain("repeat(3, minmax(0, 1fr))");
+        const mobileBlock = ONE115_SUBDIALOG_STYLES.slice(ONE115_SUBDIALOG_STYLES.indexOf("@media"));
+        expect(mobileBlock).toContain(".jhs-115-subdialog-grid");
+        expect(mobileBlock).toContain("grid-template-columns: minmax(0, 1fr);");
+        expect(mobileBlock).toContain("min-height: var(--jhs-touch-target);");
+    });
 });

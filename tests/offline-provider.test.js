@@ -812,4 +812,274 @@ describe("unified offline button state", () => {
         );
         expect(missingRes).toMatchObject({ ok: false, status: "failed", code: "UNAVAILABLE" });
     });
+
+    it("avoids Duplicate style errors across manual115 and actor route dialog with real BrowserStyleAdapter in both orders", async () => {
+        const { default: manualManifest } = await import("../src/features/external-bridge/one115-manual-offline-manifest.js");
+        const { BrowserStyleAdapter } = await import("../src/platform/browser/browser-style-adapter.js");
+        const { PORT, SERVICE } = await import("../src/contracts/tokens.js");
+        const { ONE115_FOLDER_PICKER_STYLE_ID } = await import("../src/ui/detail/one115-folder-picker.js");
+        const { ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID } = await import("../src/ui/detail/one115-manual-offline-dialog.js");
+        const { ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID } = await import("../src/ui/detail/one115-actor-route-dialog.js");
+
+        const runOrder = async (order) => {
+            const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.example/v/ssis-001" });
+            const prevDoc = globalThis.document;
+            const prevWin = globalThis.window;
+            globalThis.document = dom.window.document;
+            globalThis.window = dom.window;
+            try {
+                const $ = jqueryFactory(dom.window);
+                const styles = new BrowserStyleAdapter(dom.window.document);
+                const controllerScope = new LifecycleScope(`test:style-ctrl-${order}`);
+                const manualScope = new LifecycleScope(`test:style-manual-${order}`);
+                const settingsState = {
+                    enable115Offline: true,
+                    enable115ActorFolderMatch: true,
+                    enable115ActorAutoSelect: false,
+                    oneOneFiveActorOrder: "actor,manual,custom",
+                };
+                const dialogEntries = new Map();
+                let nextId = 1;
+                const dialog = {
+                    open: vi.fn((opts) => {
+                        const id = nextId++;
+                        const layerEl = dom.window.document.createElement("div");
+                        layerEl.className = "jhs-dialog";
+                        const rootEl = opts.content?.[0] ?? opts.content;
+                        if (rootEl) layerEl.append(rootEl);
+                        dom.window.document.body.append(layerEl);
+                        dialogEntries.set(id, { opts, layerEl });
+                        opts.success?.(layerEl, id);
+                        return id;
+                    }),
+                    close: vi.fn((id) => {
+                        const entry = dialogEntries.get(id);
+                        if (!entry) return;
+                        dialogEntries.delete(id);
+                        entry.layerEl.remove();
+                        entry.opts.end?.();
+                    }),
+                };
+                const ui = { jquery: $, confirm: vi.fn(), closePage: vi.fn(async () => true), getDialogArea: () => [], getOwningLayerIndex: () => null };
+                const actorFolders = {
+                    matchActors: vi.fn(async () => ({
+                        status: "matched",
+                        strong: false,
+                        matchedActor: "三上悠亚",
+                        candidates: [{ folderId: "101", name: "三上悠亚", path: "/演员库/三上悠亚", score: 70 }],
+                    })),
+                };
+                const offlineApi = {
+                    getIntegrationHomeUrl: () => "https://115.com",
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "acc-style" })),
+                    checkAccount: vi.fn(async () => ({ authenticated: true, accountId: "acc-style" })),
+                    listDirectory: vi.fn(async () => ({ items: [], total: 0, hasMore: false, nextOffset: 0, path: "/" })),
+                    submitWithIntegration: vi.fn(async () => ({ success: true, taskId: "t-style" })),
+                };
+                const controller = new UnifiedOfflineController({
+                    window: dom.window,
+                    document: dom.window.document,
+                    route: "detail",
+                    site: "javdb",
+                    hostAdapter: { site: "javdb", locateListItems: () => [], readMovieInfo: () => ({ carNum: "SSIS-001", actress: "三上悠亚" }) },
+                    offline: offlineApi,
+                    actorFolders,
+                    dialog,
+                    state: { appendOfflineHistory: vi.fn(async () => {}), patch: vi.fn(async () => {}), getState: vi.fn(async () => ({})) },
+                    settings: { snapshot: () => ({ ...settingsState }) },
+                    styles,
+                    events: { on: vi.fn(() => () => {}), emit: vi.fn() },
+                    pan123Credential: { getStoredToken: vi.fn(async () => "") },
+                    ui,
+                    notifications: { ok: vi.fn(), error: vi.fn(), info: vi.fn() },
+                    diagnostics: { recordError: vi.fn() },
+                    scope: controllerScope,
+                });
+
+                const openManual = async (scope) => {
+                    const activated = await manualManifest.activate({
+                        [PORT.style]: styles,
+                        [SERVICE.dialog]: dialog,
+                        [SERVICE.domUi]: ui,
+                        [SERVICE.notifications]: { ok: vi.fn(), error: vi.fn(), info: vi.fn() },
+                        [SERVICE.settings]: { snapshot: () => ({ ...settingsState }) },
+                        [SERVICE.offline]: { api: offlineApi, folderPins: null, actorFolders },
+                    }, {
+                        scope,
+                        diagnostics: { recordError: vi.fn() },
+                        getCapability: (id) => (id === "external-bridge.offline" ? controller : null),
+                    });
+                    const promise = activated.commands["offline.manual115"]({ movieContext: null, initialText: "", trigger: null });
+                    await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-mo__pick-folder")).toBeTruthy());
+                    dom.window.document.querySelector(".jhs-115-mo__pick-folder").click();
+                    await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-fp__cancel")).toBeTruthy());
+                    dom.window.document.querySelector(".jhs-115-fp__cancel").click();
+                    await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-fp__cancel")).toBeNull());
+                    dom.window.document.querySelector(".jhs-115-mo__cancel").click();
+                    await promise;
+                };
+
+                const openRoute = async () => {
+                    const promise = controller.resolveActorRouteSelection({
+                        info: { carNum: "SSIS-001", actress: "三上悠亚" },
+                        metaSnapshot: { actors: ["三上悠亚"] },
+                        accountId: "acc-style",
+                        actorSettings: controller.readActorRouteSettings(),
+                        organizeEnabled: false,
+                        trigger: null,
+                        active: () => true,
+                    });
+                    await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-ar__manual-btn")).toBeTruthy());
+                    dom.window.document.querySelector(".jhs-115-ar__manual-btn").click();
+                    await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-fp__cancel")).toBeTruthy());
+                    dom.window.document.querySelector(".jhs-115-fp__cancel").click();
+                    await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-fp__cancel")).toBeNull());
+                    dom.window.document.querySelector(".jhs-115-ar__cancel").click();
+                    await promise;
+                };
+
+                if (order === "manual-first") {
+                    await openManual(manualScope);
+                    await openRoute();
+                    // Re-activate manual feature after dispose and re-open route to confirm idempotency
+                    manualScope.dispose();
+                    const manualScope2 = new LifecycleScope("test:style-manual-reopen");
+                    await openManual(manualScope2);
+                    await openRoute();
+                    manualScope2.dispose();
+                } else {
+                    await openRoute();
+                    await openManual(manualScope);
+                    await openRoute();
+                    manualScope.dispose();
+                    // Route dialog still opens cleanly even after manual scope is disposed
+                    await openRoute();
+                }
+
+                expect(dom.window.document.querySelectorAll(`#${ONE115_FOLDER_PICKER_STYLE_ID}`)).toHaveLength(1);
+                expect(dom.window.document.querySelectorAll(`#${ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID}`)).toHaveLength(1);
+                expect(dom.window.document.querySelectorAll(`#${ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID}`)).toHaveLength(1);
+                controllerScope.dispose();
+            } finally {
+                globalThis.document = prevDoc;
+                globalThis.window = prevWin;
+                dom.window.close();
+            }
+        };
+
+        await runOrder("manual-first");
+        await runOrder("route-first");
+    });
+
+    it("stops manual 115 batch after 1 request when dispatched AUTH_REQUIRED JhsError has no details", async () => {
+        const { default: manualManifest } = await import("../src/features/external-bridge/one115-manual-offline-manifest.js");
+        const { JhsError } = await import("../src/core/jhs-error.js");
+        const { PORT, SERVICE } = await import("../src/contracts/tokens.js");
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.example/v/ssis-001" });
+        const prevDoc = globalThis.document;
+        const prevWin = globalThis.window;
+        globalThis.document = dom.window.document;
+        globalThis.window = dom.window;
+        try {
+            const $ = jqueryFactory(dom.window);
+            const scope = new LifecycleScope("test:manual-auth-dispatched");
+            const settingsState = { enable115Offline: true, offlineProviderMode: "115", enable115OfflineOrganize: false, needClosePage: "no" };
+            const history = [];
+            const notifications = { ok: vi.fn(), error: vi.fn(), info: vi.fn() };
+            const submitWithIntegration = vi.fn(async (_id, _url, opts) => {
+                opts?.onMutationDispatch?.();
+                throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效，请登录 115 后重试", { source: "one115" });
+            });
+            const offlineApi = {
+                getIntegrationHomeUrl: () => "https://115.com",
+                getAccountIdentity: vi.fn(async () => ({ accountId: "acc-auth" })),
+                checkAccount: vi.fn(async () => ({ authenticated: true, accountId: "acc-auth" })),
+                listDirectory: vi.fn(async () => ({ items: [], total: 0, hasMore: false, nextOffset: 0, path: "/" })),
+                submitWithIntegration,
+            };
+            const dialogEntries = new Map();
+            let nextId = 1;
+            const dialog = {
+                open: vi.fn((opts) => {
+                    const id = nextId++;
+                    const layerEl = dom.window.document.createElement("div");
+                    layerEl.className = "jhs-dialog";
+                    const rootEl = opts.content?.[0] ?? opts.content;
+                    if (rootEl) layerEl.append(rootEl);
+                    dom.window.document.body.append(layerEl);
+                    dialogEntries.set(id, { opts, layerEl });
+                    opts.success?.(layerEl, id);
+                    return id;
+                }),
+                close: vi.fn((id) => {
+                    const entry = dialogEntries.get(id);
+                    if (!entry) return;
+                    dialogEntries.delete(id);
+                    entry.layerEl.remove();
+                    entry.opts.end?.();
+                }),
+            };
+            const ui = { jquery: $, confirm: vi.fn(), closePage: vi.fn(async () => true), getDialogArea: () => [], getOwningLayerIndex: () => null };
+            const controller = new UnifiedOfflineController({
+                window: dom.window,
+                document: dom.window.document,
+                route: "detail",
+                site: "javdb",
+                hostAdapter: { site: "javdb", locateListItems: () => [], readMovieInfo: () => ({ carNum: "SSIS-001" }) },
+                offline: offlineApi,
+                dialog,
+                state: { appendOfflineHistory: vi.fn(async (entry) => { history.push(entry); }), patch: vi.fn(async () => {}), getState: vi.fn(async () => ({})) },
+                settings: { snapshot: () => ({ ...settingsState }) },
+                styles: { register: vi.fn(() => () => {}) },
+                events: { on: vi.fn(() => () => {}), emit: vi.fn() },
+                pan123Credential: { getStoredToken: vi.fn(async () => "") },
+                ui,
+                notifications,
+                diagnostics: { recordError: vi.fn() },
+                scope,
+            });
+            controller.registerProviders();
+            const activated = await manualManifest.activate({
+                [PORT.style]: { register: vi.fn(() => () => {}) },
+                [SERVICE.dialog]: dialog,
+                [SERVICE.domUi]: ui,
+                [SERVICE.notifications]: notifications,
+                [SERVICE.settings]: { snapshot: () => ({ ...settingsState }) },
+                [SERVICE.offline]: { api: offlineApi, folderPins: null, actorFolders: null },
+            }, {
+                scope,
+                diagnostics: { recordError: vi.fn() },
+                getCapability: (id) => (id === "external-bridge.offline" ? controller : null),
+            });
+
+            const batchPromise = activated.commands["offline.manual115"]({
+                movieContext: null,
+                initialText: [
+                    "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc",
+                ].join("\n"),
+                trigger: null,
+            });
+            await vi.waitFor(() => expect(dialog.open).toHaveBeenCalledOnce());
+            dom.window.document.querySelector(".jhs-115-mo__submit").click();
+            await vi.waitFor(() => expect(dom.window.document.querySelector(".jhs-115-mo__status")?.textContent || "").toContain("中止 2"));
+            expect(submitWithIntegration).toHaveBeenCalledTimes(1);
+            expect(history).toHaveLength(1);
+            expect(history[0]).toMatchObject({ status: "failed", submissionOutcome: "failed", errorCode: "AUTH_REQUIRED" });
+            expect(notifications.info).not.toHaveBeenCalledWith(expect.stringContaining("提交结果待确认"));
+            const bannerText = dom.window.document.querySelector(".jhs-115-mo__status")?.textContent || "";
+            expect(bannerText).toContain("成功 0");
+            expect(bannerText).toContain("跳过 0");
+            expect(bannerText).toContain("失败 1");
+            expect(bannerText).toContain("中止 2");
+            dom.window.document.querySelector(".jhs-115-mo__cancel")?.click();
+            await expect(batchPromise).resolves.toMatchObject({ succeeded: 0, skipped: 0, failed: 1, aborted: 2 });
+            scope.dispose();
+        } finally {
+            globalThis.document = prevDoc;
+            globalThis.window = prevWin;
+            dom.window.close();
+        }
+    });
 });

@@ -9,16 +9,8 @@ import {
     ONE115_ACTOR_MAX_RESULTS_DEFAULT,
     normalizeCloudSetting,
 } from "../../services/resource-settings-service.js";
-import {
-    ONE115_FOLDER_PICKER_STYLES,
-    ONE115_FOLDER_PICKER_STYLE_ID,
-    open115FolderPicker,
-} from "../../ui/detail/one115-folder-picker.js";
-import {
-    ONE115_MANUAL_OFFLINE_DIALOG_STYLES,
-    ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID,
-    open115ManualOfflineDialog,
-} from "../../ui/detail/one115-manual-offline-dialog.js";
+import { open115FolderPicker } from "../../ui/detail/one115-folder-picker.js";
+import { open115ManualOfflineDialog } from "../../ui/detail/one115-manual-offline-dialog.js";
 
 const AUTH_ERROR_CODES = new Set(["AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"]);
 const CID_PATTERN = /^\d+$/;
@@ -102,13 +94,6 @@ export default defineFeature({
     contributes: [],
     providesCommands: ["offline.manual115"],
     activate: async (/** @type {any} */ deps, /** @type {any} */ runtime) => {
-        runtime.scope.addCleanup(
-            deps[PORT.style].register(ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID, ONE115_MANUAL_OFFLINE_DIALOG_STYLES),
-        );
-        runtime.scope.addCleanup(
-            deps[PORT.style].register(ONE115_FOLDER_PICKER_STYLE_ID, ONE115_FOLDER_PICKER_STYLES),
-        );
-
         return {
             commands: {
                 "offline.manual115": async (/** @type {any} */ input = {}) => {
@@ -171,6 +156,7 @@ export default defineFeature({
                             document,
                             dialog: deps[SERVICE.dialog],
                             ui: deps[SERVICE.domUi],
+                            styles: deps[PORT.style],
                             jquery: deps[SERVICE.domUi]?.jquery,
                             offline: offlineApi,
                             folderPins,
@@ -227,6 +213,7 @@ export default defineFeature({
                         document,
                         dialog: deps[SERVICE.dialog],
                         ui: deps[SERVICE.domUi],
+                        styles: deps[PORT.style],
                         jquery: deps[SERVICE.domUi]?.jquery,
                         initialText,
                         actorRecommendation,

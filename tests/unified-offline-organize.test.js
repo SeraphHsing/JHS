@@ -2528,4 +2528,40 @@ describe("PR4 Wave 4A actor routing and Plan Gate errata", () => {
         expect(dialogMock.open).toHaveBeenCalledOnce();
         expect(h.offline.submitWithIntegration).not.toHaveBeenCalled();
     });
+
+    it.each([
+        "AUTH_REQUIRED",
+        "LOGIN_REQUIRED",
+        "TOKEN_EXPIRED",
+        "TOKEN_MISSING",
+        "PAN115_AUTH_REQUIRED",
+        "SUBMISSION_ACCOUNT_CHANGED",
+        "PAN115_ACCOUNT_MISMATCH",
+        "SUBMISSION_ACCOUNT_UNVERIFIED",
+        "ACCOUNT_MISMATCH",
+        "ACCOUNT_UNVERIFIED",
+    ])("treats dispatched %s without details as explicit AUTH_REQUIRED rejection instead of OUTCOME_UNKNOWN", async (authCode) => {
+        const { JhsError, JHS_ERROR_CODES } = await import("../src/core/jhs-error.js");
+        const h = createHarness({
+            settings: { enable115OfflineOrganize: false },
+        });
+        h.offline.submitWithIntegration.mockImplementationOnce(async (_id, _url, opts) => {
+            opts?.onMutationDispatch?.();
+            if (JHS_ERROR_CODES.includes(authCode)) {
+                throw new JhsError(authCode, `auth rejected: ${authCode}`, { source: "one115" });
+            }
+            throw Object.assign(new Error(`auth rejected: ${authCode}`), { code: authCode });
+        });
+
+        const result = await h.controller.submitResource({}, MAGNET_SSIS, h.button, null, null, { returnResult: true });
+
+        expect(result).toMatchObject({ ok: false, status: "failed", code: "AUTH_REQUIRED" });
+        expect(result.code).not.toBe("OUTCOME_UNKNOWN");
+        expect(h.state.appendOfflineHistory).toHaveBeenCalledWith(expect.objectContaining({
+            status: "failed",
+            submissionOutcome: "failed",
+            errorCode: authCode,
+        }));
+        expect(h.notifications.info).not.toHaveBeenCalledWith(expect.stringContaining("提交结果待确认"));
+    });
 });

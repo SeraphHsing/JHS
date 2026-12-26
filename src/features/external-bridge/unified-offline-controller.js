@@ -29,16 +29,8 @@ import {
     normalizeCloudSetting,
 } from "../../services/resource-settings-service.js";
 import { normalizeManualOfflineLine } from "../../core/one-one-five-manual-offline.js";
-import {
-    ONE115_ACTOR_ROUTE_DIALOG_STYLES,
-    ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID,
-    open115ActorRouteDialog,
-} from "../../ui/detail/one115-actor-route-dialog.js";
-import {
-    ONE115_FOLDER_PICKER_STYLES,
-    ONE115_FOLDER_PICKER_STYLE_ID,
-    open115FolderPicker,
-} from "../../ui/detail/one115-folder-picker.js";
+import { open115ActorRouteDialog } from "../../ui/detail/one115-actor-route-dialog.js";
+import { open115FolderPicker } from "../../ui/detail/one115-folder-picker.js";
 import { getDetailResourceAdapter } from "../../ui/detail/detail-resource-adapter.js";
 import { cleanWorkspaceMetadataTitle as cleanMetadataTitle } from "../../ui/detail/fc2-detail-workspace.js";
 import { OfflineProviderRegistry } from "./offline-provider-registry.js";
@@ -59,15 +51,23 @@ const TRANSIENT_BEFORE_READ_ERROR_CODES = new Set(["RATE_LIMITED", "TIMEOUT", "N
 const BEFORE_READ_MAX_RETRIES = 1;
 const BEFORE_READ_RETRY_DELAY_MS = 250;
 const TEMPLATE_META_FIELDS = new Set(["title", "actor", "actors", "maker", "series", "date", "year"]);
-const FATAL_OFFLINE_ROUTING_CODES = new Set([
+const ACCOUNT_REJECTION_CODES = new Set([
     "PAN115_ACCOUNT_MISMATCH",
     "SUBMISSION_ACCOUNT_CHANGED",
     "SUBMISSION_ACCOUNT_UNVERIFIED",
-    "PAN115_AUTH_REQUIRED",
+    "ACCOUNT_MISMATCH",
+    "ACCOUNT_UNVERIFIED",
+]);
+const EXPLICIT_AUTH_REJECTION_CODES = new Set([
     "AUTH_REQUIRED",
     "LOGIN_REQUIRED",
     "TOKEN_EXPIRED",
     "TOKEN_MISSING",
+    "PAN115_AUTH_REQUIRED",
+    ...ACCOUNT_REJECTION_CODES,
+]);
+const FATAL_OFFLINE_ROUTING_CODES = new Set([
+    ...EXPLICIT_AUTH_REJECTION_CODES,
     "RATE_LIMITED",
     "ABORTED",
     "SUBMIT_CANCELLED",
@@ -712,18 +712,6 @@ export class UnifiedOfflineController {
         };
     }
 
-    ensureActorRouteStyles() {
-        if (this._actorRouteStylesRegistered || typeof this.styles?.register !== "function") return;
-        this._actorRouteStylesRegistered = true;
-        const removeRouteStyle = this.styles.register(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID, ONE115_ACTOR_ROUTE_DIALOG_STYLES);
-        const removePickerStyle = this.styles.register(ONE115_FOLDER_PICKER_STYLE_ID, ONE115_FOLDER_PICKER_STYLES);
-        this.ownCleanup(() => {
-            this._actorRouteStylesRegistered = false;
-            removeRouteStyle?.();
-            removePickerStyle?.();
-        });
-    }
-
     /** Resolve actor route using actorFolders service + optional autoSelect or UI-09 route dialog.
      * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, actorSettings: ReturnType<UnifiedOfflineController["readActorRouteSettings"]>, organizeEnabled: boolean, trigger: any, active: () => boolean}} params
      * @returns {Promise<{ cancelled: boolean, route: { folderId?: string, folderPath?: string } | null }>}
@@ -829,11 +817,11 @@ export class UnifiedOfflineController {
             }
         }
 
-        this.ensureActorRouteStyles();
         const choice = await open115ActorRouteDialog({
             document: this.document,
             dialog: this.dialog,
             ui: this.ui,
+            styles: this.styles,
             jquery: this.getJQuery(),
             order: actorSettings.order,
             matchResult,
@@ -858,6 +846,7 @@ export class UnifiedOfflineController {
                     document: this.document,
                     dialog: this.dialog,
                     ui: this.ui,
+                    styles: this.styles,
                     jquery: this.getJQuery(),
                     offline: this.offline,
                     folderPins: this.folderPins,
@@ -1983,8 +1972,12 @@ export class UnifiedOfflineController {
                 } catch (error) {
                     failure = error;
                     const record = /** @type {any} */ (error);
-                    submissionOutcome = record?.code === "TASK_EXISTS" ? "exists"
-                        : dispatched && record?.details?.submissionOutcome !== "rejected" && ![401, 403].includes(record?.details?.status) ? "unknown" : "failed";
+                    const errorCode = String(record?.code ?? "").trim();
+                    submissionOutcome = errorCode === "TASK_EXISTS" ? "exists"
+                        : dispatched
+                            && !EXPLICIT_AUTH_REJECTION_CODES.has(errorCode)
+                            && record?.details?.submissionOutcome !== "rejected"
+                            && ![401, 403].includes(record?.details?.status) ? "unknown" : "failed";
                 }
                 submitted = ["submitted", "exists"].includes(submissionOutcome);
                 if (submitted) this._submittedResources.add(resourceKey);
@@ -2131,11 +2124,11 @@ export class UnifiedOfflineController {
             const errorRecord = /** @type {{code?:string,name?:string,message?:string}} */ (error);
             const code = errorRecord?.code || (error === "TOKEN_EXPIRED" ? "TOKEN_EXPIRED" : "SUBMIT_FAILED"), message = errorRecord?.message || String(error);
             const needsAuth = ["PAN115_AUTH_REQUIRED", "AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"].includes(code);
-            const normalizedResultCode = needsAuth && ["PAN115_AUTH_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"].includes(code) ? "AUTH_REQUIRED" : code;
+            const normalizedResultCode = needsAuth ? "AUTH_REQUIRED" : code;
             if (code === "SUBMIT_CANCELLED" || errorRecord?.name === "AbortError" || (code === "ABORTED" && (!submissionOutcome || submissionOutcome === "failed"))) {
                 return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             }
-            if (["PAN115_ACCOUNT_MISMATCH", "SUBMISSION_ACCOUNT_CHANGED", "SUBMISSION_ACCOUNT_UNVERIFIED"].includes(code)) {
+            if (ACCOUNT_REJECTION_CODES.has(code)) {
                 if (active()) this.notifications.info(message);
                 return finishReturn({ ok: false, status: "failed", code: "AUTH_REQUIRED", message });
             }
