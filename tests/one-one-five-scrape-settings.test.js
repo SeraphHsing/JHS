@@ -263,9 +263,10 @@ describe("115 scrape package subdialog UI-02(2)", () => {
             renderCloudSettings(owner, root, resources.getCloudSettings());
             expect(root.find("#cloud-settings-catalog .jhs-setting-row")).toHaveLength(14);
             expect(root.find('[data-jhs-cloud-group="115"] .jhs-setting-row')).toHaveLength(12);
-            expect(root.find('[data-jhs-115-subdialog]')).toHaveLength(2);
+            expect(root.find('[data-jhs-115-subdialog]')).toHaveLength(3);
             expect(root.find('[data-jhs-115-subdialog="organize"]')).toHaveLength(1);
             expect(root.find('[data-jhs-115-subdialog="scrape"]')).toHaveLength(1);
+            expect(root.find('[data-jhs-115-subdialog="actor"]')).toHaveLength(1);
             expect(root.find('[data-jhs-115-subdialog-summary="scrape"]').text()).toBe("未开启");
 
             const trigger = root.find('[data-jhs-115-subdialog="scrape"]')[0];
