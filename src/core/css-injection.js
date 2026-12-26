@@ -1,6 +1,6 @@
 // @ts-check
 
-import { getJavBusHiddenNavCss, getJavDbHiddenNavCss, l, r } from "./constants.js";
+import { getJavBusHiddenNavCss, getJavDbHiddenNavCss, l, r, siteContext } from "./constants.js";
 import { parseBooleanSetting } from "./feature-helpers.js";
 import { buildThemeCss } from "./theme.js";
 import { buildUiPrimitivesCss } from "./ui-primitives.js";
@@ -89,7 +89,7 @@ export function injectCoreCss(styles) {
     register("jhs-core-theme", buildThemeCss());
     if (l) register("jhs-host-javbus", buildJavBusCss());
     if (r) register("jhs-host-javdb", buildJavDbCss());
-    register("jhs-core-layout", F);
+    if (!siteContext.isOne15) register("jhs-core-layout", F);
     register("jhs-ui-primitives", buildUiPrimitivesCss());
 }
 

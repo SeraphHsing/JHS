@@ -14,6 +14,8 @@
 // @match        *://*.123pan.com/*
 // @match        https://www.123684.com/*
 // @match        https://www.123865.com/*
+// @match        https://115.com/*
+// @match        https://www.115.com/*
 // @include      https://javdb*.com/*
 // @include      https://*javbus*/*
 // @include      https://*javsee*/*

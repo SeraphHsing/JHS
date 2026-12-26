@@ -20,10 +20,44 @@ export function detectSite(locationLike = window.location) {
     const isJavDB = JAVDB_HOST_PATTERN.test(hostname);
     const isJavBus = JAVBUS_HOST_MARKERS.some((marker => hostname.includes(marker)));
     const is123Pan = "123pan.com" === hostname || hostname.endsWith(".123pan.com") || PAN123_WEB_HOSTS.includes(hostname);
+    const isOne15 = hostname === "115.com" || hostname === "www.115.com";
     const isJavTrailers = "javtrailers.com" === hostname || hostname.endsWith(".javtrailers.com");
     const isSubtitleCat = "subtitlecat.com" === hostname || hostname.endsWith(".subtitlecat.com");
-    const site = isJavDB ? "javdb" : isJavBus ? "javbus" : is123Pan ? "123pan" : isJavTrailers ? "javtrailers" : isSubtitleCat ? "subtitlecat" : "unknown";
-    return { site, hostname, isJavDB, isJavBus, is123Pan, isJavTrailers, isSubtitleCat };
+    const site = isJavDB ? "javdb" : isJavBus ? "javbus" : is123Pan ? "123pan" : isOne15 ? "one115" : isJavTrailers ? "javtrailers" : isSubtitleCat ? "subtitlecat" : "unknown";
+    return { site, hostname, isJavDB, isJavBus, is123Pan, isOne15, isJavTrailers, isSubtitleCat };
+}
+
+/** Classify the current 115.com frame role; any cross-origin access error degrades to ignored-frame.
+ * @param {Window | null | undefined} [win]
+ * @param {Document | null | undefined} [doc]
+ * @returns {"ignored-frame" | "content-frame" | "shell-top" | "spa-top"}
+ */
+export function classifyOne15Frame(win = typeof window === "undefined" ? null : window, doc = typeof document === "undefined" ? null : document) {
+    if (!win) return "ignored-frame";
+    let top;
+    let frameElement;
+    try {
+        top = win.top;
+        frameElement = win.frameElement;
+    } catch {
+        /* cross-origin frame access denied */
+        return "ignored-frame";
+    }
+    if (!top) return "ignored-frame";
+    if (win !== top) {
+        try {
+            return frameElement?.getAttribute?.("rel") === "wangpan" ? "content-frame" : "ignored-frame";
+        } catch {
+            /* frameElement access denied */
+            return "ignored-frame";
+        }
+    }
+    try {
+        return doc?.querySelector?.('iframe[rel="wangpan"]') ? "shell-top" : "spa-top";
+    } catch {
+        /* unreadable top document */
+        return "ignored-frame";
+    }
 }
 
 /** 识别 JavDB 原生热播榜页面。 */

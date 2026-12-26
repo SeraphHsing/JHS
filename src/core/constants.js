@@ -4,7 +4,7 @@ import { detectSite } from "./site-context.js";
 import { normalizeCarNum } from "./movie-identity.js";
 export { normalizeCarNum };
 
-export let o = "", siteContext = { site: "unknown", hostname: "", isJavDB: false, isJavBus: false, is123Pan: false, isJavTrailers: false, isSubtitleCat: false }, r = false, l = false, c = false;
+export let o = "", siteContext = { site: "unknown", hostname: "", isJavDB: false, isJavBus: false, is123Pan: false, isOne15: false, isJavTrailers: false, isSubtitleCat: false }, r = false, l = false, c = false;
 export const d = "filter", h = "favorite", g = "hasDown", p = "hasWatch", m = "屏蔽", u = "已屏蔽", f = "var(--jhs-status-filter-text)", v = "收藏", b = "已收藏", w = "var(--jhs-status-fav-text)", y = "已下载", x = "var(--jhs-status-down-text)", k = "已观看", S = "var(--jhs-status-watch-text)", C = "no", _ = "yes", T = "javdb", I = "javbus", B = "actor", P = "actress", D = "censored", A = "uncensored", L = [ {
     id: "video-mhb",
     quality: "dmb_w",

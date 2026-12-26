@@ -3,7 +3,7 @@ import { initializeEnhancementControls } from "../core/enhancement-controls.js";
 
 import { getDialogArea } from "../core/dialog-shell.js";
 import { initializeRuntimeConstants, l, r } from "../core/constants.js";
-import { detectSite, resolveLegacyJavDbUrl } from "../core/site-context.js";
+import { classifyOne15Frame, detectSite, resolveLegacyJavDbUrl } from "../core/site-context.js";
 import { injectCoreCss, syncCardMatchSlotReserve } from "../core/css-injection.js";
 import { JhsError } from "../core/jhs-error.js";
 import { assertSupportedDataVersion, runDataMigrations } from "../core/migration.js";
@@ -31,7 +31,7 @@ import { integrationManifests } from "./integration-catalog.js";
 /** @typedef {import("../services/settings-service.js").SettingsService} SettingsService */
 /** @typedef {import("../services/storage-service.js").StorageService} Storage */
 /** @typedef {{location?: URL | Location, platform?: Record<string, any>, eventBus?: import("../core/event-bus.js").JhsEventBus, storage?: Storage, storageMutationCoordinator?: StorageMutationCoordinator, bundledStyles?: boolean, headless?: boolean, remote?: boolean}} BootstrapOptions */
-/** @typedef {{unsafeWindow: Window & Record<string, any>, GM_xmlhttpRequest: (options: Record<string, any>) => any, GM_setClipboard?: (data: string) => void, __jhsBrowserDiagnostics?: Record<string, any>, __jhsBrowserTestMetadata?: Record<string, unknown>, show?: ReturnType<typeof initializeLoggerRuntime>["show"]}} BootstrapGlobals */
+/** @typedef {{unsafeWindow: Window & Record<string, any>, GM_xmlhttpRequest: (options: Record<string, any>) => any, GM_getValue?: (key: string, fallback?: unknown) => unknown, GM_setClipboard?: (data: string) => void, __jhsBrowserDiagnostics?: Record<string, any>, __jhsBrowserTestMetadata?: Record<string, unknown>, show?: ReturnType<typeof initializeLoggerRuntime>["show"]}} BootstrapGlobals */
 
 /** @param {Record<string, any>} draft */
 export function normalizeScreenshotSetting(draft) {
@@ -83,28 +83,65 @@ function resolveLocalOrigins(settings) {
     return { origins: [...origins], notice: null };
 }
 
+const ONE115_WEB_SETTINGS_KEY = "jhs_one115_web_settings_v1";
+
+/** Read projected themeMode from the shared GM bridge without writing IDB or GM.
+ * @param {BootstrapGlobals} globals
+ * @param {BootstrapOptions} options
+ * @returns {"light" | "dark" | "auto" | undefined}
+ */
+function readOne15ThemeMode(globals, options) {
+    try {
+        const storageGetter = /** @type {{getValue?: (key: string, fallback?: unknown) => unknown} | undefined} */ (options.platform?.storage)?.getValue
+            ?? /** @type {{getValue?: (key: string, fallback?: unknown) => unknown} | undefined} */ (options.storage)?.getValue
+            ?? globals.GM_getValue;
+        const raw = typeof storageGetter === "function" ? storageGetter(ONE115_WEB_SETTINGS_KEY) : undefined;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+        const record = /** @type {Record<string, unknown>} */ (raw);
+        if (record.version !== 1) return undefined;
+        const projection = record.projection;
+        if (!projection || typeof projection !== "object" || Array.isArray(projection)) return undefined;
+        const mode = /** @type {Record<string, unknown>} */ (projection).themeMode;
+        return mode === "light" || mode === "dark" || mode === "auto" ? mode : undefined;
+    } catch {
+        /* unreadable GM record leaves the default theme untouched */
+        return undefined;
+    }
+}
+
 /** @param {BootstrapOptions} [options] */
 export async function bootstrapJhs(options = {}) {
     const globals = /** @type {typeof globalThis & BootstrapGlobals} */ (globalThis);
     try {
-        if (detectSite(window.location).isJavDB) {
+        const bootstrapStartedAt = performance.now(), diagnostics = globals.__jhsBrowserDiagnostics, markPhase = (/** @type {string} */ phase) => diagnostics && ((diagnostics.bootstrapPhases ||= {})[phase] = performance.now() - bootstrapStartedAt);
+        const siteContext = initializeRuntimeConstants(options.location ?? window.location);
+        const isOne15 = siteContext.site === "one115" || Boolean(siteContext.isOne15);
+        if (isOne15 && classifyOne15Frame(globalThis.window, document) === "ignored-frame") {
+            return null;
+        }
+        if (!isOne15 && detectSite(window.location).isJavDB) {
             const replacement = resolveLegacyJavDbUrl(window.location);
             if (replacement) return void window.location.replace(replacement);
         }
-        const bootstrapStartedAt = performance.now(), diagnostics = globals.__jhsBrowserDiagnostics, markPhase = (/** @type {string} */ phase) => diagnostics && ((diagnostics.bootstrapPhases ||= {})[phase] = performance.now() - bootstrapStartedAt);
-        const siteContext = initializeRuntimeConstants(options.location ?? window.location);
         const vendors = getVendorRuntime();
         const jhsEventBus = options.eventBus ?? initializeEventBus();
         const dialogEsc = new DialogEscController({ jquery: vendors.$, close: id => vendors.layer.close(id), document });
         const storage = options.storage ?? new StorageService(options.platform?.storage ?? createUserscriptStorageAdapter(vendors.localforage, globalThis));
         const storageMutationCoordinator = options.storageMutationCoordinator ?? new StorageMutationCoordinator();
-        /** @type {[unknown, Record<string, any>]} */
-        const [, initialSettings] = await Promise.all([
-            assertSupportedDataVersion(storage),
-            options.platform?.settings?.snapshot() ?? storage.get("setting").then(value => /** @type {Record<string, any>} */ (value ?? {})),
-        ]);
-        applyThemeMode(initialSettings.themeMode);
-        syncCardMatchSlotReserve(initialSettings);
+        /** @type {Record<string, any>} */
+        let initialSettings = {};
+        if (isOne15) {
+            const one15ThemeMode = readOne15ThemeMode(globals, options);
+            if (one15ThemeMode) applyThemeMode(one15ThemeMode);
+        } else {
+            const [, loadedSettings] = await Promise.all([
+                assertSupportedDataVersion(storage),
+                options.platform?.settings?.snapshot() ?? storage.get("setting").then(value => /** @type {Record<string, any>} */ (value ?? {})),
+            ]);
+            initialSettings = loadedSettings;
+            applyThemeMode(initialSettings.themeMode);
+            syncCardMatchSlotReserve(initialSettings);
+        }
         markPhase("storage");
         patchLayerRuntime(vendors.layer, dialogEsc, document);
         // 先退出整包 IIFE 调用栈，避免首个资源请求为整包同步生成调试源位置。
@@ -125,9 +162,12 @@ export async function bootstrapJhs(options = {}) {
         const context = createAppContext({
             vendors,
             createFeedback: (scope) => {
-                const feedback = options.headless
+                const rawFeedback = options.headless
                     ? { clog: Object.assign(Object.create(console), { html: console.info }), show: { error: console.error, info: console.info, ok: console.info } }
                     : initializeLoggerRuntime(scope, { clogMsgCount: initialSettings.clogMsgCount, vendors, utilities: { getDialogArea, setupEscClose: dialogEsc.setupEscClose.bind(dialogEsc), releaseEscClose: dialogEsc.releaseEscClose.bind(dialogEsc), isMobileMode: () => mobileMode() } });
+                const feedback = isOne15 && rawFeedback?.clog && typeof rawFeedback.clog === "object"
+                    ? Object.freeze({ ...rawFeedback, clog: Object.create(rawFeedback.clog, { show: { value() {}, configurable: true } }) })
+                    : rawFeedback;
                 javdbHostAdapter.reportListIssue = (/** @type {string} */ message) => feedback.clog.warn(message);
                 markPhase("logger");
                 return feedback;
@@ -153,11 +193,11 @@ export async function bootstrapJhs(options = {}) {
         }
         markPhase("context");
         injectCoreCss(context.services.styles);
-        if (route === "list" || route === "detail" || route === "owned-detail") {
+        if (!isOne15 && (route === "list" || route === "detail" || route === "owned-detail")) {
             const { buildDetailPanelCss } = await import("../ui/detail/panel-styles.js");
             context.rootScope.addCleanup(context.services.styles.register("jhs-detail-panels", buildDetailPanelCss()));
         }
-        const credentialMigration = options.remote ? { issues: [] } : await context.services.settings.runExclusive(async () => {
+        const credentialMigration = (options.remote || isOne15) ? { issues: [] } : await context.services.settings.runExclusive(async () => {
             await assertSupportedDataVersion(storage);
             markPhase("settings-load");
             const migration = await context.services.credential.migrateLegacy(context.services.settings, { deferCleanup: true });
@@ -182,8 +222,11 @@ export async function bootstrapJhs(options = {}) {
             markPhase("data-prepare");
             return migration;
         });
-        if (options.remote) {
+        if (options.remote && !isOne15) {
             await context.services.settings.load();
+            markPhase("settings-migration");
+            markPhase("data-prepare");
+        } else if (isOne15) {
             markPhase("settings-migration");
             markPhase("data-prepare");
         }
@@ -197,8 +240,8 @@ export async function bootstrapJhs(options = {}) {
             platform: navigator.platform,
             ...(globals.__jhsBrowserTestMetadata ?? {}),
         });
-        if (credentialMigration.issues?.length) logger.show?.info?.("部分旧凭证未能安全迁移，已保留原数据，请重新保存对应凭证");
-        if (localOriginSettings.notice) logger.show?.info?.(localOriginSettings.notice);
+        if (!isOne15 && credentialMigration.issues?.length) logger.show?.info?.("部分旧凭证未能安全迁移，已保留原数据，请重新保存对应凭证");
+        if (!isOne15 && localOriginSettings.notice) logger.show?.info?.(localOriginSettings.notice);
         for (const manifest of integrationManifests) context.registries.integrations.register(manifest);
         for (const manifest of featureManifests) context.registries.features.register(manifest);
         markPhase("registry");
@@ -227,8 +270,10 @@ export async function bootstrapJhs(options = {}) {
         if (options.headless) return context;
         await context.registries.features.start(context.services.settings.snapshot());
         markPhase("feature-runtime");
-        applyThemeMode(context.services.settings.snapshot().themeMode);
-        syncCardMatchSlotReserve(context.services.settings.snapshot());
+        if (!isOne15) {
+            applyThemeMode(context.services.settings.snapshot().themeMode);
+            syncCardMatchSlotReserve(context.services.settings.snapshot());
+        }
         if (r && /(^|;)\s*locale\s*=\s*en\s*($|;)/i.test(document.cookie)) logger.show?.error?.("请切换到中文语言下才可正常使用本脚本", { duration: -1 });
         await jhsEventBus.emit("jhs-features-ready", {}, { broadcast: false });
         markPhase("feature-ready-signal");
