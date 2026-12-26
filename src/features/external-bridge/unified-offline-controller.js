@@ -21,11 +21,24 @@ import { readCardNames, readListItem } from "../../core/list-item-reader.js";
 import { resolveMovieContext } from "../../core/movie-context.js";
 import { extractInfoHash } from "../../services/magnet-source-registry.js";
 import {
+    ONE115_ACTOR_MAX_RESULTS_DEFAULT,
+    ONE115_ACTOR_ORDER_DEFAULT,
     ONE115_OFFLINE_DIR_TEMPLATE_DEFAULT,
     ONE115_OFFLINE_FOLDER_TEMPLATE_DEFAULT,
     ONE115_OFFLINE_MIN_SIZE_DEFAULT,
     normalizeCloudSetting,
 } from "../../services/resource-settings-service.js";
+import { normalizeManualOfflineLine } from "../../core/one-one-five-manual-offline.js";
+import {
+    ONE115_ACTOR_ROUTE_DIALOG_STYLES,
+    ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID,
+    open115ActorRouteDialog,
+} from "../../ui/detail/one115-actor-route-dialog.js";
+import {
+    ONE115_FOLDER_PICKER_STYLES,
+    ONE115_FOLDER_PICKER_STYLE_ID,
+    open115FolderPicker,
+} from "../../ui/detail/one115-folder-picker.js";
 import { getDetailResourceAdapter } from "../../ui/detail/detail-resource-adapter.js";
 import { cleanWorkspaceMetadataTitle as cleanMetadataTitle } from "../../ui/detail/fc2-detail-workspace.js";
 import { OfflineProviderRegistry } from "./offline-provider-registry.js";
@@ -287,6 +300,16 @@ function parseFolderPathSegments(pathValue) {
     return segments;
 }
 
+/** Unwrap a DOM Element or jQuery handle, returning null for empty wrappers or non-element nodes.
+ * @param {unknown} value
+ * @returns {Element | null}
+ */
+function toElementNode(value) {
+    const raw = /** @type {any} */ (value);
+    const candidate = raw && typeof raw === "object" && "nodeType" in raw ? raw : raw?.[0];
+    return candidate && candidate.nodeType === 1 ? /** @type {Element} */ (candidate) : null;
+}
+
 /** Normalize a valid folder path without throwing on invalid input (used on non-fatal routing fallback).
  * @param {unknown} pathValue
  * @returns {string}
@@ -316,7 +339,7 @@ function withTimeout(promise, timeoutMs, setTimeoutFn, clearTimeoutFn) {
 
 /** Owns offline providers, detail controls, and submission state inside the External Bridge Feature. */
 export class UnifiedOfflineController {
-    /** @param {{document?:Document, window?:any, route?:string, site?:string, hostAdapter:any, offline:any, organize?:any, movie?:any, translation?:any, resolveActorFolderRoute?:ActorFolderRouteResolver|null, submissionReceipts?:any, submissionSession?:()=>number|null, dialog:any, state:any, settings:any, styles:any, events:any, pan123Credential:any, ui:any, notifications:any, diagnostics:any, scope:any}} options */
+    /** @param {{document?:Document, window?:any, route?:string, site?:string, hostAdapter:any, offline:any, organize?:any, actorFolders?:any, folderPins?:any, movie?:any, translation?:any, resolveActorFolderRoute?:ActorFolderRouteResolver|null, submissionReceipts?:any, submissionSession?:()=>number|null, dialog:any, state:any, settings:any, styles:any, events:any, pan123Credential:any, ui:any, notifications:any, diagnostics:any, scope:any}} options */
     constructor(options) {
         this.document = options.document ?? globalThis.document;
         this.window = options.window ?? this.document?.defaultView ?? globalThis.window;
@@ -325,6 +348,8 @@ export class UnifiedOfflineController {
         this.hostAdapter = options.hostAdapter;
         this.offline = options.offline;
         this.organize = options.organize ?? null;
+        this.actorFolders = options.actorFolders ?? null;
+        this.folderPins = options.folderPins ?? null;
         this.movie = options.movie ?? null;
         this.translation = options.translation ?? null;
         this.resolveActorFolderRoute = typeof options.resolveActorFolderRoute === "function" ? options.resolveActorFolderRoute : null;
@@ -353,6 +378,7 @@ export class UnifiedOfflineController {
         this._inFlightResources = new Set();
         this._submittedResources = new Set();
         this._loginLinks = new Map();
+        this._actorRouteStylesRegistered = false;
     }
 
     getName() { return "UnifiedOfflinePlugin"; }
@@ -628,7 +654,7 @@ export class UnifiedOfflineController {
     /** @param {JQueryHandle} button @param {any} [explicitContext] */
     getVideoInfo(button, explicitContext = null) {
         const $ = this.getJQuery();
-        const trigger = button?.[0] || button;
+        const trigger = toElementNode(button);
         const item = this.hostAdapter?.locateListItems?.().find((/** @type {Element} */ card) => trigger && card.contains(trigger));
         const attrCarNum = trigger?.getAttribute?.("data-car-num")?.trim();
         const attrTitle = trigger?.getAttribute?.("data-title")?.trim();
@@ -663,11 +689,211 @@ export class UnifiedOfflineController {
         };
     }
 
+    /** Safely normalize all 115 actor folder routing settings from the active snapshot. */
+    readActorRouteSettings() {
+        const safeRead = (/** @type {string} */ key, /** @type {unknown} */ fallback) => {
+            try {
+                return normalizeCloudSetting(key, this.getSetting(key, fallback));
+            } catch (error) {
+                this.recordError("offline-actor-settings", error);
+                return fallback;
+            }
+        };
+        return {
+            enabled: parseBooleanSetting(this.getSetting("enable115ActorFolderMatch", false), false),
+            rootPath: /** @type {string} */ (safeRead("oneOneFiveActorFolderRoot", "")),
+            customDir: /** @type {string} */ (safeRead("oneOneFiveActorCustomDir", "")),
+            autoSelect: parseBooleanSetting(this.getSetting("enable115ActorAutoSelect", false), false),
+            mergeFolder: parseBooleanSetting(this.getSetting("enable115ActorMergeFolder", false), false),
+            maxResults: /** @type {number} */ (safeRead("oneOneFiveActorMaxResults", ONE115_ACTOR_MAX_RESULTS_DEFAULT)),
+            parseInfo: parseBooleanSetting(this.getSetting("enable115ActorParseInfo", true), true),
+            aliasesText: /** @type {string} */ (safeRead("oneOneFiveActorAliases", "")),
+            order: /** @type {string} */ (safeRead("oneOneFiveActorOrder", ONE115_ACTOR_ORDER_DEFAULT)),
+        };
+    }
+
+    ensureActorRouteStyles() {
+        if (this._actorRouteStylesRegistered || typeof this.styles?.register !== "function") return;
+        this._actorRouteStylesRegistered = true;
+        const removeRouteStyle = this.styles.register(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID, ONE115_ACTOR_ROUTE_DIALOG_STYLES);
+        const removePickerStyle = this.styles.register(ONE115_FOLDER_PICKER_STYLE_ID, ONE115_FOLDER_PICKER_STYLES);
+        this.ownCleanup(() => {
+            this._actorRouteStylesRegistered = false;
+            removeRouteStyle?.();
+            removePickerStyle?.();
+        });
+    }
+
+    /** Resolve actor route using actorFolders service + optional autoSelect or UI-09 route dialog.
+     * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, actorSettings: ReturnType<UnifiedOfflineController["readActorRouteSettings"]>, organizeEnabled: boolean, trigger: any, active: () => boolean}} params
+     * @returns {Promise<{ cancelled: boolean, route: { folderId?: string, folderPath?: string } | null }>}
+     */
+    async resolveActorRouteSelection({ info, metaSnapshot, accountId, actorSettings, organizeEnabled, trigger, active }) {
+        const actors = extractActorNames(metaSnapshot?.actors ?? metaSnapshot?.actor ?? info?.actors ?? info?.actress);
+        const detailText = actorSettings.parseInfo
+            ? [metaSnapshot?.title, metaSnapshot?.originalTitle, info?.title, trigger?.getAttribute?.("data-title")]
+                .map((value) => String(value ?? "").trim())
+                .filter(Boolean)
+                .join("\n")
+            : "";
+        const orderParts = String(actorSettings.order || ONE115_ACTOR_ORDER_DEFAULT)
+            .split(",")
+            .map((part) => part.trim())
+            .filter(Boolean);
+        let customDirExists = false;
+        let customDirFolderId = "";
+        const probeCustomDir = async () => {
+            if (!actorSettings.customDir) return;
+            try {
+                const probed = await this.resolveExistingFolderPath(actorSettings.customDir, accountId, active);
+                if (!active()) return;
+                if (probed.exists) {
+                    customDirExists = true;
+                    customDirFolderId = probed.targetFolderId;
+                }
+            } catch (error) {
+                if (!active()) return;
+                if (isFatalOfflineRoutingError(error)) throw error;
+                this.recordError("offline-actor-custom-probe", error);
+            }
+        };
+
+        if (!actors.length && !detailText) {
+            if (actorSettings.autoSelect && actorSettings.customDir && orderParts.includes("custom")) {
+                await probeCustomDir();
+                if (!active()) return { cancelled: true, route: null };
+                if (customDirExists) {
+                    return {
+                        cancelled: false,
+                        route: customDirFolderId
+                            ? { folderId: customDirFolderId, folderPath: actorSettings.customDir }
+                            : { folderPath: actorSettings.customDir },
+                    };
+                }
+            }
+            return { cancelled: false, route: null };
+        }
+
+        /** @type {any} */
+        let matchResult = null;
+        try {
+            matchResult = await this.actorFolders.matchActors(actors, {
+                rootPath: actorSettings.rootPath,
+                aliasesText: actorSettings.aliasesText,
+                maxResults: actorSettings.maxResults,
+                parseDetailText: actorSettings.parseInfo,
+                ...(detailText ? { detailText } : {}),
+                useWikiAliases: true,
+                ...(accountId ? { accountId } : {}),
+                scope: this.scope,
+            });
+        } catch (error) {
+            if (!active()) return { cancelled: true, route: null };
+            if (isFatalOfflineRoutingError(error)) throw error;
+            this.recordError("offline-actor-match", error);
+            matchResult = {
+                status: "error",
+                candidates: [],
+                matchedActor: "",
+                strong: false,
+                error,
+            };
+        }
+        if (!active()) return { cancelled: true, route: null };
+
+        await probeCustomDir();
+        if (!active()) return { cancelled: true, route: null };
+
+        if (actorSettings.autoSelect) {
+            const strongCandidate = matchResult?.status === "matched" && matchResult.strong === true
+                ? matchResult.candidates?.[0] ?? null
+                : null;
+            for (const key of orderParts) {
+                if (key === "actor" && strongCandidate?.folderId) {
+                    return {
+                        cancelled: false,
+                        route: {
+                            folderId: String(strongCandidate.folderId),
+                            folderPath: String(strongCandidate.path || ""),
+                        },
+                    };
+                }
+                if (key === "custom" && actorSettings.customDir && customDirExists) {
+                    return {
+                        cancelled: false,
+                        route: customDirFolderId
+                            ? { folderId: customDirFolderId, folderPath: actorSettings.customDir }
+                            : { folderPath: actorSettings.customDir },
+                    };
+                }
+            }
+        }
+
+        this.ensureActorRouteStyles();
+        const choice = await open115ActorRouteDialog({
+            document: this.document,
+            dialog: this.dialog,
+            ui: this.ui,
+            jquery: this.getJQuery(),
+            order: actorSettings.order,
+            matchResult,
+            customDir: actorSettings.customDir,
+            customDirExists,
+            organizeEnabled,
+            initialCid: "0",
+            pickFolder: async (pickerCtx) => {
+                let liveAccountId = accountId;
+                if (typeof this.offline?.checkAccount === "function") {
+                    const checked = await this.offline.checkAccount("one115", { scope: pickerCtx.scope, force: true });
+                    const verifiedId = String(checked?.accountId || "").trim();
+                    if (!checked?.authenticated || !verifiedId) {
+                        throw new JhsError("AUTH_REQUIRED", "请先登录 115 账号后再选择目录");
+                    }
+                    liveAccountId = verifiedId;
+                } else if (!liveAccountId && typeof this.offline?.getAccountIdentity === "function") {
+                    const identity = await this.offline.getAccountIdentity("one115", { scope: pickerCtx.scope });
+                    liveAccountId = String(identity?.accountId || "").trim();
+                }
+                return open115FolderPicker({
+                    document: this.document,
+                    dialog: this.dialog,
+                    ui: this.ui,
+                    jquery: this.getJQuery(),
+                    offline: this.offline,
+                    folderPins: this.folderPins,
+                    accountId: liveAccountId,
+                    title: pickerCtx.title || "选择 115 目标目录",
+                    initialCid: pickerCtx.initialCid || "0",
+                    allowPin: true,
+                    scope: pickerCtx.scope,
+                    trigger: pickerCtx.trigger,
+                });
+            },
+            scope: this.scope,
+            trigger,
+        });
+        if (!active() || !choice) return { cancelled: true, route: null };
+        if (choice.action === "actor" || choice.action === "manual") {
+            return { cancelled: false, route: { folderId: choice.folderId, folderPath: choice.path || "" } };
+        }
+        if (choice.action === "custom") {
+            const folderPath = choice.path || actorSettings.customDir;
+            const canReuseFolderId = Boolean(customDirFolderId && (!choice.path || choice.path === actorSettings.customDir));
+            return {
+                cancelled: false,
+                route: canReuseFolderId
+                    ? { folderId: customDirFolderId, folderPath }
+                    : { folderPath },
+            };
+        }
+        return { cancelled: false, route: null };
+    }
+
     /** Collect normalized page/card/DOM metadata snapshot without triggering network requests.
      * @param {Record<string, any>} info @param {JQueryHandle} button
      */
     collectOrganizeMetadata(info, button) {
-        const trigger = button?.[0] || button;
+        const trigger = toElementNode(button);
         const carNum = String(info?.carNum ?? trigger?.getAttribute?.("data-car-num") ?? "").trim();
         const code = normalizeOrganizeCode(carNum);
         const isFc2 = is115Fc2Code(carNum);
@@ -732,7 +958,7 @@ export class UnifiedOfflineController {
             actors = extractActorNames(readCardNames(listItem));
         }
         if (!actors.length && fc2Root) {
-            actors = extractActorNames(fc2Root.querySelector('[data-jhs-role="actress-data"]')?.textContent || "");
+            actors = extractActorNames(fc2Root?.querySelector?.('[data-jhs-role="actress-data"]')?.textContent || "");
         }
 
         const rawDate = info?.publishTime || info?.releaseDate || info?.date
@@ -1019,7 +1245,7 @@ export class UnifiedOfflineController {
      * @param {boolean} organizeEnabled
      * @param {string} errorSource
      * @param {() => boolean} active
-     * @returns {Promise<{aborted: boolean, resolved: {targetFolderId: string, targetFolderPath: string, submitFolderId: string, pendingTargetDirPath: string, tier: string} | null, pendingTargetDirPath: string}>}
+     * @returns {Promise<{aborted: boolean, resolved: {targetFolderId: string, targetFolderPath: string, submitFolderId: string, pendingTargetDirPath: string, tier: string} | null, pendingTargetDirPath: string, missingWithoutOrganize?: boolean}>}
      */
     async probe115TargetPath(dirPath, tier, accountId, organizeEnabled, errorSource, active) {
         try {
@@ -1036,6 +1262,14 @@ export class UnifiedOfflineController {
                         tier,
                     },
                     pendingTargetDirPath: "",
+                };
+            }
+            if (!organizeEnabled && tier === "actor-folder") {
+                return {
+                    aborted: false,
+                    resolved: null,
+                    pendingTargetDirPath: "",
+                    missingWithoutOrganize: true,
                 };
             }
             const pendingTargetDirPath = organizeEnabled ? probed.pendingTargetDirPath : "";
@@ -1070,18 +1304,18 @@ export class UnifiedOfflineController {
      * 2. Offline directory template (!bypassOrganize && enable115OfflineOrganize)
      * 3. Fixed oneOneFiveOfflineFolderId
      * 4. Default 115 root ("0")
-     * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, organizeSettings: ReturnType<UnifiedOfflineController["readOrganizeSettings"]>, bypassOrganize: boolean, options: Record<string, any>, active: () => boolean}} params
+     * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, organizeSettings: ReturnType<UnifiedOfflineController["readOrganizeSettings"]>, actorSettings?: ReturnType<UnifiedOfflineController["readActorRouteSettings"]>, bypassOrganize: boolean, skipTemplate?: boolean, skipActorHook?: boolean, trigger?: any, options: Record<string, any>, active: () => boolean}} params
      */
-    async resolve115TargetFolder({ info, metaSnapshot, accountId, organizeSettings, bypassOrganize, options, active }) {
+    async resolve115TargetFolder({ info, metaSnapshot, accountId, organizeSettings, actorSettings, bypassOrganize, skipTemplate = false, skipActorHook = false, trigger = null, options, active }) {
         let fallbackPendingTargetDirPath = "";
 
         let actorPathHandled = false;
         if (!bypassOrganize) {
-            // Tier 1: ActorFolders explicit route seam (PR 4 reservation)
+            // Tier 1: ActorFolders explicit route seam or actorFolders service
             let actorRoute = null;
             if (options.actorFolderId || options.actorFolderPath) {
                 actorRoute = { folderId: options.actorFolderId, folderPath: options.actorFolderPath };
-            } else {
+            } else if (!skipActorHook) {
                 const hook = typeof options.resolveActorFolderRoute === "function"
                     ? options.resolveActorFolderRoute
                     : this.resolveActorFolderRoute;
@@ -1098,6 +1332,22 @@ export class UnifiedOfflineController {
                         if (isFatalOfflineRoutingError(error)) throw error;
                         this.recordError("offline-actor-folder-route", error);
                     }
+                } else if (
+                    actorSettings?.enabled
+                    && !options.bypassActorMatch
+                    && typeof this.actorFolders?.matchActors === "function"
+                ) {
+                    const selected = await this.resolveActorRouteSelection({
+                        info,
+                        metaSnapshot,
+                        accountId,
+                        actorSettings,
+                        organizeEnabled: organizeSettings.organizeEnabled,
+                        trigger,
+                        active,
+                    });
+                    if (selected.cancelled) return null;
+                    actorRoute = selected.route;
                 }
             }
             if (!active()) return null;
@@ -1120,7 +1370,7 @@ export class UnifiedOfflineController {
                         tier: "actor-folder",
                     };
                 }
-                if (explicitPath) {
+                if (explicitPath && explicitPath.replace(/^\/+|\/+$/g, "")) {
                     actorPathHandled = true;
                     const outcome = await this.probe115TargetPath(
                         explicitPath,
@@ -1132,12 +1382,15 @@ export class UnifiedOfflineController {
                     );
                     if (outcome.aborted) return null;
                     if (outcome.resolved) return outcome.resolved;
+                    if (outcome.missingWithoutOrganize) {
+                        this.notifications.info?.("目标自定义目录尚未创建且未开启自动整理，已回退默认目录");
+                    }
                     fallbackPendingTargetDirPath = outcome.pendingTargetDirPath;
                 }
             }
 
-            // Tier 2: Offline directory template (skipped when Tier 1 explicit path already took precedence)
-            if (!actorPathHandled && organizeSettings.organizeEnabled && organizeSettings.dirTemplate) {
+            // Tier 2: Offline directory template (skipped when Tier 1 explicit path already took precedence or exempt)
+            if (!skipTemplate && !actorPathHandled && organizeSettings.organizeEnabled && organizeSettings.dirTemplate) {
                 const verified = Boolean(metaSnapshot?.code || normalizeOrganizeCode(info.carNum));
                 const fields = build115TemplateFields("", metaSnapshot, { verified });
                 const dirPath = render115DirPath(organizeSettings.dirTemplate, fields, { verified });
@@ -1515,20 +1768,24 @@ export class UnifiedOfflineController {
         }
     }
 
-    /** @param {unknown} event @param {string} resource @param {JQueryHandle|null} [button] @param {any} [context] @param {string|null} [retryOf] @param {{forceAvailabilityRefresh?:boolean,preferredProviderId?:string,previousOutcome?:string,chooseProvider?:boolean,expectedReceipt?:string|null,bypassOrganize?:boolean,actorFolderId?:string,actorFolderPath?:string,resolveActorFolderRoute?:ActorFolderRouteResolver}} [options] */
+    /** @param {unknown} event @param {string} resource @param {JQueryHandle|null} [button] @param {any} [context] @param {string|null} [retryOf] @param {{forceAvailabilityRefresh?:boolean,preferredProviderId?:string,previousOutcome?:string,chooseProvider?:boolean,expectedReceipt?:string|null,bypassOrganize?:boolean,bypassActorMatch?:boolean,allowMissingCode?:boolean,returnResult?:boolean,actorFolderId?:string,actorFolderPath?:string,resolveActorFolderRoute?:ActorFolderRouteResolver}} [options] */
     async submitResource(event, resource, button = null, context = null, retryOf = null, options = {}) {
         const $ = this.getJQuery();
         button = button ?? $();
+        const returnResult = options.returnResult === true;
+        const finishReturn = (/** @type {any} */ outcome) => (returnResult ? outcome : undefined);
         const resourceKey = canonicalSubmissionResource(String(resource ?? ""));
-        if (this.scope.disposed || button.hasClass("loading") || !resourceKey || this._inFlightResources.has(resourceKey) || (!this.submissionReceipts && this._submittedResources.has(resourceKey) && !retryOf)) return;
+        if (this.scope.disposed || button.hasClass("loading") || !resourceKey || this._inFlightResources.has(resourceKey) || (!this.submissionReceipts && this._submittedResources.has(resourceKey) && !retryOf)) {
+            return returnResult ? { ok: false, status: "failed", code: "SUBMIT_BUSY", message: "任务正在提交或资源无效" } : undefined;
+        }
         this._inFlightResources.add(resourceKey);
-        const trigger = button[0] || /** @type {any} */ (event)?.currentTarget;
+        const trigger = toElementNode(button) || toElementNode(/** @type {any} */ (event)?.currentTarget);
         this._loginLinks.get(trigger)?.remove();
         this._loginLinks.delete(trigger);
         const initiallyConnected = Boolean(trigger?.isConnected);
         const original = button.text();
         const session = this.submissionSession?.();
-        const mounted = () => !this.scope.disposed && (!initiallyConnected || trigger.isConnected);
+        const mounted = () => !this.scope.disposed && (!initiallyConnected || Boolean(trigger?.isConnected));
         const active = () => mounted() && this.isSubmissionSession(session);
         const restoreButton = () => button.removeClass("loading").removeAttr("aria-busy aria-disabled").text(original);
         let submitted = false;
@@ -1542,29 +1799,43 @@ export class UnifiedOfflineController {
             button.addClass("loading").attr({ "aria-busy": "true", "aria-disabled": "true" }).text("提交中");
             let candidates = await this.registry.getCandidates(resource, { force: Boolean(options.forceAvailabilityRefresh) });
             if (!candidates.length && !options.forceAvailabilityRefresh && active()) candidates = await this.registry.getCandidates(resource, { force: true });
-            if (!active()) return;
+            if (!active()) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             if (!candidates.length) {
-                this.notifications.error(this.registry.getUnavailableReason?.() || "离线不可用，请检查授权与设置");
-                return;
+                const reason = this.registry.getUnavailableReason?.() || "离线不可用，请检查授权与设置";
+                this.notifications.error(reason);
+                return finishReturn({ ok: false, status: "failed", code: "UNAVAILABLE", message: reason });
             }
             selected = options.preferredProviderId && !options.chooseProvider
                 ? candidates.find((candidate) => candidate.provider.id === options.preferredProviderId)
                 : await this.chooseCandidate(event, candidates);
             if (options.preferredProviderId && !options.chooseProvider && !selected) {
                 this.notifications.info("原服务不可用，请恢复后核实重试");
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "UNAVAILABLE", message: "原服务不可用，请恢复后核实重试" });
             }
-            if (!selected) return;
+            if (!selected) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             const enabled = await selected.provider.isEnabled();
-            if (!active()) return;
+            if (!active()) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             if (!enabled) {
                 this.notifications.error("所选离线服务已关闭，未提交任务");
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "SERVICE_DISABLED", message: "所选离线服务已关闭，未提交任务" });
             }
-            info = this.getVideoInfo(button, context);
+            const allowMissingCode = options.allowMissingCode === true;
+            const explicitMissingCode = allowMissingCode
+                && Boolean(context && typeof context === "object" && !Array.isArray(context))
+                && !String(context.carNum ?? "").trim();
+            info = explicitMissingCode
+                ? { ...context, carNum: "" }
+                : this.getVideoInfo(button, context);
+            if (!info && allowMissingCode) {
+                info = { carNum: "" };
+            }
             if (!info) {
                 this.notifications.error("未识别影片，未提交离线任务");
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "MISSING_MOVIE", message: "未识别影片，未提交离线任务" });
+            }
+            if (allowMissingCode && !normalizeOrganizeCode(info.carNum)) {
+                const extractedFromResource = normalizeManualOfflineLine(resource).extractedCode;
+                if (extractedFromResource) info = { ...info, carNum: extractedFromResource };
             }
             const detailRoot = trigger || null;
             const closeContext = { root: detailRoot, layerIndex: this.ui.getOwningLayerIndex?.({ root: detailRoot }) ?? this.getOwningLayerIndex(detailRoot) };
@@ -1607,9 +1878,21 @@ export class UnifiedOfflineController {
 
                 const isOne115 = selected.provider.id === "115";
                 const bypassOrganize = Boolean(options.bypassOrganize);
+                const missingCodeExempt = allowMissingCode && !normalizeOrganizeCode(info.carNum);
                 const organizeSettings = this.readOrganizeSettings();
-                const shouldRunOrganize = isOne115 && !bypassOrganize && organizeSettings.organizeEnabled;
-                const hasActorRouteHook = Boolean(options.actorFolderId || options.actorFolderPath || options.resolveActorFolderRoute || this.resolveActorFolderRoute);
+                const actorSettings = this.readActorRouteSettings();
+                const shouldRunOrganize = isOne115 && !bypassOrganize && !missingCodeExempt && organizeSettings.organizeEnabled;
+                const hasExplicitActorRoute = Boolean(options.actorFolderId || options.actorFolderPath);
+                const shouldUseActorService = isOne115
+                    && !bypassOrganize
+                    && !missingCodeExempt
+                    && !hasExplicitActorRoute
+                    && !options.bypassActorMatch
+                    && !options.resolveActorFolderRoute
+                    && !this.resolveActorFolderRoute
+                    && actorSettings.enabled
+                    && typeof this.actorFolders?.matchActors === "function";
+                const hasActorRouteHook = Boolean(hasExplicitActorRoute || (!missingCodeExempt && (options.resolveActorFolderRoute || this.resolveActorFolderRoute || shouldUseActorService)));
 
                 let organizeAccountId = "";
                 /** @type {Record<string, any> | null} */
@@ -1651,7 +1934,11 @@ export class UnifiedOfflineController {
                             metaSnapshot: metaSnapshot ?? { code: normalizeOrganizeCode(info.carNum), carNum: info.carNum },
                             accountId: organizeAccountId,
                             organizeSettings,
+                            actorSettings,
                             bypassOrganize,
+                            skipTemplate: missingCodeExempt,
+                            skipActorHook: missingCodeExempt,
+                            trigger,
                             options,
                             active,
                         });
@@ -1722,7 +2009,7 @@ export class UnifiedOfflineController {
                 const failureRecord = /** @type {any} */ (failure);
                 if (["SUBMIT_CANCELLED", "SERVICE_DISABLED", "ABORTED"].includes(failureRecord?.code) && !dispatched) throw failure;
                 try {
-                    await this.state.appendOfflineHistory({ id: attempt.attemptId, providerId: selected.provider.id, providerName: selected.provider.name, resource, resourceType: /^ed2k:/i.test(resource) ? "ed2k" : "magnet", carNum: info.carNum, ...(resolutionId && { resourceId: resolutionId }), status: submitted ? "submitted" : submissionOutcome === "unknown" ? "pending" : "failed", submissionOutcome, errorCode: failureRecord?.code, errorMessage: submitted ? undefined : offlineErrorLabel(failureRecord?.code), retryOf });
+                    await this.state.appendOfflineHistory({ id: attempt.attemptId, providerId: selected.provider.id, providerName: selected.provider.name, resource, resourceType: /^ed2k:/i.test(resource) ? "ed2k" : "magnet", carNum: info.carNum || null, ...(resolutionId && { resourceId: resolutionId }), status: submitted ? "submitted" : submissionOutcome === "unknown" ? "pending" : "failed", submissionOutcome, errorCode: failureRecord?.code, errorMessage: submitted ? undefined : offlineErrorLabel(failureRecord?.code), retryOf });
                 } catch (error) {
                     localHistoryFailed = true;
                     this.recordError(submissionOutcome === "failed" ? "offline-failure-history" : "offline-history-after-submit", error);
@@ -1759,7 +2046,7 @@ export class UnifiedOfflineController {
                                 meta: metaSnapshot ?? { metaSource: "none" },
                                 verified: Boolean(metaSnapshot?.code || normalizeOrganizeCode(info.carNum)),
                                 autoOrganize: organizeSettings.autoOrganize,
-                                flatten: organizeSettings.flatten,
+                                flatten: organizeSettings.flatten || (resolvedTarget.tier === "actor-folder" && actorSettings.mergeFolder),
                                 minSizeMb: organizeSettings.minSizeMb,
                                 renameTemplate: organizeSettings.renameTemplate,
                                 folderTemplate: organizeSettings.folderTemplate,
@@ -1784,32 +2071,40 @@ export class UnifiedOfflineController {
             let result = await withLock();
             if (result && typeof result === "object") {
                 const candidate = candidates.find((item) => item.provider.id === result.providerId);
-                if (!candidate) { if (active()) this.notifications.info("原服务不可用，请恢复后核实重试"); return; }
-                if (!active() || !await this.confirmRetry(candidate.provider) || !active()) return;
+                if (!candidate) {
+                    if (active()) {
+                        this.notifications.info("原服务不可用，请恢复后核实重试");
+                        return finishReturn({ ok: false, status: "failed", code: "UNAVAILABLE", message: "原服务不可用，请恢复后核实重试" });
+                    }
+                    return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
+                }
+                if (!active() || !await this.confirmRetry(candidate.provider) || !active()) {
+                    return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
+                }
                 confirmed = result;
                 const refreshed = await this.registry.getCandidates(resource, { force: true });
                 selected = refreshed.find((item) => item.provider.id === candidate.provider.id);
-                if (!active()) return;
+                if (!active()) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
                 if (!selected) {
                     this.notifications.info("原服务不可用，请恢复后核实重试");
-                    return;
+                    return finishReturn({ ok: false, status: "failed", code: "UNAVAILABLE", message: "原服务不可用，请恢复后核实重试" });
                 }
                 result = await withLock();
             }
-            if (!active()) return;
+            if (!active()) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             if (result === "busy") {
                 this.notifications.info("该资源正在其他标签页提交，请勿重复操作");
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "SUBMIT_BUSY", message: "该资源正在其他标签页提交，请勿重复操作" });
             }
             if (result === "changed") {
                 this.notifications.info("其他操作已更新提交状态，请重新核实");
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "SUBMIT_CHANGED", message: "其他操作已更新提交状态，请重新核实" });
             }
             if (submissionOutcome === "unknown") {
                 this.notifications.info("提交结果待确认，请检查云盘；再次点击可核实重试");
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "OUTCOME_UNKNOWN", message: "提交结果待确认，请检查云盘；再次点击可核实重试" });
             }
-            if (!result) return;
+            if (!result) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             if (active()) {
                 button.text("已提交");
                 if (!localHistoryFailed) {
@@ -1820,24 +2115,35 @@ export class UnifiedOfflineController {
                             : `${selected.provider.name} 离线任务已创建`;
                     this.notifications.ok(message);
                 }
-                if (submissionOutcome === "exists") return;
-                this.ui.confirm({ clientX: /** @type {any} */ (event)?.clientX ?? 0, clientY: /** @type {any} */ (event)?.clientY ?? 0 }, "将此影片标记为已下载？", () => { void this.markDownloadedAndClose(info, closeContext); }, { confirmText: "标记已下载" });
+                if (submissionOutcome === "exists") {
+                    return finishReturn({ ok: false, skipped: true, status: "exists", code: "TASK_EXISTS" });
+                }
+                if (info.carNum) {
+                    this.ui.confirm({ clientX: /** @type {any} */ (event)?.clientX ?? 0, clientY: /** @type {any} */ (event)?.clientY ?? 0 }, "将此影片标记为已下载？", () => { void this.markDownloadedAndClose(info, closeContext); }, { confirmText: "标记已下载" });
+                }
+                return finishReturn({ ok: true, status: "submitted", code: "" });
             }
         } catch (error) {
             if (submitted) {
                 this.recordError("offline-after-submit", error);
-                return;
+                return finishReturn({ ok: true, status: "submitted", code: "" });
             }
             const errorRecord = /** @type {{code?:string,name?:string,message?:string}} */ (error);
             const code = errorRecord?.code || (error === "TOKEN_EXPIRED" ? "TOKEN_EXPIRED" : "SUBMIT_FAILED"), message = errorRecord?.message || String(error);
             const needsAuth = ["PAN115_AUTH_REQUIRED", "AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"].includes(code);
-            if (code === "SUBMIT_CANCELLED" || errorRecord?.name === "AbortError" || (code === "ABORTED" && (!submissionOutcome || submissionOutcome === "failed"))) return;
+            const normalizedResultCode = needsAuth && ["PAN115_AUTH_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"].includes(code) ? "AUTH_REQUIRED" : code;
+            if (code === "SUBMIT_CANCELLED" || errorRecord?.name === "AbortError" || (code === "ABORTED" && (!submissionOutcome || submissionOutcome === "failed"))) {
+                return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
+            }
             if (["PAN115_ACCOUNT_MISMATCH", "SUBMISSION_ACCOUNT_CHANGED", "SUBMISSION_ACCOUNT_UNVERIFIED"].includes(code)) {
                 if (active()) this.notifications.info(message);
-                return;
+                return finishReturn({ ok: false, status: "failed", code: "AUTH_REQUIRED", message });
             }
             this.diagnostics?.recordError?.({ source: "offline-submit", featureId: "external-bridge", message, error });
-            if (code === "SERVICE_DISABLED") { if (active()) this.notifications.error("离线服务已关闭"); return; }
+            if (code === "SERVICE_DISABLED") {
+                if (active()) this.notifications.error("离线服务已关闭");
+                return finishReturn({ ok: false, status: "failed", code: "SERVICE_DISABLED", message: "离线服务已关闭" });
+            }
             if (selected && needsAuth) this.registry.updateAvailability(selected.provider.id, { available: false, authState: selected.provider.id === "115" ? "login-required" : "token-missing", reason: "授权已失效，请重新登录" });
             if (selected?.provider.id === "123" && needsAuth) {
                 try {
@@ -1847,13 +2153,14 @@ export class UnifiedOfflineController {
                     this.show115LoginLink(trigger, "https://yun.123pan.com", PRODUCT_NAMES.pan123);
                     this.notifications.error("123 云盘授权已失效，请登录后重试");
                 }
-                return;
+                return finishReturn({ ok: false, status: "failed", code: normalizedResultCode, message: "123 云盘授权已失效，请登录后重试" });
             }
-            if (!active()) return;
+            if (!active()) return finishReturn({ ok: false, status: "aborted", code: "ABORTED" });
             const loginUrl = selected?.provider.id === "115" && needsAuth
                 && parseBooleanSetting(this.getSetting("enable115LoginRedirect", false), false) ? this.get115LoginUrl() : null;
             if (loginUrl) this.show115LoginLink(trigger, loginUrl);
             this.notifications.error(loginUrl ? "离线失败，请登录后重试" : "离线提交失败，请稍后重试");
+            return finishReturn({ ok: false, status: "failed", code: normalizedResultCode, message: loginUrl ? "离线失败，请登录后重试" : offlineErrorLabel(normalizedResultCode) });
         } finally {
             this._inFlightResources.delete(resourceKey);
             if (submitted && active()) {

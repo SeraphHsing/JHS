@@ -455,4 +455,361 @@ describe("unified offline button state", () => {
         expect(organize.enqueue).not.toHaveBeenCalled();
         expect(context.show.ok).toHaveBeenCalledWith("已右键直推 115（跳过整理）");
     });
+
+    it("gates offline.manual115 command, enforces live force:true account check, and reuses submitResource", async () => {
+        const { default: manualManifest } = await import("../src/features/external-bridge/one115-manual-offline-manifest.js");
+        const { PORT, SERVICE } = await import("../src/contracts/tokens.js");
+        expect(manualManifest).toMatchObject({ id: "one115-manual-offline", startup: "on-command", providesCommands: ["offline.manual115"], contributes: [] });
+
+        const notifications = { ok: vi.fn(), error: vi.fn(), info: vi.fn() };
+        const scope = new LifecycleScope("test:manual115");
+        const offlineApi = {
+            checkAccount: vi.fn(async () => ({ authenticated: true, accountId: "live-acc-9" })),
+            listDirectory: vi.fn(async () => ({ items: [], total: 0, hasMore: false, nextOffset: 0, path: "/" })),
+            ensureFolderPath: vi.fn(async () => ({ exists: false, folderId: "", path: "" })),
+        };
+        const submitResource = vi.fn()
+            .mockResolvedValueOnce({ ok: true, status: "submitted", code: "" })
+            .mockResolvedValueOnce({ ok: false, skipped: true, status: "exists", code: "TASK_EXISTS" })
+            .mockResolvedValueOnce({ ok: false, status: "failed", code: "AUTH_REQUIRED" });
+        const settingsState = { enable115Offline: false, enable115ActorFolderMatch: false };
+        const dialogEntries = new Map();
+        let nextId = 1;
+        const dialog = {
+            open: vi.fn((opts) => {
+                const id = nextId++;
+                const layerEl = document.createElement("div");
+                layerEl.className = "jhs-dialog";
+                const rootEl = opts.content?.[0] ?? opts.content;
+                if (rootEl) layerEl.append(rootEl);
+                document.body.append(layerEl);
+                dialogEntries.set(id, { opts, layerEl });
+                opts.success?.(layerEl, id);
+                return id;
+            }),
+            close: vi.fn((id) => {
+                const entry = dialogEntries.get(id);
+                if (!entry) return;
+                dialogEntries.delete(id);
+                entry.layerEl.remove();
+                entry.opts.end?.();
+            }),
+        };
+        const dom = new JSDOM("<!doctype html><html><body></body></html>");
+        const prevDoc = globalThis.document;
+        const prevWin = globalThis.window;
+        globalThis.document = dom.window.document;
+        globalThis.window = dom.window;
+        try {
+            const $ = jqueryFactory(dom.window);
+            const activated = await manualManifest.activate({
+                [PORT.style]: { register: vi.fn(() => () => {}) },
+                [SERVICE.dialog]: dialog,
+                [SERVICE.domUi]: { jquery: $, getDialogArea: () => [] },
+                [SERVICE.notifications]: notifications,
+                [SERVICE.settings]: { snapshot: () => ({ ...settingsState }) },
+                [SERVICE.offline]: { api: offlineApi, folderPins: null, actorFolders: null },
+            }, {
+                scope,
+                diagnostics: { recordError: vi.fn() },
+                getCapability: (id) => (id === "external-bridge.offline" ? { submitResource } : null),
+            });
+
+            // Disabled gate
+            expect(await activated.commands["offline.manual115"]({})).toBeNull();
+            expect(notifications.info).toHaveBeenCalled();
+
+            // Enabled flow: live account verification + submitResource reuse
+            settingsState.enable115Offline = true;
+            const runPromise = activated.commands["offline.manual115"]({
+                initialText: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\nmagnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98\nmagnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            });
+            await vi.waitFor(() => expect(dialog.open).toHaveBeenCalledOnce());
+            const pickBtn = dom.window.document.querySelector(".jhs-115-mo__pick-folder");
+            pickBtn.click();
+            await vi.waitFor(() => expect(offlineApi.checkAccount).toHaveBeenCalledWith("one115", expect.objectContaining({ force: true })));
+            await vi.waitFor(() => expect(dialog.open).toHaveBeenCalledTimes(2));
+            // close picker after it opens
+            const pickerCloseIds = [...dialogEntries.keys()].filter((id) => id > 1);
+            pickerCloseIds.forEach((id) => dialog.close(id));
+            await vi.waitFor(() => expect(dialogEntries.size).toBe(1));
+
+            const submitBtn = dom.window.document.querySelector(".jhs-115-mo__submit");
+            await vi.waitFor(() => expect(submitBtn.disabled).toBe(false));
+            submitBtn.click();
+            await vi.waitFor(() => expect(submitResource).toHaveBeenCalledTimes(3));
+            expect(submitResource.mock.calls[0][5]).toMatchObject({
+                preferredProviderId: "115",
+                allowMissingCode: true,
+                bypassActorMatch: true,
+                returnResult: true,
+            });
+            dom.window.document.querySelector(".jhs-115-mo__cancel")?.click();
+            const res = await runPromise;
+            expect(res).toMatchObject({ succeeded: 1, skipped: 1, failed: 1 });
+        } finally {
+            scope.dispose();
+            globalThis.document = prevDoc;
+            globalThis.window = prevWin;
+            dom.window.close();
+        }
+    });
+
+    it("integrates real offline.manual115 with real UnifiedOfflineController (button=null, detail bg isolation, TOKEN_EXPIRED/TOKEN_MISSING stop batch)", async () => {
+        const { default: manualManifest } = await import("../src/features/external-bridge/one115-manual-offline-manifest.js");
+        const { PORT, SERVICE } = await import("../src/contracts/tokens.js");
+        const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://javdb.example/v/ssis-001" });
+        const prevDoc = globalThis.document;
+        const prevWin = globalThis.window;
+        globalThis.document = dom.window.document;
+        globalThis.window = dom.window;
+
+        const createRealManualHarness = (overrides = {}) => {
+            const $ = jqueryFactory(dom.window);
+            const scope = new LifecycleScope(`test:real-manual115-${Math.random().toString(16).slice(2)}`);
+            const settingsState = {
+                enable115Offline: true,
+                enable123Offline: false,
+                offlineProviderMode: "115",
+                enable115OfflineOrganize: true,
+                enable115ActorFolderMatch: false,
+                oneOneFiveOfflineDirTemplate: "云下载/${code}",
+                oneOneFiveOfflineFolderId: "5193736",
+                needClosePage: "no",
+                ...overrides.settings,
+            };
+            const notifications = { ok: vi.fn(), error: vi.fn(), info: vi.fn() };
+            const confirm = vi.fn();
+            const history = [];
+            const state = {
+                appendOfflineHistory: vi.fn(async (entry) => { history.push(entry); }),
+                patch: vi.fn(async () => {}),
+                getState: vi.fn(async () => ({ stateFlags: { downloaded: true } })),
+            };
+            const organize = {
+                enqueue: vi.fn(async (input) => ({ id: "org-real", ...input })),
+            };
+            const offlineApi = {
+                getIntegrationHomeUrl: () => "https://115.com",
+                getAccountIdentity: vi.fn(async () => ({ accountId: "acc-real-1" })),
+                checkAccount: vi.fn(async () => ({ authenticated: true, accountId: "acc-real-1" })),
+                ensureFolderPath: vi.fn(async (_id, dirPath) => ({
+                    exists: true,
+                    folderId: "888111",
+                    path: `/${dirPath}`,
+                })),
+                listDirectory: vi.fn(async () => ({ items: [], total: 0, hasMore: false, nextOffset: 0, path: "/" })),
+                submitWithIntegration: vi.fn(async () => ({ success: true, taskId: "t-real-1" })),
+                ...overrides.offlineApi,
+            };
+            const dialogEntries = new Map();
+            let nextId = 1;
+            const dialog = {
+                open: vi.fn((opts) => {
+                    const id = nextId++;
+                    const layerEl = dom.window.document.createElement("div");
+                    layerEl.className = "jhs-dialog";
+                    const rootEl = opts.content?.[0] ?? opts.content;
+                    if (rootEl) layerEl.append(rootEl);
+                    dom.window.document.body.append(layerEl);
+                    dialogEntries.set(id, { opts, layerEl });
+                    opts.success?.(layerEl, id);
+                    return id;
+                }),
+                close: vi.fn((id) => {
+                    const entry = dialogEntries.get(id);
+                    if (!entry) return;
+                    dialogEntries.delete(id);
+                    entry.layerEl.remove();
+                    entry.opts.end?.();
+                }),
+            };
+            const ui = { jquery: $, confirm, closePage: vi.fn(async () => true), getDialogArea: () => [], getOwningLayerIndex: () => null };
+            const controller = new UnifiedOfflineController({
+                window: dom.window,
+                document: dom.window.document,
+                route: overrides.route ?? "detail",
+                site: "javdb",
+                hostAdapter: {
+                    site: "javdb",
+                    locateListItems: () => [],
+                    readMovieInfo: vi.fn(() => ({ carNum: "SSIS-001", title: "Background Detail" })),
+                    readMovieRef: vi.fn(() => ({ carNum: "SSIS-001" })),
+                },
+                offline: offlineApi,
+                organize,
+                dialog,
+                state,
+                settings: { snapshot: () => ({ ...settingsState }) },
+                styles: { register: vi.fn(() => () => {}) },
+                events: { on: vi.fn(() => () => {}), emit: vi.fn() },
+                pan123Credential: { getStoredToken: vi.fn(async () => "") },
+                ui,
+                notifications,
+                diagnostics: { recordError: vi.fn() },
+                scope,
+            });
+            controller.registerProviders();
+            return { scope, settingsState, notifications, confirm, history, state, organize, offlineApi, dialog, ui, controller };
+        };
+
+        try {
+            // P1-1: button=null with coded magnet and organize enabled succeeds and enqueues organize
+            const h1 = createRealManualHarness();
+            const act1 = await manualManifest.activate({
+                [PORT.style]: { register: vi.fn(() => () => {}) },
+                [SERVICE.dialog]: h1.dialog,
+                [SERVICE.domUi]: h1.ui,
+                [SERVICE.notifications]: h1.notifications,
+                [SERVICE.settings]: { snapshot: () => ({ ...h1.settingsState }) },
+                [SERVICE.offline]: { api: h1.offlineApi, folderPins: null, actorFolders: null },
+            }, {
+                scope: h1.scope,
+                diagnostics: { recordError: vi.fn() },
+                getCapability: (id) => (id === "external-bridge.offline" ? h1.controller : null),
+            });
+            const p1 = act1.commands["offline.manual115"]({
+                movieContext: null,
+                initialText: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=SSIS-001.mp4",
+                trigger: null,
+            });
+            await vi.waitFor(() => expect(h1.dialog.open).toHaveBeenCalledOnce());
+            dom.window.document.querySelector(".jhs-115-mo__submit").click();
+            await vi.waitFor(() => expect(h1.organize.enqueue).toHaveBeenCalledOnce());
+            expect(h1.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({ carNum: "SSIS-001" }));
+            dom.window.document.querySelector(".jhs-115-mo__cancel")?.click();
+            await expect(p1).resolves.toMatchObject({ succeeded: 1, failed: 0 });
+            h1.scope.dispose();
+
+            // P1-2: on detail page with movieContext:null and bare magnet, must NOT steal SSIS-001
+            const h2 = createRealManualHarness({ route: "detail" });
+            const act2 = await manualManifest.activate({
+                [PORT.style]: { register: vi.fn(() => () => {}) },
+                [SERVICE.dialog]: h2.dialog,
+                [SERVICE.domUi]: h2.ui,
+                [SERVICE.notifications]: h2.notifications,
+                [SERVICE.settings]: { snapshot: () => ({ ...h2.settingsState }) },
+                [SERVICE.offline]: { api: h2.offlineApi, folderPins: null, actorFolders: null },
+            }, {
+                scope: h2.scope,
+                diagnostics: { recordError: vi.fn() },
+                getCapability: (id) => (id === "external-bridge.offline" ? h2.controller : null),
+            });
+            const p2 = act2.commands["offline.manual115"]({
+                movieContext: null,
+                initialText: "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98",
+                trigger: null,
+            });
+            await vi.waitFor(() => expect(h2.dialog.open).toHaveBeenCalledOnce());
+            dom.window.document.querySelector(".jhs-115-mo__submit").click();
+            await vi.waitFor(() => expect(h2.offlineApi.submitWithIntegration).toHaveBeenCalledOnce());
+            expect(h2.history).toHaveLength(1);
+            expect(h2.history[0].carNum).toBeNull();
+            expect(h2.organize.enqueue).not.toHaveBeenCalled();
+            expect(h2.confirm).not.toHaveBeenCalled();
+            dom.window.document.querySelector(".jhs-115-mo__cancel")?.click();
+            await expect(p2).resolves.toMatchObject({ succeeded: 1, failed: 0 });
+            h2.scope.dispose();
+
+            // P2-2: TOKEN_EXPIRED and TOKEN_MISSING normalize to AUTH_REQUIRED and stop batch after 1 call
+            for (const authCode of ["TOKEN_EXPIRED", "TOKEN_MISSING"]) {
+                const h3 = createRealManualHarness({
+                    offlineApi: {
+                        submitWithIntegration: vi.fn(async () => {
+                            throw Object.assign(new Error(`auth failed ${authCode}`), { code: authCode });
+                        }),
+                    },
+                });
+                const act3 = await manualManifest.activate({
+                    [PORT.style]: { register: vi.fn(() => () => {}) },
+                    [SERVICE.dialog]: h3.dialog,
+                    [SERVICE.domUi]: h3.ui,
+                    [SERVICE.notifications]: h3.notifications,
+                    [SERVICE.settings]: { snapshot: () => ({ ...h3.settingsState }) },
+                    [SERVICE.offline]: { api: h3.offlineApi, folderPins: null, actorFolders: null },
+                }, {
+                    scope: h3.scope,
+                    diagnostics: { recordError: vi.fn() },
+                    getCapability: (id) => (id === "external-bridge.offline" ? h3.controller : null),
+                });
+                const directResult = await h3.controller.submitResource(
+                    { currentTarget: null },
+                    "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                    null,
+                    { carNum: "" },
+                    null,
+                    { preferredProviderId: "115", allowMissingCode: true, bypassActorMatch: true, returnResult: true },
+                );
+                expect(directResult).toMatchObject({ ok: false, status: "failed", code: "AUTH_REQUIRED" });
+                h3.offlineApi.submitWithIntegration.mockClear();
+
+                const p3 = act3.commands["offline.manual115"]({
+                    movieContext: null,
+                    initialText: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222\nmagnet:?xt=urn:btih:3333333333333333333333333333333333333333",
+                    trigger: null,
+                });
+                await vi.waitFor(() => expect(h3.dialog.open).toHaveBeenCalledOnce());
+                dom.window.document.querySelector(".jhs-115-mo__submit").click();
+                await vi.waitFor(() => expect(h3.offlineApi.submitWithIntegration).toHaveBeenCalledOnce());
+                await new Promise((r) => setTimeout(r, 30));
+                expect(h3.offlineApi.submitWithIntegration).toHaveBeenCalledOnce();
+                dom.window.document.querySelector(".jhs-115-mo__cancel")?.click();
+                const batchRes = await p3;
+                expect(batchRes).toMatchObject({ succeeded: 0, failed: 1, aborted: 1 });
+                h3.scope.dispose();
+            }
+        } finally {
+            globalThis.document = prevDoc;
+            globalThis.window = prevWin;
+            dom.window.close();
+        }
+    });
+
+    it("returns structured ABORTED/UNAVAILABLE results on early exits when returnResult is true", async () => {
+        // 1) aborted during getCandidates
+        const abortHarness = loadOfflinePlugin(vi.fn());
+        let releaseCandidates;
+        abortHarness.plugin.registry.getCandidates = vi.fn(() => new Promise((resolve) => { releaseCandidates = resolve; }));
+        const abortPromise = abortHarness.plugin.submitResource(
+            {},
+            "magnet:?xt=urn:btih:4444444444444444444444444444444444444444",
+            abortHarness.button,
+            { carNum: "ABC-1" },
+            null,
+            { returnResult: true },
+        );
+        abortHarness.scope.dispose();
+        releaseCandidates([{ provider: { id: "115", name: "115", isEnabled: async () => true, submit: vi.fn() }, availability: { authState: "ready" } }]);
+        await expect(abortPromise).resolves.toMatchObject({ ok: false, status: "aborted", code: "ABORTED" });
+
+        // 2) confirmRetry cancelled
+        const retryHarness = loadOfflinePlugin(vi.fn());
+        retryHarness.plugin.confirmRetry = vi.fn(async () => false);
+        const retryCancel = await retryHarness.plugin.submitResource(
+            {},
+            "magnet:?xt=urn:btih:5555555555555555555555555555555555555555",
+            retryHarness.button,
+            { carNum: "ABC-1" },
+            "prev-1",
+            { preferredProviderId: "115", previousOutcome: "unknown", returnResult: true },
+        );
+        expect(retryCancel).toMatchObject({ ok: false, status: "aborted", code: "ABORTED" });
+
+        // 3) candidate missing after retry refresh -> UNAVAILABLE
+        const missingHarness = loadOfflinePlugin(vi.fn());
+        const cand = { provider: { id: "115", name: "115", isEnabled: async () => true, submit: vi.fn() }, availability: { authState: "ready" } };
+        missingHarness.plugin.registry.getCandidates = vi.fn()
+            .mockResolvedValueOnce([cand])
+            .mockResolvedValueOnce([]);
+        missingHarness.plugin.confirmRetry = vi.fn(async () => true);
+        const missingRes = await missingHarness.plugin.submitResource(
+            {},
+            "magnet:?xt=urn:btih:6666666666666666666666666666666666666666",
+            missingHarness.button,
+            { carNum: "ABC-1" },
+            "prev-2",
+            { preferredProviderId: "115", previousOutcome: "unknown", returnResult: true },
+        );
+        expect(missingRes).toMatchObject({ ok: false, status: "failed", code: "UNAVAILABLE" });
+    });
 });

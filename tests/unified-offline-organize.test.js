@@ -129,11 +129,13 @@ function createHarness(overrides = {}) {
         hostAdapter,
         offline,
         organize,
+        actorFolders: overrides.actorFolders,
+        folderPins: overrides.folderPins,
         movie,
         translation,
         submissionReceipts: overrides.submissionReceipts,
         resolveActorFolderRoute: overrides.resolveActorFolderRoute,
-        dialog: { open: vi.fn(() => 1), close: vi.fn() },
+        dialog: overrides.dialog ?? { open: vi.fn(() => 1), close: vi.fn() },
         state,
         settings,
         styles: { register: vi.fn(() => () => {}) },
@@ -611,12 +613,16 @@ describe("unified offline organize wiring", () => {
         const diagnostics = { recordError: vi.fn() };
         let wiredController = null;
 
+        const actorFolders = { matchActors: vi.fn() };
+        const folderPins = { list: vi.fn(() => []), pin: vi.fn(), unpin: vi.fn(), isPinned: vi.fn(() => false) };
         await externalBridgeManifest.activate({
             [PORT.style]: { register: vi.fn(() => () => {}) },
             [PORT.host]: { site: "javdb", locateListItems: () => [] },
             [SERVICE.offline]: {
                 api: { getIntegrationHomeUrl: () => "https://115.com", submitWithIntegration: vi.fn() },
                 organize,
+                actorFolders,
+                folderPins,
                 pan123Credential: { getStoredToken: vi.fn(async () => "") },
             },
             [SERVICE.movie]: movie,
@@ -642,6 +648,8 @@ describe("unified offline organize wiring", () => {
         expect(wiredController).not.toBeNull();
         expect(wiredController.organize).toBe(organize);
         expect(wiredController.movie).toBe(movie);
+        expect(wiredController.actorFolders).toBe(actorFolders);
+        expect(wiredController.folderPins).toBe(folderPins);
     });
 
     it("handles dynamic entries across magnet hub, review panel, FC2 DOM, and metadata enrichment timeouts gracefully", async () => {
@@ -2046,5 +2054,478 @@ describe("unified offline organize wiring", () => {
                 stills: ["https://cdn.example/page-still.jpg"],
             }),
         }));
+    });
+});
+
+function createInteractiveDialog(dom, onOpen) {
+    let nextId = 10;
+    const entries = new Map();
+    return {
+        open: vi.fn((opts) => {
+            const id = nextId++;
+            const layerEl = dom.window.document.createElement("div");
+            layerEl.className = "jhs-dialog";
+            const rootEl = opts.content?.[0] ?? opts.content;
+            if (rootEl) layerEl.append(rootEl);
+            dom.window.document.body.append(layerEl);
+            entries.set(id, { opts, layerEl });
+            opts.success?.(layerEl, id);
+            onOpen?.({ id, layerEl, rootEl, opts });
+            return id;
+        }),
+        close: vi.fn((id) => {
+            const entry = entries.get(id);
+            if (!entry) return;
+            entries.delete(id);
+            entry.layerEl.remove();
+            entry.opts.end?.();
+        }),
+    };
+}
+
+describe("PR4 Wave 4A actor routing and Plan Gate errata", () => {
+    it("does not invoke actorFolders or open route dialog when enable115ActorFolderMatch is disabled", async () => {
+        const actorFolders = { matchActors: vi.fn() };
+        const dialog = { open: vi.fn(() => 1), close: vi.fn() };
+        const h = createHarness({ actorFolders, dialog });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(actorFolders.matchActors).not.toHaveBeenCalled();
+        expect(dialog.open).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+    });
+
+    it("skips actor matching on right-click bypassOrganize even when enabled", async () => {
+        const actorFolders = { matchActors: vi.fn() };
+        const dialog = { open: vi.fn(() => 1), close: vi.fn() };
+        const h = createHarness({
+            settings: { enable115ActorFolderMatch: true, enable115ActorAutoSelect: false },
+            actorFolders,
+            dialog,
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button, null, null, { bypassOrganize: true });
+        expect(actorFolders.matchActors).not.toHaveBeenCalled();
+        expect(dialog.open).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledOnce();
+    });
+
+    it("auto-selects strong actor match without opening route dialog when autoSelect is enabled", async () => {
+        const actorFolders = {
+            matchActors: vi.fn(async () => ({
+                status: "matched",
+                strong: true,
+                matchedActor: "三上悠亜",
+                mode: "global",
+                candidates: [{ folderId: "777001", name: "三上悠亜", path: "/演员/三上悠亜", score: 100, level: "strong", actorName: "三上悠亜" }],
+            })),
+        };
+        const dialog = { open: vi.fn(() => 1), close: vi.fn() };
+        const h = createHarness({
+            settings: {
+                enable115ActorFolderMatch: true,
+                enable115ActorAutoSelect: true,
+                enable115ActorParseInfo: true,
+                oneOneFiveActorOrder: "actor,manual,custom",
+                oneOneFiveActorFolderRoot: "/演员",
+                oneOneFiveActorAliases: "三上悠亜=Yua Mikami",
+                oneOneFiveActorMaxResults: 8,
+            },
+            actorFolders,
+            dialog,
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(actorFolders.matchActors).toHaveBeenCalledWith(
+            ["三上悠亜"],
+            expect.objectContaining({
+                rootPath: "/演员",
+                aliasesText: "三上悠亜=Yua Mikami",
+                maxResults: 8,
+                parseDetailText: true,
+                useWikiAliases: true,
+                scope: h.scope,
+            }),
+        );
+        expect(dialog.open).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "777001" }),
+        );
+    });
+
+    it("auto-selects existing custom dir when order puts custom first", async () => {
+        const actorFolders = {
+            matchActors: vi.fn(async () => ({
+                status: "matched",
+                strong: true,
+                matchedActor: "三上悠亜",
+                mode: "global",
+                candidates: [{ folderId: "777001", name: "三上悠亜", path: "/演员/三上悠亜", score: 100, level: "strong", actorName: "三上悠亜" }],
+            })),
+        };
+        const dialog = { open: vi.fn(() => 1), close: vi.fn() };
+        const h = createHarness({
+            settings: {
+                enable115ActorFolderMatch: true,
+                enable115ActorAutoSelect: true,
+                oneOneFiveActorOrder: "custom,actor,manual",
+                oneOneFiveActorCustomDir: "/自定目录/精选",
+            },
+            actorFolders,
+            dialog,
+            offline: {
+                ensureFolderPath: vi.fn(async (_id, dirPath) => ({
+                    exists: dirPath === "自定目录/精选",
+                    folderId: dirPath === "自定目录/精选" ? "666001" : "",
+                    path: `/${dirPath}`,
+                })),
+            },
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(dialog.open).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "666001" }),
+        );
+    });
+
+    it("opens actor route dialog for weak match and supports cancel, actor select, and skip", async () => {
+        const weakResult = {
+            status: "matched",
+            strong: false,
+            matchedActor: "三上悠亜",
+            mode: "global",
+            candidates: [{ folderId: "777002", name: "三上悠亜合集", path: "/演员/三上悠亜合集", score: 70, level: "weak", actorName: "三上悠亜" }],
+        };
+        // cancel -> zero submit
+        const cancelDom = createHarness({
+            settings: { enable115ActorFolderMatch: true, enable115ActorAutoSelect: true },
+            actorFolders: { matchActors: vi.fn(async () => weakResult) },
+        });
+        cancelDom.controller.dialog = createInteractiveDialog(cancelDom.dom, ({ rootEl }) => {
+            queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__cancel")?.click());
+        });
+        await cancelDom.controller.submitResource({}, MAGNET_SSIS, cancelDom.button);
+        expect(cancelDom.offline.submitWithIntegration).not.toHaveBeenCalled();
+
+        // select actor candidate -> Tier 1 actor-folder
+        const pickDom = createHarness({
+            settings: { enable115ActorFolderMatch: true, enable115ActorAutoSelect: false },
+            actorFolders: { matchActors: vi.fn(async () => weakResult) },
+        });
+        pickDom.controller.dialog = createInteractiveDialog(pickDom.dom, ({ rootEl }) => {
+            queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__candidate")?.click());
+        });
+        await pickDom.controller.submitResource({}, MAGNET_SSIS, pickDom.button);
+        expect(pickDom.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "777002" }),
+        );
+
+        // skip -> fallback Tier 2 dir-template
+        const skipDom = createHarness({
+            settings: { enable115ActorFolderMatch: true, enable115ActorAutoSelect: false },
+            actorFolders: { matchActors: vi.fn(async () => weakResult) },
+        });
+        skipDom.controller.dialog = createInteractiveDialog(skipDom.dom, ({ rootEl }) => {
+            queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__skip")?.click());
+        });
+        await skipDom.controller.submitResource({}, MAGNET_SSIS, skipDom.button);
+        expect(skipDom.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "888001" }),
+        );
+    });
+
+    it("erratum 2: drops ancestor folder and falls back to Tier 3/4 when custom dir is missing and organize is off", async () => {
+        const makeMissingCustomOffline = () => ({
+            ensureFolderPath: vi.fn(async (_id, dirPath) => {
+                if (dirPath === "演员/未建立") return { exists: false, folderId: "", path: "" };
+                if (dirPath === "演员") return { exists: true, folderId: "555001", path: "/演员" };
+                return { exists: false, folderId: "", path: "" };
+            }),
+            createFolder: vi.fn(),
+        });
+
+        // Tier 3 fixed folder fallback
+        const t3 = createHarness({
+            settings: {
+                enable115OfflineOrganize: false,
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+            offline: makeMissingCustomOffline(),
+            resolveActorFolderRoute: vi.fn(async () => ({ folderPath: "/演员/未建立" })),
+        });
+        await t3.controller.submitResource({}, MAGNET_SSIS, t3.button);
+        expect(t3.offline.createFolder).not.toHaveBeenCalled();
+        expect(t3.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "5193736" }),
+        );
+        expect(t3.notifications.info).toHaveBeenCalledWith(expect.stringContaining("尚未创建"));
+
+        // Tier 4 root fallback when fixed folder is empty
+        const t4 = createHarness({
+            settings: {
+                enable115OfflineOrganize: false,
+                oneOneFiveOfflineFolderId: "",
+            },
+            offline: makeMissingCustomOffline(),
+            resolveActorFolderRoute: vi.fn(async () => ({ folderPath: "/演员/未建立" })),
+        });
+        await t4.controller.submitResource({}, MAGNET_SSIS, t4.button);
+        expect(t4.offline.createFolder).not.toHaveBeenCalled();
+        const t4CallOpts = t4.offline.submitWithIntegration.mock.calls[0][2];
+        expect(t4CallOpts.folderId).toBeUndefined();
+        expect(t4.notifications.info).toHaveBeenCalledWith(expect.stringContaining("尚未创建"));
+
+        // With organize enabled, keeps existing ancestor + pendingTargetDirPath behavior
+        const org = createHarness({
+            settings: { enable115OfflineOrganize: true },
+            offline: makeMissingCustomOffline(),
+            resolveActorFolderRoute: vi.fn(async () => ({ folderPath: "/演员/未建立" })),
+        });
+        await org.controller.submitResource({}, MAGNET_SSIS, org.button);
+        expect(org.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "555001" }),
+        );
+        expect(org.organize.enqueue).toHaveBeenCalledWith(
+            expect.objectContaining({
+                targetFolderId: "555001",
+                pendingTargetDirPath: "演员/未建立",
+            }),
+        );
+    });
+
+    it("erratum 3: enforces all four allowMissingCode guards", async () => {
+        const actorFolders = { matchActors: vi.fn() };
+        const actorHook = vi.fn();
+
+        // Guard 1: without allowMissingCode and no movie info, still rejected
+        const rejected = createHarness({
+            hostAdapter: { site: "javdb", locateListItems: () => [], readMovieInfo: () => null, readMovieRef: () => null },
+            actorFolders,
+        });
+        await rejected.controller.submitResource({}, MAGNET_SSIS, rejected.button);
+        expect(rejected.offline.submitWithIntegration).not.toHaveBeenCalled();
+        expect(rejected.notifications.error).toHaveBeenCalledWith("未识别影片，未提交离线任务");
+
+        // Guard 2 & 4: allowMissingCode with no code skips actor hook, organize, template, writes carNum: null, never calls state.patch
+        const bare = createHarness({
+            settings: { enable115OfflineOrganize: true, enable115ActorFolderMatch: true, oneOneFiveOfflineFolderId: "5193736" },
+            hostAdapter: { site: "javdb", locateListItems: () => [], readMovieInfo: () => null, readMovieRef: () => null },
+            actorFolders,
+            resolveActorFolderRoute: actorHook,
+        });
+        await bare.controller.submitResource({}, MAGNET_SSIS, bare.button, null, null, {
+            allowMissingCode: true,
+            actorFolderId: "999888",
+            actorFolderPath: "/手动选夹",
+        });
+        expect(actorFolders.matchActors).not.toHaveBeenCalled();
+        expect(actorHook).not.toHaveBeenCalled();
+        expect(bare.organize.enqueue).not.toHaveBeenCalled();
+        expect(bare.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "999888" }),
+        );
+        expect(bare.state.appendOfflineHistory).toHaveBeenCalledWith(expect.objectContaining({ carNum: null }));
+        expect(bare.state.patch).not.toHaveBeenCalled();
+
+        // Guard 3: when a code is extracted from magnet dn or overridden, allowMissingCode does NOT exempt organize
+        const withCode = createHarness({
+            settings: { enable115OfflineOrganize: true, oneOneFiveOfflineDirTemplate: "云下载/${code}" },
+            hostAdapter: { site: "javdb", locateListItems: () => [], readMovieInfo: () => null, readMovieRef: () => null },
+        });
+        const namedMagnet = `${MAGNET_SSIS}&dn=SSIS-001.mp4`;
+        await withCode.controller.submitResource({}, namedMagnet, withCode.button, null, null, { allowMissingCode: true });
+        expect(withCode.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({ carNum: "SSIS-001" }));
+    });
+
+    it("erratum 4: merges enable115ActorMergeFolder into flatten only when tier is actor-folder", async () => {
+        // actor-folder tier -> flatten: true
+        const actorHit = createHarness({
+            settings: { enable115OfflineOrganize: true, enable115OfflineFlatten: false, enable115ActorMergeFolder: true },
+            resolveActorFolderRoute: vi.fn(async () => ({ folderId: "777009", folderPath: "/演员/三上悠亜" })),
+        });
+        await actorHit.controller.submitResource({}, MAGNET_SSIS, actorHit.button);
+        expect(actorHit.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({ flatten: true }));
+
+        // dir-template tier -> flatten stays false
+        const templateHit = createHarness({
+            settings: { enable115OfflineOrganize: true, enable115OfflineFlatten: false, enable115ActorMergeFolder: true },
+        });
+        await templateHit.controller.submitResource({}, MAGNET_SSIS, templateHit.button);
+        expect(templateHit.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({ flatten: false }));
+
+        // fixed-folder tier -> flatten stays false
+        const fixedHit = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                enable115OfflineFlatten: false,
+                enable115ActorMergeFolder: true,
+                oneOneFiveOfflineDirTemplate: "",
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        await fixedHit.controller.submitResource({}, MAGNET_SSIS, fixedHit.button);
+        expect(fixedHit.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({ flatten: false }));
+
+        // root tier -> flatten stays false
+        const rootHit = createHarness({
+            settings: {
+                enable115OfflineOrganize: true,
+                enable115OfflineFlatten: false,
+                enable115ActorMergeFolder: true,
+                oneOneFiveOfflineDirTemplate: "",
+                oneOneFiveOfflineFolderId: "",
+            },
+        });
+        await rootHit.controller.submitResource({}, MAGNET_SSIS, rootHit.button);
+        expect(rootHit.organize.enqueue).toHaveBeenCalledWith(expect.objectContaining({ targetFolderId: "0", flatten: false }));
+    });
+
+    it("skips probe115TargetPath without diagnostic noise for actorFolderId='0' and actorFolderPath='/'", async () => {
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: false,
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button, null, null, {
+            actorFolderId: "0",
+            actorFolderPath: "/",
+        });
+        expect(h.offline.ensureFolderPath).not.toHaveBeenCalled();
+        expect(h.diagnostics.recordError).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "5193736" }),
+        );
+    });
+
+    it("auto-selects existing custom dir even when actors and detailText are empty", async () => {
+        const actorFolders = { matchActors: vi.fn() };
+        const dialog = { open: vi.fn(() => 1), close: vi.fn() };
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: false,
+                enable115ActorFolderMatch: true,
+                enable115ActorAutoSelect: true,
+                enable115ActorParseInfo: false,
+                oneOneFiveActorOrder: "custom,actor,manual",
+                oneOneFiveActorCustomDir: "/自定义/精选",
+            },
+            hostAdapter: {
+                site: "javdb",
+                locateListItems: () => [],
+                readMovieInfo: () => ({ carNum: "SSIS-001", title: "", actress: "", actors: "" }),
+            },
+            actorFolders,
+            dialog,
+            offline: {
+                ensureFolderPath: vi.fn(async (_id, dirPath) => ({
+                    exists: dirPath === "自定义/精选",
+                    folderId: dirPath === "自定义/精选" ? "666002" : "",
+                    path: `/${dirPath}`,
+                })),
+            },
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(actorFolders.matchActors).not.toHaveBeenCalled();
+        expect(dialog.open).not.toHaveBeenCalled();
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "666002" }),
+        );
+    });
+
+    it("reuses customDirFolderId when choosing custom in actor route dialog (single read-only ensureFolderPath)", async () => {
+        const ensureFolderPath = vi.fn(async (_id, dirPath) => ({
+            exists: dirPath === "自定义/精选",
+            folderId: dirPath === "自定义/精选" ? "666003" : "",
+            path: `/${dirPath}`,
+        }));
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: false,
+                enable115ActorFolderMatch: true,
+                enable115ActorAutoSelect: false,
+                oneOneFiveActorOrder: "custom,actor,manual",
+                oneOneFiveActorCustomDir: "/自定义/精选",
+            },
+            actorFolders: {
+                matchActors: vi.fn(async () => ({
+                    status: "matched",
+                    strong: false,
+                    matchedActor: "三上悠亜",
+                    candidates: [],
+                })),
+            },
+            offline: { ensureFolderPath },
+        });
+        h.controller.dialog = createInteractiveDialog(h.dom, ({ rootEl }) => {
+            queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__custom-btn")?.click());
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(ensureFolderPath).toHaveBeenCalledTimes(1);
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "666003" }),
+        );
+    });
+
+    it("falls back with notice and zero createFolder when custom dir is missing and has no ancestor", async () => {
+        const createFolder = vi.fn();
+        const h = createHarness({
+            settings: {
+                enable115OfflineOrganize: false,
+                oneOneFiveOfflineFolderId: "5193736",
+            },
+            offline: {
+                ensureFolderPath: vi.fn(async () => ({ exists: false, folderId: "", path: "" })),
+                createFolder,
+            },
+            resolveActorFolderRoute: vi.fn(async () => ({ folderPath: "/不存在根/未建立" })),
+        });
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(createFolder).not.toHaveBeenCalled();
+        expect(h.notifications.info).toHaveBeenCalledWith(expect.stringContaining("尚未创建"));
+        expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+            "one115",
+            MAGNET_SSIS,
+            expect.objectContaining({ folderId: "5193736" }),
+        );
+    });
+
+    it.each(["truncated", "root-missing", "circuit-open"])("opens actor route dialog when matchActors returns status=%s", async (status) => {
+        const h = createHarness({
+            settings: { enable115ActorFolderMatch: true, enable115ActorAutoSelect: true },
+            actorFolders: {
+                matchActors: vi.fn(async () => ({
+                    status,
+                    strong: false,
+                    matchedActor: "",
+                    candidates: [],
+                    ...(status === "truncated" ? { truncated: true } : {}),
+                })),
+            },
+        });
+        const dialogMock = createInteractiveDialog(h.dom, ({ rootEl }) => {
+            queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__cancel")?.click());
+        });
+        h.controller.dialog = dialogMock;
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(dialogMock.open).toHaveBeenCalledOnce();
+        expect(h.offline.submitWithIntegration).not.toHaveBeenCalled();
     });
 });
