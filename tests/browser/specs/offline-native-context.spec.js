@@ -28,7 +28,7 @@ for (const providerId of ["123","115"]) for (const surface of ["javdb-detail","j
         const busHtml=await readFile(new URL("../fixtures/javbus-detail.html",import.meta.url),"utf8");
         const busTable=busHtml.replace('<div id="magnet-table"><div class="item"><a href="magnet:?xt=urn:btih:0123456789012345678901234567890123456789">fixture magnet</a></div></div>', '<table id="magnet-table"><tbody><tr><td><a href="magnet:?xt=urn:btih:0123456789012345678901234567890123456789">fixture magnet</a></td><td>1GB</td><td>2026-09-09</td></tr></tbody></table>');
         await context.route("https://www.javbus.com/ABC-123",route=>route.fulfill({contentType:"text/html",body:busTable}));
-        const settings={enableLoadReview:"no",enableLoadPreviewVideo:"no",needClosePage:"no"};
+        const settings={enableLoadReview:"no",enableLoadPreviewVideo:"no",needClosePage:"no",magnetDisplayMode:"native-dialog"};
         await page.goto(surface==="javbus-detail"?"https://www.javbus.com/ABC-123":surface==="javdb-iframe"?"https://javdb.com/":"https://javdb.com/v/test-id");
         await injectUserscriptRuntime(page,{settingOverrides:settings});
         await page.waitForFunction(()=>window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
@@ -66,6 +66,7 @@ test("115 authentication failure offers a safe login link only while enabled", a
     await injectUserscriptRuntime(page, { settingOverrides: {
         enableLoadReview: "no", enableLoadPreviewVideo: "no", enable115Offline: true,
         enable123Offline: false, enable115LoginRedirect: true, offlineProviderMode: "115",
+        magnetDisplayMode: "native-dialog",
     } });
     await page.waitForFunction(() => window.__jhsBrowserDiagnostics.bootstrapPhases["first-ready"]);
     await page.evaluate(() => {

@@ -11,7 +11,7 @@ for (const [cards, library, filter, suppressBroadcast] of [[40, 1000, "waitCheck
         const html = await readFile(new URL("../fixtures/javdb-detail-interactions.html", import.meta.url), "utf8");
         await context.route("https://javdb.com/v/**", route => route.fulfill({ contentType: "text/html", body: html }));
         await page.goto("https://javdb.com/");
-        const settings = { autoPage: "no", enableTranslation: "no", enableLoadReview: "no", enableLoadPreviewVideo: "no", needClosePage: "yes", defaultQuickFilterTab: "waitCheck" };
+        const settings = { autoPage: "no", enableTranslation: "no", enableLoadReview: "no", enableLoadPreviewVideo: "no", needClosePage: "yes", defaultQuickFilterTab: "waitCheck", magnetDisplayMode: "native-dialog" };
         await injectUserscriptRuntime(page, { settingOverrides: settings, disabledPlugins: ["TaskPlugin"], beforeUserscriptInjection: async host => {
             await host.evaluate(async ({ cards, library }) => {
                 const root = document.querySelector(".movie-list"), template = root.firstElementChild;

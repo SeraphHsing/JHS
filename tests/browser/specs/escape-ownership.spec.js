@@ -45,11 +45,40 @@ test("real Layer runtimes close only the iframe's top subtitle layer per Escape"
     const navigation = page.waitForEvent("framenavigated", { predicate: frame => frame.url().includes("jhs-esc-nested=1") });
     await page.evaluate(() => window.utils.openPage("https://javdb.com/v/test-id?jhs-esc-nested=1", "ABC-123"));
     const frame = await navigation; await frame.waitForLoadState("domcontentloaded");
-    await injectUserscriptRuntime(frame, { beforeUserscriptInjection: () => injectRealLayer(frame), settingOverrides: { enableLoadPreviewVideo: "no" } });
+    await injectUserscriptRuntime(frame, {
+        beforeUserscriptInjection: async () => {
+            await injectRealLayer(frame);
+            await frame.evaluate(() => {
+                const original = window.GM_xmlhttpRequest;
+                window.GM_xmlhttpRequest = (options) => {
+                    const url = String(options.url || "");
+                    if (!url.startsWith("https://api-shoulei-ssl.xunlei.com/oracle/subtitle") && url !== "https://subtitle.example/test.srt") {
+                        return original(options);
+                    }
+                    let aborted = false;
+                    queueMicrotask(() => {
+                        if (aborted) return;
+                        const isSearch = url.includes("/oracle/subtitle");
+                        // parseXunleiSubtitles 读取 ext 字段（而非 extension）
+                        const payload = isSearch
+                            ? { data: [{ name: "fixture", ext: "srt", url: "https://subtitle.example/test.srt" }] }
+                            : "subtitle";
+                        options.onload?.({
+                            status: 200,
+                            finalUrl: url,
+                            response: payload,
+                            responseText: isSearch ? JSON.stringify(payload) : payload,
+                            responseHeaders: `content-type: ${isSearch ? "application/json" : "text/plain"}`,
+                        });
+                    });
+                    return { abort() { aborted = true; options.onabort?.(); } };
+                };
+            });
+        },
+        settingOverrides: { enableLoadPreviewVideo: "no" },
+    });
     await frame.evaluate(async () => {
         const owner = window.unsafeWindow.pluginManager.getBean("DetailPageButtonPlugin");
-        owner.subtitle.search = async () => [{ name: "fixture", extension: "srt", url: "https://subtitle.example/test.srt" }];
-        owner.subtitle.download = async () => "subtitle";
         await owner.searchXunLeiSubtitle("ABC-123");
     });
     const trigger = frame.locator(".subtitle-preview-btn").first(); await trigger.click();
