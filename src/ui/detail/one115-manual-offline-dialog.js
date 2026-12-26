@@ -33,11 +33,30 @@ const SAFE_RESULT_CODES = new Set([
 let instanceSeq = 0;
 
 export const ONE115_MANUAL_OFFLINE_DIALOG_STYLES = `
+.jhs-dialog.jhs-115-manual-offline-dialog {
+    display: flex;
+    flex-direction: column;
+    max-height: min(700px, calc(100dvh - 48px)) !important;
+}
+.jhs-dialog.jhs-115-manual-offline-dialog .layui-layer-title {
+    flex: 0 0 auto;
+}
+.jhs-dialog.jhs-115-manual-offline-dialog > .layui-layer-content {
+    flex: 1 1 auto;
+    height: auto !important;
+    max-height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
 .jhs-115-manual-offline {
     display: flex;
     flex-direction: column;
-    height: 100%;
+    flex: 1 1 auto;
+    height: auto;
     min-height: 0;
+    max-height: 100%;
     min-width: 0;
     overflow-x: hidden;
     background: var(--jhs-surface);
@@ -46,6 +65,7 @@ export const ONE115_MANUAL_OFFLINE_DIALOG_STYLES = `
     box-sizing: border-box;
 }
 .jhs-115-mo__target-bar {
+    flex: 0 0 auto;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -197,6 +217,9 @@ export const ONE115_MANUAL_OFFLINE_DIALOG_STYLES = `
     gap: var(--jhs-space-1);
     min-width: 0;
 }
+.jhs-115-mo__preview[hidden] {
+    display: none;
+}
 .jhs-115-mo__row {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -276,6 +299,7 @@ export const ONE115_MANUAL_OFFLINE_DIALOG_STYLES = `
     color: var(--jhs-danger-text);
 }
 .jhs-115-mo__footer {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -740,6 +764,7 @@ export function open115ManualOfflineDialog({
 
     const renderPreview = () => {
         previewEl.replaceChildren();
+        previewEl.hidden = true;
         if (startedSubmitting && runOutcomes.length > 0) {
             for (const outcome of runOutcomes) {
                 const { item, state, message } = outcome;
@@ -772,6 +797,7 @@ export function open115ManualOfflineDialog({
                 row.append(lineNo, main, badge);
                 previewEl.append(row);
             }
+            previewEl.hidden = previewEl.childElementCount === 0;
             return;
         }
 
@@ -813,6 +839,7 @@ export function open115ManualOfflineDialog({
             row.append(lineNo, main, badge);
             previewEl.append(row);
         }
+        previewEl.hidden = previewEl.childElementCount === 0;
     };
 
     const refreshParse = () => {
@@ -1180,14 +1207,15 @@ export function open115ManualOfflineDialog({
                 title,
                 content: jquery ? jquery(shell) : shell,
                 scrollbar: false,
-                area: ui?.getDialogArea?.("md"),
-                ui: { size: "md", body: "scroll" },
+                area: ui?.getDialogArea?.("form"),
+                ui: { size: "form", body: "scroll" },
                 cancel: requestCancelClose,
                 success: (/** @type {any} */ element, /** @type {number} */ layerId) => {
                     dialogId = layerId;
                     shell.hidden = false;
                     const layerEl = element?.nodeType === 1 ? element : element?.[0] ?? null;
                     layerEl?.classList?.add("jhs-115-manual-offline-dialog");
+                    layerEl?.querySelector?.(".layui-layer-content")?.style?.removeProperty?.("height");
                     ui?.setupEscClose?.(layerId, { requestClose: requestCancelClose });
                 },
                 end: () => {

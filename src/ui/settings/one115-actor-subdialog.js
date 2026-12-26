@@ -53,6 +53,10 @@ export const ONE115_ACTOR_SUBDIALOG_STYLES = `
 .jhs-115-actor-hint[hidden] {
     display: none;
 }
+.jhs-115-actor-hint--footer {
+    flex: 0 0 auto;
+    margin: 0 var(--jhs-space-4) var(--jhs-space-2);
+}
 .jhs-115-actor-section {
     display: grid;
     gap: var(--jhs-space-2);
@@ -68,12 +72,19 @@ export const ONE115_ACTOR_SUBDIALOG_STYLES = `
     font-weight: var(--jhs-font-weight-semibold);
     line-height: var(--jhs-line-height-tight);
 }
+.jhs-115-subdialog .jhs-115-actor-form label.jhs-115-actor-row:has(> :is(input[type="checkbox"], .jhs-switch, .mini-switch)),
 .jhs-115-actor-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--jhs-space-2) var(--jhs-space-3);
+    width: 100%;
     min-height: var(--jhs-control-height);
+    box-sizing: border-box;
+}
+.jhs-115-actor-row > .jhs-switch {
+    margin: 0;
+    justify-self: end;
 }
 .jhs-115-actor-row--stacked {
     grid-template-columns: minmax(0, 1fr);
@@ -98,6 +109,9 @@ export const ONE115_ACTOR_SUBDIALOG_STYLES = `
 }
 .jhs-115-actor-row__number {
     width: 112px;
+    margin: 0;
+    box-sizing: border-box;
+    justify-self: end;
 }
 .jhs-115-actor-path-group {
     display: grid;
@@ -163,8 +177,12 @@ export const ONE115_ACTOR_SUBDIALOG_STYLES = `
     resize: vertical;
 }
 @media (max-width: 767px), (pointer: coarse) {
+    .jhs-115-subdialog .jhs-115-actor-form label.jhs-115-actor-row:has(> :is(input[type="checkbox"], .jhs-switch, .mini-switch)),
     .jhs-115-actor-row {
         min-height: var(--jhs-touch-target);
+    }
+    .jhs-115-actor-hint--footer {
+        margin-inline: var(--jhs-space-3);
     }
     .jhs-115-actor-row__number,
     .jhs-115-actor-path-group .jhs-field,
@@ -496,7 +514,7 @@ function renderActorSubdialogBody({ document: doc, body, draft, scope }) {
         "作为优先级列表中 custom 项的目标目录",
         "例：/云下载/待分类",
     );
-    pathSection.append(pathTitle, rootField.row, customField.row, pickError);
+    pathSection.append(pathTitle, rootField.row, customField.row);
 
     const orderSection = doc.createElement("section");
     orderSection.className = "jhs-115-actor-section";
@@ -612,6 +630,17 @@ function renderActorSubdialogBody({ document: doc, body, draft, scope }) {
 
     form.append(disabledHint, switchSection, pathSection, orderSection, aliasesSection);
     body.append(form);
+
+    // Mount picker error outside the scroll body above the dirty banner so both stay visible without overlap.
+    const subdialogShell = body.parentElement?.matches?.("[data-jhs-115-subdialog-shell]") ? body.parentElement : null;
+    const dirtyBanner = subdialogShell?.querySelector?.("[data-jhs-115-subdialog-dirty]") ?? null;
+    if (subdialogShell && dirtyBanner) {
+        pickError.classList.add("jhs-115-actor-hint--footer");
+        subdialogShell.insertBefore(pickError, dirtyBanner);
+        scope.addCleanup(() => pickError.remove());
+    } else {
+        pathSection.append(pickError);
+    }
 
     let rawMaxResults = maxResultsInput.value;
     let rawAliases = aliasesTextarea.value;

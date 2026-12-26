@@ -10,8 +10,8 @@ export const ONE115_SUBDIALOG_STYLES = `
 .jhs-cloud-115-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--jhs-space-half) var(--jhs-space-3);
-    align-items: start;
+    gap: var(--jhs-space-half) var(--jhs-space-5);
+    align-items: stretch;
 }
 .jhs-cloud-115-grid .jhs-setting-row {
     min-height: 0;
@@ -21,6 +21,7 @@ export const ONE115_SUBDIALOG_STYLES = `
 }
 .jhs-cloud-115-grid .jhs-setting-row:not(.jhs-cloud-115-row--wide):not(:has(> .jhs-setting-row__control > input[type="checkbox"])) {
     grid-template-columns: minmax(0, 1fr);
+    align-content: space-between;
 }
 .jhs-cloud-115-grid .jhs-setting-row:has(> .jhs-setting-row__control > input[type="checkbox"]) {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -115,7 +116,8 @@ export const ONE115_SUBDIALOG_STYLES = `
     align-content: start;
 }
 .jhs-115-subdialog__error {
-    margin: 0;
+    flex: 0 0 auto;
+    margin: 0 0 var(--jhs-space-2);
     padding: var(--jhs-space-2) var(--jhs-space-3);
     border: 1px solid var(--jhs-danger);
     border-radius: var(--jhs-radius-sm);
@@ -128,6 +130,7 @@ export const ONE115_SUBDIALOG_STYLES = `
     display: none;
 }
 .jhs-115-subdialog__dirty {
+    flex: 0 0 auto;
     margin: 0 var(--jhs-space-4) var(--jhs-space-2);
     padding: var(--jhs-space-1) var(--jhs-space-2);
     border: 1px solid var(--jhs-warning);

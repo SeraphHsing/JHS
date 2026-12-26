@@ -137,6 +137,9 @@ async function bootPage(page, context, { url = "https://javdb.com/v/test-actor",
                     }
 
                     if (parsedUrl.hostname === "115.com" && parsedUrl.searchParams.get("ac") === "space") {
+                        if (state.authExpiredOnSpace) {
+                            return respond(options, { state: false, errno: 99, error: "请先登录" });
+                        }
                         return respond(options, { state: true, uid: state.accountId, sign: "mock-sign", time: 1700000000 });
                     }
 
@@ -281,6 +284,19 @@ test("cloud settings keeps 14 rows, 12 115 rows, 3 subdialog cards, and persists
     await expect(one115Group.locator('[data-jhs-115-subdialog="scrape"]')).toBeVisible();
     await expect(one115Group.locator('[data-jhs-115-subdialog="actor"]')).toBeVisible();
 
+    await one115Group.evaluate((node) => node.scrollIntoView({ block: "center" }));
+    const cloudMetrics = await one115Group.evaluate((group) => {
+        const grid = group.querySelector(".jhs-cloud-115-grid");
+        const firstSwitch = group.querySelector('[data-jhs-setting="enableSubtitle115Upload"] input[type="checkbox"]');
+        const secondRow = group.querySelector('[data-jhs-setting="enable115Offline"]');
+        return {
+            groupHeight: group.getBoundingClientRect().height,
+            columnGap: grid ? getComputedStyle(grid).columnGap : "",
+            pairGap: firstSwitch && secondRow ? secondRow.getBoundingClientRect().left - firstSwitch.getBoundingClientRect().right : null,
+        };
+    });
+    expect(Number.parseFloat(cloudMetrics.columnGap)).toBeGreaterThanOrEqual(24);
+
     // Open actor subdialog and inspect defaults
     await one115Group.locator('[data-jhs-115-subdialog="actor"]').click();
     const subdialog = page.locator("[data-jhs-115-subdialog-shell]");
@@ -291,8 +307,58 @@ test("cloud settings keeps 14 rows, 12 115 rows, 3 subdialog cards, and persists
     await expect(masterSwitch).not.toBeChecked();
     await expect(subdialog.locator("[data-jhs-actor-disabled-hint]")).toBeVisible();
 
+    const actorSwitchMetrics = await subdialog.evaluate((root) => {
+        const switchKeys = [
+            "enable115ActorFolderMatch",
+            "enable115ActorAutoSelect",
+            "enable115ActorMergeFolder",
+            "enable115ActorParseInfo",
+        ];
+        const switches = switchKeys.map((key) => ({
+            key,
+            right: root.querySelector(`[data-jhs-actor-field="${key}"]`)?.getBoundingClientRect().right ?? null,
+        }));
+        const maxResultsRight = root.querySelector('[data-jhs-actor-field="oneOneFiveActorMaxResults"]')?.getBoundingClientRect().right ?? null;
+        return { switches, maxResultsRight };
+    });
+    const desktopRights = actorSwitchMetrics.switches.map((item) => item.right);
+    expect(Math.max(...desktopRights) - Math.min(...desktopRights)).toBeLessThanOrEqual(1);
+    expect(Math.abs(desktopRights[0] - actorSwitchMetrics.maxResultsRight)).toBeLessThanOrEqual(1);
+
     await masterSwitch.check();
     await expect(subdialog.locator("[data-jhs-actor-disabled-hint]")).toBeHidden();
+    const dirtyBar = subdialog.locator("[data-jhs-115-subdialog-dirty]");
+    await expect(dirtyBar).toBeVisible();
+    await page.evaluate(() => {
+        window.__jhsActorMock.state.authExpiredOnSpace = true;
+    });
+    await subdialog.locator('[data-jhs-actor-pick="oneOneFiveActorCustomDir"]').click();
+    const pickError = subdialog.locator("[data-jhs-actor-pick-error]");
+    await expect(pickError).toBeVisible();
+    const overlapMetrics = await subdialog.evaluate((root) => {
+        const body = root.querySelector(".jhs-115-subdialog__body");
+        const alertEl = root.querySelector("[data-jhs-actor-pick-error]");
+        const dirtyEl = root.querySelector("[data-jhs-115-subdialog-dirty]");
+        const alertRect = alertEl?.getBoundingClientRect();
+        const dirtyRect = dirtyEl?.getBoundingClientRect();
+        const rootRect = root.getBoundingClientRect();
+        return {
+            inScrollBody: Boolean(body?.contains(alertEl)),
+            alertTop: alertRect?.top ?? null,
+            alertBottom: alertRect?.bottom ?? null,
+            dirtyTop: dirtyRect?.top ?? null,
+            dirtyBottom: dirtyRect?.bottom ?? null,
+            shellTop: rootRect.top,
+            shellBottom: rootRect.bottom,
+        };
+    });
+    expect(overlapMetrics.inScrollBody).toBe(false);
+    expect(overlapMetrics.alertBottom).toBeLessThanOrEqual(overlapMetrics.dirtyTop + 0.5);
+    expect(overlapMetrics.alertTop).toBeGreaterThanOrEqual(overlapMetrics.shellTop);
+    expect(overlapMetrics.alertBottom).toBeLessThanOrEqual(overlapMetrics.shellBottom);
+    await page.evaluate(() => {
+        window.__jhsActorMock.state.authExpiredOnSpace = false;
+    });
     await subdialog.locator('[data-jhs-actor-field="enable115ActorAutoSelect"]').check();
     await subdialog.locator('[data-jhs-actor-field="oneOneFiveActorFolderRoot"]').fill("/演员库");
     await subdialog.locator('[data-jhs-actor-field="oneOneFiveActorCustomDir"]').fill("/自定义目录");
@@ -527,6 +593,49 @@ test("manual offline history entry toggles live, validates mixed batch, stops on
     await expect(page.locator(".layui-layer-shade")).toHaveCount(0);
     await detailBtn.click();
     await expect(manualDialog).toBeVisible();
+    await expect.poll(() => manualDialog.evaluate((el) => getComputedStyle(el).transform)).toMatch(/^(?:none|matrix\(1, 0, 0, 1, 0, 0\))$/);
+    const emptyPreview = manualDialog.locator(".jhs-115-mo__preview");
+    await expect(emptyPreview).toBeHidden();
+    const emptyMetrics = await manualDialog.evaluate((el) => ({
+        height: el.getBoundingClientRect().height,
+        previewHidden: el.querySelector(".jhs-115-mo__preview")?.hidden ?? null,
+    }));
+    expect(emptyMetrics.height).toBeLessThan(520);
+    expect(emptyMetrics.previewHidden).toBe(true);
+
+    const batch25 = Array.from({ length: 25 }, (_, i) =>
+        `magnet:?xt=urn:btih:${String(i).padStart(40, "a")}&dn=SSIS-${String(i + 1).padStart(3, "0")}.mp4`
+    ).join("\n");
+    const textarea = manualDialog.locator(".jhs-115-mo__textarea");
+    await textarea.fill(batch25);
+    await expect(emptyPreview).toBeVisible();
+    await expect(manualDialog.locator(".jhs-115-mo__row")).toHaveCount(25);
+    await expect.poll(() => manualDialog.evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(emptyMetrics.height + 80);
+    const expandedMetrics = await manualDialog.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const body = el.querySelector(".jhs-115-mo__body");
+        const footer = el.querySelector(".jhs-115-mo__footer");
+        const footerRect = footer?.getBoundingClientRect();
+        return {
+            height: rect.height,
+            top: rect.top,
+            bottom: rect.bottom,
+            viewportHeight: window.innerHeight,
+            footerBottom: footerRect?.bottom ?? 0,
+            bodyScrollH: body?.scrollHeight ?? 0,
+            bodyClientH: body?.clientHeight ?? 0,
+        };
+    });
+    expect(expandedMetrics.height).toBeGreaterThan(emptyMetrics.height + 80);
+    expect(expandedMetrics.height).toBeLessThanOrEqual(700.5);
+    expect(expandedMetrics.top).toBeGreaterThanOrEqual(0);
+    expect(expandedMetrics.bottom).toBeLessThanOrEqual(expandedMetrics.viewportHeight);
+    expect(expandedMetrics.footerBottom).toBeLessThanOrEqual(expandedMetrics.viewportHeight);
+    expect(expandedMetrics.bodyScrollH).toBeGreaterThan(expandedMetrics.bodyClientH);
+
+    await textarea.fill("");
+    await expect(emptyPreview).toBeHidden();
+    await expect.poll(() => manualDialog.evaluate((el, target) => Math.abs(el.getBoundingClientRect().height - target), emptyMetrics.height)).toBeLessThanOrEqual(2);
 
     // Only invalid ed2k disables submit button
     await manualDialog.locator(".jhs-115-mo__textarea").fill(INVALID_ED2K);
@@ -618,6 +727,50 @@ test("mobile actor route dialog, manual offline dialog, and actor subdialog keep
     await expect.poll(() => manualDialog.evaluate((el) => getComputedStyle(el).transform)).toMatch(/^(?:none|matrix\(1, 0, 0, 1, 0, 0\))$/);
     await assertNoHorizontalOverflow(manualDialog.locator(".jhs-115-manual-offline"), "mobile manual offline");
     await assertTouchTargets(manualDialog, "button.jhs-btn", "mobile manual button");
+    const mobileEmptyPreview = manualDialog.locator(".jhs-115-mo__preview");
+    await expect(mobileEmptyPreview).toBeHidden();
+    const mobileEmptyMetrics = await manualDialog.evaluate((el) => ({
+        height: el.getBoundingClientRect().height,
+        previewHidden: el.querySelector(".jhs-115-mo__preview")?.hidden ?? null,
+    }));
+    expect(mobileEmptyMetrics.previewHidden).toBe(true);
+
+    const mobileBatch25 = Array.from({ length: 25 }, (_, i) =>
+        `magnet:?xt=urn:btih:${String(i).padStart(40, "a")}&dn=SSIS-${String(i + 1).padStart(3, "0")}.mp4`
+    ).join("\n");
+    const mobileTextarea = manualDialog.locator(".jhs-115-mo__textarea");
+    await mobileTextarea.fill(mobileBatch25);
+    await expect(mobileEmptyPreview).toBeVisible();
+    await expect(manualDialog.locator(".jhs-115-mo__row")).toHaveCount(25);
+    await expect.poll(() => manualDialog.evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(mobileEmptyMetrics.height + 60);
+    const mobileExpandedMetrics = await manualDialog.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const body = el.querySelector(".jhs-115-mo__body");
+        const footer = el.querySelector(".jhs-115-mo__footer");
+        const footerRect = footer?.getBoundingClientRect();
+        return {
+            height: rect.height,
+            top: rect.top,
+            bottom: rect.bottom,
+            viewportHeight: window.innerHeight,
+            footerBottom: footerRect?.bottom ?? 0,
+            bodyScrollH: body?.scrollHeight ?? 0,
+            bodyClientH: body?.clientHeight ?? 0,
+        };
+    });
+    expect(mobileExpandedMetrics.height).toBeGreaterThan(mobileEmptyMetrics.height + 60);
+    expect(mobileExpandedMetrics.height).toBeLessThanOrEqual(mobileExpandedMetrics.viewportHeight * 0.9 + 1);
+    expect(mobileExpandedMetrics.top).toBeGreaterThanOrEqual(0);
+    expect(mobileExpandedMetrics.bottom).toBeLessThanOrEqual(mobileExpandedMetrics.viewportHeight);
+    expect(mobileExpandedMetrics.footerBottom).toBeLessThanOrEqual(mobileExpandedMetrics.viewportHeight);
+    expect(mobileExpandedMetrics.bodyScrollH).toBeGreaterThan(mobileExpandedMetrics.bodyClientH);
+    await assertNoHorizontalOverflow(manualDialog.locator(".jhs-115-manual-offline"), "mobile manual offline expanded");
+    await assertTouchTargets(manualDialog, "button.jhs-btn", "mobile manual button expanded");
+
+    await mobileTextarea.fill("");
+    await expect(mobileEmptyPreview).toBeHidden();
+    await expect.poll(() => manualDialog.evaluate((el, target) => Math.abs(el.getBoundingClientRect().height - target), mobileEmptyMetrics.height)).toBeLessThanOrEqual(2);
+
     await manualDialog.locator(".jhs-115-mo__cancel").click();
     await expect(manualDialog).toHaveCount(0);
     await expect(page.locator(".layui-layer-shade")).toHaveCount(0);
@@ -630,6 +783,23 @@ test("mobile actor route dialog, manual offline dialog, and actor subdialog keep
     await expect.poll(() => actorSubdialog.evaluate((el) => getComputedStyle(el.closest(".layui-layer") || el).transform)).toMatch(/^(?:none|matrix\(1, 0, 0, 1, 0, 0\))$/);
     await assertNoHorizontalOverflow(actorSubdialog, "mobile actor subdialog");
     await assertTouchTargets(actorSubdialog, "button.jhs-btn", "mobile actor subdialog button");
+    const mobileActorMetrics = await actorSubdialog.evaluate((root) => {
+        const switchKeys = [
+            "enable115ActorFolderMatch",
+            "enable115ActorAutoSelect",
+            "enable115ActorMergeFolder",
+            "enable115ActorParseInfo",
+        ];
+        const switches = switchKeys.map((key) => ({
+            key,
+            right: root.querySelector(`[data-jhs-actor-field="${key}"]`)?.getBoundingClientRect().right ?? null,
+        }));
+        const maxResultsRight = root.querySelector('[data-jhs-actor-field="oneOneFiveActorMaxResults"]')?.getBoundingClientRect().right ?? null;
+        return { switches, maxResultsRight };
+    });
+    const mobileRights = mobileActorMetrics.switches.map((item) => item.right);
+    expect(Math.max(...mobileRights) - Math.min(...mobileRights)).toBeLessThanOrEqual(1);
+    expect(Math.abs(mobileRights[0] - mobileActorMetrics.maxResultsRight)).toBeLessThanOrEqual(1);
 
     assertZeroErrors();
 });

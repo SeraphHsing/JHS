@@ -639,4 +639,56 @@ describe("one115-manual-offline-dialog", () => {
         await openAndCancel();
         expect(document.querySelectorAll(`#${ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID}`)).toHaveLength(1);
     });
+
+    it("collapses empty preview container and opens with auto form height capped by viewport", async () => {
+        expect(ONE115_MANUAL_OFFLINE_DIALOG_STYLES).toMatch(/\.jhs-115-mo__preview\[hidden\]\s*\{[^}]*display:\s*none;/);
+        expect(ONE115_MANUAL_OFFLINE_DIALOG_STYLES).toMatch(/\.jhs-dialog\.jhs-115-manual-offline-dialog\s*\{[^}]*max-height:\s*min\(700px,\s*calc\(100dvh\s*-\s*48px\)\)\s*!important;/);
+        expect(ONE115_MANUAL_OFFLINE_DIALOG_STYLES).toMatch(/\.jhs-dialog\.jhs-115-manual-offline-dialog\s*>\s*\.layui-layer-content\s*\{[^}]*height:\s*auto\s*!important;[^}]*min-height:\s*0;/);
+
+        const harness = createDialogHarness(document);
+        const origSuccessLayer = document.createElement("div");
+        origSuccessLayer.id = "layui-layer1";
+        origSuccessLayer.className = "layui-layer";
+        const contentWrapper = document.createElement("div");
+        contentWrapper.className = "layui-layer-content";
+        contentWrapper.style.height = "348px";
+        harness.dialog.open.mockImplementationOnce((options) => {
+            const content = options.content?.jquery ? options.content[0] : options.content;
+            if (content) contentWrapper.append(content);
+            origSuccessLayer.append(contentWrapper);
+            document.body.append(origSuccessLayer);
+            harness.layers.set(1, { layer: origSuccessLayer, options });
+            options.success?.(origSuccessLayer, 1);
+            return 1;
+        });
+
+        const promise = open115ManualOfflineDialog({
+            document,
+            dialog: harness.dialog,
+            ui: harness.ui,
+        });
+        expect(harness.ui.getDialogArea).toHaveBeenCalledWith("form");
+        const openOpts = harness.dialog.open.mock.calls[0][0];
+        expect(openOpts.ui?.size).toBe("form");
+        expect(contentWrapper.style.height).toBe("");
+
+        const root = queryRoot();
+        const preview = /** @type {HTMLElement} */ (root.querySelector(".jhs-115-mo__preview"));
+        const textarea = /** @type {HTMLTextAreaElement} */ (root.querySelector(".jhs-115-mo__textarea"));
+        expect(preview.hidden).toBe(true);
+
+        textarea.value = Array.from({ length: 25 }, (_, i) =>
+            `magnet:?xt=urn:btih:${String(i).padStart(40, "a")}&dn=SSIS-${String(i + 1).padStart(3, "0")}.mp4`
+        ).join("\n");
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        expect(preview.hidden).toBe(false);
+        expect(preview.querySelectorAll(".jhs-115-mo__row")).toHaveLength(25);
+
+        textarea.value = "";
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        expect(preview.hidden).toBe(true);
+
+        /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-mo__cancel")).click();
+        await promise;
+    });
 });

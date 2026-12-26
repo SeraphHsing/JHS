@@ -535,7 +535,13 @@ describe("115 actor folder match subdialog", () => {
                 expect(label.getAttribute("for")).toBe(control.id);
             }
 
-            // 2) pickFolder rejection shows Chinese message and re-enables the button
+            // 2) pickFolder rejection shows Chinese message, sits outside scroll body above dirty bar, and re-enables the button
+            const master = shell.querySelector('[data-jhs-actor-field="enable115ActorFolderMatch"]');
+            master.checked = false;
+            master.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+            const dirtyBanner = shell.querySelector("[data-jhs-115-subdialog-dirty]");
+            expect(dirtyBanner.hidden).toBe(false);
+
             const rootPickBtn = shell.querySelector('[data-jhs-actor-pick="oneOneFiveActorFolderRoot"]');
             rootPickBtn.click();
             const pickError = shell.querySelector("[data-jhs-actor-pick-error]");
@@ -545,6 +551,10 @@ describe("115 actor folder match subdialog", () => {
             });
             expect(pickError.textContent).toContain("选择目录失败");
             expect(pickError.textContent).toContain("网络异常");
+            const subBody = shell.querySelector(".jhs-115-subdialog__body");
+            expect(subBody.contains(pickError)).toBe(false);
+            expect(pickError.parentElement).toBe(shell);
+            expect(Boolean(pickError.compareDocumentPosition(dirtyBanner) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
             // 3) Corrupted initial order displays fallback notice and applies default directly without blocking
             const readOrder = () => [...shell.querySelectorAll("[data-jhs-actor-order-row]")].map((el) => el.getAttribute("data-jhs-actor-order-row"));
@@ -577,5 +587,19 @@ describe("115 actor folder match subdialog", () => {
         expect(mobileBlock).toContain(".jhs-115-subdialog-grid");
         expect(mobileBlock).toContain("grid-template-columns: minmax(0, 1fr);");
         expect(mobileBlock).toContain("min-height: var(--jhs-touch-target);");
+    });
+
+    it("overrides global checkbox label inline-flex rule so actor switch rows stay full-width right-aligned grids on desktop and mobile", () => {
+        expect(ONE115_ACTOR_SUBDIALOG_STYLES).toMatch(/\.jhs-115-actor-form\s+label\.jhs-115-actor-row:has\([^)]*\)[^{]*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/);
+        expect(ONE115_ACTOR_SUBDIALOG_STYLES).toMatch(/\.jhs-115-actor-row\s*>\s*\.jhs-switch[^{]*\{[^}]*margin:\s*0;/);
+        expect(ONE115_ACTOR_SUBDIALOG_STYLES).toMatch(/\.jhs-115-actor-hint--footer\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
+        const actorMobileBlock = ONE115_ACTOR_SUBDIALOG_STYLES.slice(ONE115_ACTOR_SUBDIALOG_STYLES.indexOf("@media"));
+        expect(actorMobileBlock).toMatch(/\.jhs-115-actor-form\s+label\.jhs-115-actor-row:has\([^)]*\)[^{]*\{[^}]*min-height:\s*var\(--jhs-touch-target\);/);
+    });
+
+    it("prevents subdialog banners from flex shrinking and separates error banner from pick error", async () => {
+        const { ONE115_SUBDIALOG_STYLES } = await import("../src/ui/settings/one115-subdialogs.js");
+        expect(ONE115_SUBDIALOG_STYLES).toMatch(/\.jhs-115-subdialog__error\s*\{[^}]*flex:\s*0\s+0\s+auto;[^}]*margin:\s*0\s+0\s+var\(--jhs-space-2\);/);
+        expect(ONE115_SUBDIALOG_STYLES).toMatch(/\.jhs-115-subdialog__dirty\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
     });
 });
