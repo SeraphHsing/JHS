@@ -36,6 +36,7 @@
 - **PR 3 架构文档与双端 E2E 规格补齐**。更新 ADR-015 与 `docs/architecture/feature-matrix.md` 准确反映媒体库刮削包与伴生封面边界，并补齐刮削设置弹窗、整理 `[重新补刮]` 与选择器伴生封面的桌面端/移动端浏览器 E2E 测试规格。
 - **PR 3-R1 架构文档与双端选择器几何回归补齐**。同步 ADR-015 第 6 条与 `docs/architecture/feature-matrix.md` 记录一刀 OSS `403` 脱敏观测、大目录小窗口与搜索兜底、同磁力幂等键、单数字前缀守卫及选择器护栏边界（二刀样本项单列待跟进）；在桌面端与移动端浏览器 E2E 规格中补齐多行长标题与 Bootstrap `label` 间距模拟下的 7 项几何防重叠断言。
 - **PR 3-R1 架构文档补充实测样本与观测边界**。同步更新 ADR-015 第 7 条及成果影响说明，记录精确时间戳优先口径、XML 脱敏收敛、`task_lists` 样本均未返回结果文件 ID（不设猜测性 O(1) 主路径）、清单列表控件经 Chrome 双视口实测不受全局 `<label>` 覆写影响（保持 `movie-lists-controller.js` 不改），以及 `2,135,783 B` 构建基线说明；同时注明阿里云 OSS `403` 在扩展后台 `offscreen` 直接 `fetch()` 上传返回 `HTTP 200 OK`，但真实 `GM_xmlhttpRequest` XML `<Code>` 仍待安装新版 Dev 包实机复测确认，本轮未改动上传请求报文。
+- **PR 3-R1 历史浏览器规格对齐与文档口径校准**。对齐 `offline-native-context`、`offline-mark-close` 与 `escape-ownership` 三份浏览器规格至当前默认磁力显示模式契约与真实迅雷字幕请求链路（显式指定 `magnetDisplayMode: "native-dialog"` 并拦截 `GM_xmlhttpRequest` 走真实字幕服务，零生产代码改动、保留原有全部断言）；同步校准开发文档中的 Dev 包体预算口径（4.0 MB 软限 / 5.0 MB 硬限，对齐 `performance-budget.json`）以及 ADR-015 中公共源出站引用白名单隔离契约、`parse115TimestampMs` 非法日顺延与非法月 `NaN` 区分、两处目录分页空页指纹（`""` 与 `"[]"`）边界描述。
 
 ### 修复
 
@@ -59,6 +60,7 @@
 - **115 提交前快照防碰撞与兄弟认领精确去重**。整理服务与离线控制器的目录分页非空指纹统一改为 `JSON.stringify` 三元数组，消除文件名含 `/` 或 `|` 时的分隔符碰撞；同目录兄弟认领集合拆分为 `claimedRootIds` 与 `claimedMergedChildIds`，避免重复认领新增子文件且不误杀共享目录本身，保障同番号多磁力任务并存。
 - **115 统一线性 XML 敏感标签脱敏**。抽取纯核心函数 `redactSensitiveXmlTags` 并在刮削服务与整理服务统一复用，单趟线性扫描覆盖 `StringToSign`、`SignatureProvided`、`OSSAccessKeyId`、`AWSAccessKeyId` 与 `Message` 五个标签及自闭合标签形态（修复刮削链路原先遗漏 `AWSAccessKeyId` 与自闭合属性脱敏的差异）。
 - **115 刮削创建 `extrafanart` 目录漏传集成 ID 修复与前序摘要保留**。修复 115 自动刮削与手动补刮创建 `extrafanart` 目录时漏传首个集成 ID 参数导致的 `Unknown integration: extrafanart` 故障，改为 4 参调用 `offline.createFolder("one115", "extrafanart", parentId, context)`（避免误按省略首参的简写调用）；同时收紧 `extrafanart` 目录准备阶段（已有目录定位、账号校验、建夹、纯数字目录 ID 校验与目录分页读取）的异常边界，非致命错误记录失败计数与脱敏警告后保留前序 NFO 与封面已上传计数并返回 `partial`/`failed` 汇总，认证失效、频控、取消、切号或租约丢失等可传播错误则附挂冻结的前序摘要后再向上抛出，并补充真实 `OfflineService` 集成契约与全分支防回归单测。
+- **115 刮削公共源跨源引用隔离防误报降级**。修复 115 离线整理后手动重新补刮时将 JavDB 详情页 `url` 等跨源字段透传给 JavBus 适配器触发 `ExternalUrlPolicy` 拒绝并误将全部资产上传成功的任务降级为 `partial` 的问题；在 `OneOneFiveScrapeService`（`resolvePublicScrapeBundle`）新增白名单辅助函数 `buildPublicProviderRef`，统一替换 4 处公共源调用仅按需传递 `carNum`、非空 `providerId` 与 JavDB 专属 `movieId`，并补齐跨源字段隔离及真实 JavBus 适配器与 URL 策略集成单测。
 
 ## [7.0.0](../../compare/v6.5.2...v7.0.0) - 2026-12-06
 
