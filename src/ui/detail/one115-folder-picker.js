@@ -367,6 +367,7 @@ export const ONE115_FOLDER_PICKER_STYLES = `
  *         setupEscClose?: (index: number, options?: { requestClose?: (() => unknown) | null }) => void,
  *         releaseEscClose?: (index: number) => void,
  *     },
+ *     styles?: { register?: (id: string, css: string) => (() => void) | void },
  *     jquery?: (el: Element) => any,
  *     offline: {
  *         listDirectory: (integrationId: string, folderId: string, context?: Record<string, any>) => Promise<any>,
@@ -464,6 +465,25 @@ function extractFolders(rawItems, currentCid) {
 }
 
 /**
+ * Inject folder picker styles once per document.
+ * @param {Document | null | undefined} doc
+ * @param {{ register?: (id: string, css: string) => (() => void) | void } | null | undefined} [styles]
+ */
+function ensure115FolderPickerStyles(doc, styles = null) {
+    if (!doc || doc.getElementById(ONE115_FOLDER_PICKER_STYLE_ID)) return;
+    if (typeof styles?.register === "function") {
+        styles.register(ONE115_FOLDER_PICKER_STYLE_ID, ONE115_FOLDER_PICKER_STYLES);
+        return;
+    }
+    const target = doc.head ?? doc.documentElement;
+    if (!target) return;
+    const style = doc.createElement("style");
+    style.id = ONE115_FOLDER_PICKER_STYLE_ID;
+    style.textContent = ONE115_FOLDER_PICKER_STYLES;
+    target.appendChild(style);
+}
+
+/**
  * Open the shared 115 folder picker dialog (UI-08).
  * Returns the selected folder metadata, or null when cancelled / closed via Escape.
  * @param {Open115FolderPickerOptions} options
@@ -473,6 +493,7 @@ export function open115FolderPicker({
     document,
     dialog,
     ui,
+    styles,
     jquery,
     offline,
     folderPins,
@@ -485,6 +506,7 @@ export function open115FolderPicker({
     scope: parentScope,
     trigger = null,
 }) {
+    ensure115FolderPickerStyles(document, styles);
     const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
     const pinsEnabled = allowPin !== false && Boolean(folderPins);
     const disallowSet = new Set(

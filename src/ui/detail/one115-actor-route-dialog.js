@@ -254,6 +254,7 @@ export const ONE115_ACTOR_ROUTE_DIALOG_STYLES = `
  *     setupEscClose?: (index: number, options?: { requestClose?: (() => unknown) | null }) => void,
  *     releaseEscClose?: (index: number) => void,
  *   },
+ *   styles?: { register?: (id: string, css: string) => (() => void) | void },
  *   jquery?: (el: Element) => any,
  *   title?: string,
  *   order?: string | readonly string[],
@@ -334,6 +335,25 @@ function normalizeTrail(rawTrail) {
 }
 
 /**
+ * Inject actor route dialog styles once per document.
+ * @param {Document | null | undefined} doc
+ * @param {{ register?: (id: string, css: string) => (() => void) | void } | null | undefined} [styles]
+ */
+function ensure115ActorRouteDialogStyles(doc, styles = null) {
+    if (!doc || doc.getElementById(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID)) return;
+    if (typeof styles?.register === "function") {
+        styles.register(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID, ONE115_ACTOR_ROUTE_DIALOG_STYLES);
+        return;
+    }
+    const target = doc.head ?? doc.documentElement;
+    if (!target) return;
+    const style = doc.createElement("style");
+    style.id = ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID;
+    style.textContent = ONE115_ACTOR_ROUTE_DIALOG_STYLES;
+    target.appendChild(style);
+}
+
+/**
  * Open the 115 actor routing dialog (UI-09 first half).
  * @param {Open115ActorRouteDialogOptions} options
  * @returns {Promise<ActorRouteChoice | null>}
@@ -342,6 +362,7 @@ export function open115ActorRouteDialog({
     document,
     dialog,
     ui,
+    styles,
     jquery,
     title = "选择 115 演员目标目录",
     order = "actor,manual,custom",
@@ -354,6 +375,7 @@ export function open115ActorRouteDialog({
     scope: parentScope,
     trigger = null,
 }) {
+    ensure115ActorRouteDialogStyles(document, styles);
     const routeOrder = parseRouteOrder(order);
     const trimmedCustomDir = typeof customDir === "string" ? customDir.trim() : "";
     const normalizedInitialCid = toSafeString(initialCid) || "0";

@@ -11,6 +11,7 @@ import {
     OneOneFiveFolderPinsService,
 } from "../src/services/one-one-five-folder-pins-service.js";
 import {
+    ONE115_FOLDER_PICKER_STYLE_ID,
     ONE115_FOLDER_PICKER_STYLES,
     open115FolderPicker,
 } from "../src/ui/detail/one115-folder-picker.js";
@@ -123,6 +124,7 @@ function queryRoot() {
 describe("one115-folder-picker", () => {
     afterEach(() => {
         document.body.replaceChildren();
+        document.getElementById(ONE115_FOLDER_PICKER_STYLE_ID)?.remove();
         vi.restoreAllMocks();
     });
 
@@ -1346,5 +1348,29 @@ describe("one115-folder-picker", () => {
 
         /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-fp__cancel")).click();
         await pickerPromise;
+    });
+
+    it("injects picker styles idempotently on open", async () => {
+        expect(document.getElementById(ONE115_FOLDER_PICKER_STYLE_ID)).toBeNull();
+
+        const openAndCancel = async () => {
+            const { dialog, ui } = createDialogHarness(document);
+            const offline = createOfflineMock({
+                listDirectory: vi.fn(async () => ({ items: [], hasMore: false })),
+            });
+            const promise = open115FolderPicker({ document, dialog, ui, offline });
+            await flushUi();
+            /** @type {HTMLButtonElement} */ (queryRoot().querySelector(".jhs-115-fp__cancel")).click();
+            await promise;
+        };
+
+        await openAndCancel();
+        const injected = document.getElementById(ONE115_FOLDER_PICKER_STYLE_ID);
+        expect(injected).not.toBeNull();
+        expect(injected?.tagName).toBe("STYLE");
+        expect(injected?.textContent).toBe(ONE115_FOLDER_PICKER_STYLES);
+
+        await openAndCancel();
+        expect(document.querySelectorAll(`#${ONE115_FOLDER_PICKER_STYLE_ID}`)).toHaveLength(1);
     });
 });

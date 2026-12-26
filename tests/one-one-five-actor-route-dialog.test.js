@@ -86,6 +86,7 @@ function queryRoot() {
 describe("one115-actor-route-dialog", () => {
     afterEach(() => {
         document.body.replaceChildren();
+        document.getElementById(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID)?.remove();
         vi.restoreAllMocks();
     });
 
@@ -438,5 +439,29 @@ describe("one115-actor-route-dialog", () => {
             await flushUi();
             expect(document.querySelector(".jhs-115-actor-route")).toBeNull();
         }
+    });
+
+    it("injects actor route dialog styles idempotently on open", async () => {
+        expect(document.getElementById(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID)).toBeNull();
+
+        const openAndCancel = async () => {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+            });
+            /** @type {HTMLButtonElement} */ (queryRoot().querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        };
+
+        await openAndCancel();
+        const injected = document.getElementById(ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID);
+        expect(injected).not.toBeNull();
+        expect(injected?.tagName).toBe("STYLE");
+        expect(injected?.textContent).toBe(ONE115_ACTOR_ROUTE_DIALOG_STYLES);
+
+        await openAndCancel();
+        expect(document.querySelectorAll(`#${ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID}`)).toHaveLength(1);
     });
 });

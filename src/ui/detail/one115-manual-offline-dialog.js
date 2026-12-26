@@ -354,6 +354,7 @@ export const ONE115_MANUAL_OFFLINE_DIALOG_STYLES = `
  *     setupEscClose?: (index: number, options?: { requestClose?: (() => unknown) | null }) => void,
  *     releaseEscClose?: (index: number) => void,
  *   },
+ *   styles?: { register?: (id: string, css: string) => (() => void) | void },
  *   jquery?: (el: Element) => any,
  *   title?: string,
  *   initialText?: string,
@@ -468,6 +469,25 @@ function raceWithAbort(promise, signal) {
 }
 
 /**
+ * Inject manual offline dialog styles once per document.
+ * @param {Document | null | undefined} doc
+ * @param {{ register?: (id: string, css: string) => (() => void) | void } | null | undefined} [styles]
+ */
+function ensure115ManualOfflineDialogStyles(doc, styles = null) {
+    if (!doc || doc.getElementById(ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID)) return;
+    if (typeof styles?.register === "function") {
+        styles.register(ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID, ONE115_MANUAL_OFFLINE_DIALOG_STYLES);
+        return;
+    }
+    const target = doc.head ?? doc.documentElement;
+    if (!target) return;
+    const style = doc.createElement("style");
+    style.id = ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID;
+    style.textContent = ONE115_MANUAL_OFFLINE_DIALOG_STYLES;
+    target.appendChild(style);
+}
+
+/**
  * Open the unified single/batch 115 manual offline dialog (UI-09 second half).
  * @param {Open115ManualOfflineDialogOptions} options
  * @returns {Promise<ManualOfflineDialogResult | null>}
@@ -476,6 +496,7 @@ export function open115ManualOfflineDialog({
     document,
     dialog,
     ui,
+    styles,
     jquery,
     title = "115 手动离线",
     initialText = "",
@@ -488,6 +509,7 @@ export function open115ManualOfflineDialog({
     scope: parentScope,
     trigger = null,
 }) {
+    ensure115ManualOfflineDialogStyles(document, styles);
     const dialogSeq = ++instanceSeq;
     const textareaId = `jhs-115-manual-input-${dialogSeq}`;
     const codeInputId = `jhs-115-manual-code-${dialogSeq}`;

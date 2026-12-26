@@ -396,7 +396,9 @@ export class OneOneFiveActorFolderService {
                 }
                 activeEntry.scope.dispose();
                 // Nobody awaits activeEntry.promise once the last waiter aborts.
-                activeEntry.promise.catch(() => {});
+                activeEntry.promise.catch((error) => {
+                    this.#logger?.debug?.("[actor-folder] aborted in-flight rejected", { error });
+                });
             }
         };
 

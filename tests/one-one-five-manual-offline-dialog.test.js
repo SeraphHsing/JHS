@@ -92,6 +92,7 @@ function queryRoot() {
 describe("one115-manual-offline-dialog", () => {
     afterEach(() => {
         document.body.replaceChildren();
+        document.getElementById(ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID)?.remove();
         vi.restoreAllMocks();
     });
 
@@ -613,5 +614,29 @@ describe("one115-manual-offline-dialog", () => {
         });
         expect(result?.results.map((r) => r.state)).toEqual(["succeeded", "aborted", "aborted"]);
         expect(parentScope.cleanups.size).toBe(0);
+    });
+
+    it("injects manual offline dialog styles idempotently on open", async () => {
+        expect(document.getElementById(ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID)).toBeNull();
+
+        const openAndCancel = async () => {
+            const harness = createDialogHarness(document);
+            const promise = open115ManualOfflineDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+            });
+            /** @type {HTMLButtonElement} */ (queryRoot().querySelector(".jhs-115-mo__cancel")).click();
+            await promise;
+        };
+
+        await openAndCancel();
+        const injected = document.getElementById(ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID);
+        expect(injected).not.toBeNull();
+        expect(injected?.tagName).toBe("STYLE");
+        expect(injected?.textContent).toBe(ONE115_MANUAL_OFFLINE_DIALOG_STYLES);
+
+        await openAndCancel();
+        expect(document.querySelectorAll(`#${ONE115_MANUAL_OFFLINE_DIALOG_STYLE_ID}`)).toHaveLength(1);
     });
 });
