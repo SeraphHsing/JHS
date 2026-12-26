@@ -16,7 +16,7 @@ Android 各 `feature:*` 的 ViewModel 管理界面状态与事件，`design-syst
 | --- | --- |
 | 依赖装配、贡献启停与命令 | `createAppContext`、`FeatureRuntime`、`CommandRegistry` |
 | 番号身份、原生页面与外部协议 | `movie-identity`、`one-one-five-file-identity`、HostAdapter、Integration（含 `one115` 读写与直链协议）和 Provider |
-| 云盘匹配、字幕直传与状态协调 | `OneOneFiveMatchService`、`SubtitleUploadService`（`RECORD_VERSION = 2` 事务覆盖）与 `ResourceSettingsService` |
+| 云盘匹配、字幕直传、离线整理、刮削与状态协调 | `OneOneFiveMatchService`、`OneOneFiveOrganizeService`（`one-one-five-organize-service.js`）、`OneOneFiveScrapeService`（`one-one-five-scrape-service.js`）、`SubtitleUploadService`（`RECORD_VERSION = 2` 事务覆盖）与 `ResourceSettingsService` |
 | 作品标记、演员、黑名单、评分与崩溃恢复 | `StateService`、领域仓库与 `StorageMutationCoordinator` |
 | 生命周期、请求取消、缓存与 URL 信任 | `LifecycleScope`、`HttpService`、`CacheService`、`ExternalUrlPolicy` |
 | 设置、规则和备份 | `SettingsService`、`KeywordRulesService`、`PortableBackupService` |
