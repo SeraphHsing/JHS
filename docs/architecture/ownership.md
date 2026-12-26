@@ -14,15 +14,15 @@ Android 各 `feature:*` 的 ViewModel 管理界面状态与事件，`design-syst
 
 | 职责 | 归属 |
 | --- | --- |
-| 依赖装配、贡献启停与命令 | `createAppContext`、`FeatureRuntime`、`CommandRegistry` |
-| 番号身份、原生页面与外部协议 | `movie-identity`、`one-one-five-file-identity`、HostAdapter、Integration（含 `one115` 读写与直链协议）和 Provider |
-| 云盘匹配、字幕直传、离线整理、刮削与状态协调 | `OneOneFiveMatchService`、`OneOneFiveOrganizeService`（`one-one-five-organize-service.js`）、`OneOneFiveScrapeService`（`one-one-five-scrape-service.js`）、`SubtitleUploadService`（`RECORD_VERSION = 2` 事务覆盖）与 `ResourceSettingsService` |
+| 依赖装配、贡献启停与命令 | `createAppContext`（含 `SERVICE.offline.actorFolders`/`folderPins` 装配）、`FeatureRuntime`、`CommandRegistry`、`src/features/catalog.js`（`33` 项 Feature，含按需命令清单 `one115-manual-offline` / `offline.manual115`） |
+| 番号身份、原生页面与外部协议 | `movie-identity`、`one-one-five-file-identity`、`one-one-five-actor-match`（`src/core/one-one-five-actor-match.js`）、`one-one-five-manual-offline`（`src/core/one-one-five-manual-offline.js`）、HostAdapter、Integration（含 `one115` 读写/`searchFolders` 节流与纯数字 `cid`/直链协议、`wikipedia` 独立别名入口 `parseWikipediaActressAliases`/`lookupActressAliases`）和 Provider |
+| 云盘匹配、字幕直传、离线整理、刮削、演员路由与状态协调 | `OneOneFiveMatchService`、`OneOneFiveOrganizeService`（`one-one-five-organize-service.js`）、`OneOneFiveScrapeService`（`one-one-five-scrape-service.js`）、`OneOneFiveActorFolderService`（`one-one-five-actor-folder-service.js`）、`OneOneFiveFolderPinsService`（`one-one-five-folder-pins-service.js`，本机 `jhs_one115_folder_pins_v1` 不入便携白名单）、`ActressInfoService.lookupAliases`（`actress-aliases:v1:`）、`SubtitleUploadService`（`RECORD_VERSION = 2` 事务覆盖）与 `ResourceSettingsService` |
 | 作品标记、演员、黑名单、评分与崩溃恢复 | `StateService`、领域仓库与 `StorageMutationCoordinator` |
 | 生命周期、请求取消、缓存与 URL 信任 | `LifecycleScope`、`HttpService`、`CacheService`、`ExternalUrlPolicy` |
 | 设置、规则和备份 | `SettingsService`、`KeywordRulesService`、`PortableBackupService` |
 | 连接凭证与跨站连接配置 | `CredentialService`、`WebDavSharedProfile` 和平台加密存储 |
 | WebDAV 合并、同步计算和传输 | `WebDavSyncStore`、`SyncComputation`、`WebDavSyncService` |
-| 宿主详情、独立详情、弹窗和浮层 | `HostedDetailSurface`、FC2 工作区、平台对话框端口、`OwnedPopover`、115 匹配选择器与云盘二级配置弹窗底座 |
+| 宿主详情、独立详情、弹窗和浮层 | `HostedDetailSurface`、FC2 工作区、平台对话框端口、`OwnedPopover`、115 匹配选择器、全站共享 115 目录选择器（`src/ui/detail/one115-folder-picker.js`）、演员路由选择弹窗（`src/ui/detail/one115-actor-route-dialog.js`）、统一手动离线弹窗（`src/ui/detail/one115-manual-offline-dialog.js`，由 `detail` 与 `library` 零跨 Feature 经 `offline.manual115` 调用）与云盘二级配置弹窗底座（含 `src/ui/settings/one115-actor-subdialog.js`、`settings-entry` 端口透传与 `scripts/prebuild-styles.mjs` / `scripts/pack-static-resources.mjs` 双登记） |
 | 响应式布局和诊断 | `ProfileService`、Settings Effects Feature、`DiagnosticsService` |
 
 作品与设置写入各自由 StateService 和 SettingsService 管理。跨端存储通过 StorageService 端口，原子导入与状态修改共用业务锁。端口提供原生事务时，业务变更和相应同步回执一起提交；事务日志在启动或下一次写入前恢复。可移植备份包含业务数据及其可移植偏好，凭证由当前安装的加密存储管理。见 [存储与迁移](adr/009-storage-migration.md)、[WebDAV 同步](adr/013-webdav-sync-recovery.md) 和 [原子保存与计算](adr/014-atomic-state-and-sync-computation.md)。
