@@ -2,13 +2,14 @@
 
 import { defineMovieDetail, defineMovieRef } from "../../contracts/models.js";
 import { normalizeCarNum } from "../../core/movie-identity.js";
-import { findJavBusDetailRoot, readJavBusDetailImageSequence } from "../../core/javbus-detail-images.js";
+import { parseJavBusDetailMetadata } from "../../core/javbus-detail-metadata.js";
 
 /** @param {any} page */
 function resolveDocument(page) {
     if (typeof page?.querySelector === "function") return page;
     const candidate = page?.[0] ?? page?.get?.(0);
     if (typeof candidate?.querySelector === "function") return candidate;
+    if (typeof candidate?.document?.querySelector === "function") return candidate.document;
     throw new TypeError("JavBus document is invalid");
 }
 
@@ -34,16 +35,23 @@ export function parseJavBusMovieRef(page, url) {
 /** @param {any} page @param {string} url */
 export function parseJavBusMovieDetail(page, url) {
     const movieRef = parseJavBusMovieRef(page, url);
-    const nativeDocument = typeof page?.find === "function" ? null : resolveDocument(page);
-    const title = nativeDocument
-        ? nativeDocument.querySelector("h3")?.textContent?.trim() || movieRef.carNum
-        : page.find("h3").first().text().trim() || movieRef.carNum;
-    const coverValue = nativeDocument
-        ? nativeDocument.querySelector(".bigImage img[src], a.bigImage img[src]")?.getAttribute("src")
-        : page.find(".bigImage img[src], a.bigImage img[src]").first().attr("src");
-    const stills = nativeDocument ? readJavBusDetailImageSequence(findJavBusDetailRoot(nativeDocument), url).map(entry => ({
-        url: entry.url, thumbnail: entry.image.getAttribute("data-src") || entry.image.getAttribute("src"),
-    })).map(entry => ({ ...entry, thumbnail: entry.thumbnail ? new URL(entry.thumbnail, url).href : null })) : [];
-    return defineMovieDetail({ ...movieRef, title, coverUrl: coverValue ? new URL(coverValue, url).href : null, stills, providerId: "javbus" });
+    const nativeDocument = resolveDocument(page);
+    const metadata = parseJavBusDetailMetadata(nativeDocument, url);
+    return defineMovieDetail({
+        ...movieRef,
+        title: metadata.title || movieRef.carNum,
+        coverUrl: metadata.coverUrl || null,
+        actors: metadata.actors,
+        date: metadata.date,
+        director: metadata.director,
+        duration: metadata.duration,
+        maker: metadata.maker,
+        publisher: metadata.publisher,
+        series: metadata.series,
+        tags: metadata.tags,
+        genres: metadata.genres,
+        sampleImages: metadata.sampleImages,
+        stills: metadata.sampleImages,
+        providerId: "javbus",
+    });
 }
-

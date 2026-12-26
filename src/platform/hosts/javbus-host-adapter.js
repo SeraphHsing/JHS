@@ -1,6 +1,7 @@
 // @ts-check
 import { privacySelectors } from "../../contracts/privacy-targets.js";
 import { findJavBusDetailRoot, readJavBusDetailImageSequence } from "../../core/javbus-detail-images.js";
+import { parseJavBusDetailMetadata } from "../../core/javbus-detail-metadata.js";
 
 import { cleanActressName, readCleanActorElementText } from "../../core/actress-measurements.js";
 import { getMovieStateEligibility, normalizeMovieCarNum } from "../../core/movie-identity.js";
@@ -8,158 +9,6 @@ import { getMovieStateEligibility, normalizeMovieCarNum } from "../../core/movie
 /** JavBus 带分页的列表路径前缀（除 /page/N 外的 /<prefix>/<id>/N 形式）。 */
 const JAVBUS_LIST_PREFIXES = new Set([ "star", "genre", "maker", "actress", "series", "tag", "search", "director", "studio", "label" ]);
 const JAVBUS_ACTOR_PATH = /\/star\/([^/?#]+)/u;
-
-/** @param {string | null | undefined} value */
-function cleanJavBusMetadataText(value) {
-    return String(value ?? "").replace(/\s+/g, " ").trim();
-}
-
-const JAVBUS_PLACEHOLDER_IMAGE_PATH_RE = /(?:^|\/)(?:loading|placeholder|spinner|blank|spacer|transparent)(?:\/|$)|(?:^|[/._-])(?:loading|placeholder|spinner|blank|spacer|transparent)(?:[-_.]|$)/i;
-
-/** @param {string | null | undefined} rawUrl @param {string} baseUrl */
-function resolveJavBusImageUrl(rawUrl, baseUrl) {
-    const raw = cleanJavBusMetadataText(rawUrl);
-    if (!raw || raw.startsWith("#") || /^javascript:/i.test(raw)) return "";
-    try {
-        const url = new URL(raw, baseUrl || "https://www.javbus.com");
-        if (url.origin === "https://www.prestige-av.com" && !url.username && !url.password && url.pathname.startsWith("/images/corner/goods/")) {
-            url.hostname = "image.mgstage.com";
-            url.pathname = "/images/" + url.pathname.slice("/images/corner/goods/".length);
-        }
-        if (!["http:", "https:"].includes(url.protocol)) return "";
-        if (!url.pathname || url.pathname === "/" || JAVBUS_PLACEHOLDER_IMAGE_PATH_RE.test(url.pathname)) return "";
-        return url.href;
-    } catch {
-        return "";
-    }
-}
-
-/** @param {string} rawUrl */
-function stripUrlHash(rawUrl) {
-    try {
-        const url = new URL(rawUrl);
-        url.hash = "";
-        return url.href;
-    } catch {
-        return rawUrl.split("#")[0];
-    }
-}
-
-/** @param {Document | Element} root @param {string} baseUrl */
-function readJavBusDetailCoverUrl(root, baseUrl) {
-    for (const img of root.querySelectorAll("a.bigImage img, .bigImage img")) {
-        const resolved = resolveJavBusImageUrl(img.getAttribute("data-src"), baseUrl)
-            || resolveJavBusImageUrl(img.getAttribute("src"), baseUrl);
-        if (resolved) return resolved;
-    }
-    return "";
-}
-
-/** @param {Element | null} detailRoot @param {string} pageUrl @param {string} coverUrl @returns {readonly string[]} */
-function readJavBusDetailStills(detailRoot, pageUrl, coverUrl) {
-    const pageUrlNoHash = stripUrlHash(pageUrl);
-    /** @type {string[]} */
-    const stills = [];
-    const seen = new Set();
-    for (const entry of readJavBusDetailImageSequence(detailRoot, pageUrl)) {
-        const rawHref = cleanJavBusMetadataText(entry.trigger?.getAttribute?.("href"));
-        const hrefUsable = Boolean(rawHref && !rawHref.startsWith("#") && !/^javascript:/i.test(rawHref));
-        const resolvedEntry = hrefUsable ? resolveJavBusImageUrl(entry.url, pageUrl) : "";
-        let candidate = resolvedEntry && stripUrlHash(resolvedEntry) !== pageUrlNoHash ? resolvedEntry : "";
-        if (!candidate) {
-            const fallback = resolveJavBusImageUrl(entry.image?.getAttribute?.("data-src"), pageUrl)
-                || resolveJavBusImageUrl(entry.image?.getAttribute?.("src"), pageUrl);
-            if (fallback && stripUrlHash(fallback) !== pageUrlNoHash) candidate = fallback;
-        }
-        if (!candidate || candidate === coverUrl || seen.has(candidate)) continue;
-        seen.add(candidate);
-        stills.push(candidate);
-    }
-    return Object.freeze(stills);
-}
-
-/** @param {Element} element */
-function isJavBusActorNode(element) {
-    return element.matches('[onmouseover*="star_"], a[href*="/star/"]')
-        || Boolean(element.querySelector('[onmouseover*="star_"], a[href*="/star/"]'));
-}
-
-/** Extract maker, series, and deduplicated tags from JavBus `.info p` detail blocks.
- * @param {Document | Element} root
- * @returns {{maker: string, series: string, tags: readonly string[]}}
- */
-function parseJavBusMovieMetadata(root) {
-    const infoRoot = root.querySelector(".info") ?? root;
-    let primaryMaker = "";
-    let fallbackPublisher = "";
-    let series = "";
-    /** @type {string[]} */
-    const tags = [];
-    const seenTags = new Set();
-
-    /** @param {Element} paragraph @param {Element | null} header */
-    const readParagraphValue = (paragraph, header) => {
-        if (header && header !== paragraph) {
-            const clone = /** @type {Element} */ (paragraph.cloneNode(true));
-            clone.querySelectorAll(".header").forEach((node) => node.remove());
-            return cleanJavBusMetadataText(clone.textContent).replace(/^[:：]\s*/u, "");
-        }
-        const next = paragraph.nextElementSibling;
-        if (!next || next.matches(".header") || next.querySelector(".header") || isJavBusActorNode(next)) return "";
-        return cleanJavBusMetadataText(next.textContent);
-    };
-
-    /** @param {Element} container @param {boolean} stripHeader */
-    const collectTags = (container, stripHeader) => {
-        const links = [...container.querySelectorAll(".genre a, a")].filter((node) => !node.closest(".header") && !isJavBusActorNode(node) && !node.closest('[onmouseover*="star_"]'));
-        if (links.length) return links.map((node) => cleanJavBusMetadataText(node.textContent));
-        const genres = [...container.querySelectorAll(".genre")].filter((node) => !node.closest(".header") && !isJavBusActorNode(node));
-        if (genres.length) return genres.map((node) => cleanJavBusMetadataText(node.textContent));
-        if (container.matches(".genre") && !isJavBusActorNode(container)) return [cleanJavBusMetadataText(container.textContent)];
-        if (isJavBusActorNode(container)) return [];
-        const text = stripHeader ? readParagraphValue(container, container.querySelector(".header")) : cleanJavBusMetadataText(container.textContent);
-        return text ? text.split(/[,，、\n\r]+/u).map(cleanJavBusMetadataText) : [];
-    };
-
-    /** @param {readonly string[]} candidates */
-    const pushTags = (candidates) => {
-        for (const tag of candidates) {
-            if (!tag || seenTags.has(tag)) continue;
-            seenTags.add(tag);
-            tags.push(tag);
-        }
-    };
-
-    for (const paragraph of infoRoot.querySelectorAll("p")) {
-        const header = paragraph.matches(".header") ? paragraph : paragraph.querySelector(".header");
-        const label = cleanJavBusMetadataText(header?.textContent).replace(/\s*[:：]\s*$/u, "");
-        if (!label) continue;
-        if (!primaryMaker && /^(?:製作商|制作商)$/u.test(label)) {
-            primaryMaker = readParagraphValue(paragraph, header);
-        } else if (!fallbackPublisher && /^(?:發行商|发行商)$/u.test(label)) {
-            fallbackPublisher = readParagraphValue(paragraph, header);
-        } else if (!series && /^系列$/u.test(label)) {
-            series = readParagraphValue(paragraph, header);
-        } else if (/^(?:類別|类别)$/u.test(label)) {
-            const inlineTags = paragraph.matches(".header") ? [] : collectTags(paragraph, true).filter(Boolean);
-            if (inlineTags.length) {
-                pushTags(inlineTags);
-                continue;
-            }
-            let sibling = paragraph.nextElementSibling;
-            if (sibling?.matches(".genre")) {
-                while (sibling && sibling.matches(".genre") && !sibling.matches(".header") && !sibling.querySelector(".header") && !isJavBusActorNode(sibling)) {
-                    pushTags(collectTags(sibling, false));
-                    sibling = sibling.nextElementSibling;
-                }
-            } else if (sibling && !sibling.matches(".header") && !sibling.querySelector(".header") && !isJavBusActorNode(sibling)) {
-                pushTags(collectTags(sibling, false));
-            }
-        }
-    }
-
-    return { maker: primaryMaker || fallbackPublisher, series, tags: Object.freeze(tags) };
-}
 
 export class JavBusHostAdapter {
     /** @param {string} route */
@@ -278,15 +127,22 @@ export class JavBusHostAdapter {
     readMovieInfo() {
         const ref = this.readMovieRef();
         if (!ref) return null;
-        const actress = [...this.document.querySelectorAll('span[onmouseover*="star_"] a')].map((element) => element.textContent?.trim()).filter(Boolean).join(" ");
-        const release = [...this.document.querySelectorAll("span.header")].find((element) => element.textContent?.includes("發行日期:"));
-        const publishTime = release?.parentElement?.textContent?.replace("發行日期:", "").trim() ?? "";
-        const title = this.document.querySelector(".container > h3, .container > .row > h3")?.textContent?.trim() ?? "";
-        const { maker, series, tags } = parseJavBusMovieMetadata(this.document);
-        const coverUrl = readJavBusDetailCoverUrl(this.document, this.location.href);
-        const detailRoot = this.locateDetailRoot() ?? this.document.body ?? this.document.documentElement;
-        const stills = readJavBusDetailStills(detailRoot, this.location.href, coverUrl);
-        return Object.freeze({ ...ref, title, coverUrl, actress, actors: "", publishTime, maker, series, tags, stills });
+        const metadata = parseJavBusDetailMetadata(this.document, this.location.href, {
+            detailRoot: this.locateDetailRoot() ?? this.document.body ?? this.document.documentElement,
+            strictTitle: true,
+        });
+        return Object.freeze({
+            ...ref,
+            title: metadata.title,
+            coverUrl: metadata.coverUrl,
+            actress: metadata.actress,
+            actors: "",
+            publishTime: metadata.date,
+            maker: metadata.maker,
+            series: metadata.series,
+            tags: metadata.tags,
+            stills: metadata.stills,
+        });
     }
     locateListRoot() { return this.document.querySelector(".masonry"); }
     locateListItems() { return [...(this.locateListRoot()?.querySelectorAll(":scope > .item, :scope > .movie-box") ?? [])]; }
