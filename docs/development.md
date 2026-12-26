@@ -28,7 +28,7 @@ npm run check
 
 ## 验证
 
-- `npm run check` 覆盖单元测试、构建、类型、架构、集成和发布契约。包体大小由 `release-invariants.mjs` 检查，Dev 预算为 1.6 MB 软限和 2.0 MB 硬限。`npm run analyze:bundle` 用于查看静态资源和模块贡献。
+- `npm run check` 覆盖单元测试、构建、类型、架构、集成和发布契约。包体大小由 `release-invariants.mjs` 检查，Dev 预算为 4.0 MB 软限（4,000,000 字节）和 5.0 MB 硬限（5,000,000 字节）（以 performance-budget.json 为准）。`npm run analyze:bundle` 用于查看静态资源和模块贡献。
 - 先执行 `npm run build:dev`，再分别运行 `npm --prefix tests/browser run test:startup` 和 `npm --prefix tests/browser run test:functional`。Windows 本地默认用已安装的 Edge，设置 `$env:JHS_BROWSER_CHANNEL = 'chrome'` 可切换到已安装的 Chrome。功能回归的 `firefox-controls` 项目和视觉门禁分别需要已有的 Playwright Firefox 与 Chromium。Ubuntu CI 使用 Chromium 和 Firefox，独立保留启动和功能结果。
 - `npm run check:visual` 使用仓库锁定的 Playwright Chromium。Windows CI 会把系统菜单字体对齐为 Microsoft YaHei UI，本地可用 `./tests/browser/scripts/configure-visual-font.ps1 -CheckOnly` 核对。审阅实际截图、基线和差异后，仅更新预期变化的基线。
 - `npm run check:performance:serial` 按当前参考值记录固定环境下的 P50/P95。隔离机器负载及报告目录，保留实际采样、阈值和结果。说明样本、真实账号和实机分别覆盖了哪些场景。
