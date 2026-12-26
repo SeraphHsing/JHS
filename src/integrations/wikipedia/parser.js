@@ -6,6 +6,7 @@ const PAREN_NOTE_RE = /[（(][^()（）]*[)）]/gu;
 const FOOTNOTE_REF_RE = /\[\s*(?:\d+|注\s*\d+)\s*\]/gu;
 const ALIAS_SPLIT_RE = /[\r\n,，、/／;；]+/u;
 const ALIAS_HEADER_RE = /^(?:[別别]名(?:[義义])?|[旧舊]?[芸藝艺]名|[旧舊]名|[愛爱][称稱]|本名)$/u;
+const ALIAS_NOISE_RE = /^(?:[―\-—・:：]+|なし|無し|未公開|非公開|不明|未公表|非公表|不詳)$/u;
 
 /** @param {string} value */
 function compact(value) { return value.replace(/\s+/g, " ").trim(); }
@@ -246,6 +247,90 @@ export function parseWikipediaActressPage(html, url, queriedName = "") {
         : null;
     const disambigUrls = info ? Object.freeze([]) : Object.freeze(extractDisambigUrls(doc, parsedUrl, matchKey));
     return Object.freeze({ info, disambigUrls });
+}
+
+/** @param {Document} doc @returns {string[]} */
+function collectInfoboxAliases(doc) {
+    /** @type {string[]} */
+    const aliases = [];
+    /** @type {Set<string>} */
+    const seen = new Set();
+    for (const row of doc.querySelectorAll("table.infobox tr")) {
+        const headerLabel = readVisibleText(row.querySelector(":scope > th")).replace(PAREN_NOTE_RE, " ").trim();
+        if (!ALIAS_HEADER_RE.test(headerLabel)) continue;
+        for (const alias of extractInfoboxAliases(row.querySelector(":scope > td"))) {
+            if (!alias || ALIAS_NOISE_RE.test(alias)) continue;
+            const key = normalizeActressMatchKey(alias) || alias;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            aliases.push(alias);
+        }
+    }
+    return aliases;
+}
+
+/**
+ * Extract deduplicated actress aliases from a Wikipedia HTML string or Document
+ * while enforcing actress-page and disambiguation guards.
+ * @param {string | Document} htmlOrDoc
+ * @param {string} [requestedName]
+ * @param {string} [url]
+ * @returns {string[]}
+ */
+export function parseWikipediaActressAliases(htmlOrDoc, requestedName = "", url = "") {
+    /** @type {Document | null} */
+    let doc = null;
+    if (typeof htmlOrDoc === "string") {
+        doc = new DOMParser().parseFromString(htmlOrDoc, "text/html");
+    } else if (htmlOrDoc && typeof htmlOrDoc.querySelectorAll === "function") {
+        doc = htmlOrDoc;
+    }
+    if (!doc || doc.querySelector("#disambigbox, .dmbox")) return [];
+
+    /** @type {URL | null} */
+    let parsedUrl = null;
+    if (url) {
+        try {
+            parsedUrl = new URL(url);
+        } catch {
+            return [];
+        }
+    } else if (doc.URL && doc.URL !== "about:blank") {
+        try {
+            const candidate = new URL(doc.URL);
+            const isLocalDefault = (candidate.protocol === "http:" || candidate.protocol === "https:")
+                && (candidate.hostname === "localhost" || candidate.hostname === "127.0.0.1");
+            if (!isLocalDefault) {
+                if (!isJapaneseWikipediaArticle(candidate)) return [];
+                parsedUrl = candidate;
+            }
+        } catch {
+            return [];
+        }
+    }
+
+    const topic = parsedUrl ? readTopic(parsedUrl) : "";
+    if (parsedUrl && !topic) return [];
+
+    const actorCategory = [...doc.querySelectorAll("#mw-normal-catlinks a")].some((link) =>
+        /のAV女優$/u.test(compact(link.textContent ?? "").normalize("NFKC")));
+    const isActressPage = (Boolean(topic) && ACTRESS_SUFFIX.test(topic)) || actorCategory;
+    if (!isActressPage) return [];
+
+    const aliases = collectInfoboxAliases(doc);
+    if (!aliases.length) return [];
+
+    const matchKey = normalizeActressMatchKey(requestedName);
+    if (matchKey) {
+        const headingText = compact((doc.querySelector("#firstHeading")?.textContent ?? "").normalize("NFKC"))
+            || compact((doc.title ?? "").normalize("NFKC").replace(/\s*[-–—]\s*Wikipedia$/iu, ""));
+        const titleCandidate = topic || headingText;
+        const titleMatches = Boolean(titleCandidate)
+            && normalizeActressMatchKey(titleCandidate.replace(ACTRESS_SUFFIX, "")) === matchKey;
+        const aliasMatches = aliases.some((alias) => normalizeActressMatchKey(alias) === matchKey);
+        if (!(titleMatches || aliasMatches)) return [];
+    }
+    return aliases;
 }
 
 /** @param {string} html @param {string} url */

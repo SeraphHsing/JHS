@@ -4,9 +4,11 @@ import { collectActressLookupNames, normalizeActressLookupName } from "../core/a
 import { CACHE_TTL } from "../core/cache-policy.js";
 import { JhsError, isAbortError, isNotFoundError, isTransientBlockError } from "../core/jhs-error.js";
 
+export const ALIAS_CACHE_PREFIX = "actress-aliases:v1:";
+
 export class ActressInfoService {
-    /** @param {import("../app/integration-registry.js").IntegrationRegistry} integrations @param {import("./cache-service.js").CacheService} cache */
-    constructor(integrations, cache) { this.integrations = integrations; this.cache = cache; }
+    /** @param {import("../app/integration-registry.js").IntegrationRegistry} integrations @param {import("./cache-service.js").CacheService} cache @param {{debug?: (...args: any[]) => void} | null} [logger] */
+    constructor(integrations, cache, logger = null) { this.integrations = integrations; this.cache = cache; this.logger = logger; }
 
     /** @param {string} name */
     profileUrl(name) {
@@ -54,6 +56,62 @@ export class ActressInfoService {
             }
         }
         return null;
+    }
+
+    /**
+     * Look up actress aliases through the registered actress-info provider using an isolated cache prefix.
+     * Degrades safely to an empty array when unsupported, missing, aborted, or failing.
+     * @param {string} name
+     * @param {{scope?: import("../core/lifecycle-scope.js").LifecycleScope, refresh?: boolean}} [options]
+     * @returns {Promise<string[]>}
+     */
+    async lookupAliases(name, options = {}) {
+        const normalized = normalizeActressLookupName(name);
+        if (!normalized) return [];
+        const key = `${ALIAS_CACHE_PREFIX}${normalized}`;
+        if (!options.refresh) {
+            const cached = await this.cache.get("actress-info", key, { scope: "public" });
+            if (cached.hit) return Array.isArray(cached.value) ? [...cached.value] : [];
+        }
+        const generation = this.cache.generation("actress-info");
+        for (const manifest of this.integrations.list("person.actress-info")) {
+            const adapter = this.integrations.getAdapter(manifest.id);
+            if (typeof adapter?.lookupActressAliases !== "function") continue;
+            try {
+                const raw = await adapter.lookupActressAliases(normalized, options);
+                const list = Array.isArray(raw) ? raw : Array.isArray(raw?.aliases) ? raw.aliases : [];
+                /** @type {string[]} */
+                const aliases = [];
+                /** @type {Set<string>} */
+                const seen = new Set();
+                for (const item of list) {
+                    const value = typeof item === "string" ? item.trim() : "";
+                    if (!value || seen.has(value)) continue;
+                    seen.add(value);
+                    aliases.push(value);
+                }
+                await this.cache.set("actress-info", key, aliases, {
+                    scope: "public",
+                    ttlMs: aliases.length ? CACHE_TTL.actressInfo : CACHE_TTL.actressInfoNegative,
+                    negative: !aliases.length,
+                    generation,
+                });
+                return [...aliases];
+            } catch (error) {
+                if (isNotFoundError(error)) {
+                    await this.cache.set("actress-info", key, [], {
+                        scope: "public",
+                        ttlMs: CACHE_TTL.actressInfoNegative,
+                        negative: true,
+                        generation,
+                    });
+                    return [];
+                }
+                this.logger?.debug?.("[actress-info] alias lookup degraded", { name: normalized, error });
+                return [];
+            }
+        }
+        return [];
     }
 
     /** @param {string | string[]} names @param {{scope?: import("../core/lifecycle-scope.js").LifecycleScope, refresh?: boolean}} [options] */

@@ -397,7 +397,7 @@ export function createOne115Adapter(http, adapterOptions = {}) {
         /** @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, ttlMs?: number, force?: boolean}} [options] */
         async searchFiles(keyword, options = {}) { return (await adapter.searchFilePage(keyword, options)).items; },
         /** Search 115 folders using type=0 and retain only folder entries.
-         * @param {string} keyword @param {{scope?: any, offset?: number, limit?: number}} [options]
+         * @param {string} keyword @param {{scope?: any, offset?: number, limit?: number, cid?: string | number}} [options]
          */
         async searchFolders(keyword, options = {}) {
             const query = typeof keyword === "string" ? keyword.trim() : "";
@@ -408,8 +408,18 @@ export function createOne115Adapter(http, adapterOptions = {}) {
             url.searchParams.set("search_value", query);
             url.searchParams.set("offset", String(offset));
             url.searchParams.set("limit", String(limit));
+            if (options.cid != null) {
+                const cid = String(options.cid).trim();
+                if (/^\d+$/.test(cid)) url.searchParams.set("cid", cid);
+            }
             url.searchParams.set("type", "0");
-            const response = await request(url.href, { capability: "folder.search", scope: options.scope });
+            await acquireSearchSlot(options.scope);
+            const response = await request(url.href, {
+                capability: "folder.search",
+                scope: options.scope,
+                timeout: SEARCH_TIMEOUT_MS,
+                retryCount: 0,
+            });
             const payload = parse115ResponseOrThrow(response);
             if (isErrorPayload(payload)) {
                 const message = extractErrorMessage(payload, "115 目录搜索失败");

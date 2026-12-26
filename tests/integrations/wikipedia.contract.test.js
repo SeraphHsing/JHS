@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { JhsError } from "../../src/core/jhs-error.js";
 import { LifecycleScope } from "../../src/core/lifecycle-scope.js";
 import wikipediaManifest, { createWikipediaAdapter } from "../../src/integrations/wikipedia/manifest.js";
-import { parseWikipediaActressInfo, parseWikipediaActressPage } from "../../src/integrations/wikipedia/parser.js";
+import { parseWikipediaActressAliases, parseWikipediaActressInfo, parseWikipediaActressPage } from "../../src/integrations/wikipedia/parser.js";
 
 const fixture = readFileSync(join(import.meta.dirname, "../fixtures/integrations/wikipedia/actress.html"), "utf8");
 
@@ -222,5 +222,109 @@ it("parses <br>-separated aliases, parenthetical notes, spaces, extended headers
         height: "157cm",
         braSize: "E",
         url: "https://ja.wikipedia.org/wiki/Miru_(AV%E5%A5%B3%E5%84%AA)",
+    });
+});
+
+it("extracts deduplicated aliases across all 5 header categories and guards non-actress/disambiguation pages", async () => {
+    const aliasHtml = fixture.replace(
+        "<table>",
+        `<div id="mw-normal-catlinks"><a>日本のAV女優</a></div>
+        <h1 id="firstHeading">新有菜</h1>
+        <table class="infobox">
+            <tr><th>別名義（旧名）</th><td>新有菜（中文表記）[1]<br>橋本ありな<br>Ｈａｓｈｉｍｏｔｏ　Ａｒｉｎａ<br>hashimoto arina</td></tr>
+            <tr><th>旧芸名</th><td>鬼頭 桃菜[1] / ― / 不明</td></tr>
+            <tr><th>旧名</th><td>葵（2020年まで）</td></tr>
+            <tr><th>愛称</th><td>ありな</td></tr>
+            <tr><th>本名</th><td>非公開<br>新井 有菜</td></tr>
+            <tr><th>出身</th><td>東京都</td></tr>
+        </table>`,
+    );
+    const expectedAliases = ["新有菜", "橋本ありな", "Hashimoto Arina", "鬼頭 桃菜", "葵", "ありな", "新井 有菜"];
+    expect(parseWikipediaActressAliases(aliasHtml, "新有菜")).toEqual(expectedAliases);
+    const doc = new DOMParser().parseFromString(aliasHtml, "text/html");
+    expect(parseWikipediaActressAliases(doc, "橋本ありな")).toEqual(expectedAliases);
+    expect(parseWikipediaActressAliases(aliasHtml, "無関係な別人")).toEqual([]);
+    expect(parseWikipediaActressAliases(fixture, "Alice")).toEqual([]);
+
+    const disambigHtml = `<div id="disambigbox">曖昧さ回避</div><div id="mw-normal-catlinks"><a>日本のAV女優</a></div><table class="infobox"><tr><th>別名</th><td>誤抽出</td></tr></table>`;
+    expect(parseWikipediaActressAliases(disambigHtml, "Alice")).toEqual([]);
+
+    const nonActressHtml = `<table class="infobox"><tr><th>別名</th><td>歌手别名</td></tr></table>`;
+    expect(parseWikipediaActressAliases(nonActressHtml, "歌手别名")).toEqual([]);
+
+    const canonicalUrl = "https://ja.wikipedia.org/wiki/%E6%96%B0%E6%9C%89%E8%8F%9C";
+    const request = vi.fn(async ({ url }) => ({ data: aliasHtml, finalUrl: canonicalUrl }));
+    const adapter = createWikipediaAdapter({ request });
+    await expect(adapter.lookupActressAliases("新有菜")).resolves.toEqual({
+        matchedName: "新有菜",
+        aliases: expectedAliases,
+        url: canonicalUrl,
+    });
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+        providerId: "wikipedia",
+        capability: "person.actress-info",
+        method: "GET",
+        timeout: 15_000,
+        urlPolicy: { trustClass: "builtin-public", hosts: ["ja.wikipedia.org"] },
+    }), undefined);
+
+    const notFoundAdapter = createWikipediaAdapter({
+        request: vi.fn(async () => { throw new JhsError("NOT_FOUND", "404", { details: { status: 404 } }); }),
+    });
+    await expect(notFoundAdapter.lookupActressAliases("Missing")).resolves.toEqual({
+        matchedName: "Missing",
+        aliases: [],
+        url: "https://ja.wikipedia.org/wiki/Missing",
+    });
+
+    const disambigRedirectHtml = `<div id="disambigbox"></div><div id="mw-content-text"><a href="/wiki/Alice_(AV%E5%A5%B3%E5%84%AA)">Alice</a></div>`;
+    const alicePageHtml = `<!doctype html><html><body><table class="infobox"><tr><th>別名</th><td>アリス</td></tr></table></body></html>`;
+    const disambigRequest = vi.fn(async ({ url }) => (
+        url.endsWith("/wiki/Alice")
+            ? { data: disambigRedirectHtml, finalUrl: url }
+            : { data: alicePageHtml, finalUrl: url }
+    ));
+    await expect(createWikipediaAdapter({ request: disambigRequest }).lookupActressAliases("Alice")).resolves.toEqual({
+        matchedName: "Alice",
+        aliases: ["アリス"],
+        url: "https://ja.wikipedia.org/wiki/Alice_(AV%E5%A5%B3%E5%84%AA)",
+    });
+
+    const noAliasRequest = vi.fn(async ({ url }) => ({ data: nonActressHtml, finalUrl: url }));
+    await expect(createWikipediaAdapter({ request: noAliasRequest }).lookupActressAliases("Alice")).resolves.toEqual({
+        matchedName: "Alice",
+        aliases: [],
+        url: "https://ja.wikipedia.org/wiki/Alice",
+    });
+    await expect(createWikipediaAdapter({ request: noAliasRequest }).lookupActressAliases("   ")).resolves.toEqual({
+        matchedName: "",
+        aliases: [],
+        url: "",
+    });
+
+    // Reject external non-Japanese doc.URL when url argument is omitted, while keeping jsdom defaults working
+    const foreignDoc = new DOMParser().parseFromString(aliasHtml, "text/html");
+    Object.defineProperty(foreignDoc, "URL", { value: "https://en.wikipedia.org/wiki/Alice", configurable: true });
+    expect(parseWikipediaActressAliases(foreignDoc, "新有菜")).toEqual([]);
+
+    const localhostDoc = new DOMParser().parseFromString(aliasHtml, "text/html");
+    Object.defineProperty(localhostDoc, "URL", { value: "http://127.0.0.1:8080/", configurable: true });
+    expect(parseWikipediaActressAliases(localhostDoc, "新有菜")).toEqual(expectedAliases);
+
+    // Filter placeholder noise words without dropping valid short aliases
+    const placeholderHtml = `<!doctype html><html><body>
+        <div id="mw-normal-catlinks"><a>日本のAV女優</a></div>
+        <table class="infobox">
+            <tr><th>別名</th><td>なし<br>無し<br>未公開<br>非公開<br>不明<br>未公表<br>不詳<br>A-B<br>アリス・X</td></tr>
+        </table>
+    </body></html>`;
+    expect(parseWikipediaActressAliases(placeholderHtml, "A-B")).toEqual(["A-B", "アリス・X"]);
+
+    // Malformed percent-encoding in finalUrl does not throw URIError
+    const malformedRequest = vi.fn(async () => ({ data: placeholderHtml, finalUrl: "https://ja.wikipedia.org/wiki/%E0%A4%A" }));
+    await expect(createWikipediaAdapter({ request: malformedRequest }).lookupActressAliases("A-B")).resolves.toEqual({
+        matchedName: "A-B",
+        aliases: [],
+        url: "https://ja.wikipedia.org/wiki/%E0%A4%A",
     });
 });

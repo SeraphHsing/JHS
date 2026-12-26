@@ -619,5 +619,71 @@ it("forwards only valid numeric cid options in searchFilePage", async () => {
     await adapter.searchFolders("F", { cid: "12345" });
 
     const cids = request.mock.calls.map(([options]) => new URL(options.url).searchParams.get("cid"));
-    expect(cids).toEqual(["12345", "123", "67890", "0", null, null, null, null, null, null, null, null, null]);
+    expect(cids).toEqual(["12345", "123", "67890", "0", null, null, null, null, null, null, null, null, "12345"]);
+});
+
+it("hardens searchFolders cid forwarding, timeout, retryCount=0, pacing throttle, and parentFolderId retention", async () => {
+    vi.useFakeTimers();
+    try {
+        vi.setSystemTime(new Date("2026-12-26T00:00:00.000Z"));
+        const dispatchedAt = [];
+        const request = vi.fn(async (options) => {
+            dispatchedAt.push(Date.now());
+            return {
+                status: 200,
+                data: {
+                    count: 2,
+                    data: [
+                        { cid: "301", pid: "12345", n: "三上悠亜", tp: "1797928911" },
+                        { cid: "302", pid: "99999", n: "三上悠亜-wrong-parent", tp: "1797928912" },
+                    ],
+                },
+            };
+        });
+        const adapter = createOne115Adapter({ request });
+
+        const first = await adapter.searchFolders("三上", { cid: "12345" });
+        const firstUrl = new URL(request.mock.calls[0][0].url);
+        expect(firstUrl.searchParams.get("cid")).toBe("12345");
+        expect(firstUrl.searchParams.get("type")).toBe("0");
+        expect(request.mock.calls[0][0]).toMatchObject({
+            capability: "folder.search",
+            timeout: 15_000,
+            retryCount: 0,
+        });
+        expect(first.items).toEqual([
+            { folderId: "301", parentFolderId: "12345", name: "三上悠亜", createTime: "1797928911" },
+            { folderId: "302", parentFolderId: "99999", name: "三上悠亜-wrong-parent", createTime: "1797928912" },
+        ]);
+
+        // Second search must wait for the 80ms pacing slot shared with searchFilePage
+        const secondPromise = adapter.searchFolders("三上", { cid: "abc" });
+        await vi.advanceTimersByTimeAsync(79);
+        expect(request).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await secondPromise;
+        expect(new URL(request.mock.calls[1][0].url).searchParams.get("cid")).toBeNull();
+        expect(dispatchedAt[1] - dispatchedAt[0]).toBeGreaterThanOrEqual(80);
+
+        // Blank, whitespace, and non-numeric cid values are omitted
+        for (const invalidCid of ["", "   ", "-1", "12.5", null, undefined]) {
+            const p = adapter.searchFolders("三上", { cid: invalidCid });
+            await vi.advanceTimersByTimeAsync(80);
+            await p;
+        }
+        const invalidCidParams = request.mock.calls.slice(2).map(([options]) => new URL(options.url).searchParams.get("cid"));
+        expect(invalidCidParams).toEqual([null, null, null, null, null, null]);
+
+        // Valid numeric variants ("0", number, trimmed string) are forwarded verbatim
+        const validInputs = ["0", 12345, " 123 "];
+        for (const cid of validInputs) {
+            const p = adapter.searchFolders("三上", { cid });
+            await vi.advanceTimersByTimeAsync(80);
+            await p;
+        }
+        const validCidParams = request.mock.calls.slice(8).map(([options]) => new URL(options.url).searchParams.get("cid"));
+        expect(validCidParams).toEqual(["0", "12345", "123"]);
+    } finally {
+        vi.useRealTimers();
+    }
 });
