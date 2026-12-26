@@ -5,7 +5,7 @@ import { offlineErrorLabel } from "../../core/offline-error-label.js";
 import { isOfflineSubmissionPending, OFFLINE_PROVIDER_INTEGRATIONS } from "../../core/offline-submission-state.js";
 import { getIcon } from "../../core/icons.js";
 import { formatUiDateTime } from "../../core/ui-date-time.js";
-import { normalizeHttpUrl } from "../../core/feature-helpers.js";
+import { normalizeHttpUrl, parseBooleanSetting } from "../../core/feature-helpers.js";
 import { hasJavDbNativeDetailUrl } from "../../core/movie-identity.js";
 import { OwnedPopover } from "../../core/owned-popover.js";
 
@@ -111,7 +111,7 @@ export function buildEditRecordForm(flags, ratings = true) {
 }
 
 export class HistoryDialogController {
-    /** @param {{document: Document, window: Window & typeof globalThis, jquery: (value: any) => any, domUi: any, dialog: any, notifications: any, logger: any, clipboard: any, movie: any, settings: any, state: any, events?: any, repository?: HistoryRepository, selectionModel?: HistorySelectionModel, site: string, getOfflineController?: () => any, offlineTasks?: any, getListPage?: () => any, fc2WorkspaceAvailable?: boolean, getFc2Workspace?: () => Promise<any>, isAvailable?: (command: string) => boolean, onRate?: (movies: any[]) => any, onLists?: (movies: any[]) => any}} options */
+    /** @param {{document: Document, window: Window & typeof globalThis, jquery: (value: any) => any, domUi: any, dialog: any, notifications: any, logger: any, clipboard: any, movie: any, settings: any, state: any, events?: any, repository?: HistoryRepository, selectionModel?: HistorySelectionModel, site: string, getOfflineController?: () => any, offlineTasks?: any, getListPage?: () => any, fc2WorkspaceAvailable?: boolean, getFc2Workspace?: () => Promise<any>, isAvailable?: (command: string) => boolean, openManualOffline?: (input: any) => Promise<any>, onRate?: (movies: any[]) => any, onLists?: (movies: any[]) => any}} options */
     constructor(options) {
         this.document = options.document;
         this.window = options.window;
@@ -127,6 +127,7 @@ export class HistoryDialogController {
         this.events = options.events;
         /** @type {LifecycleScope | null} */ this.dialogScope = null;
         this.isAvailable = options.isAvailable ?? (() => true);
+        this.openManualOffline = options.openManualOffline ?? null;
         this.onRate = options.onRate;
         this.onLists = options.onLists;
         this.site = options.site;
@@ -183,10 +184,60 @@ export class HistoryDialogController {
             if (!this.disposed && this.historyRoot === root) this.notifications.error(failure);
         } finally { release(); }
     }
+    canShowManualOffline() {
+        return Boolean(this.openManualOffline)
+            && this.isAvailable("offline.manual115")
+            && parseBooleanSetting(this.settings?.snapshot?.()?.enable115Offline, false);
+    }
+    buildManualOfflineButton() {
+        const button = this.document.createElement("button");
+        button.type = "button";
+        button.className = "jhs-btn jhs-btn--secondary jhs-manual-offline-btn";
+        button.textContent = "115 手动离线";
+        button.setAttribute("aria-label", "115 手动离线");
+        button.title = "手动推送磁力、ed2k 或 InfoHash 到 115 离线下载";
+        button.hidden = !this.canShowManualOffline();
+        return button;
+    }
+    syncManualOfflineButton() {
+        const root = this.historyRoot;
+        if (!root || this.disposed) return;
+        const active = root.find('[data-history-view][aria-selected="true"]').attr("data-history-view");
+        if (active !== "offline") return;
+        const host = root.find("#table-container");
+        const visible = this.canShowManualOffline();
+        const existing = host.find(".jhs-manual-offline-btn")[0];
+        if (existing) {
+            existing.hidden = !visible;
+            const toolbar = existing.closest("[data-jhs-empty-offline-toolbar]");
+            if (toolbar) toolbar.hidden = !visible;
+        } else if (visible && this.openManualOffline) {
+            const toolbar = this.document.createElement("div");
+            toolbar.className = "jhs-toolbar";
+            toolbar.dataset.jhsEmptyOfflineToolbar = "true";
+            toolbar.appendChild(this.buildManualOfflineButton());
+            host.prepend(toolbar);
+        }
+    }
     /** @param {JQueryHandle} root @param {number} generation */
     bindHistoryRefresh(root, generation) {
-        if (!this.events) return;
         const scope = this.dialogScope = new LifecycleScope("history-dialog-events");
+        if (typeof this.settings?.addEventListener === "function") {
+            scope.listen(this.settings, "settings.changed", (/** @type {any} */ event) => {
+                if (scope.disposed || generation !== this.historyDialogGeneration) return;
+                const names = event?.detail?.names;
+                if (Array.isArray(names) && !names.includes("enable115Offline")) return;
+                this.syncManualOfflineButton();
+            });
+        }
+        if (!this.events) return;
+        const releaseSettingsEvent = this.events.on("settings-changed", (/** @type {any} */ payload) => {
+            if (scope.disposed || generation !== this.historyDialogGeneration) return;
+            const names = payload?.changedNames;
+            if (Array.isArray(names) && !names.includes("enable115Offline")) return;
+            this.syncManualOfflineButton();
+        });
+        if (typeof releaseSettingsEvent === "function") scope.addCleanup(releaseSettingsEvent);
         const views = new Set();
         for (const [event, view] of [["car-state-changed", "state"], ["personal-rating-changed", "state"],
             ["activity-log-changed", "activity"], ["offline-history-changed", "offline"]]) {
@@ -316,6 +367,12 @@ export class HistoryDialogController {
                         await this.state.clearFinishedOfflineHistory();
                         if (this.isCurrentHistoryView(root, generation)) await this.renderOfflineHistory();
                     }), { confirmText: "清除", tone: "danger" });
+                }).on("click.jhsHistory", ".jhs-manual-offline-btn", (/** @type {any} */ event) => {
+                    const viewGeneration = this.historyViewGeneration, button = event.currentTarget;
+                    void this.runButtonAction(button, "115 手动离线打开失败", async () => {
+                        const result = await this.openManualOffline?.({ trigger: button, scope: this.dialogScope });
+                        if (result?.succeeded > 0 && this.isCurrentHistoryView(root, viewGeneration)) await this.renderOfflineHistory();
+                    });
                 }).on("click.jhsHistory", ".jhs-verify-offline", (/** @type {any} */ event) => {
                     void this.verifyPendingOffline(event.currentTarget);
                 }).on("click.jhsHistory", ".jhs-undo-activity", ((/** @type {any} */ event) => this.runButtonAction(event.currentTarget, "撤销失败，请稍后重试", async () => {
@@ -423,13 +480,27 @@ export class HistoryDialogController {
         const history = await this.historyRepository.offline();
         if (!this.isCurrentHistoryView(root, generation)) return;
         const host = root.find("#table-container").empty().addClass("jhs-record-list jhs-scrollbar");
-        if (!history.length) return void host.html('<div class="jhs-state jhs-state--empty">暂无离线任务</div>');
+        if (!history.length) {
+            if (this.canShowManualOffline()) {
+                const emptyToolbar = this.document.createElement("div");
+                emptyToolbar.className = "jhs-toolbar";
+                emptyToolbar.dataset.jhsEmptyOfflineToolbar = "true";
+                emptyToolbar.appendChild(this.buildManualOfflineButton());
+                host.append(emptyToolbar);
+            }
+            const emptyState = this.document.createElement("div");
+            emptyState.className = "jhs-state jhs-state--empty";
+            emptyState.textContent = "暂无离线任务";
+            host.append(emptyState);
+            return;
+        }
         const toolbar = this.jquery('<div class="jhs-toolbar"></div>').append('<button type="button" class="jhs-btn jhs-btn--ghost jhs-clear-finished-offline">清除已完结记录</button>');
         if (this.offlineTasks) {
             const verify = this.jquery('<button type="button" class="jhs-btn jhs-btn--secondary jhs-verify-offline">核实待确认任务</button>');
             if (this.offlineCheck) verify.prop("disabled", true).attr("aria-busy", "true");
             toolbar.prepend(verify);
         }
+        if (this.openManualOffline) toolbar.prepend(this.buildManualOfflineButton());
         host.append(toolbar);
         const keyword = String(root.find("#searchCarNum").val() || "").trim().toUpperCase();
         const records = history.filter((/** @type {HistoryRecord} */ item) => !keyword || item.carNum?.includes(keyword));
@@ -783,6 +854,7 @@ export class HistoryDialogController {
         }
         const column = this.tableObj?.getColumn("personalRating");
         if (column) ratings ? column.show() : column.hide();
+        this.syncManualOfflineButton();
         if (this.tableObj) void this.refresh();
     }
     async loadTableData() {

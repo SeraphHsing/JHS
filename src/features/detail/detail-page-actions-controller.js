@@ -5,6 +5,8 @@ import { mountMovieRemark } from "../../ui/detail/movie-remark.js";
 import { createMovieContext } from "../../core/movie-context.js";
 import { extractWesternReleaseCode } from "../../core/movie-identity.js";
 import { C, _, escapeHtml, normalizeCarNum } from "../../core/constants.js";
+import { parseBooleanSetting } from "../../core/feature-helpers.js";
+import { acquireButtonBusy } from "../../core/button-busy.js";
 import { formatSubtitleDisplayName, isBareHashSubtitleName, subtitleFilename } from "../../core/subtitle-asset.js";
 import { createJhsTable } from "../../ui/table/create-jhs-table.js";
 import { createLatestSettingWriter } from "../../ui/settings/setting-binding-controller.js";
@@ -22,7 +24,7 @@ const magnetLabel = (/** @type {boolean} */ on) => on ? "关闭磁力过滤" : "
 
 /** Detail-page controls owned by the Detail Feature; the returned adapter keeps old cross-feature calls stable. */
 export class DetailPageActionsController {
-    /** @param {{hostAdapter: any, route: string, scope: import("../../core/lifecycle-scope.js").LifecycleScope, settings: any, dialog: any, subtitle: any, ui: any, notifications: any, events: any, diagnostics: any, readMagnetHub?: () => any, readMagnetFilter?: () => any, openMagnets?: (input: any) => Promise<any>, canOpenMagnets?: () => boolean, openSubtitles?: (movie: any) => Promise<any>}} options */
+    /** @param {{hostAdapter: any, route: string, scope: import("../../core/lifecycle-scope.js").LifecycleScope, settings: any, dialog: any, subtitle: any, ui: any, notifications: any, events: any, diagnostics: any, readMagnetHub?: () => any, readMagnetFilter?: () => any, openMagnets?: (input: any) => Promise<any>, canOpenMagnets?: () => boolean, canOpenManualOffline?: () => boolean, openManualOffline?: (input: any) => Promise<any>, openSubtitles?: (movie: any) => Promise<any>}} options */
     constructor(options) {
         const { route, scope, settings, dialog, subtitle, ui, notifications: notify, events, diagnostics: diag } = options;
         const doc = options.hostAdapter.document, $ = ui.jquery, readFilter = options.readMagnetFilter ?? (() => null), readHub = options.readMagnetHub ?? (() => null);
@@ -32,6 +34,7 @@ export class DetailPageActionsController {
         /** @type {WeakMap<LifecycleScope, Map<string, LifecycleScope>>} */ const opsMap = new WeakMap();
         this.hostAdapter = options.hostAdapter; this.scope = scope; this.stateBinding = /** @type {any} */ (null);
         this.openSubtitles = options.openSubtitles; this.openMagnets = options.openMagnets; this.canOpenMagnets = options.canOpenMagnets;
+        this.canOpenManualOffline = options.canOpenManualOffline; this.openManualOffline = options.openManualOffline;
 
         const recErr = (/** @type {string} */ message, /** @type {unknown} */ error = undefined, /** @type {string} */ contributionId = "") =>
             diag.recordError({ source: SRC, message, ...(error !== undefined ? { error } : {}), ...(contributionId ? { contributionId } : {}) });
@@ -155,6 +158,64 @@ export class DetailPageActionsController {
                 const run = () => this.searchXunLeiSubtitle(searchKeyword ?? carNum ?? "");
                 void (this.openSubtitles ? this.openSubtitles({ carNum, keyword: searchKeyword, scope, trigger: e.currentTarget }).then((/** @type {any} */ r) => r === null ? run() : r) : run()).catch((/** @type {unknown} */ err) => this.subtitleError("打开", err));
             });
+            const extraTools = row.find(".jhs-detail-extra-tools")[0];
+            if (extraTools) {
+                const manualBtn = doc.createElement("button");
+                manualBtn.type = "button";
+                manualBtn.id = "manual115OfflineBtn";
+                manualBtn.className = "jhs-btn jhs-btn--secondary";
+                manualBtn.textContent = "115 手动离线";
+                manualBtn.setAttribute("aria-label", "115 手动离线");
+                manualBtn.title = "手动推送磁力、ed2k 或 InfoHash 到 115 离线下载";
+                const syncManualOffline = () => {
+                    const cmdReady = typeof this.openManualOffline === "function" && (!this.canOpenManualOffline || Boolean(this.canOpenManualOffline()));
+                    manualBtn.hidden = !(cmdReady && parseBooleanSetting(settings?.snapshot?.()?.enable115Offline, false));
+                };
+                syncManualOffline();
+                extraTools.appendChild(manualBtn);
+                if (typeof settings?.addEventListener === "function") {
+                    scope.listen(settings, "settings.changed", (/** @type {any} */ event) => {
+                        const names = event?.detail?.names;
+                        if (Array.isArray(names) && !names.includes("enable115Offline")) return;
+                        syncManualOffline();
+                    });
+                }
+                const releaseSettingsEvent = events?.on?.("settings-changed", (/** @type {any} */ payload) => {
+                    const names = payload?.changedNames;
+                    if (Array.isArray(names) && !names.includes("enable115Offline")) return;
+                    syncManualOffline();
+                });
+                if (typeof releaseSettingsEvent === "function") scope.addCleanup(releaseSettingsEvent);
+                scope.listen(manualBtn, "click", () => {
+                    const release = acquireButtonBusy(manualBtn);
+                    if (!release) return;
+                    const rec = this.getStateRecord() ?? {};
+                    const rawInfo = this.hostAdapter.readMovieInfo?.() ?? {};
+                    const currentCarNum = normalizeCarNum(rec.carNum ?? info.carNum);
+                    const actress = rec.actress ?? rawInfo.actress ?? info.actress ?? "";
+                    const actors = rec.actors ?? rawInfo.actors ?? info.actors ?? "";
+                    const title = rawInfo.title ?? rec.title ?? info.searchKeyword ?? "";
+                    const movieContext = currentCarNum
+                        ? createMovieContext({
+                            ...rec,
+                            carNum: currentCarNum,
+                            names: rec.names ?? actress,
+                            ...(actress ? { actress } : {}),
+                            ...(actors ? { actors } : {}),
+                            ...(title ? { title } : {}),
+                            detailUrl: rec.url ?? rawInfo.url ?? info.url ?? "",
+                        }, "native-detail")
+                        : null;
+                    try {
+                        void Promise.resolve(this.openManualOffline?.({ movieContext, trigger: manualBtn, scope }))
+                            .catch((/** @type {unknown} */ err) => fail("115 手动离线打开失败", err))
+                            .finally(() => release());
+                    } catch (err) {
+                        fail("115 手动离线打开失败", err);
+                        release();
+                    }
+                });
+            }
             if (!carNum) {
                 row.find("#filterBtn,#favoriteBtn,#hasDownBtn,#hasWatchBtn,#magnetSearchBtn,#xunLeiSubtitleBtn").prop("disabled", true).attr("title", "番号不可用");
                 recErr("详情操作不可用：番号不可用", undefined, CID);

@@ -63,6 +63,7 @@ export default defineFeature({
                     fc2WorkspaceAvailable: runtime.isContributionEnabled("fc2-workspace", "detail.fc2-owned", "Fc2Plugin"),
                     getFc2Workspace: () => runtime.executeCommand("detail.fc2.workspace"),
                     isAvailable: command => runtime.isCommandAvailable(command),
+                    openManualOffline: payload => runtime.executeCommand("offline.manual115", payload),
                     onRate: movies => runtime.executeCommand("library.rating.open", movies),
                     onLists: movies => runtime.executeCommand("library.lists.open", movies),
                 });

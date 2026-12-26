@@ -52,6 +52,8 @@ export default defineFeature({
                 readMagnetFilter: () => getCap?.("detail.native-magnets"),
                 canOpenMagnets: () => Boolean(hasCmd?.("magnet.open")),
                 openMagnets: (/** @type {any} */ x) => runCmd("magnet.open", x),
+                canOpenManualOffline: () => Boolean(hasCmd?.("offline.manual115")),
+                openManualOffline: (/** @type {any} */ x) => cmd("offline.manual115", x),
                 settings, dialog, subtitle: deps[SERVICE.subtitle].search,
                 openSubtitles: (/** @type {any} */ m) => cmd("subtitle.open", m),
                 ui, notifications: notify, events, diagnostics,
