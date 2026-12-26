@@ -3,6 +3,7 @@ import { acquireButtonBusy } from "../../core/button-busy.js";
 
 import { JhsError } from "../../core/jhs-error.js";
 import { THIRD_PARTY_CACHE_KEY } from "../../services/cache-service.js";
+import { ONE115_PUBLIC_META_CACHE_KEY, ONE115_WEB_SUMMARY_KEY } from "../../services/one-one-five-web-summary-service.js";
 import { renderCarImportResult } from "../../ui/settings/car-number-import-view.js";
 import { bindWebDavSyncControls } from "../../ui/settings/webdav-sync-controls.js";
 import { normalizeCarNum } from "../../core/constants.js";
@@ -410,6 +411,10 @@ export function bindClick(owner, layerRoot = null) {
         await owner.getRuntimeService("state").clearActressProfileBackfillAttempts();
         await cache.clearThirdPartyCache();
         storage.removeLocal("jhs_other_site_dmm");
+        if (typeof storage?.removeValue === "function") {
+            storage.removeValue(ONE115_WEB_SUMMARY_KEY);
+            storage.removeValue(ONE115_PUBLIC_META_CACHE_KEY);
+        }
         if (dependencies.isActive?.() !== false) {
             root.find("#cache-data-display").addClass("jhs-is-hidden");
             owner.notifications.ok("已清理全部缓存");

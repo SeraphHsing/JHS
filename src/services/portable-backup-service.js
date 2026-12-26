@@ -12,14 +12,16 @@ import { SNAPSHOTS_KEY, createPortableSnapshot, getStoredSnapshots } from "../co
 
 /** Owns portable exports, guarded restores and local recovery snapshots. */
 export class PortableBackupService {
-    /** @param {{storage: import("./storage-service.js").StorageService, coordinator: Pick<import("../core/storage-mutation-coordinator.js").StorageMutationCoordinator, "runExclusive">, state?: Pick<import("../core/state-service.js").StateService, "recoverPendingTransactionWithoutLock">, sync?: import("../core/webdav-sync-store.js").WebDavSyncStore, settings?: Pick<import("./settings-service.js").SettingsService,"refresh">, logger?: BackupLogger}} dependencies */
-    constructor({ storage, coordinator, state, sync, settings, logger }) {
+    /** @param {{storage: import("./storage-service.js").StorageService, coordinator: Pick<import("../core/storage-mutation-coordinator.js").StorageMutationCoordinator, "runExclusive">, state?: Pick<import("../core/state-service.js").StateService, "recoverPendingTransactionWithoutLock">, sync?: import("../core/webdav-sync-store.js").WebDavSyncStore, settings?: Pick<import("./settings-service.js").SettingsService,"refresh">, logger?: BackupLogger, onAfterImport?: (info: { snapshot: unknown, snapshotSource: string | null }) => Promise<void> | void, eventBus?: { emit?: (eventName: string, payload?: unknown) => Promise<void> | void }}} dependencies */
+    constructor({ storage, coordinator, state, sync, settings, logger, onAfterImport, eventBus }) {
         this.storage = storage;
         this.coordinator = coordinator;
         this.state = state;
         this.sync = sync;
         this.settings = settings;
         this.logger = logger;
+        this.onAfterImport = onAfterImport;
+        this.eventBus = eventBus;
     }
 
     /** @param {unknown} data @param {ImportOptions} [options] */
@@ -52,8 +54,21 @@ export class PortableBackupService {
             warnCommitted(this.logger, "[import] data committed; local refresh pending", error);
         }
         // Settings refresh acquires the same write lock and runs after release.
-        if (refreshSettings) try { await this.settings?.refresh(); }
-        catch (error) { warnCommitted(this.logger, "[settings] import refresh failed", error); }
+        if (refreshSettings && this.settings) {
+            let refreshed = false;
+            /** @type {unknown} */ let snapshot;
+            try {
+                snapshot = await this.settings.refresh();
+                refreshed = true;
+            } catch (error) { warnCommitted(this.logger, "[settings] import refresh failed", error); }
+            if (refreshed) {
+                const payload = { snapshot, snapshotSource: options.snapshotSource ?? null };
+                try { await this.onAfterImport?.(payload); }
+                catch (error) { warnCommitted(this.logger, "[import] onAfterImport hook failed", error); }
+                try { await this.eventBus?.emit?.("backup.imported", payload); }
+                catch (error) { warnCommitted(this.logger, "[import] backup.imported event failed", error); }
+            }
+        }
     }
 
     async supportedVersion() { return assertSupportedDataVersion(this.storage); }
