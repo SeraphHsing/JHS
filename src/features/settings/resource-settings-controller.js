@@ -5,6 +5,8 @@ import { escapeHtml } from "../../core/constants.js";
 import { JhsSelect } from "../../core/ui-primitives.js";
 import { BUILT_IN_EXTERNAL_MAGNET_SOURCES, BUILT_IN_NATIVE_MAGNET_SOURCES, buildCustomMagnetSource, normalizeCloudSetting, validateRule } from "../../services/resource-settings-service.js";
 import { BUILT_IN_SCREENSHOT_SOURCES } from "../../services/screenshot-sources.js";
+import { open115FolderPicker } from "../../ui/detail/one115-folder-picker.js";
+import { ensureOne15ActorSubdialogRegistered } from "../../ui/settings/one115-actor-subdialog.js";
 import { ensureOne15OrganizeSubdialogRegistered } from "../../ui/settings/one115-organize-subdialog.js";
 import { ensureOne15ScrapeSubdialogRegistered } from "../../ui/settings/one115-scrape-subdialog.js";
 import { createOne115SubdialogEntriesHost, ensureOne115SubdialogStyles, getRegisteredOne15SubdialogEntries, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
@@ -121,6 +123,126 @@ export function syncOneOneFiveLoginState(owner, root = owner.jquery(owner.docume
     return known;
 }
 
+const PICKER_AUTH_ERROR_CODES = new Set(["AUTH_REQUIRED", "LOGIN_REQUIRED", "TOKEN_EXPIRED", "TOKEN_MISSING"]);
+const PICKER_CID_PATTERN = /^\d+$/;
+
+/** @param {unknown} error */
+function getPickerErrorCode(error) {
+    return error && typeof error === "object" && "code" in error
+        ? String(/** @type {Record<string, any>} */ (error).code || "")
+        : "";
+}
+
+/** Resolve a live-verified 115 accountId for folder picking and pin isolation.
+ * @param {SettingPlugin} owner
+ * @param {any} offline
+ * @param {LifecycleScope | undefined} scope
+ * @returns {Promise<string>}
+ */
+async function resolvePickerAccountId(owner, offline, scope) {
+    try {
+        if (typeof owner.one115Match?.probeAccountStatus === "function") {
+            const probed = await owner.one115Match.probeAccountStatus({ scope, force: true });
+            const accountId = String(probed?.accountId || "").trim();
+            if (!probed?.authenticated || !accountId) {
+                throw new JhsError("AUTH_REQUIRED", "请先登录 115 账号后再选择目录", { source: "settings" });
+            }
+            return accountId;
+        }
+        if (typeof offline.checkAccount === "function") {
+            const checked = await offline.checkAccount("one115", { scope, force: true });
+            const accountId = String(checked?.accountId || "").trim();
+            if (!checked?.authenticated || !accountId) {
+                throw new JhsError("AUTH_REQUIRED", "请先登录 115 账号后再选择目录", { source: "settings" });
+            }
+            return accountId;
+        }
+        if (typeof offline.getAccountIdentity === "function") {
+            const identity = await offline.getAccountIdentity("one115", { scope });
+            const accountId = String(identity?.accountId || "").trim();
+            if (!accountId) {
+                throw new JhsError("AUTH_REQUIRED", "请先登录 115 账号后再选择目录", { source: "settings" });
+            }
+            return accountId;
+        }
+    } catch (error) {
+        if (isAbortError(error)) throw error;
+        const code = getPickerErrorCode(error);
+        if (code === "SUBMISSION_ACCOUNT_CHANGED") {
+            throw Object.assign(new Error("115 账号已切换，请重新检测登录后再试"), { code: "SUBMISSION_ACCOUNT_CHANGED", source: "settings", cause: error });
+        }
+        if (PICKER_AUTH_ERROR_CODES.has(code)) {
+            throw new JhsError("AUTH_REQUIRED", "请先登录 115 账号后再选择目录", { source: "settings", cause: error });
+        }
+        throw error;
+    }
+    throw new JhsError("AUTH_REQUIRED", "请先登录 115 账号后再选择目录", { source: "settings" });
+}
+
+/** Read-only path lookup for initial picker folder (never creates folders, falls back to root "0").
+ * @param {any} offline
+ * @param {string} currentPath
+ * @param {string} accountId
+ * @param {LifecycleScope | undefined} scope
+ * @returns {Promise<string>}
+ */
+async function resolvePickerInitialCid(offline, currentPath, accountId, scope) {
+    const trimmed = typeof currentPath === "string" ? currentPath.trim() : "";
+    if (!trimmed || trimmed === "/" || typeof offline.ensureFolderPath !== "function") return "0";
+    try {
+        const resolved = await offline.ensureFolderPath("one115", trimmed, { create: false, expectedAccountId: accountId, scope });
+        const folderId = resolved?.folderId == null ? "" : String(resolved.folderId).trim();
+        return resolved?.exists === true && PICKER_CID_PATTERN.test(folderId) ? folderId : "0";
+    } catch (error) {
+        if (isAbortError(error)) throw error;
+        const code = getPickerErrorCode(error);
+        if (code === "SUBMISSION_ACCOUNT_CHANGED" || PICKER_AUTH_ERROR_CODES.has(code)) throw error;
+        return "0";
+    }
+}
+
+/** Open the shared 115 folder picker for actor subdialog path inputs.
+ * @param {SettingPlugin} owner
+ * @param {Document} doc
+ * @param {{ field: "oneOneFiveActorFolderRoot" | "oneOneFiveActorCustomDir", currentPath: string, trigger: HTMLButtonElement }} context
+ */
+async function openActorFolderPicker(owner, doc, { field, currentPath, trigger }) {
+    const offline = owner.getRuntimeService?.("offline");
+    const dialog = owner.getRuntimeService?.("dialog");
+    const activeScope = owner._settingsDialog?.scope || undefined;
+    if (!offline || typeof offline.listDirectory !== "function") {
+        throw new JhsError("UNSUPPORTED", "115 服务暂不可用，请稍后重试", { source: "settings" });
+    }
+    if (!dialog || typeof dialog.open !== "function" || typeof dialog.close !== "function") {
+        throw new JhsError("UNSUPPORTED", "目录选择器暂不可用", { source: "settings" });
+    }
+    let accountId;
+    let initialCid;
+    try {
+        accountId = await resolvePickerAccountId(owner, offline, activeScope);
+        if (activeScope?.disposed || !trigger?.isConnected) return null;
+        initialCid = await resolvePickerInitialCid(offline, currentPath, accountId, activeScope);
+        if (activeScope?.disposed || !trigger?.isConnected) return null;
+    } catch (error) {
+        if (isAbortError(error) || activeScope?.disposed) return null;
+        throw error;
+    }
+    return open115FolderPicker({
+        document: doc,
+        dialog,
+        ui: owner.utils,
+        jquery: owner.jquery,
+        offline,
+        folderPins: owner.folderPins ?? owner.getRuntimeService?.("folderPins") ?? null,
+        accountId,
+        title: field === "oneOneFiveActorCustomDir" ? "选择自定义目录" : "选择演员目录根路径",
+        initialCid,
+        allowPin: true,
+        scope: activeScope,
+        trigger,
+    });
+}
+
 /** Render cloud controls from the canonical settings catalog and bind them to SettingsService. */
     /** @param {JQueryHandle} root @param {Record<string, any>} cloud
  * @param {SettingPlugin} owner
@@ -131,6 +253,9 @@ export function renderCloudSettings(owner, root, cloud) {
     const doc = root[0]?.ownerDocument || owner.document;
     ensureOne15OrganizeSubdialogRegistered();
     ensureOne15ScrapeSubdialogRegistered();
+    ensureOne15ActorSubdialogRegistered({
+        pickFolder: (context) => openActorFolderPicker(owner, doc, context),
+    });
     ensureOne115SubdialogStyles(doc, owner._settingsDialog?.scope);
     const registry = owner.getRuntimeService("settingsRegistry"), settings = owner.fullSettings;
     const descriptors = registry.list({ surfaces: [ "full" ] }).filter((/** @type {any} */ descriptor) => descriptor.section === "cloud");

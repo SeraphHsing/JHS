@@ -20,6 +20,8 @@ import { HttpService } from "../services/http-service.js";
 import { MagnetService } from "../services/magnet-service.js";
 import { MovieIdentityService } from "../services/movie-identity-service.js";
 import { ONE115_BADGE_SESSION_KEY, OneOneFiveMatchService } from "../services/one-one-five-match-service.js";
+import { OneOneFiveActorFolderService } from "../services/one-one-five-actor-folder-service.js";
+import { OneOneFiveFolderPinsService } from "../services/one-one-five-folder-pins-service.js";
 import { OneOneFiveOrganizeService } from "../services/one-one-five-organize-service.js";
 import { OneOneFiveScrapeService } from "../services/one-one-five-scrape-service.js";
 import { OfflineService } from "../services/offline-service.js";
@@ -61,6 +63,7 @@ import { SyncComputation } from "../services/sync-computation-service.js";
 import { createSyncWorker } from "../platform/userscript/sync-worker-factory.js";
 import { BackgroundWork } from "../core/background-work.js";
 import { LifecycleScope } from "../core/lifecycle-scope.js";
+import { JhsError } from "../core/jhs-error.js";
 import { deliverFeedback } from "../core/logger.js";
 
 /** @typedef {{clog: any, show?: {error?: Function, info?: Function, ok?: Function}, loading?: () => {close?: () => void}, showImageViewer?: (source: string | Element, alt?: string, options?: Record<string, any>) => unknown, ImageHoverPreview?: new (config: Record<string, unknown>) => any}} FeedbackRuntime */
@@ -234,6 +237,35 @@ export function createAppContext(runtime) {
         logger: feedback.clog,
     });
     rootScope.addCleanup(() => one115Organize.dispose());
+    const one115FolderPins = new OneOneFiveFolderPinsService({ storage, logger: feedback.clog });
+    const one115ActorFolders = new OneOneFiveActorFolderService({
+        offline,
+        storage,
+        settings: { get: (/** @type {string} */ key, /** @type {any} */ fallback) => settings.snapshot()?.[key] ?? fallback },
+        actressInfo,
+        resolveFolderPaths: async (folderIds, options) => {
+            const scope = options?.scope;
+            const expectedAccountId = typeof options?.expectedAccountId === "string" ? options.expectedAccountId.trim() : "";
+            if (expectedAccountId && one115Match.accountId !== expectedAccountId) {
+                const probe = await one115Match.probeAccountStatus({ force: true, scope });
+                if (!probe?.authenticated) {
+                    throw new JhsError("AUTH_REQUIRED", "115 未登录或登录态已失效", { source: "one115" });
+                }
+                if (String(probe.accountId || "") !== expectedAccountId || one115Match.accountId !== expectedAccountId) {
+                    throw Object.assign(new Error("115 账号已切换，请重新匹配"), { code: "SUBMISSION_ACCOUNT_CHANGED", source: "one115" });
+                }
+            }
+            return one115Match.resolveFolderPaths(folderIds, scope ? { scope } : undefined);
+        },
+        diagnostics,
+        logger: feedback.clog,
+    });
+    if (runtime.eventBus?.on) {
+        rootScope.addCleanup(runtime.eventBus.on("one115.auth.updated", () => {
+            one115ActorFolders.invalidateCache();
+            one115ActorFolders.clearCircuitBreaker();
+        }));
+    }
     const subtitleUpload = new SubtitleUploadService({ offline, storage, matching: one115Match, events: runtime.eventBus });
     const offlineSubmissionReceipts = platform.receipts ?? new OfflineSubmissionReceiptService(runtime.localStorage);
     const busImageLayout = new BusImageLayoutService();
@@ -248,7 +280,7 @@ export function createAppContext(runtime) {
         .register(SERVICE.clipboard, clipboard).register(SERVICE.domUi, domUi).register(SERVICE.keywordRules, keywordRules).register(SERVICE.profile, profile)
         .register(SERVICE.state, state).register(SERVICE.storageMutation, mutationCoordinator).register(SERVICE.busImageLayout, busImageLayout).register(SERVICE.events, runtime.eventBus)
         .register(SERVICE.movie, movie).register(SERVICE.actressInfo, actressInfo).register(SERVICE.detailContent, Object.freeze({ review, related })).register(SERVICE.magnet, magnet)
-        .register(SERVICE.screenshot, screenshot).register(SERVICE.offline, Object.freeze({ api: offline, match: one115Match, organize: one115Organize, scrape: one115Scrape, receipts: offlineSubmissionReceipts, pan123Credential, tasks: offlineTasks }))
+        .register(SERVICE.screenshot, screenshot).register(SERVICE.offline, Object.freeze({ api: offline, match: one115Match, organize: one115Organize, scrape: one115Scrape, actorFolders: one115ActorFolders, folderPins: one115FolderPins, receipts: offlineSubmissionReceipts, pan123Credential, tasks: offlineTasks }))
         .register(SERVICE.translation, translation).register(SERVICE.subtitle, Object.freeze({ search: subtitle, upload: subtitleUpload })).register(SERVICE.account, account)
         .register(REGISTRY.integration, integrations);
     if (runtime.hostAdapter) container.register(PORT.host, runtime.hostAdapter);
@@ -264,5 +296,5 @@ export function createAppContext(runtime) {
             void features.reconcileConfiguration(settings.snapshot()).catch(error => diagnostics.recordError(error));
         }
     });
-    return Object.freeze({ rootScope, feedback, container, ports: Object.freeze({ navigationPort: navigation, httpPort, storagePort, dialogPort: dialog, stylePort: styles }), services: Object.freeze({ backgroundWork, diagnostics, urlPolicy, navigation, http, storage, webdav, webdavSync, privacy, mediaLibrary, javdbLists, movieSelection, credential, pan123Credential, dialog, styles, settings, resourceSettings, notifications, clipboard, domUi, cache, keywordRules, backup, syncState, profile, state, storageMutation: mutationCoordinator, busImageLayout, movie, actressInfo, review, related, magnet, screenshot, translation, subtitle, subtitleUpload, account, offline, one115Match, one115Organize, one115Scrape, offlineSubmissionReceipts }), registries: Object.freeze({ commands, integrations, settings: settingsRegistry, features }) });
+    return Object.freeze({ rootScope, feedback, container, ports: Object.freeze({ navigationPort: navigation, httpPort, storagePort, dialogPort: dialog, stylePort: styles }), services: Object.freeze({ backgroundWork, diagnostics, urlPolicy, navigation, http, storage, webdav, webdavSync, privacy, mediaLibrary, javdbLists, movieSelection, credential, pan123Credential, dialog, styles, settings, resourceSettings, notifications, clipboard, domUi, cache, keywordRules, backup, syncState, profile, state, storageMutation: mutationCoordinator, busImageLayout, movie, actressInfo, review, related, magnet, screenshot, translation, subtitle, subtitleUpload, account, offline, one115Match, one115Organize, one115Scrape, one115ActorFolders, one115FolderPins, offlineSubmissionReceipts }), registries: Object.freeze({ commands, integrations, settings: settingsRegistry, features }) });
 }

@@ -27,6 +27,7 @@ export default defineFeature({
                 jquery: deps[SERVICE.domUi].jquery, utilities: deps[SERVICE.domUi], notifications: deps[SERVICE.notifications],
                 logger: deps[SERVICE.clog], events: deps[SERVICE.events], domUi: deps[SERVICE.domUi],
                 one115Match: deps[SERVICE.offline]?.match ?? null,
+                folderPins: deps[SERVICE.offline]?.folderPins ?? null,
                 document: pageDocument, window: pageWindow, site: runtime.site, route: runtime.route,
             });
             runtime.onCapabilityChanged("discovery.scheduler", () => adapter.renderTaskStatuses());
