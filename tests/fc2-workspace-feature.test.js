@@ -9,11 +9,20 @@ import fc2Workspace from "../src/features/detail/fc2-workspace-manifest.js";
 import { FC2_WORKSPACE_STYLES } from "../src/ui/detail/fc2-workspace-styles.js";
 import { MAGNET_RESULTS_STYLES } from "../src/ui/detail/magnet-results.js";
 import { MAGNET_WORKSPACE_STYLES } from "../src/ui/detail/magnet-workspace.js";
+import { WHATSLINK_PREVIEW_STYLES, WHATSLINK_PREVIEW_STYLE_ID } from "../src/ui/detail/whatslink-preview-dialog.js";
 
 describe("FC2 workspace Feature ownership", () => {
     it("resolves the FC2 service through its owner command during concurrent eager startup", async () => {
         const diagnostics = new DiagnosticsService();
-        const styleRelease = vi.fn(), style = { register: vi.fn(() => styleRelease) };
+        const styleReleases = new Map();
+        const style = {
+            register: vi.fn((id) => {
+                const release = vi.fn();
+                styleReleases.set(id, release);
+                return release;
+            }),
+        };
+        const whatslink = { preview: vi.fn() };
         const offline = { receipts: { read: vi.fn() } };
         const movie = { id: "injected-movie-service" };
         const events = {};
@@ -38,6 +47,7 @@ describe("FC2 workspace Feature ownership", () => {
             .register(SERVICE.clipboard, {})
             .register(SERVICE.notifications, {})
             .register(SERVICE.clog, logger)
+            .register(SERVICE.whatslink, whatslink)
             .register(SERVICE.offline, offline);
         const commands = new CommandRegistry();
         const runtime = new FeatureRuntime({ container, commands, diagnostics, site: "javdb", route: "list" });
@@ -54,31 +64,46 @@ describe("FC2 workspace Feature ownership", () => {
         runtime.register(fc2Workspace);
         runtime.register(consumer);
 
-        await runtime.start();
+        const prevDocument = globalThis.document;
+        const fakeDocument = /** @type {Document} */ ({});
+        vi.stubGlobal("document", fakeDocument);
+        try {
+            await runtime.start();
 
-        expect(consumedService).toBe(runtime.runtimeLookup.getBean("Fc2Plugin"));
-        expect(fc2Workspace.optionalRequires).toContain(SERVICE.offline);
-        expect(consumedService.getRuntimeService("movie")).toBe(movie);
-        expect(consumedService.getRuntimeService("events")).toBe(events);
-        expect(consumedService.getRuntimeService("logger")).toBe(logger);
-        expect(consumedService.getRuntimeService("offline")).toBe(offline);
-        expect(consumedService.managedByFeature).toBe(true);
-        expect(style.register).toHaveBeenCalledOnce();
-        const [styleId, styleCss] = style.register.mock.calls[0];
-        expect(styleId).toBe("jhs-fc2-workspace-feature");
-        expect(styleCss).toContain(FC2_WORKSPACE_STYLES);
-        expect(styleCss).toContain(MAGNET_RESULTS_STYLES);
-        expect(styleCss).toContain(MAGNET_WORKSPACE_STYLES);
-        expect(runtime.getActiveFeatureIds()).toEqual(["fc2-workspace", "fc2-consumer-test"]);
+            expect(consumedService).toBe(runtime.runtimeLookup.getBean("Fc2Plugin"));
+            expect(fc2Workspace.requires).toContain(SERVICE.whatslink);
+            expect(fc2Workspace.optionalRequires).toContain(SERVICE.offline);
+            expect(consumedService.getRuntimeService("movie")).toBe(movie);
+            expect(consumedService.getRuntimeService("events")).toBe(events);
+            expect(consumedService.getRuntimeService("logger")).toBe(logger);
+            expect(consumedService.getRuntimeService("whatslink")).toBe(whatslink);
+            expect(consumedService.getRuntimeService("offline")).toBe(offline);
+            expect(consumedService.managedByFeature).toBe(true);
+            expect(style.register).toHaveBeenCalledTimes(2);
+            const fc2Call = style.register.mock.calls.find(([id]) => id === "jhs-fc2-workspace-feature");
+            expect(fc2Call).toBeDefined();
+            const [styleId, styleCss] = fc2Call;
+            expect(styleId).toBe("jhs-fc2-workspace-feature");
+            expect(styleCss).toContain(FC2_WORKSPACE_STYLES);
+            expect(styleCss).toContain(MAGNET_RESULTS_STYLES);
+            expect(styleCss).toContain(MAGNET_WORKSPACE_STYLES);
+            const whatslinkCall = style.register.mock.calls.find(([id]) => id === WHATSLINK_PREVIEW_STYLE_ID);
+            expect(whatslinkCall).toEqual([WHATSLINK_PREVIEW_STYLE_ID, WHATSLINK_PREVIEW_STYLES]);
+            expect(runtime.getActiveFeatureIds()).toEqual(["fc2-workspace", "fc2-consumer-test"]);
 
-        const refreshAccounts = vi.spyOn(consumedService, "refreshWantAccounts");
-        container.resolveDeclared([SERVICE.credential])[SERVICE.credential].dispatchEvent(new CustomEvent("credentials.changed", { detail: { key: "jhs_webdav_password" } }));
-        expect(refreshAccounts).not.toHaveBeenCalled();
-        container.resolveDeclared([SERVICE.credential])[SERVICE.credential].dispatchEvent(new CustomEvent("credentials.changed", { detail: { key: "jhs_appAuthorization" } }));
-        expect(refreshAccounts).toHaveBeenCalledOnce();
+            const refreshAccounts = vi.spyOn(consumedService, "refreshWantAccounts");
+            container.resolveDeclared([SERVICE.credential])[SERVICE.credential].dispatchEvent(new CustomEvent("credentials.changed", { detail: { key: "jhs_webdav_password" } }));
+            expect(refreshAccounts).not.toHaveBeenCalled();
+            container.resolveDeclared([SERVICE.credential])[SERVICE.credential].dispatchEvent(new CustomEvent("credentials.changed", { detail: { key: "jhs_appAuthorization" } }));
+            expect(refreshAccounts).toHaveBeenCalledOnce();
 
-        const active = await runtime.activate("fc2-workspace");
-        active.dispose();
-        expect(styleRelease).toHaveBeenCalledOnce();
+            const active = await runtime.activate("fc2-workspace");
+            active.dispose();
+            expect(styleReleases.get("jhs-fc2-workspace-feature")).toHaveBeenCalledOnce();
+            expect(styleReleases.get(WHATSLINK_PREVIEW_STYLE_ID)).toHaveBeenCalledOnce();
+        } finally {
+            if (prevDocument === undefined) vi.unstubAllGlobals();
+            else vi.stubGlobal("document", prevDocument);
+        }
     });
 });

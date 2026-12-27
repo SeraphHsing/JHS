@@ -19,6 +19,8 @@ import { findTranslationTitle, renderTranslatedTitle } from "../../ui/translatio
 import { renderScreenshotPanel } from "../../ui/detail/screenshot-panel.js";
 import { createFc2SourceLinks, renderFc2Gallery, renderFc2State, renderFc2SummaryState } from "../../ui/detail/fc2-workspace-view.js";
 import { createMagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
+import { createWhatsLinkActionButton, createWhatsLinkPreviewController } from "../../ui/detail/whatslink-preview-dialog.js";
+import { isWhatsLinkSupportedResource } from "../../core/whatslink-protocol.js";
 import { RelatedPanel } from "../../ui/detail/related-panel.js";
 import { ReviewPanel } from "../../ui/detail/review-panel.js";
 import { createFc2DetailContext, createFc2DetailShell, mergeWorkspaceMovieContext } from "../../ui/detail/fc2-detail-workspace.js";
@@ -66,6 +68,8 @@ import { createLatestSettingWriter } from "../../ui/settings/setting-binding-con
  * @property {import("../../ui/detail/magnet-workspace.js").MagnetWorkspace | null} [magnetWorkspace]
  * @property {LifecycleScope | null} [magnetWorkspaceScope]
  * @property {() => void} [refreshMagnetReceipts]
+ * @property {() => void} [syncWhatsLinkNativeRows]
+ * @property {ReturnType<typeof createWhatsLinkPreviewController> | null} [whatslinkPreview]
  * @property {(mode?: string) => void} [reconcileMagnetMode]
  * @property {string | null} [lastNativeMovieId]
  */
@@ -87,6 +91,11 @@ function isDualTabMode(settings) {
 /** @param {Record<string, any> | null | undefined} settings */
 function isOfflineEnabled(settings) {
     return parseBooleanSetting(settings?.enable123Offline, true) || parseBooleanSetting(settings?.enable115Offline, false);
+}
+
+/** @param {Record<string, any> | null | undefined} settings */
+function isWhatsLinkEnabled(settings) {
+    return settings?.enableWhatsLinkCheck === true;
 }
 
 /** @param {unknown} raw @returns {any[]} */
@@ -304,6 +313,7 @@ export class Fc2WorkspaceService {
         context.addObserver({ disconnect: () => context.otherSitesScope?.dispose() });
         const settings = this.getRuntimeService("settings");
         const scope = this.wantScopeFor(context);
+        context.syncWhatsLinkNativeRows = () => this.syncWhatsLinkNativeRows(context);
         void new DetailBrowseLifecycleController({ settings, state: this.getRuntimeService("state"), scope })
             .start(context.movieContext).catch(error => this.logger.error("自动移除新作品标记失败", error));
         context.root.on("click" + context.namespace, "[data-jhs-copy-magnet]", (/** @type {MouseEvent} */ event) => {
@@ -509,6 +519,20 @@ export class Fc2WorkspaceService {
                 onDefaultTabChange: (/** @type {string} */ tab) => void persistSetting("nativeMagnetDefaultTab", tab),
                 onSortChange: (/** @type {string} */ sort) => void persistSetting("magnetSortMode", sort),
                 onFilterLowQualityToggle: (/** @type {boolean} */ on) => void persistSetting("enableMagnetsFilter", on ? _ : "no"),
+                renderExtraActions: (/** @type {any} */ record, /** @type {HTMLElement} */ extraSlot) => {
+                    if (!isWhatsLinkEnabled(settings?.snapshot?.())) return;
+                    const rawLink = record?.magnet ?? record?.resource;
+                    if (!isWhatsLinkSupportedResource(rawLink)) return;
+                    if (!this.runtimeServices.whatslink || !this.runtimeServices.dialog) return;
+                    const btn = createWhatsLinkActionButton(rawLink, {
+                        compact: true,
+                        doc,
+                        onPreview: (link, { trigger }) => {
+                            this.triggerWhatsLinkPreview(context, link, { trigger, titleHint: record?.title });
+                        },
+                    });
+                    if (btn) extraSlot.append(btn);
+                },
             });
             wsScope.addCleanup(() => {
                 if (context.magnetWorkspace === ws) context.magnetWorkspace = null;
@@ -615,6 +639,13 @@ export class Fc2WorkspaceService {
                 context.reconcileMagnetMode?.();
             }
             const ws = context.magnetWorkspace;
+            if (names.includes("enableWhatsLinkCheck")) {
+                if (!isWhatsLinkEnabled(settings.snapshot())) {
+                    context.whatslinkPreview?.cancel?.();
+                }
+                if (ws && !ws.disposed) ws.refreshExtraActions();
+                this.syncWhatsLinkNativeRows(context);
+            }
             if (names.includes("enable123Offline") || names.includes("enable115Offline")) {
                 const current = settings.snapshot();
                 const offlineEnabled = isOfflineEnabled(current);
@@ -867,6 +898,97 @@ export class Fc2WorkspaceService {
         }
     }
     disposeWantContexts() { for (const context of this.wantContexts) context.wantScope?.dispose(); this.wantContexts.clear(); }
+    /** @param {Fc2DetailContext} context */
+    ensureWhatsLinkPreview(context) {
+        if (context.whatslinkPreview) return context.whatslinkPreview;
+        const whatslink = this.runtimeServices.whatslink;
+        const dialog = this.runtimeServices.dialog;
+        if (!whatslink || !dialog) return null;
+        const doc = context.root?.[0]?.ownerDocument ?? globalThis.document;
+        const win = doc?.defaultView ?? globalThis.window;
+        const controller = createWhatsLinkPreviewController({
+            whatslink,
+            dialog,
+            jquery: this.runtimeServices.ui?.jquery ?? (typeof $ === "function" ? $ : undefined),
+            scope: this.wantScopeFor(context),
+            document: doc,
+            window: win,
+        });
+        context.whatslinkPreview = controller;
+        context.addObserver?.({ disconnect: () => controller.dispose() });
+        return controller;
+    }
+    /**
+     * Open WhatsLink preview dialog and settle failures with redacted diagnostics plus user feedback.
+     * @param {Fc2DetailContext} context
+     * @param {string} link
+     * @param {{ trigger?: HTMLButtonElement | null, titleHint?: string }} [options]
+     */
+    triggerWhatsLinkPreview(context, link, options = {}) {
+        const preview = this.ensureWhatsLinkPreview(context);
+        if (!preview) return;
+        void preview.open(link, { trigger: options.trigger, titleHint: options.titleHint }).catch((/** @type {any} */ error) => {
+            const summary = {
+                source: "fc2-whatslink-entry",
+                code: typeof error?.code === "string" ? error.code : (error?.name || "OPEN_FAILED"),
+            };
+            const diagnostics = this.runtimeServices.diagnostics;
+            if (typeof diagnostics?.recordError === "function") {
+                diagnostics.recordError(summary);
+            } else {
+                this.logger?.error?.("验车预览打开失败", summary);
+            }
+            this.runtimeServices.notifications?.error?.("验车预览打开失败，请重试");
+        });
+    }
+    /** @param {Fc2DetailContext} context */
+    syncWhatsLinkNativeRows(context) {
+        if (!context?.isAlive?.()) return;
+        const rootEl = context?.root?.[0];
+        if (!rootEl) return;
+        const host = rootEl.querySelector('[data-jhs-role="native-magnets"]');
+        if (!host) return;
+        const enabled = isWhatsLinkEnabled(this.runtimeServices.settings?.snapshot?.());
+        const doc = rootEl.ownerDocument ?? globalThis.document;
+        const rows = host.querySelectorAll(".jhs-fc2-magnet-item");
+        for (const row of rows) {
+            const existing = [...row.querySelectorAll(".jhs-whatslink-btn")];
+            if (!enabled) {
+                for (const node of existing) node.remove();
+                continue;
+            }
+            const actions = row.querySelector(".jhs-toolbar");
+            if (!actions) continue;
+            const copyBtn = actions.querySelector("[data-jhs-copy-magnet]");
+            const offlineBtn = actions.querySelector(".jhs-offline-btn");
+            const rawLink = copyBtn?.getAttribute("data-jhs-copy-magnet") || offlineBtn?.getAttribute("data-resource") || "";
+            if (!isWhatsLinkSupportedResource(rawLink)) {
+                for (const node of existing) node.remove();
+                continue;
+            }
+            for (const extra of existing.slice(1)) extra.remove();
+            let btn = existing[0] ?? null;
+            if (!btn) {
+                if (!this.runtimeServices.whatslink || !this.runtimeServices.dialog) continue;
+                const titleHint = row.querySelector(".jhs-fc2-magnet-name a")?.textContent?.trim() || undefined;
+                btn = createWhatsLinkActionButton(rawLink, {
+                    compact: true,
+                    doc,
+                    onPreview: (link, { trigger }) => {
+                        this.triggerWhatsLinkPreview(context, link, { trigger, titleHint });
+                    },
+                });
+                if (!btn) continue;
+            }
+            if (offlineBtn) {
+                if (btn.nextElementSibling !== offlineBtn) actions.insertBefore(btn, offlineBtn);
+            } else if (copyBtn) {
+                if (copyBtn.nextElementSibling !== btn) copyBtn.insertAdjacentElement("afterend", btn);
+            } else if (!btn.isConnected) {
+                actions.append(btn);
+            }
+        }
+    }
     /** @param {Fc2DetailContext} context @param {Promise<string | null | undefined>} movieIdPromise */
     async configureJavDbWantButton(context, movieIdPromise) {
         const button = context.root.find('[data-jhs-action="javdb-want"]'), scope = this.wantScopeFor(context);
@@ -1081,6 +1203,7 @@ export class Fc2WorkspaceService {
                     .attr({ "data-resource": magnet, "data-jhs-offline-owner": "fc2" }).prop("hidden", !offlineEnabled));
                 host.append(row.append(info, actions));
             }));
+            this.syncWhatsLinkNativeRows(context);
             await this.bindNativeMagnetFilter(context, host, assessments.some((item => item.highQuality)));
         } catch (error) {
             if (!isCurrent()) return;
