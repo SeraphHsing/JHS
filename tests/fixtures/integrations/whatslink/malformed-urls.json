@@ -1,0 +1,31 @@
+{
+  "mixedScreenshots": {
+    "error": "",
+    "type": "FOLDER",
+    "file_type": "folder",
+    "name": "Mixed URLs Sample",
+    "size": 1048576,
+    "count": 2,
+    "screenshots": [
+      {"time": 0, "screenshot": "https://whatslink.link/image/befdcf1bc84697c2e2e17cd0c1d29ad2"},
+      {"time": 12, "screenshot": "https://whatslink.link/image/befdcf1bc84697c2e2e17cd0c1d29ad2"},
+      {"time": 5, "screenshot": "http://whatslink.link/image/insecure"},
+      {"time": 6, "screenshot": "javascript:alert(1)"},
+      {"time": 7, "screenshot": "data:image/svg+xml;base64,PHN2Zz4="},
+      {"time": 8, "screenshot": "https://"},
+      {"time": 9, "screenshot": "https://whatslink.link/image/bad\nline"},
+      {"time": -3, "screenshot": "https://whatslink.link/image/21d9bfc7fc6da4b1619bc2689e538812"},
+      {"time": "invalid", "screenshot": "https://whatslink.link/image/48dfb7ef5a4e9dfb072eca75efcafa94"},
+      null
+    ]
+  },
+  "sampleDEmptyUnknown": {
+    "error": "",
+    "type": "UNKNOWN",
+    "file_type": "",
+    "name": "",
+    "size": 0,
+    "count": 0,
+    "screenshots": null
+  }
+}

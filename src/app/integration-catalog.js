@@ -21,7 +21,8 @@ import one115 from "../integrations/one115/manifest.js";
 import pan123 from "../integrations/pan123/manifest.js";
 import subtitlecat from "../integrations/subtitlecat/manifest.js";
 import torrentSources from "../integrations/torrent-sources/manifest.js";
+import whatslink from "../integrations/whatslink/manifest.js";
 import wikipedia from "../integrations/wikipedia/manifest.js";
 import xunlei from "../integrations/xunlei/manifest.js";
 
-export const integrationManifests = Object.freeze([av123, dmm, externalSites, fc2ppvdb, fc2content, gfriends, googleTranslate, translationProviders, mediaLibrary, hostList, imageSearch, javdb, javbus, javstore, projectjav, javfree, javtrailers, one115, pan123, subtitlecat, torrentSources, wikipedia, xunlei]);
+export const integrationManifests = Object.freeze([av123, dmm, externalSites, fc2ppvdb, fc2content, gfriends, googleTranslate, translationProviders, mediaLibrary, hostList, imageSearch, javdb, javbus, javstore, projectjav, javfree, javtrailers, one115, pan123, subtitlecat, torrentSources, whatslink, wikipedia, xunlei]);

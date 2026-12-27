@@ -70,6 +70,7 @@
 // @connect      yun.123pan.com
 // @connect      supjav.com
 // @connect      translate-pa.googleapis.com
+// @connect      whatslink.info
 // @connect      *
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue

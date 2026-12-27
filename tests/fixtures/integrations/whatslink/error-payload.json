@@ -1,0 +1,20 @@
+{
+  "rateLimited": {
+    "error": "rate limit exceeded, too many requests",
+    "type": "UNKNOWN",
+    "file_type": "",
+    "name": "",
+    "size": 0,
+    "count": 0,
+    "screenshots": null
+  },
+  "serverError": {
+    "error": "internal database timeout <script>alert(1)</script>",
+    "type": "UNKNOWN",
+    "file_type": "",
+    "name": "",
+    "size": 0,
+    "count": 0,
+    "screenshots": null
+  }
+}
