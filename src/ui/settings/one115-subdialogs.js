@@ -54,7 +54,7 @@ export const ONE115_SUBDIALOG_STYLES = `
 }
 .jhs-115-subdialog-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: var(--jhs-space-1) var(--jhs-space-2);
     margin-top: var(--jhs-space-1);
 }
@@ -62,10 +62,13 @@ export const ONE115_SUBDIALOG_STYLES = `
     display: none;
 }
 .jhs-115-subdialog-card {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+        "title title"
+        "summary action";
     align-items: center;
-    justify-content: space-between;
-    gap: var(--jhs-space-2);
+    gap: var(--jhs-space-half) var(--jhs-space-2);
     min-width: 0;
     padding: var(--jhs-space-1) var(--jhs-space-2);
     border: 1px solid var(--jhs-border);
@@ -73,11 +76,10 @@ export const ONE115_SUBDIALOG_STYLES = `
     background: var(--jhs-surface-2);
 }
 .jhs-115-subdialog-card__copy {
-    display: grid;
-    gap: var(--jhs-space-half);
-    min-width: 0;
+    display: contents;
 }
 .jhs-115-subdialog-card__title {
+    grid-area: title;
     color: var(--jhs-text);
     font-size: var(--jhs-font-size-sm);
     font-weight: var(--jhs-font-weight-semibold);
@@ -87,6 +89,7 @@ export const ONE115_SUBDIALOG_STYLES = `
     white-space: nowrap;
 }
 .jhs-115-subdialog-card__summary {
+    grid-area: summary;
     color: var(--jhs-text-muted);
     font-size: var(--jhs-font-size-xs);
     line-height: var(--jhs-line-height-tight);
@@ -95,6 +98,7 @@ export const ONE115_SUBDIALOG_STYLES = `
     white-space: nowrap;
 }
 .jhs-115-subdialog-card .jhs-btn {
+    grid-area: action;
     flex: 0 0 auto;
 }
 .jhs-115-subdialog {
@@ -169,8 +173,14 @@ export const ONE115_SUBDIALOG_STYLES = `
         gap: var(--jhs-space-1);
     }
     .jhs-115-subdialog-card {
+        display: flex;
         flex-direction: column;
         align-items: stretch;
+    }
+    .jhs-115-subdialog-card__copy {
+        display: grid;
+        gap: var(--jhs-space-half);
+        min-width: 0;
     }
     .jhs-115-subdialog-card .jhs-btn,
     .jhs-115-subdialog__footer > .jhs-btn {

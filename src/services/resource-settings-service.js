@@ -29,6 +29,35 @@ export const ONE115_ACTOR_MAX_RESULTS_MAX = 20;
 export const ONE115_ACTOR_ALIASES_MAX_LENGTH = 16000;
 export const ONE115_ACTOR_ORDER_ITEMS = Object.freeze(["actor", "manual", "custom"]);
 export const ONE115_ACTOR_ORDER_DEFAULT = "actor,manual,custom";
+export const ONE115_WEB_INFO_MODES = Object.freeze(["off", "compact", "standard", "full"]);
+export const ONE115_WEB_INFO_TARGETS = Object.freeze(["all", "video", "folder"]);
+export const ONE115_WEB_COVER_WIDTH_DEFAULT = 180;
+export const ONE115_WEB_COVER_WIDTH_MIN = 100;
+export const ONE115_WEB_COVER_WIDTH_MAX = 400;
+export const ONE115_WEB_STILLS_WIDTH_DEFAULT = 160;
+export const ONE115_WEB_STILLS_WIDTH_MIN = 80;
+export const ONE115_WEB_STILLS_WIDTH_MAX = 360;
+const ONE115_WEB_BOOL_KEYS = Object.freeze([
+    "enable115WebActressAvatar",
+    "enable115WebCoverHover",
+    "enable115WebContextMenu",
+    "enable115WebMenuMove",
+    "enable115WebMenuOrganize",
+    "enable115WebMenuSmartActor",
+    "enable115WebMenuRename",
+    "enable115WebMenuSubtitle",
+    "enable115WebMenuCover",
+    "enable115WebMenuJump",
+    "enable115WebMenuActions",
+    "enable115WebMoveTouchFolder",
+]);
+const ONE115_WEB_ALL_KEYS = Object.freeze([
+    "oneOneFiveWebInfoMode",
+    "oneOneFiveWebInfoTarget",
+    "oneOneFiveWebCoverWidth",
+    "oneOneFiveWebStillsWidth",
+    ...ONE115_WEB_BOOL_KEYS,
+]);
 const INVALID_115_DIR_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INVALID_115_ALIASES_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const INVALID_115_DIR_NAME_CHARS = /[\\:*?"<>|]/;
@@ -197,8 +226,18 @@ export function normalizeOneOneFiveActorOrder(value) {
 /** Normalize one canonical cloud setting before it reaches storage. */
 /** @param {string} key @param {unknown} value */
 export function normalizeCloudSetting(key, value) {
-    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten", "enable115OfflineScrape", "enable115ScrapeExtrafanart", "enable115ActorFolderMatch", "enable115ActorAutoSelect", "enable115ActorMergeFolder"].includes(key)) return parseBooleanSetting(value, false);
+    if (["enable123Offline", "enable115Offline", "enable115Match", "enable115LoginRedirect", "enable115OfflineOrganize", "enable115OfflineAutoOrganize", "enable115OfflineFlatten", "enable115OfflineScrape", "enable115ScrapeExtrafanart", "enable115ActorFolderMatch", "enable115ActorAutoSelect", "enable115ActorMergeFolder", ...ONE115_WEB_BOOL_KEYS].includes(key)) return parseBooleanSetting(value, false);
     if (key === "enable115ScrapeThumb" || key === "enable115ActorParseInfo") return parseBooleanSetting(value, true);
+    if (key === "oneOneFiveWebInfoMode") return ONE115_WEB_INFO_MODES.includes(String(value)) ? String(value) : "off";
+    if (key === "oneOneFiveWebInfoTarget") return ONE115_WEB_INFO_TARGETS.includes(String(value)) ? String(value) : "all";
+    if (key === "oneOneFiveWebCoverWidth") {
+        if (value == null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")) return ONE115_WEB_COVER_WIDTH_DEFAULT;
+        return parseFiniteNumberSetting(value, ONE115_WEB_COVER_WIDTH_DEFAULT, { min: ONE115_WEB_COVER_WIDTH_MIN, max: ONE115_WEB_COVER_WIDTH_MAX });
+    }
+    if (key === "oneOneFiveWebStillsWidth") {
+        if (value == null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")) return ONE115_WEB_STILLS_WIDTH_DEFAULT;
+        return parseFiniteNumberSetting(value, ONE115_WEB_STILLS_WIDTH_DEFAULT, { min: ONE115_WEB_STILLS_WIDTH_MIN, max: ONE115_WEB_STILLS_WIDTH_MAX });
+    }
     if (key === "offlineProviderMode") return ["ask", "123", "115"].includes(String(value)) ? String(value) : "ask";
     if (key === "oneOneFiveConcurrency") return parseFiniteNumberSetting(value, 6, { min: 1, max: 10 });
     if (key === "oneOneFiveCacheMinutes") return parseFiniteNumberSetting(value, 60, { min: 1, max: 1440 });
@@ -362,6 +401,22 @@ export class ResourceSettingsService {
             enable115ActorParseInfo: parseBooleanSetting(settings.enable115ActorParseInfo, true),
             oneOneFiveActorAliases: readSafe(() => normalizeOneOneFiveActorAliases(settings.oneOneFiveActorAliases), ""),
             oneOneFiveActorOrder: readSafe(() => normalizeOneOneFiveActorOrder(settings.oneOneFiveActorOrder), ONE115_ACTOR_ORDER_DEFAULT),
+            oneOneFiveWebInfoMode: normalizeCloudSetting("oneOneFiveWebInfoMode", settings.oneOneFiveWebInfoMode),
+            oneOneFiveWebInfoTarget: normalizeCloudSetting("oneOneFiveWebInfoTarget", settings.oneOneFiveWebInfoTarget),
+            oneOneFiveWebCoverWidth: normalizeCloudSetting("oneOneFiveWebCoverWidth", settings.oneOneFiveWebCoverWidth),
+            oneOneFiveWebStillsWidth: normalizeCloudSetting("oneOneFiveWebStillsWidth", settings.oneOneFiveWebStillsWidth),
+            enable115WebActressAvatar: parseBooleanSetting(settings.enable115WebActressAvatar, false),
+            enable115WebCoverHover: parseBooleanSetting(settings.enable115WebCoverHover, false),
+            enable115WebContextMenu: parseBooleanSetting(settings.enable115WebContextMenu, false),
+            enable115WebMenuMove: parseBooleanSetting(settings.enable115WebMenuMove, false),
+            enable115WebMenuOrganize: parseBooleanSetting(settings.enable115WebMenuOrganize, false),
+            enable115WebMenuSmartActor: parseBooleanSetting(settings.enable115WebMenuSmartActor, false),
+            enable115WebMenuRename: parseBooleanSetting(settings.enable115WebMenuRename, false),
+            enable115WebMenuSubtitle: parseBooleanSetting(settings.enable115WebMenuSubtitle, false),
+            enable115WebMenuCover: parseBooleanSetting(settings.enable115WebMenuCover, false),
+            enable115WebMenuJump: parseBooleanSetting(settings.enable115WebMenuJump, false),
+            enable115WebMenuActions: parseBooleanSetting(settings.enable115WebMenuActions, false),
+            enable115WebMoveTouchFolder: parseBooleanSetting(settings.enable115WebMoveTouchFolder, false),
         };
     }
     async saveCloudSetting(/** @type {string} */ key, /** @type {unknown} */ value) {
@@ -380,6 +435,7 @@ export class ResourceSettingsService {
             "enable115ActorFolderMatch", "oneOneFiveActorFolderRoot", "oneOneFiveActorCustomDir",
             "enable115ActorAutoSelect", "enable115ActorMergeFolder", "oneOneFiveActorMaxResults",
             "enable115ActorParseInfo", "oneOneFiveActorAliases", "oneOneFiveActorOrder",
+            ...ONE115_WEB_ALL_KEYS,
         ])) {
             if (Object.hasOwn(value, key)) Object.assign(normalized, { [key]: normalizeCloudSetting(key, value[key]) });
         }

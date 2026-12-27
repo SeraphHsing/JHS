@@ -251,6 +251,7 @@ export const FULL_SETTINGS_STYLES = `
     .jhs-settings-searching .jhs-setting-body { overflow:auto; scrollbar-gutter:stable; }
 
     .jhs-setting-body-inner { width:100%; max-width:640px; margin-inline:auto; }
+    @media (min-width:768px) { #cloud-panel .jhs-setting-body-inner { max-width:min(780px, 100%); } }
     .jhs-setting-layout .jhs-setting-search-feedback {
         box-sizing:border-box; width:100%; max-width:calc(640px + 2 * var(--jhs-setting-panel-inset)); margin-inline:auto;
         padding:var(--jhs-space-3) var(--jhs-setting-panel-inset) 0;

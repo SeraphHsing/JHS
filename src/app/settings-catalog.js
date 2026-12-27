@@ -35,6 +35,14 @@ import {
     ONE115_ACTOR_MAX_RESULTS_MAX,
     ONE115_ACTOR_MAX_RESULTS_MIN,
     ONE115_ACTOR_ORDER_DEFAULT,
+    ONE115_WEB_COVER_WIDTH_DEFAULT,
+    ONE115_WEB_COVER_WIDTH_MAX,
+    ONE115_WEB_COVER_WIDTH_MIN,
+    ONE115_WEB_INFO_MODES,
+    ONE115_WEB_INFO_TARGETS,
+    ONE115_WEB_STILLS_WIDTH_DEFAULT,
+    ONE115_WEB_STILLS_WIDTH_MAX,
+    ONE115_WEB_STILLS_WIDTH_MIN,
     ONE115_PLAYER_MODES,
     ONE115_SEARCH_SCOPE_MODES,
     SUBTITLE_LANG_SUFFIXES,
@@ -468,4 +476,68 @@ export function registerDefaultSettings(registry) {
             return true;
         },
     });
+
+    // ---- 115 站内增强（UI-02④ 二级弹窗承载，不平铺主设置页） ----
+    registry.register({
+        key: "oneOneFiveWebInfoMode", owner: "One115WebFeature", label: "信息卡展示模式",
+        description: "控制 115.com 列表页作品信息卡显示密度（默认关闭）",
+        type: "select", defaultValue: "off", effect: "live", surfaces: [], section: "cloud",
+        options: Object.freeze([
+            { value: "off", label: "关闭" },
+            { value: "compact", label: "精简" },
+            { value: "standard", label: "标准" },
+            { value: "full", label: "完整" },
+        ]),
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveWebInfoMode", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "string" && ONE115_WEB_INFO_MODES.includes(value),
+    });
+    registry.register({
+        key: "oneOneFiveWebInfoTarget", owner: "One115WebFeature", label: "信息卡作用范围",
+        description: "指定 115.com 信息卡仅作用于全部条目、仅视频或仅文件夹",
+        type: "select", defaultValue: "all", effect: "live", surfaces: [], section: "cloud",
+        options: Object.freeze([
+            { value: "all", label: "全部" },
+            { value: "video", label: "仅视频" },
+            { value: "folder", label: "仅文件夹" },
+        ]),
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveWebInfoTarget", value),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "string" && ONE115_WEB_INFO_TARGETS.includes(value),
+    });
+    registry.register({
+        key: "oneOneFiveWebCoverWidth", owner: "One115WebFeature", label: "信息卡封面宽度",
+        description: `115.com 信息卡封面宽度（${ONE115_WEB_COVER_WIDTH_MIN}–${ONE115_WEB_COVER_WIDTH_MAX} px）`,
+        type: "number", defaultValue: ONE115_WEB_COVER_WIDTH_DEFAULT, min: ONE115_WEB_COVER_WIDTH_MIN, max: ONE115_WEB_COVER_WIDTH_MAX, step: 10, integer: true,
+        effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveWebCoverWidth", value),
+        validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= ONE115_WEB_COVER_WIDTH_MIN && Number(value) <= ONE115_WEB_COVER_WIDTH_MAX,
+    });
+    registry.register({
+        key: "oneOneFiveWebStillsWidth", owner: "One115WebFeature", label: "信息卡剧照宽度",
+        description: `115.com 信息卡剧照宽度（${ONE115_WEB_STILLS_WIDTH_MIN}–${ONE115_WEB_STILLS_WIDTH_MAX} px）`,
+        type: "number", defaultValue: ONE115_WEB_STILLS_WIDTH_DEFAULT, min: ONE115_WEB_STILLS_WIDTH_MIN, max: ONE115_WEB_STILLS_WIDTH_MAX, step: 10, integer: true,
+        effect: "live", surfaces: [], section: "cloud",
+        normalize: (/** @type {unknown} */ value) => normalizeCloudSetting("oneOneFiveWebStillsWidth", value),
+        validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= ONE115_WEB_STILLS_WIDTH_MIN && Number(value) <= ONE115_WEB_STILLS_WIDTH_MAX,
+    });
+    for (const [key, label, description] of /** @type {Array<[string, string, string]>} */ ([
+        ["enable115WebActressAvatar", "演员文件夹圆形头像", "在纯演员名文件夹图标位显示圆形头像"],
+        ["enable115WebCoverHover", "悬浮封面大图预览", "悬停 115.com 列表封面或名称时预览大图"],
+        ["enable115WebContextMenu", "启用 115 右键增强菜单", "在 115.com 右键浮层中挂载 JHS 增强动作总开关"],
+        ["enable115WebMenuMove", "右键：移动并合并", "显示移动并合并文件夹右键动作"],
+        ["enable115WebMenuOrganize", "右键：按模板整理", "显示 5 模式按模板整理右键动作"],
+        ["enable115WebMenuSmartActor", "右键：智能演员归档", "显示智能演员归档右键动作"],
+        ["enable115WebMenuRename", "右键：规范改名", "显示规范改名与对比导出右键动作"],
+        ["enable115WebMenuSubtitle", "右键：传字幕", "显示单视频锁定传字幕右键动作"],
+        ["enable115WebMenuCover", "右键：传伴生封面", "显示伴生封面上传右键动作"],
+        ["enable115WebMenuJump", "右键：外站跳转", "显示 JavDB/JavBus/FC2 等外站跳转动作"],
+        ["enable115WebMenuActions", "右键：预告与预览图", "显示预告片与预览图快捷动作"],
+        ["enable115WebMoveTouchFolder", "移动并合并时触碰文件夹", "移动并合并时创建/删除临时文件以更新文件夹时间（默认关）"],
+    ])) {
+        registry.register({
+            key, owner: "One115WebFeature", label, description,
+            type: "boolean", defaultValue: false, effect: "live", surfaces: [], section: "cloud",
+            normalize: (/** @type {unknown} */ value) => normalizeCloudSetting(key, value),
+            validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+        });
+    }
 }

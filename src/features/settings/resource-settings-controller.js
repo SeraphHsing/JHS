@@ -9,6 +9,7 @@ import { open115FolderPicker } from "../../ui/detail/one115-folder-picker.js";
 import { ensureOne15ActorSubdialogRegistered } from "../../ui/settings/one115-actor-subdialog.js";
 import { ensureOne15OrganizeSubdialogRegistered } from "../../ui/settings/one115-organize-subdialog.js";
 import { ensureOne15ScrapeSubdialogRegistered } from "../../ui/settings/one115-scrape-subdialog.js";
+import { ensureOne15WebSubdialogRegistered } from "../../ui/settings/one115-web-subdialog.js";
 import { createOne115SubdialogEntriesHost, ensureOne115SubdialogStyles, getRegisteredOne15SubdialogEntries, openOne115Subdialog } from "../../ui/settings/one115-subdialogs.js";
 import { bindSettingRows, enhanceSettingRows, renderSettingRow } from "../../ui/settings/setting-control-renderer.js";
 import { acquireButtonBusy } from "../../core/button-busy.js";
@@ -256,6 +257,7 @@ export function renderCloudSettings(owner, root, cloud) {
     ensureOne15ActorSubdialogRegistered({
         pickFolder: (context) => openActorFolderPicker(owner, doc, context),
     });
+    ensureOne15WebSubdialogRegistered();
     ensureOne115SubdialogStyles(doc, owner._settingsDialog?.scope);
     const registry = owner.getRuntimeService("settingsRegistry"), settings = owner.fullSettings;
     const descriptors = registry.list({ surfaces: [ "full" ] }).filter((/** @type {any} */ descriptor) => descriptor.section === "cloud");

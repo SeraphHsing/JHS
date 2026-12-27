@@ -334,7 +334,7 @@ describe("PR 4 Lane 3B: 115 actor folders & folder pins app/settings wiring", ()
             expect(root.find("#cloud-settings-catalog .jhs-setting-row")).toHaveLength(14);
             expect(root.find('[data-jhs-cloud-group="115"] .jhs-setting-row')).toHaveLength(12);
             const gridCards = root.find(".jhs-115-subdialog-grid [data-jhs-115-subdialog]");
-            expect(gridCards.toArray().map((el) => el.getAttribute("data-jhs-115-subdialog"))).toEqual(["organize", "scrape", ONE115_ACTOR_SUBDIALOG_ID]);
+            expect(gridCards.toArray().map((el) => el.getAttribute("data-jhs-115-subdialog"))).toEqual(["organize", "scrape", ONE115_ACTOR_SUBDIALOG_ID, "web"]);
 
             // Open actor subdialog.
             root.find(`[data-jhs-115-subdialog="${ONE115_ACTOR_SUBDIALOG_ID}"]`).trigger("click");

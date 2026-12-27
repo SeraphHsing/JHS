@@ -24,6 +24,9 @@ import { OneOneFiveActorFolderService } from "../services/one-one-five-actor-fol
 import { OneOneFiveFolderPinsService } from "../services/one-one-five-folder-pins-service.js";
 import { OneOneFiveOrganizeService } from "../services/one-one-five-organize-service.js";
 import { OneOneFiveScrapeService } from "../services/one-one-five-scrape-service.js";
+import { One115WebSummaryService } from "../services/one-one-five-web-summary-service.js";
+import { ONE115_WEB_READONLY_PROJECTION_KEYS, ONE115_WEB_WRITABLE_KEY_SET, One115WebSettingsBridge, extractRemoteWritablePatch } from "../services/one-one-five-web-settings-bridge.js";
+import { applyThemeMode } from "../core/theme.js";
 import { OfflineService } from "../services/offline-service.js";
 import { OfflineSubmissionReceiptService } from "../services/offline-submission-receipt-service.js";
 import { MediaLibraryService } from "../services/media-library-service.js";
@@ -157,8 +160,38 @@ export function createAppContext(runtime) {
     mutationCoordinator.beforeMutation = syncState.recoverBeforeMutation;
     storage.beforeWrite = key => syncState.capture(key);
     const keywordRules = platform.keywordRules ?? new KeywordRulesService({ storage, coordinator: mutationCoordinator, state });
+    const isOne15Site = runtime.site === "one115";
+    const hasGmSettingsStore = typeof storage?.getValue === "function" && typeof storage?.setValue === "function";
+    const one115WebSummary = platform.one115WebSummary ?? new One115WebSummaryService({ storage, logger: feedback.clog });
+    const one115WebSettingsBridge = platform.one115WebSettingsBridge ?? new One115WebSettingsBridge({ storage, logger: feedback.clog });
+    const canSyncOne15Bridge = Boolean(platform.one115WebSettingsBridge || hasGmSettingsStore);
+    /** @param {unknown} snapshot @param {{ changedNames?: Iterable<string>, bumpEpoch?: boolean }} [options] */
+    const projectMainSettings = (snapshot, options) => {
+        if (isOne15Site || !canSyncOne15Bridge) return;
+        try {
+            const source = snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
+                ? /** @type {Record<string, unknown>} */ (snapshot)
+                : {};
+            /** @type {Record<string, unknown>} */
+            const enriched = { ...source };
+            for (const key of ONE115_WEB_READONLY_PROJECTION_KEYS) {
+                if (Object.hasOwn(enriched, key) && enriched[key] !== undefined) continue;
+                const defaultValue = settingsRegistry.get(key)?.defaultValue;
+                if (defaultValue !== undefined) enriched[key] = defaultValue;
+            }
+            const result = one115WebSettingsBridge.projectFromMain(enriched, options);
+            if (result && result.ok === false && result.reason === "conflict") {
+                diagnostics.recordError({ source: "one115-web-bridge", message: "设置桥 CAS 重试耗尽，已保留远端最新值" });
+            }
+        } catch (error) {
+            diagnostics.recordError({ source: "one115-web-bridge", message: "向 115 设置桥投影主站设置失败", error });
+        }
+    };
     const backup = platform.backup ?? new PortableBackupService({
         storage, coordinator: mutationCoordinator, state, sync: syncState, settings, logger: feedback.clog,
+        onAfterImport: isOne15Site || !canSyncOne15Bridge ? undefined : ({ snapshot }) => {
+            projectMainSettings(snapshot, { bumpEpoch: true });
+        },
     });
     const sharedProfile = new WebDavSharedProfile({ credential, storage, origin: globalThis.location?.origin || "", readLegacy: () => settings.runExclusive(() => webdav.readProfileWithoutLock()) });
     webdav.sharedProfile = sharedProfile;
@@ -172,6 +205,63 @@ export function createAppContext(runtime) {
         const trusted = settings.snapshot().trustedLocalOrigins;
         urlPolicy.replaceLocalOrigins(Array.isArray(trusted) ? trusted : []);
     });
+    if (!isOne15Site && canSyncOne15Bridge) {
+        let coldStartProjected = false;
+        if (typeof settings.load === "function") {
+            const rawLoad = settings.load.bind(settings);
+            settings.load = async (/** @type {string} */ key = "setting") => {
+                const loaded = await rawLoad(key);
+                coldStartProjected = true;
+                projectMainSettings(loaded);
+                return loaded;
+            };
+        }
+        if (typeof settings.runExclusive === "function") {
+            const rawRunExclusive = settings.runExclusive.bind(settings);
+            settings.runExclusive = async (/** @type {() => any} */ operation, /** @type {string} */ key = "setting") => {
+                const result = await rawRunExclusive(operation, key);
+                if (!coldStartProjected) {
+                    coldStartProjected = true;
+                    projectMainSettings(settings.snapshot());
+                }
+                return result;
+            };
+        }
+        rootScope.listen(settings, "settings.changed", (/** @type {any} */ event) => {
+            const names = /** @type {readonly string[] | undefined} */ (event.detail?.names) ?? [];
+            const snapshot = event.detail?.snapshot ?? settings.snapshot();
+            projectMainSettings(snapshot, { changedNames: names });
+        });
+        one115WebSettingsBridge.subscribe((/** @type {any} */ event) => {
+            if (!event.remote || event.cleared || event.readonlyLocked) return;
+            const rawPatch = extractRemoteWritablePatch(event.writable);
+            const current = settings.snapshot();
+            /** @type {Record<string, any>} */
+            const patch = {};
+            for (const [key, value] of Object.entries(rawPatch)) {
+                if (!ONE115_WEB_WRITABLE_KEY_SET.has(key)) continue;
+                const descriptor = settingsRegistry.get(key);
+                if (!descriptor) continue;
+                const currentValue = Object.hasOwn(current, key) ? current[key] : descriptor.defaultValue;
+                if (Object.is(currentValue, value) || (Array.isArray(currentValue) && Array.isArray(value) && currentValue.length === value.length && currentValue.every((item, idx) => Object.is(item, value[idx])))) continue;
+                patch[key] = value;
+            }
+            if (!Object.keys(patch).length) return;
+            void one115WebSettingsBridge.withRemoteApplySuppressed(() => settings.patch(patch))
+                .catch((/** @type {unknown} */ error) => diagnostics.recordError({ source: "one115-web-bridge", message: "同步 115 站内设置回主站失败", error }));
+        }, rootScope);
+    } else if (isOne15Site && canSyncOne15Bridge) {
+        one115WebSettingsBridge.subscribe((/** @type {any} */ event) => {
+            if (event.cleared) {
+                applyThemeMode("light");
+                return;
+            }
+            if (event.readonlyLocked) return;
+            if (event.changedNames.includes("themeMode")) {
+                applyThemeMode(event.projection?.themeMode);
+            }
+        }, rootScope);
+    }
     if (runtime.eventBus) rootScope.addCleanup(runtime.eventBus.on("settings-changed", async (/** @type {any} */ _payload, /** @type {any} */ event) => {
         // Remote tabs must refresh; local legacy writes (source === "legacy") also refresh because they bypassed
         // this SettingsService. Local service writes already updated the snapshot, so they are skipped.
@@ -280,7 +370,7 @@ export function createAppContext(runtime) {
         .register(SERVICE.clipboard, clipboard).register(SERVICE.domUi, domUi).register(SERVICE.keywordRules, keywordRules).register(SERVICE.profile, profile)
         .register(SERVICE.state, state).register(SERVICE.storageMutation, mutationCoordinator).register(SERVICE.busImageLayout, busImageLayout).register(SERVICE.events, runtime.eventBus)
         .register(SERVICE.movie, movie).register(SERVICE.actressInfo, actressInfo).register(SERVICE.detailContent, Object.freeze({ review, related })).register(SERVICE.magnet, magnet)
-        .register(SERVICE.screenshot, screenshot).register(SERVICE.offline, Object.freeze({ api: offline, match: one115Match, organize: one115Organize, scrape: one115Scrape, actorFolders: one115ActorFolders, folderPins: one115FolderPins, receipts: offlineSubmissionReceipts, pan123Credential, tasks: offlineTasks }))
+        .register(SERVICE.screenshot, screenshot).register(SERVICE.offline, Object.freeze({ api: offline, match: one115Match, organize: one115Organize, scrape: one115Scrape, actorFolders: one115ActorFolders, folderPins: one115FolderPins, webSummary: one115WebSummary, webSettingsBridge: one115WebSettingsBridge, receipts: offlineSubmissionReceipts, pan123Credential, tasks: offlineTasks }))
         .register(SERVICE.translation, translation).register(SERVICE.subtitle, Object.freeze({ search: subtitle, upload: subtitleUpload })).register(SERVICE.account, account)
         .register(REGISTRY.integration, integrations);
     if (runtime.hostAdapter) container.register(PORT.host, runtime.hostAdapter);
@@ -296,5 +386,5 @@ export function createAppContext(runtime) {
             void features.reconcileConfiguration(settings.snapshot()).catch(error => diagnostics.recordError(error));
         }
     });
-    return Object.freeze({ rootScope, feedback, container, ports: Object.freeze({ navigationPort: navigation, httpPort, storagePort, dialogPort: dialog, stylePort: styles }), services: Object.freeze({ backgroundWork, diagnostics, urlPolicy, navigation, http, storage, webdav, webdavSync, privacy, mediaLibrary, javdbLists, movieSelection, credential, pan123Credential, dialog, styles, settings, resourceSettings, notifications, clipboard, domUi, cache, keywordRules, backup, syncState, profile, state, storageMutation: mutationCoordinator, busImageLayout, movie, actressInfo, review, related, magnet, screenshot, translation, subtitle, subtitleUpload, account, offline, one115Match, one115Organize, one115Scrape, one115ActorFolders, one115FolderPins, offlineSubmissionReceipts }), registries: Object.freeze({ commands, integrations, settings: settingsRegistry, features }) });
+    return Object.freeze({ rootScope, feedback, container, ports: Object.freeze({ navigationPort: navigation, httpPort, storagePort, dialogPort: dialog, stylePort: styles }), services: Object.freeze({ backgroundWork, diagnostics, urlPolicy, navigation, http, storage, webdav, webdavSync, privacy, mediaLibrary, javdbLists, movieSelection, credential, pan123Credential, dialog, styles, settings, resourceSettings, notifications, clipboard, domUi, cache, keywordRules, backup, syncState, profile, state, storageMutation: mutationCoordinator, busImageLayout, movie, actressInfo, review, related, magnet, screenshot, translation, subtitle, subtitleUpload, account, offline, one115Match, one115Organize, one115Scrape, one115ActorFolders, one115FolderPins, one115WebSummary, one115WebSettingsBridge, offlineSubmissionReceipts }), registries: Object.freeze({ commands, integrations, settings: settingsRegistry, features }) });
 }
