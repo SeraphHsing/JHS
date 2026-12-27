@@ -348,6 +348,7 @@ describe("list card magnet and subtitle quick buttons", () => {
                     patch: vi.fn(async () => {}),
                 })
                 .register(SERVICE.events, { on: () => () => {}, emit: vi.fn() })
+                .register(SERVICE.whatslink, { preview: vi.fn() })
                 .register(SERVICE.busImageLayout, { attach: () => () => {} })
                 .register(SERVICE.screenshot, { resolvePreview: vi.fn(async () => null) })
                 .register(SERVICE.movie, { externalSiteOrigin: (k) => `https://${k}.example.test`, providerOrigin: () => "https://123av.example.test" });
@@ -425,7 +426,8 @@ describe("list card magnet and subtitle quick buttons", () => {
                 }))
                 .register(SERVICE.offline, { api: {}, receipts: {}, pan123Credential: { startTokenSync: vi.fn(), getStoredToken: vi.fn(async () => "") } })
                 .register(SERVICE.state, {})
-                .register(SERVICE.events, { on: () => () => {} });
+                .register(SERVICE.events, { on: () => () => {} })
+                .register(SERVICE.whatslink, { preview: vi.fn() });
             const runtime = new FeatureRuntime({ container, commands, diagnostics, disabled, site: "javdb", route: "list" });
             runtime.register(externalBridgeManifest);
             runtime.register(magnetDialogManifest);
@@ -491,7 +493,8 @@ describe("list card magnet and subtitle quick buttons", () => {
                 .register(SERVICE.settings, Object.assign(settings, { get: vi.fn(async () => undefined), set: vi.fn(async () => {}) }))
                 .register(SERVICE.offline, { api: {}, receipts: {}, pan123Credential: { startTokenSync: vi.fn(), getStoredToken: vi.fn(async () => "") } })
                 .register(SERVICE.state, {})
-                .register(SERVICE.events, { on: () => () => {} });
+                .register(SERVICE.events, { on: () => () => {} })
+                .register(SERVICE.whatslink, { preview: vi.fn() });
             const runtime = new FeatureRuntime({ container, commands, diagnostics, disabled: [], site: "javdb", route: "detail" });
             runtime.register(externalBridgeManifest);
             runtime.register(magnetDialogManifest);
@@ -784,7 +787,8 @@ describe("list card magnet and subtitle quick buttons", () => {
             .register(SERVICE.settings, Object.assign(settings, { get: vi.fn(async () => undefined), set: vi.fn(async () => {}) }))
             .register(SERVICE.offline, { api: {}, receipts: {}, pan123Credential: { startTokenSync: vi.fn(), getStoredToken: vi.fn(async () => "") } })
             .register(SERVICE.state, {})
-            .register(SERVICE.events, { on: () => () => {} });
+            .register(SERVICE.events, { on: () => () => {} })
+            .register(SERVICE.whatslink, { preview: vi.fn() });
         const runtime = new FeatureRuntime({ container, commands, diagnostics, disabled: [], site: "javdb", route: "detail" });
         runtime.register(externalBridgeManifest);
         runtime.register(magnetDialogManifest);

@@ -2,15 +2,21 @@
 
 import { escapeHtml } from "../../core/constants.js";
 import { openOwnedDialog } from "../../core/dialog-shell.js";
+import { parseBooleanSetting } from "../../core/feature-helpers.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { canonicalSubmissionResource, normalizeMagnetKey } from "../../core/magnet-model.js";
 import { calcMagnetScore } from "../../core/magnet-quality.js";
 import { createMovieContext, normalizeMovieContext } from "../../core/movie-context.js";
 import { renderStateView } from "../../core/ui-primitives.js";
+import { classifyWhatsLinkError } from "../../core/whatslink-protocol.js";
 import { MagnetService } from "../../services/magnet-service.js";
 import { MagnetSourceRegistry, applyMagnetRules, parseNativeMagnets } from "../../services/magnet-source-registry.js";
 import { BUILT_IN_NATIVE_MAGNET_SOURCES, ResourceSettingsService } from "../../services/resource-settings-service.js";
 import { MagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
+import {
+    createWhatsLinkActionButton,
+    createWhatsLinkPreviewController,
+} from "../../ui/detail/whatslink-preview-dialog.js";
 
 /** @typedef {any} JQueryHandle */
 /** @typedef {{ id: string, name: string, enabled?: boolean, applicable?: boolean, priority?: number, baseUrl?: string, [key: string]: any }} MagnetSource */
@@ -46,7 +52,7 @@ function encodeSelectedPref(selected, available) {
 }
 
 export class MagnetHubController {
-    /** @param {{storage: any, http: any, magnet: any, resourceSettings: any, settings?: any, submissionReceipts?: any, events?: any, scope: LifecycleScope, site: string, jquery: (value: any) => JQueryHandle, clipboard: any, dialog?: any, ui?: any, notifications?: any, diagnostics?: any, document?: Document, window?: Window}} options */
+    /** @param {{storage: any, http: any, magnet: any, resourceSettings: any, settings?: any, submissionReceipts?: any, events?: any, whatslink?: any, openImageViewer?: (source: any, alt?: string, options?: Record<string, any>) => any, scope: LifecycleScope, site: string, jquery: (value: any) => JQueryHandle, clipboard: any, dialog?: any, ui?: any, notifications?: any, diagnostics?: any, document?: Document, window?: Window}} options */
     constructor(options) {
         this.storage = options.storage;
         this.http = options.http;
@@ -57,6 +63,7 @@ export class MagnetHubController {
         this.clipboard = options.clipboard;
         this.dialog = options.dialog;
         this.ui = options.ui;
+        this.openImageViewer = typeof options.openImageViewer === "function" ? options.openImageViewer : undefined;
         this.notifications = options.notifications;
         this.diagnostics = options.diagnostics;
         this.document = options.document ?? globalThis.document;
@@ -65,6 +72,7 @@ export class MagnetHubController {
         this.settings = options.settings;
         this.submissionReceipts = options.submissionReceipts ?? null;
         this.events = options.events ?? null;
+        this.whatslink = options.whatslink ?? null;
         this.managedByFeature = true;
         this.runtimeStatus = "managed-feature";
         /** @type {MagnetSourceRegistry} */
@@ -546,6 +554,48 @@ export class MagnetHubController {
         let ws = null;
         const isActive = options.isActive ?? input?.isActive;
         const { proxyService, receiptSet } = this._attachReceiptSync(() => ws, service, mountScope, isActive);
+        const isWhatsLinkEnabled = () => parseBooleanSetting(this.settings?.snapshot?.()?.enableWhatsLinkCheck, false);
+        const previewController = this.whatslink && this.dialog
+            ? createWhatsLinkPreviewController({
+                whatslink: this.whatslink,
+                dialog: this.dialog,
+                jquery: this.jquery,
+                ...(this.openImageViewer ? { openImageViewer: this.openImageViewer } : {}),
+                scope: mountScope,
+                document: this.document,
+                window: this.window,
+            })
+            : null;
+        if (previewController) {
+            mountScope.addCleanup(() => previewController.dispose());
+        }
+        /** @param {MagnetResult} rec @param {HTMLElement} extraSlot */
+        const renderExtraActions = (rec, extraSlot) => {
+            if (!isWhatsLinkEnabled() || !rec?.magnet) return;
+            const btn = createWhatsLinkActionButton(rec.magnet, {
+                compact: true,
+                doc: this.document,
+                onPreview: (rawLink, { trigger }) => {
+                    if (!previewController) return;
+                    const titleHint = typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : undefined;
+                    Promise.resolve(previewController.open(rawLink, {
+                        trigger,
+                        ...(titleHint ? { titleHint } : {}),
+                    })).catch((/** @type {unknown} */ error) => {
+                        const info = classifyWhatsLinkError(error);
+                        this.diagnostics?.recordError?.({
+                            source: "magnet-hub",
+                            code: info.code,
+                            ...(typeof info.status === "number" ? { status: info.status } : {}),
+                        });
+                        if (info.code !== "ABORTED") {
+                            this.notifications?.error?.("验车预览打开失败，请重试");
+                        }
+                    });
+                },
+            });
+            if (btn) extraSlot.append(btn);
+        };
 
         ws = new MagnetWorkspace({
             container: container[0],
@@ -566,6 +616,7 @@ export class MagnetHubController {
             settings: runtimeSettings,
             offlineEnabled: this.offlineEnabled(),
             receiptSet,
+            renderExtraActions,
             onCopy: (/** @type {MagnetResult} */ rec) => this.clipboard?.copyText?.("磁力链接", rec.magnet),
             onSortChange: (/** @type {string} */ nextSort) => this._persistSortMode(nextSort),
             autoStart: false,
@@ -585,6 +636,12 @@ export class MagnetHubController {
                         btn.setAttribute("aria-pressed", String(btn.getAttribute("data-sort") === nextSort));
                     }
                     ws.aggregateView.setState({ sort: nextSort });
+                }
+                if (names?.includes("enableWhatsLinkCheck")) {
+                    if (!isWhatsLinkEnabled()) {
+                        previewController?.cancel?.();
+                    }
+                    ws.refreshExtraActions();
                 }
             });
         }

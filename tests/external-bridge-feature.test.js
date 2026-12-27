@@ -11,14 +11,17 @@ describe("external bridge Feature ownership", () => {
     it("provides one scoped magnet capability to existing consumers and keeps the old bean alias", async () => {
         const feature = externalBridge;
         const scope = new LifecycleScope("feature:external-bridge");
-        const releaseStyle = vi.fn(), releaseBean = vi.fn();
+        const releaseMagnetStyle = vi.fn(), releaseWhatsLinkStyle = vi.fn(), releaseBean = vi.fn();
         const capabilities = new Map();
-        const style = { register: vi.fn(() => releaseStyle) };
+        const style = {
+            register: vi.fn((id) => (id === "jhs-whatslink-preview-ui" ? releaseWhatsLinkStyle : releaseMagnetStyle)),
+        };
         const diagnostics = { recordError: vi.fn() };
         let compatibilityBean;
         const result = await feature.activate({
             [PORT.style]: style, [SERVICE.storage]: {}, [SERVICE.http]: {}, [SERVICE.magnet]: {},
             [SERVICE.settings]: { snapshot: () => ({}) }, [SERVICE.clipboard]: {}, [SERVICE.domUi]: { jquery: vi.fn() },
+            [SERVICE.whatslink]: { preview: vi.fn() },
         }, {
             enabledContributions: ["detail.external-magnets"], scope, diagnostics,
             site: "javdb", provideCapability: (id, value) => { capabilities.set(id, value); scope.addCleanup(() => capabilities.delete(id)); },
@@ -30,9 +33,11 @@ describe("external bridge Feature ownership", () => {
         });
 
         expect(result.activeContributions).toEqual(["detail.external-magnets"]);
-        expect(style.register).toHaveBeenCalledOnce();
+        expect(style.register).toHaveBeenCalledTimes(2);
+        expect(style.register).toHaveBeenCalledWith("jhs-whatslink-preview-ui", expect.stringContaining(".jhs-whatslink-root"));
         expect(style.register).toHaveBeenCalledWith("jhs-detail-external-magnets-feature", expect.stringContaining(".jhs-magnet-dialog"));
-        const registeredCss = style.register.mock.calls[0][1];
+        const magnetRegisterCall = style.register.mock.calls.find(([id]) => id === "jhs-detail-external-magnets-feature");
+        const registeredCss = magnetRegisterCall?.[1] ?? "";
         expect(registeredCss).toContain(".magnet-container");
         expect(registeredCss).toContain(".jhs-magnet-view .magnet-result__body");
         expect(registeredCss).toContain(".jhs-magnet-view .magnet-copy .jhs-btn");
@@ -42,7 +47,8 @@ describe("external bridge Feature ownership", () => {
         expect(capabilities.get("detail.external-magnets")).toBe(compatibilityBean);
         expect(diagnostics.recordError).not.toHaveBeenCalled();
         scope.dispose();
-        expect(releaseStyle).toHaveBeenCalledOnce();
+        expect(releaseMagnetStyle).toHaveBeenCalledOnce();
+        expect(releaseWhatsLinkStyle).toHaveBeenCalledOnce();
         expect(releaseBean).toHaveBeenCalledOnce();
         expect(capabilities.has("detail.external-magnets")).toBe(false);
     });
