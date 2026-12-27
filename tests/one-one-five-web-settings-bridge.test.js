@@ -425,4 +425,146 @@ describe("One115WebSettingsBridge", () => {
         expect(eventBus.emit).toHaveBeenCalledWith("backup.imported", expect.objectContaining({ snapshot: { themeMode: "dark" }, snapshotSource: "auto-restore" }));
         expect(logger.warn).toHaveBeenCalled();
     });
+
+    it("notifies local subscribers synchronously with remote=false on effective patchWritable and avoids main-site ping-pong", () => {
+        const storage = createGmBus();
+        const web = new One115WebSettingsBridge({ storage, writerId: "web-1", now: () => 100 });
+        const webHandler = vi.fn();
+        web.subscribe(webHandler);
+
+        const first = web.patchWritable({ enable115WebCoverHover: true, oneOneFiveWebInfoMode: "full" });
+        expect(first.ok).toBe(true);
+        expect(first.noop).toBe(false);
+        expect(webHandler).toHaveBeenCalledTimes(1);
+        expect(webHandler.mock.calls[0][0]).toMatchObject({
+            cleared: false,
+            readonlyLocked: false,
+            remote: false,
+            epoch: 0,
+            seq: 0,
+            writable: expect.objectContaining({
+                enable115WebCoverHover: true,
+                oneOneFiveWebInfoMode: "full",
+            }),
+        });
+        expect(webHandler.mock.calls[0][0].changedNames).toEqual(
+            expect.arrayContaining(["enable115WebCoverHover", "oneOneFiveWebInfoMode"]),
+        );
+
+        // No-op patch must not trigger subscriber notification
+        const noopResult = web.patchWritable({ enable115WebCoverHover: true, oneOneFiveWebInfoMode: "full" });
+        expect(noopResult.ok).toBe(true);
+        expect(noopResult.noop).toBe(true);
+        expect(webHandler).toHaveBeenCalledTimes(1);
+
+        // Cross-origin main instance receives remote=true once and never echoes back into web
+        const main = new One115WebSettingsBridge({ storage, writerId: "main-1", now: () => 101 });
+        const mainProject = vi.fn();
+        main.subscribe((event) => {
+            if (!event.remote || event.cleared || event.readonlyLocked) return;
+            mainProject(event);
+        });
+        storage.emit(ONE115_WEB_SETTINGS_KEY, undefined, storage.store.get(ONE115_WEB_SETTINGS_KEY), true);
+        expect(mainProject).toHaveBeenCalledTimes(1);
+        expect(webHandler).toHaveBeenCalledTimes(1);
+
+        // Same-instance listener watching remote=true must ignore its own patchWritable (remote=false)
+        const localMainRemoteHandler = vi.fn();
+        main.subscribe((event) => {
+            if (!event.remote) return;
+            localMainRemoteHandler(event);
+        });
+        const localMainPatch = main.patchWritable({ enable115WebContextMenu: true });
+        expect(localMainPatch.ok).toBe(true);
+        expect(localMainPatch.noop).toBe(false);
+        expect(localMainRemoteHandler).not.toHaveBeenCalled();
+
+        // STALE_EPOCH failure must not notify subscribers
+        storage.store.set(ONE115_WEB_SETTINGS_KEY, {
+            ...storage.store.get(ONE115_WEB_SETTINGS_KEY),
+            epoch: 5,
+            seq: 0,
+            writerId: "other-writer",
+        });
+        const callsBeforeError = webHandler.mock.calls.length;
+        expect(() => web.patchWritable({ enable115WebMenuMove: true }, { expectedEpoch: 0 })).toThrow();
+        expect(webHandler).toHaveBeenCalledTimes(callsBeforeError);
+
+        // readonly-locked failure must not notify subscribers
+        storage.store.set(ONE115_WEB_SETTINGS_KEY, {
+            version: 99,
+            epoch: 9,
+            seq: 0,
+            writerId: "future",
+            writable: {},
+            projection: {},
+        });
+        expect(web.patchWritable({ enable115WebMenuOrganize: true })).toEqual({ ok: false, reason: "readonly-locked" });
+        expect(webHandler).toHaveBeenCalledTimes(callsBeforeError);
+    });
+
+    it("includes concurrently merged fields in changedNames on CAS retry and ignores stale out-of-order remote events", () => {
+        const storage = createGmBus();
+        const seed = new One115WebSettingsBridge({ storage, writerId: "seed", now: () => 10 });
+        seed.projectFromMain({ enable115WebContextMenu: false, enable115WebCoverHover: false });
+
+        const web = new One115WebSettingsBridge({ storage, writerId: "web-1", now: () => 20 });
+        // Prime local cache to seq:0 with both flags false
+        expect(web.read().seq).toBe(0);
+        const events = [];
+        web.subscribe((event) => events.push(event));
+
+        const baseSetValue = storage.setValue.getMockImplementation();
+        let intercepted = false;
+        storage.setValue.mockImplementation((key, value) => {
+            if (!intercepted && key === ONE115_WEB_SETTINGS_KEY) {
+                intercepted = true;
+                // Concurrent remote writer lands seq:1 with enable115WebContextMenu:true while Attempt 1 writes
+                const remoteWinner = {
+                    ...structuredClone(value),
+                    epoch: 0,
+                    seq: 1,
+                    writerId: "peer-1",
+                    writable: {
+                        ...value.writable,
+                        enable115WebContextMenu: true,
+                        enable115WebCoverHover: false,
+                    },
+                };
+                storage.store.set(key, remoteWinner);
+                return;
+            }
+            baseSetValue(key, value);
+        });
+
+        const result = web.patchWritable({ enable115WebCoverHover: true });
+        expect(result.ok).toBe(true);
+        expect(result.merged).toBe(true);
+        expect(result.seq).toBe(2);
+        expect(events).toHaveLength(1);
+        expect(events[0].remote).toBe(false);
+        expect(events[0].seq).toBe(2);
+        expect(events[0].changedNames).toEqual(
+            expect.arrayContaining(["enable115WebContextMenu", "enable115WebCoverHover"]),
+        );
+        expect(events[0].writable.enable115WebContextMenu).toBe(true);
+        expect(events[0].writable.enable115WebCoverHover).toBe(true);
+
+        // Delayed out-of-order seq:1 remote broadcast carrying stale hover:false must be dropped
+        const staleRecord = {
+            ...structuredClone(storage.store.get(ONE115_WEB_SETTINGS_KEY)),
+            epoch: 0,
+            seq: 1,
+            writerId: "peer-1",
+            writable: {
+                ...storage.store.get(ONE115_WEB_SETTINGS_KEY).writable,
+                enable115WebContextMenu: true,
+                enable115WebCoverHover: false,
+            },
+        };
+        storage.emit(ONE115_WEB_SETTINGS_KEY, undefined, staleRecord, true);
+        expect(events).toHaveLength(1);
+        expect(web.getMergedSnapshot().enable115WebContextMenu).toBe(true);
+        expect(web.getMergedSnapshot().enable115WebCoverHover).toBe(true);
+    });
 });

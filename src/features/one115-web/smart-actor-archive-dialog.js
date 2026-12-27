@@ -741,7 +741,7 @@ export async function open115SmartActorArchiveDialog(options) {
         if (closed) return;
         closed = true;
         activeAbort?.abort();
-        if (layerId !== undefined) {
+        if (layerId != null) {
             dialogScope.dispose();
         } else {
             root.remove();
@@ -767,13 +767,26 @@ export async function open115SmartActorArchiveDialog(options) {
     renderRows();
 
     if (dialog && typeof dialog.open === "function" && jquery) {
-        layerId = openOwnedDialog(dialog, dialogScope, {
+        if (document.body) {
+            root.style.display = "none";
+            document.body.append(root);
+        }
+        const safeDialog = {
+            open: (/** @type {any} */ opts) => dialog.open(opts),
+            close: (/** @type {any} */ id) => { if (id != null) return dialog.close(id); },
+        };
+        layerId = openOwnedDialog(safeDialog, dialogScope, {
             title: "智能演员归档",
+            type: 1,
             content: jquery(root),
             root,
             area: ui?.getDialogArea ? ui.getDialogArea("lg") : ["760px", "640px"],
             ui,
+            success: () => {
+                root.style.display = "";
+            },
             end: () => {
+                root.remove();
                 if (!closed) {
                     closed = true;
                     activeAbort?.abort();
@@ -781,6 +794,11 @@ export async function open115SmartActorArchiveDialog(options) {
                 }
             },
         });
+        if (layerId == null) {
+            closed = true;
+            dialogScope.dispose();
+            root.remove();
+        }
     } else if (document.body) {
         document.body.append(root);
     }

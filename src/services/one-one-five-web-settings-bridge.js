@@ -266,8 +266,12 @@ export class One115WebSettingsBridge {
     /** @type {any} */
     #listenerHandle;
 
-    /** @returns {{ readonlyLocked: boolean, status: "empty" | "ok" | "invalid" | "unsupported", epoch: number, seq: number, writerId: string, updatedAt: number, writable: SettingsMap, projection: SettingsMap }} */
-    #loadState() {
+    /**
+     * @param {{ updateCache?: boolean }} [options]
+     * @returns {{ readonlyLocked: boolean, status: "empty" | "ok" | "invalid" | "unsupported", epoch: number, seq: number, writerId: string, updatedAt: number, writable: SettingsMap, projection: SettingsMap }}
+     */
+    #loadState(options = {}) {
+        const updateCache = options.updateCache !== false;
         const parsed = parseSettingsRecord(this.storage.getValue(ONE115_WEB_SETTINGS_KEY, null), this.defaults);
         this.readonlyLocked = parsed.readonlyLocked;
         if (parsed.readonlyLocked) {
@@ -296,12 +300,14 @@ export class One115WebSettingsBridge {
                 projection: cloneValue(this.defaults.projection),
             };
         }
-        this.#cached = {
-            epoch: parsed.record.epoch,
-            seq: parsed.record.seq,
-            writable: cloneValue(parsed.record.writable),
-            projection: cloneValue(parsed.record.projection),
-        };
+        if (updateCache) {
+            this.#cached = {
+                epoch: parsed.record.epoch,
+                seq: parsed.record.seq,
+                writable: cloneValue(parsed.record.writable),
+                projection: cloneValue(parsed.record.projection),
+            };
+        }
         return {
             readonlyLocked: false,
             status: "ok",
@@ -379,7 +385,8 @@ export class One115WebSettingsBridge {
     patchWritable(partial, options = {}) {
         const patch = isPlainObject(partial) ? pickAllowed(partial, ONE115_WEB_WRITABLE_KEYS) : {};
         const patchKeys = Object.keys(patch);
-        const initial = this.#loadState();
+        const notifiedBaseline = this.#cached;
+        const initial = this.#loadState({ updateCache: false });
         if (initial.readonlyLocked) return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
         if (!patchKeys.length) {
             return {
@@ -403,7 +410,7 @@ export class One115WebSettingsBridge {
 
         let merged = false;
         for (let attempt = 1; attempt <= MAX_CAS_RETRIES; attempt += 1) {
-            const current = this.#loadState();
+            const current = this.#loadState({ updateCache: false });
             if (current.readonlyLocked) return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
             if (current.epoch > baseEpoch) {
                 throw createStaleEpochError(current.epoch, baseEpoch, current.seq);
@@ -438,12 +445,36 @@ export class One115WebSettingsBridge {
             };
             this.storage.setValue(ONE115_WEB_SETTINGS_KEY, nextRecord);
 
-            const after = this.#loadState();
+            const after = this.#loadState({ updateCache: false });
             if (after.readonlyLocked) return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
             if (after.epoch > baseEpoch) {
                 throw createStaleEpochError(after.epoch, baseEpoch, after.seq);
             }
             if (after.status === "ok" && after.epoch === targetEpoch && after.seq === targetSeq && after.writerId === this.writerId) {
+                const baselineWritable = notifiedBaseline?.writable ?? initial.writable;
+                const changedNames = diffAllowedKeys(baselineWritable, after.writable, ONE115_WEB_WRITABLE_KEYS);
+                const epochIncreased = notifiedBaseline !== null
+                    ? after.epoch > notifiedBaseline.epoch
+                    : (initial.status === "ok" && after.epoch > initial.epoch);
+                this.#cached = {
+                    epoch: after.epoch,
+                    seq: after.seq,
+                    writable: cloneValue(after.writable),
+                    projection: cloneValue(after.projection),
+                };
+                if (changedNames.length || epochIncreased) {
+                    this.#notify({
+                        cleared: false,
+                        readonlyLocked: false,
+                        remote: false,
+                        epoch: after.epoch,
+                        seq: after.seq,
+                        epochIncreased,
+                        writable: cloneValue(after.writable),
+                        projection: cloneValue(after.projection),
+                        changedNames,
+                    });
+                }
                 return {
                     ok: true,
                     noop: false,
@@ -458,7 +489,7 @@ export class One115WebSettingsBridge {
             merged = true;
         }
 
-        const latest = this.#loadState();
+        const latest = this.#loadState({ updateCache: false });
         return {
             ok: false,
             reason: /** @type {const} */ ("conflict"),
@@ -659,6 +690,9 @@ export class One115WebSettingsBridge {
         }
         if (parsed.status !== "ok" || !parsed.record) return;
         if (parsed.record.writerId && parsed.record.writerId === this.writerId) return;
+        if (prev && (parsed.record.epoch < prev.epoch || (parsed.record.epoch === prev.epoch && parsed.record.seq < prev.seq))) {
+            return;
+        }
 
         this.readonlyLocked = false;
         const prevWritable = prev?.writable ?? this.defaults.writable;

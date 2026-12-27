@@ -231,8 +231,11 @@ export const ONE115_WEB_STYLES = `
     display: grid;
     gap: var(--jhs-space-half);
     margin-top: var(--jhs-space-1);
-    padding-top: var(--jhs-space-1);
+    padding: var(--jhs-space-1) 0;
     border-top: 1px solid var(--jhs-border);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface);
+    color: var(--jhs-text);
 }
 .jhs-115-menu-item {
     box-sizing: border-box;

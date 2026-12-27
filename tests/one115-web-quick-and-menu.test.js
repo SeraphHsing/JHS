@@ -14,6 +14,7 @@ import {
     createOne115QuickSettingsPopover,
 } from "../src/features/one115-web/quick-settings-popover.js";
 import { createOne115ContextMenuController } from "../src/features/one115-web/context-menu-controller.js";
+import { ONE115_WEB_STYLES } from "../src/features/one115-web/styles.js";
 import one115WebManifest from "../src/features/one115-web/manifest.js";
 import { PORT, REGISTRY, SERVICE } from "../src/contracts/tokens.js";
 import { featureManifests } from "../src/features/catalog.js";
@@ -488,6 +489,71 @@ describe("context-menu-controller (1+8)", () => {
         ctrl.destroy();
         expect(menu.querySelector("[data-jhs-context-menu]")).toBeNull();
     });
+
+    it("clears injected menu on grid-or-unsupported/cloud-download view switch and skips DOM churn until back to list", async () => {
+        buildModernToolbarDom();
+        let currentMode = "modern-list";
+        /** @type {Array<(event: any) => void>} */
+        const viewListeners = [];
+        const baseAdapter = createOne115HostAdapter(document, window);
+        const hostAdapter = {
+            ...baseAdapter,
+            detectViewMode: () => currentMode,
+            findContextMenuRoot: (node) => baseAdapter.findContextMenuRoot(node),
+            getSelectedRows: () => baseAdapter.getSelectedRows(),
+            getContextRows: () => baseAdapter.getContextRows(),
+            rememberContextRow: (target) => baseAdapter.rememberContextRow(target),
+            observeViewAndRows: (cb, scope) => {
+                viewListeners.push(cb);
+                scope?.addCleanup?.(() => {
+                    const idx = viewListeners.indexOf(cb);
+                    if (idx >= 0) viewListeners.splice(idx, 1);
+                });
+            },
+        };
+        const ctrl = createOne115ContextMenuController({
+            hostAdapter,
+            getSettings: () => ({ enable115WebContextMenu: true, enable115WebMenuMove: true }),
+            onAction: vi.fn(),
+            doc: document,
+            win: window,
+        });
+        ctrl.start();
+
+        const menu = appendModernContextMenu();
+        await Promise.resolve();
+        expect(document.querySelectorAll("[data-jhs-context-menu]").length).toBe(1);
+
+        // Switch to grid-or-unsupported: existing injected items must be removed immediately
+        currentMode = "grid-or-unsupported";
+        for (const cb of [...viewListeners]) cb({ mode: currentMode, cid: "42", modeChanged: true, cidChanged: false, rowsChanged: false });
+        expect(document.querySelectorAll("[data-jhs-context-menu]").length).toBe(0);
+
+        // DOM churn while in grid mode must not re-inject
+        menu.remove();
+        appendModernContextMenu();
+        await Promise.resolve();
+        expect(document.querySelectorAll("[data-jhs-context-menu]").length).toBe(0);
+
+        // Switch back to modern-list: new menu injects again
+        currentMode = "modern-list";
+        for (const cb of [...viewListeners]) cb({ mode: currentMode, cid: "42", modeChanged: true, cidChanged: false, rowsChanged: false });
+        expect(document.querySelectorAll("[data-jhs-context-menu]").length).toBe(1);
+
+        // Switch to cloud-download: clears immediately
+        currentMode = "cloud-download";
+        for (const cb of [...viewListeners]) cb({ mode: currentMode, cid: "42", modeChanged: true, cidChanged: false, rowsChanged: false });
+        expect(document.querySelectorAll("[data-jhs-context-menu]").length).toBe(0);
+
+        ctrl.destroy();
+    });
+
+    it("gives .jhs-115-menu-group an opaque theme surface background and foreground text color", () => {
+        const match = ONE115_WEB_STYLES.match(/\.jhs-115-menu-group\s*\{([^}]*)\}/);
+        expect(match).not.toBeNull();
+        expect(match[1]).toMatch(/background\s*:\s*var\(--jhs-surface\)/);
+        expect(match[1]).toMatch(/color\s*:\s*var\(--jhs-text\)/);
+    });
 });
 
 describe("one115-web manifest & dynamic frame role lifecycle", () => {
@@ -688,12 +754,29 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
         const { deps } = createDeps(bridge);
         deps[PORT.style] = realStyles;
         deps[SERVICE.domUi] = { openImageViewer: vi.fn(() => null), isMobileMode: () => false, jquery: fakeJquery };
+        const connectedAtOpen = [];
         deps[SERVICE.dialog] = {
             open: vi.fn((opts) => {
+                const el = opts.content?.[0] ?? opts.content;
+                connectedAtOpen.push(Boolean(el?.isConnected));
+                const id = openCalls.length + 1;
+                if (el && el.nodeType === 1) {
+                    const layer = document.createElement("div");
+                    layer.className = "layui-layer";
+                    layer.id = `layui-layer${id}`;
+                    const content = document.createElement("div");
+                    content.className = "layui-layer-content";
+                    content.append(el);
+                    layer.append(content);
+                    document.body.append(layer);
+                }
                 openCalls.push(opts);
-                return openCalls.length;
+                opts.success?.(el, id);
+                return id;
             }),
-            close: vi.fn(),
+            close: vi.fn((id) => {
+                document.getElementById(`layui-layer${id}`)?.remove();
+            }),
             confirm: vi.fn(),
         };
         const scope = new LifecycleScope("real-style-adapter-test");
@@ -734,6 +817,12 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
 
             menu.querySelector('[data-jhs-menu-id="rename"]').click();
             await Promise.resolve();
+            const renameOpt = openCalls[openCalls.length - 1];
+            const renameRoot = renameOpt.content?.[0] ?? renameOpt.content;
+            expect(renameOpt.type).toBe(1);
+            expect(connectedAtOpen[openCalls.length - 1]).toBe(true);
+            renameOpt.end?.();
+            expect(renameRoot.isConnected).toBe(false);
             menu.querySelector('[data-jhs-menu-id="rename"]').click();
             await Promise.resolve();
 
@@ -793,8 +882,15 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
         const fakeJquery = (el) => Object.assign([el], { jquery: "test", 0: el, remove: () => el.remove() });
         deps[SERVICE.domUi] = { openImageViewer: vi.fn(() => null), isMobileMode: () => false, jquery: fakeJquery };
         let openedOpts = null;
+        let rootConnectedAtOpen = false;
         deps[SERVICE.dialog] = {
-            open: vi.fn((opts) => { openedOpts = opts; return 7; }),
+            open: vi.fn((opts) => {
+                openedOpts = opts;
+                const el = opts.content?.[0] ?? opts.content;
+                rootConnectedAtOpen = Boolean(el?.isConnected);
+                opts.success?.(el, 7);
+                return 7;
+            }),
             close: vi.fn(),
             confirm: vi.fn(),
         };
@@ -823,6 +919,8 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
             await vi.waitFor(() => expect(deps[SERVICE.dialog].open).toHaveBeenCalledTimes(1));
 
             const root = openedOpts.content?.[0] ?? openedOpts.content;
+            expect(openedOpts.type).toBe(1);
+            expect(rootConnectedAtOpen).toBe(true);
             const video = root.querySelector("video");
             expect(video).not.toBeNull();
             expect(video.getAttribute("src")).toBe("https://cc3001.dmm.co.jp/litevideo/freepv/a/abc/abc00123/abc00123_dmb_w.mp4");
@@ -830,6 +928,7 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
             const pauseSpy = vi.spyOn(video, "pause").mockImplementation(() => {});
             const loadSpy = vi.spyOn(video, "load").mockImplementation(() => {});
             openedOpts.end?.();
+            expect(root.isConnected).toBe(false);
             expect(pauseSpy).toHaveBeenCalledTimes(1);
             expect(video.hasAttribute("src")).toBe(false);
             expect(loadSpy).toHaveBeenCalledTimes(1);
@@ -885,8 +984,15 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
         const fakeJquery = (el) => Object.assign([el], { jquery: "test", 0: el, remove: () => el.remove() });
         deps[SERVICE.domUi] = { openImageViewer: vi.fn(() => null), isMobileMode: () => false, jquery: fakeJquery };
         const opened = [];
+        const connectedAtOpen = new WeakMap();
         deps[SERVICE.dialog] = {
-            open: vi.fn((opts) => { opened.push(opts); return opened.length; }),
+            open: vi.fn((opts) => {
+                opened.push(opts);
+                const el = opts.content?.[0] ?? opts.content;
+                connectedAtOpen.set(opts, Boolean(el?.isConnected));
+                opts.success?.(el, opened.length);
+                return opened.length;
+            }),
             close: vi.fn(),
             confirm: vi.fn(),
         };
@@ -926,9 +1032,14 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
 
             await vi.waitFor(() => expect(opened.some((opt) => getDialogRoot(opt)?.querySelector?.("[data-jhs-move-retry-btn]"))).toBe(true), { timeout: 8000 });
             const retryDialog = opened.find((opt) => getDialogRoot(opt)?.querySelector?.("[data-jhs-move-retry-btn]"));
-            const retryBtn = getDialogRoot(retryDialog).querySelector("[data-jhs-move-retry-btn]");
+            expect(retryDialog.type).toBe(1);
+            expect(connectedAtOpen.get(retryDialog)).toBe(true);
+            const retryRoot = getDialogRoot(retryDialog);
+            const retryBtn = retryRoot.querySelector("[data-jhs-move-retry-btn]");
             retryBtn.click();
             await vi.waitFor(() => expect(moveCalls).toBe(2), { timeout: 8000 });
+            retryDialog.end?.();
+            expect(retryRoot.isConnected).toBe(false);
         } finally {
             result?.dispose?.();
             scope.dispose();
@@ -1171,6 +1282,43 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
         } finally {
             clickSpy.mockRestore();
             globalThis.GM_openInTab = prevGmOpen;
+            result?.dispose?.();
+            scope.dispose();
+        }
+    });
+
+    it("cleans up pre-mounted root and avoids dialog.close(null) when openOwnedDialog returns null", async () => {
+        buildModernToolbarDom();
+        const { bridge } = createBridge({ enable115WebContextMenu: true, enable115WebMenuRename: true });
+        const { deps } = createDeps(bridge);
+        deps[PORT.style] = new BrowserStyleAdapter(document);
+        const fakeJquery = (el) => Object.assign([el], { jquery: "test", 0: el, remove: () => el.remove() });
+        deps[SERVICE.domUi] = { openImageViewer: vi.fn(() => null), isMobileMode: () => false, jquery: fakeJquery };
+        let capturedRoot = null;
+        deps[SERVICE.dialog] = {
+            open: vi.fn((opts) => {
+                capturedRoot = opts.content?.[0] ?? opts.content;
+                return null;
+            }),
+            close: vi.fn(),
+            confirm: vi.fn(),
+        };
+        const scope = new LifecycleScope("open-returns-null-test");
+        const result = await one115WebManifest.activate(deps, {
+            scope,
+            site: "one115",
+            route: "other",
+            executeCommand: vi.fn(async () => ({ ok: true })),
+        });
+        try {
+            const menu = appendModernContextMenu();
+            await Promise.resolve();
+            menu.querySelector('[data-jhs-menu-id="rename"]').click();
+            await Promise.resolve();
+            expect(capturedRoot).not.toBeNull();
+            expect(capturedRoot.isConnected).toBe(false);
+            expect(deps[SERVICE.dialog].close).not.toHaveBeenCalled();
+        } finally {
             result?.dispose?.();
             scope.dispose();
         }

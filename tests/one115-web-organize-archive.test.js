@@ -1116,4 +1116,114 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         handle.close();
         expect(dialogMock.close).toHaveBeenCalledTimes(1);
     });
+
+    it("pre-mounts root hidden with type:1 for real Layer 1.0.9 and removes root on close in both dialogs", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        const offline = createOfflineStub("acct-1", { "10": [{ fileId: "f1", folderId: "10", name: "SSIS-001.mp4", isFolder: false }] });
+        const fakeJq = (el) => ({ jquery: "test", 0: el, closest: () => null });
+
+        /** @type {Array<{ opts: any, connectedAtOpen: boolean, displayAtOpen: string }>} */
+        const orgOpens = [];
+        const orgDialog = {
+            open: vi.fn((opts) => {
+                const el = opts.content?.[0] ?? opts.content;
+                orgOpens.push({ opts, connectedAtOpen: Boolean(el?.isConnected), displayAtOpen: el?.style?.display || "" });
+                opts.success?.(el, 101);
+                return 101;
+            }),
+            close: vi.fn(),
+        };
+        const orgHandle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            dialog: orgDialog,
+            jquery: fakeJq,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "f1", fileId: "f1", folderId: "10", isFolder: false, name: "SSIS-001.mp4", parentFolderId: "10" }],
+        });
+        expect(orgOpens).toHaveLength(1);
+        expect(orgOpens[0].opts.type).toBe(1);
+        expect(orgOpens[0].connectedAtOpen).toBe(true);
+        expect(orgOpens[0].displayAtOpen).toBe("none");
+        expect(orgHandle.root.style.display).toBe("");
+        orgHandle.close();
+        expect(orgHandle.root.isConnected).toBe(false);
+
+        /** @type {Array<{ opts: any, connectedAtOpen: boolean, displayAtOpen: string }>} */
+        const actorOpens = [];
+        const actorDialog = {
+            open: vi.fn((opts) => {
+                const el = opts.content?.[0] ?? opts.content;
+                actorOpens.push({ opts, connectedAtOpen: Boolean(el?.isConnected), displayAtOpen: el?.style?.display || "" });
+                opts.success?.(el, 102);
+                return 102;
+            }),
+            close: vi.fn(),
+        };
+        const actorHandle = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: { matchActors: async () => ({ ok: true, candidates: [] }) },
+            settingsBridge: bridge,
+            dialog: actorDialog,
+            jquery: fakeJq,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "f1", fileId: "f1", folderId: "10", isFolder: false, name: "SSIS-001.mp4", parentFolderId: "10", actors: ["三上悠亚"] }],
+        });
+        expect(actorOpens).toHaveLength(1);
+        expect(actorOpens[0].opts.type).toBe(1);
+        expect(actorOpens[0].connectedAtOpen).toBe(true);
+        expect(actorOpens[0].displayAtOpen).toBe("none");
+        expect(actorHandle.root.style.display).toBe("");
+        actorHandle.close();
+        expect(actorHandle.root.isConnected).toBe(false);
+    });
+
+    it("cleans up pre-mounted root and skips dialog.close(null) when dialog.open returns null in both dialogs", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        const offline = createOfflineStub("acct-1", { "10": [{ fileId: "f1", folderId: "10", name: "SSIS-001.mp4", isFolder: false }] });
+        const fakeJq = (el) => ({ jquery: "test", 0: el, closest: () => null });
+
+        const orgDialog = { open: vi.fn(() => null), close: vi.fn() };
+        const orgHandle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            dialog: orgDialog,
+            jquery: fakeJq,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "f1", fileId: "f1", folderId: "10", isFolder: false, name: "SSIS-001.mp4", parentFolderId: "10" }],
+        });
+        expect(orgHandle.root.isConnected).toBe(false);
+        orgHandle.close();
+        expect(orgDialog.close).not.toHaveBeenCalled();
+
+        const actorDialog = { open: vi.fn(() => null), close: vi.fn() };
+        const actorHandle = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: { matchActors: async () => ({ ok: true, candidates: [] }) },
+            settingsBridge: bridge,
+            dialog: actorDialog,
+            jquery: fakeJq,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "f1", fileId: "f1", folderId: "10", isFolder: false, name: "SSIS-001.mp4", parentFolderId: "10", actors: ["三上悠亚"] }],
+        });
+        expect(actorHandle.root.isConnected).toBe(false);
+        actorHandle.close();
+        expect(actorDialog.close).not.toHaveBeenCalled();
+    });
 });

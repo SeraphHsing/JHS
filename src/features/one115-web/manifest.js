@@ -162,13 +162,33 @@ function openTrailerDialog({ doc, dialog, jquery, win, carNum, streamUrl, pageUr
     actions.append(closeBtn);
     root.append(actions);
 
-    openOwnedDialog(dialog, dialogScope, {
+    if (doc.body) {
+        root.style.display = "none";
+        doc.body.append(root);
+    }
+    const layerId = openOwnedDialog(guardDialogCloseId(dialog), dialogScope, {
         title: `预告片 — ${carNum}`,
         type: 1,
         content: jquery ? jquery(root) : root,
         root,
         ui: { size: "lg" },
+        success: () => { root.style.display = ""; },
+        end: () => { root.remove(); },
     });
+    if (layerId == null) {
+        dialogScope.dispose();
+        root.remove();
+    }
+}
+
+/** Guard dialog.close against null/undefined IDs emitted by dialog-shell cleanup when open() returns null.
+ * @param {Pick<import("../../contracts/ports.js").DialogPort, "open" | "close">} dialog
+ */
+function guardDialogCloseId(dialog) {
+    return {
+        open: (/** @type {any} */ opts) => dialog.open(opts),
+        close: (/** @type {any} */ id) => { if (id != null) return dialog.close(id); },
+    };
 }
 
 /** Open an owned retry dialog when move workflow finishes with unresolved items.
@@ -238,13 +258,23 @@ function openMoveRetryDialog({ doc, dialog, jquery, initialResult, onNotify, log
     renderState();
     root.append(summary, warnings, actions);
 
-    openOwnedDialog(dialog, dialogScope, {
+    if (doc.body) {
+        root.style.display = "none";
+        doc.body.append(root);
+    }
+    const layerId = openOwnedDialog(guardDialogCloseId(dialog), dialogScope, {
         title: "移动未完成项",
         type: 1,
         content: jquery ? jquery(root) : root,
         root,
         ui: { size: "sm" },
+        success: () => { root.style.display = ""; },
+        end: () => { root.remove(); },
     });
+    if (layerId == null) {
+        dialogScope.dispose();
+        root.remove();
+    }
 }
 
 /** @param {any} integrations @param {any} logger */
@@ -565,13 +595,23 @@ export default defineFeature({
                         },
                         onCancel: () => { dialogScope.dispose(); },
                     });
-                    openOwnedDialog(dialog, dialogScope, {
+                    if (doc.body) {
+                        content.style.display = "none";
+                        doc.body.append(content);
+                    }
+                    const layerId = openOwnedDialog(guardDialogCloseId(dialog), dialogScope, {
                         title: "规范改名对比",
                         type: 1,
                         content: safeJquery ? safeJquery(content) : content,
                         root: content,
                         ui: { size: "md" },
+                        success: () => { content.style.display = ""; },
+                        end: () => { content.remove(); },
                     });
+                    if (layerId == null) {
+                        dialogScope.dispose();
+                        content.remove();
+                    }
                     return;
                 }
                 if (actionId === "subtitle" && primaryRow) {

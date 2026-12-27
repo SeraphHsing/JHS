@@ -24,6 +24,7 @@ export const ONE115_MENU_ITEMS = Object.freeze([
  *     getSelectedRows: () => any[],
  *     getContextRows: () => any[],
  *     rememberContextRow: (target: EventTarget | null) => any,
+ *     observeViewAndRows?: (callback: (event: { mode?: string }) => void, scope?: LifecycleScope) => (() => void) | void,
  *   },
  *   getSettings: () => Record<string, any>,
  *   onAction: (actionId: string, rows: any[], meta: { event: Event, extra?: any }) => unknown,
@@ -210,8 +211,22 @@ export function createOne115ContextMenuController(deps) {
             hostAdapter.rememberContextRow(event.target);
         }, true);
 
+        if (typeof hostAdapter?.observeViewAndRows === "function") {
+            const unsubscribe = hostAdapter.observeViewAndRows((/** @type {{mode?: string}} */ event) => {
+                if (!rootScope || rootScope.disposed) return;
+                if (event?.mode === "grid-or-unsupported" || event?.mode === "cloud-download") {
+                    clearAllInjected();
+                    return;
+                }
+                syncOpenMenus();
+            }, rootScope);
+            if (typeof unsubscribe === "function") rootScope.addCleanup(unsubscribe);
+        }
+
         rootScope.observe(doc.body, (records) => {
             if (!rootScope || rootScope.disposed) return;
+            const viewMode = hostAdapter.detectViewMode();
+            const isListView = viewMode === "modern-list" || viewMode === "classic-list";
             for (const record of records) {
                 for (const removed of record.removedNodes) {
                     if (removed.nodeType !== 1) continue;
@@ -221,7 +236,7 @@ export function createOne115ContextMenuController(deps) {
                         }
                     }
                 }
-                if (!currentSettings?.enable115WebContextMenu) continue;
+                if (!isListView || !currentSettings?.enable115WebContextMenu) continue;
                 for (const added of record.addedNodes) {
                     const menuRoot = hostAdapter.findContextMenuRoot(added);
                     if (menuRoot) {

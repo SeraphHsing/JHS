@@ -157,6 +157,27 @@ export const ONE115_SUBDIALOG_STYLES = `
     border-top: 1px solid var(--jhs-border);
     background: var(--jhs-surface);
 }
+@media (min-width:1024px) {
+    .jhs-cloud-115-grid {
+        row-gap: var(--jhs-space-2);
+    }
+    .jhs-cloud-115-grid .jhs-setting-row__description {
+        line-height: var(--jhs-line-height-tight);
+    }
+    .jhs-cloud-115-grid .jhs-setting-row:not(.jhs-cloud-115-row--wide):not(:has(> .jhs-setting-row__control > input[type="checkbox"])) {
+        grid-template-columns: minmax(0, 1fr) 156px;
+        align-items: center;
+        align-content: center;
+    }
+    .jhs-cloud-115-grid .jhs-setting-row:not(.jhs-cloud-115-row--wide):not(:has(> .jhs-setting-row__control > input[type="checkbox"])) :is(.jhs-field, .jhs-select-trigger),
+    .jhs-cloud-115-grid .jhs-cloud-115-row--wide :is(.jhs-field, .jhs-select-trigger) {
+        min-height: var(--jhs-control-height-sm);
+        height: var(--jhs-control-height-sm);
+    }
+    .jhs-cloud-115-grid .jhs-cloud-115-row--wide {
+        grid-template-columns: minmax(0, 1fr) 220px;
+    }
+}
 @media (max-width:767px), (max-height:480px) and (pointer:coarse) {
     .jhs-cloud-115-grid,
     .jhs-115-subdialog-grid {
