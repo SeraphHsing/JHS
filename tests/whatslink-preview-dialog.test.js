@@ -113,6 +113,28 @@ describe("WHATSLINK_PREVIEW_STYLES & acquireWhatsLinkPreviewStyles (PG-1)", () =
         expect(WHATSLINK_PREVIEW_STYLES).not.toMatch(/\bz-index\s*:\s*[-+]?(?:\d|\.\d)/i);
     });
 
+    it("overrides magnet workspace button height on mobile with higher specificity, height: auto, and token min-height", () => {
+        const mediaMatch = WHATSLINK_PREVIEW_STYLES.match(/@media\s*\(max-width:\s*767px\)\s*\{([\s\S]*)\}\s*$/);
+        expect(mediaMatch).not.toBeNull();
+        const mobileBlock = (mediaMatch?.[1] ?? "").replace(/\/\*[\s\S]*?\*\//g, "");
+        const desktopBlock = WHATSLINK_PREVIEW_STYLES.slice(0, mediaMatch?.index ?? 0).replace(/\/\*[\s\S]*?\*\//g, "");
+
+        const touchRuleMatch = mobileBlock.match(/([^{}]+)\{([^{}]*--jhs-touch-target[^{}]*)\}/);
+        expect(touchRuleMatch).not.toBeNull();
+        const selectors = (touchRuleMatch?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const declarations = touchRuleMatch?.[2] ?? "";
+
+        expect(selectors).toContain(".jhs-magnet-view .magnet-copy .jhs-btn.jhs-whatslink-btn");
+        expect(selectors).toContain(".jhs-whatslink-btn");
+        expect(selectors).toContain(".jhs-whatslink-root .jhs-btn");
+        expect(declarations).toMatch(/\bheight\s*:\s*auto\s*;/);
+        expect(declarations).toMatch(/\bmin-height\s*:\s*var\(--jhs-touch-target\)\s*;/);
+        expect(declarations).not.toMatch(/!important/i);
+        expect(declarations).not.toMatch(/\b(?:min-)?height\s*:\s*\d+(?:\.\d+)?px\b/i);
+        expect(desktopBlock).not.toContain(".jhs-magnet-view .magnet-copy .jhs-btn.jhs-whatslink-btn");
+        expect(desktopBlock).not.toContain("var(--jhs-touch-target)");
+    });
+
     it("ref-counts registrations on BrowserStyleAdapter, ignores duplicate release calls, and re-registers after reaching zero", () => {
         const adapter = new BrowserStyleAdapter(document);
         const registerSpy = vi.spyOn(adapter, "register");

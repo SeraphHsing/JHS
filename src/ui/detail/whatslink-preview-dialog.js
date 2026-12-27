@@ -186,8 +186,11 @@ export const WHATSLINK_PREVIEW_STYLES = `
     .jhs-whatslink-actions {
         flex-wrap: wrap;
     }
+    /* Beat .jhs-magnet-view .magnet-copy .jhs-btn (0,3,0) fixed height on mobile */
+    .jhs-magnet-view .magnet-copy .jhs-btn.jhs-whatslink-btn,
     .jhs-whatslink-btn,
     .jhs-whatslink-root .jhs-btn {
+        height: auto;
         min-height: var(--jhs-touch-target);
     }
 }
