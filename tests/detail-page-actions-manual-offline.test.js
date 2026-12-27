@@ -334,7 +334,8 @@ describe("Detail page manual 115 offline entry", () => {
                 .register(SERVICE.clipboard, {})
                 .register(SERVICE.dialog, { open: vi.fn(), close: vi.fn() })
                 .register(SERVICE.subtitle, { search: {} })
-                .register(SERVICE.clog, { error: vi.fn(), warn: vi.fn() }),
+                .register(SERVICE.clog, { error: vi.fn(), warn: vi.fn() })
+                .register(SERVICE.whatslink, { preview: vi.fn() }),
             commands,
             diagnostics: new DiagnosticsService(),
             disabled: [

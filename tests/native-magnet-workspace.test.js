@@ -443,7 +443,8 @@ describe("NativeMagnetWorkspaceController", () => {
                 .register(SERVICE.clipboard, { copyText: vi.fn(async () => true) })
                 .register(SERVICE.dialog, { open: vi.fn(() => 1), close: vi.fn() })
                 .register(SERVICE.subtitle, { search: vi.fn(async () => []), download: vi.fn() })
-                .register(SERVICE.clog, { log: vi.fn(), warn: vi.fn(), error: vi.fn() });
+                .register(SERVICE.clog, { log: vi.fn(), warn: vi.fn(), error: vi.fn() })
+                .register(SERVICE.whatslink, { preview: vi.fn() });
             if (withOffline) container.register(SERVICE.offline, { receipts, api: {} });
 
             const runtime = new FeatureRuntime({

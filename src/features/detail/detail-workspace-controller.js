@@ -174,11 +174,11 @@ export class DetailWorkspaceController {
     /** @param {MutationRecord} record */
     isJhsOnlyMutation(record) {
         const $ = this.ui.jquery;
-        if ($(record.target).closest("[data-jhs-slot],.jhs-offline-actions,.jhs-select-control,.jhs-magnet-score").length) return !0;
+        if ($(record.target).closest("[data-jhs-slot],.jhs-offline-actions,.jhs-whatslink-btn,.jhs-select-control,.jhs-magnet-score").length) return !0;
         const nodes = [ ...record.addedNodes, ...record.removedNodes ].filter((node => node.nodeType === Node.ELEMENT_NODE));
         return nodes.length > 0 && nodes.every((node => {
             const element = /** @type {Element} */ (node);
-            return element.matches?.("[data-jhs-slot],[data-jhs-slot-group],.jhs-offline-btn,.jhs-offline-actions,.jhs-magnet-score,.jhs-select-control") || element.closest?.(".jhs-offline-actions,.jhs-select-control");
+            return element.matches?.("[data-jhs-slot],[data-jhs-slot-group],.jhs-offline-btn,.jhs-offline-actions,.jhs-whatslink-btn,.jhs-magnet-score,.jhs-select-control") || element.closest?.(".jhs-offline-actions,.jhs-select-control");
         }));
     }
     bindResourceLifecycle() {

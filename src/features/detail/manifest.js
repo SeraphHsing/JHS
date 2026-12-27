@@ -15,10 +15,11 @@ import { DETAIL_SHORTCUT_STYLES, DetailShortcutController } from "./detail-short
 import { NATIVE_MAGNET_WORKSPACE_STYLES, NativeMagnetWorkspaceController } from "./native-magnet-workspace-controller.js";
 import { MAGNET_RESULTS_STYLES } from "../../ui/detail/magnet-results.js";
 import { MAGNET_WORKSPACE_STYLES } from "../../ui/detail/magnet-workspace.js";
+import { acquireWhatsLinkPreviewStyles } from "../../ui/detail/whatslink-preview-dialog.js";
 
 export default defineFeature({
     id: "detail", kind: "feature", disableable: true, sites: ["javdb", "javbus"], routes: ["detail", "owned-detail"], startup: "eager",
-    requires: [PORT.host, PORT.style, SERVICE.movie, SERVICE.detailContent, SERVICE.keywordRules, SERVICE.magnet, SERVICE.screenshot, SERVICE.state, SERVICE.events, SERVICE.domUi, SERVICE.settings, SERVICE.notifications, SERVICE.storage, SERVICE.clipboard, SERVICE.dialog, SERVICE.subtitle, SERVICE.clog],
+    requires: [PORT.host, PORT.style, SERVICE.movie, SERVICE.detailContent, SERVICE.keywordRules, SERVICE.magnet, SERVICE.screenshot, SERVICE.state, SERVICE.events, SERVICE.domUi, SERVICE.settings, SERVICE.notifications, SERVICE.storage, SERVICE.clipboard, SERVICE.dialog, SERVICE.subtitle, SERVICE.clog, SERVICE.whatslink],
     optionalRequires: [SERVICE.offline],
     contributionRoutes: ["detail", "owned-detail"],
     contributionAvailability: {
@@ -35,7 +36,7 @@ export default defineFeature({
         const host = deps[PORT.host], styles = deps[PORT.style], movie = deps[SERVICE.movie], content = deps[SERVICE.detailContent];
         const state = deps[SERVICE.state], events = deps[SERVICE.events], ui = deps[SERVICE.domUi], settings = deps[SERVICE.settings];
         const notify = deps[SERVICE.notifications], storage = deps[SERVICE.storage], dialog = deps[SERVICE.dialog], clog = deps[SERVICE.clog];
-        const clipboard = deps[SERVICE.clipboard];
+        const clipboard = deps[SERVICE.clipboard], whatslink = deps[SERVICE.whatslink];
         const { scope, diagnostics, enabledContributions: enabled, route, isStartupReady, backgroundWork, isCommandAvailable: hasCmd, executeCommand: runCmd, registerCompatibilityBean: regBean, provideCapability: pubCap, getCapability: getCap, onCapabilityChanged: onCap } = runtime;
         const recErr = (/** @type {string} */ contributionId, /** @type {unknown} */ err) =>
             diagnostics.recordError({ source: "detail-feature", featureId: "detail", contributionId, message: err instanceof Error ? err.message : String(err) });
@@ -81,15 +82,17 @@ export default defineFeature({
         }
         if (has("detail.native-magnets")) {
             let releaseStyle = () => {};
+            let releaseWhatsLinkStyle = () => {};
             try {
                 releaseStyle = styles.register("jhs-detail-magnet-filter-feature", `${MAGNET_RESULTS_STYLES}\n${MAGNET_WORKSPACE_STYLES}\n${DETAIL_MAGNET_FILTER_STYLES}\n${NATIVE_MAGNET_WORKSPACE_STYLES}`);
+                releaseWhatsLinkStyle = acquireWhatsLinkPreviewStyles(styles, host?.document ?? globalThis.document);
                 /** @type {NativeMagnetWorkspaceController | null} */ let nativeWs = null;
                 const magnetFilter = new MagnetFilterController({ ...base, scope, shouldSuppress: () => Boolean(nativeWs?.isReplacing()) });
-                nativeWs = new NativeMagnetWorkspaceController({ ...base, magnetService: deps[SERVICE.magnet], offline: deps[SERVICE.offline] ?? null, clipboard, backgroundWork, isStartupReady, scope, magnetFilter });
+                nativeWs = new NativeMagnetWorkspaceController({ ...base, magnetService: deps[SERVICE.magnet], whatslink, dialog, offline: deps[SERVICE.offline] ?? null, clipboard, backgroundWork, isStartupReady, scope, magnetFilter });
                 const fOk = magnetFilter.start(), wOk = nativeWs.start();
-                if (fOk || wOk) { pubCap?.("detail.native-magnets", wOk ? nativeWs.compatibilityAdapter : magnetFilter.compatibilityAdapter); scope.addCleanup(releaseStyle); activeContributions.push("detail.native-magnets"); }
-                else releaseStyle();
-            } catch (err) { releaseStyle(); recErr("detail.native-magnets", err); }
+                if (fOk || wOk) { pubCap?.("detail.native-magnets", wOk ? nativeWs.compatibilityAdapter : magnetFilter.compatibilityAdapter); scope.addCleanup(releaseStyle); scope.addCleanup(releaseWhatsLinkStyle); activeContributions.push("detail.native-magnets"); }
+                else { releaseWhatsLinkStyle(); releaseStyle(); }
+            } catch (err) { releaseWhatsLinkStyle(); releaseStyle(); recErr("detail.native-magnets", err); }
         }
         if (pageActionsController) {
             const drop = () => { const i = activeContributions.indexOf("detail.page-state-actions"); if (i >= 0) activeContributions.splice(i, 1); releasePageActionsBean(); };

@@ -6,13 +6,15 @@ import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { canonicalSubmissionResource } from "../../core/magnet-model.js";
 import { createMovieContext } from "../../core/movie-context.js";
 import { extractWesternReleaseCode } from "../../core/movie-identity.js";
+import { isWhatsLinkSupportedResource } from "../../core/whatslink-protocol.js";
 import { extractNativeMagnetRows } from "../../ui/detail/detail-resource-adapter.js";
 import { createMagnetWorkspace } from "../../ui/detail/magnet-workspace.js";
+import { createWhatsLinkActionButton, createWhatsLinkPreviewController } from "../../ui/detail/whatslink-preview-dialog.js";
 
 export const NATIVE_MAGNET_WORKSPACE_STYLES = `.jhs-native-magnets-hidden{display:none!important}.jhs-native-magnet-workspace{margin:var(--jhs-space-3) 0;min-width:0}`;
 
 const RECEIPT_TTL = 86_4e5, PREFIX = "jhs_offline_receipt_v1:";
-const K_MODE = "magnetDisplayMode", K_FLT = "enableMagnetsFilter", K_TAB = "nativeMagnetDefaultTab", K_SORT = "magnetSortMode", K_123 = "enable123Offline", K_115 = "enable115Offline", TAB_AGG = "aggregate", TAB_NAT = "native", BTN_FLT = "#enable-magnets-filter";
+const K_MODE = "magnetDisplayMode", K_FLT = "enableMagnetsFilter", K_TAB = "nativeMagnetDefaultTab", K_SORT = "magnetSortMode", K_123 = "enable123Offline", K_115 = "enable115Offline", K_WL = "enableWhatsLinkCheck", TAB_AGG = "aggregate", TAB_NAT = "native", BTN_FLT = "#enable-magnets-filter";
 
 /** @param {any} receipts @param {Window} win @param {any[]} records */
 async function collectReceipts(receipts, win, records) {
@@ -65,7 +67,42 @@ export class NativeMagnetWorkspaceController {
 
         const isReplace = () => snap()[K_MODE] !== "native-dialog";
         const isOff = (/** @type {any} */ s) => parseBooleanSetting(s[K_123], true) || parseBooleanSetting(s[K_115], false);
+        const isWhatsLinkEnabled = (/** @type {any} */ s = snap()) => s[K_WL] === true;
         const recErr = (/** @type {unknown} */ e) => o.diagnostics?.recordError?.({ source: "detail-native-magnets", message: String(e) });
+        const recWhatsLinkErr = (/** @type {unknown} */ err) => {
+            const e = err && typeof err === "object" ? /** @type {Record<string, any>} */ (err) : null;
+            const code = typeof e?.code === "string" && e.code.trim()
+                ? e.code.trim()
+                : (typeof e?.name === "string" && e.name.trim() ? e.name.trim() : "OPEN_FAILED");
+            o.diagnostics?.recordError?.({ source: "detail-whatslink-entry", code });
+            if (code !== "ABORTED" && code !== "AbortError") {
+                o.notifications?.error?.("验车预览打开失败，请重试");
+            }
+        };
+        const whatslinkPreview = createWhatsLinkPreviewController({
+            whatslink: o.whatslink,
+            dialog: o.dialog,
+            jquery: o.ui?.jquery,
+            ...(typeof o.openImageViewer === "function" ? { openImageViewer: o.openImageViewer } : {}),
+            scope: sc,
+            document: doc,
+            window: win,
+        });
+        const renderExtraActions = (/** @type {any} */ record, /** @type {HTMLElement} */ extraSlot) => {
+            if (!isWhatsLinkEnabled()) return;
+            const rawLink = typeof record?.magnet === "string" ? record.magnet : "";
+            if (!isWhatsLinkSupportedResource(rawLink)) return;
+            const btn = createWhatsLinkActionButton(rawLink, {
+                doc,
+                onPreview: (link, ctx) => {
+                    void whatslinkPreview.open(link, {
+                        trigger: ctx?.trigger ?? null,
+                        titleHint: typeof record?.title === "string" ? record.title : undefined,
+                    }).catch(recWhatsLinkErr);
+                },
+            });
+            if (btn) extraSlot.append(btn);
+        };
         const persist = (/** @type {string} */ k, /** @type {unknown} */ v) => Promise.resolve(settings?.set ? settings.set(k, v) : settings?.update?.((/** @type {any} */ d) => { d[k] = v; })).catch(recErr);
         const stale = (/** @type {any} */ ws) => !ws || this.workspace !== ws || ws.disposed;
         const setViews = (/** @type {Record<string, any>} */ st) => { const ws = this.workspace; ws?.nativeView?.setState(st); ws?.aggregateView?.setState(st); };
@@ -98,7 +135,7 @@ export class NativeMagnetWorkspaceController {
             if (carNum && items.length) ms.seedNativeRows?.(carNum, items);
             return { carNum, keyword, items, movieContext: carNum ? createMovieContext({ ...info, carNum, names: info.names ?? info.actress, detailUrl: info.url ?? host.location?.href ?? "" }, "native-detail") : null };
         };
-        const unmount = () => { wsScope?.dispose(); wsScope = null; this.workspace = null; wsHost?.remove(); wsHost = null; setHidden(false); nativeRoot = null; };
+        const unmount = () => { whatslinkPreview.cancel(); wsScope?.dispose(); wsScope = null; this.workspace = null; wsHost?.remove(); wsHost = null; setHidden(false); nativeRoot = null; };
         this._stop = unmount;
 
         const mount = () => {
@@ -120,7 +157,7 @@ export class NativeMagnetWorkspaceController {
                 container: el, scope: ls, jquery: o.ui?.jquery, magnetService: ms, settings, clipboard: o.clipboard,
                 carNum, keyword, movieContext, nativeItems: items, mode: "tabs", defaultTab,
                 sortMode: String(s[K_SORT] || "quality"), enableMagnetsFilter: s[K_FLT] ?? _,
-                offlineEnabled: isOff(s), receiptSet, autoStart: !defer, onOffline: o.onOffline,
+                offlineEnabled: isOff(s), receiptSet, autoStart: !defer, onOffline: o.onOffline, renderExtraActions,
                 onDefaultTabChange: (/** @type {string} */ t) => void persist(K_TAB, t),
                 onSortChange: (/** @type {string} */ v) => void persist(K_SORT, v),
                 onFilterLowQualityToggle: (/** @type {boolean} */ on) => { syncBtn(on); void persist(K_FLT, on ? _ : C); },
@@ -153,8 +190,9 @@ export class NativeMagnetWorkspaceController {
         sc.listen(settings, "settings.changed", (/** @type {Event} */ raw) => {
             const n = /** @type {CustomEvent<{names?: string[]}>} */ (raw).detail?.names ?? [], ws = this.workspace;
             if (n.includes(K_MODE)) return reconcile();
-            if (stale(ws) || !ws) return;
             const s = snap();
+            if (n.includes(K_WL) && !isWhatsLinkEnabled(s)) whatslinkPreview.cancel();
+            if (stale(ws) || !ws) return;
             if (n.includes(K_FLT)) this._filter();
             if (n.includes(K_TAB)) { const next = s[K_TAB] === TAB_AGG ? TAB_AGG : TAB_NAT; ws.defaultTab = next; if (ws.defaultTabSelect) ws.defaultTabSelect.value = next; }
             if (n.includes(K_SORT)) {
@@ -164,6 +202,7 @@ export class NativeMagnetWorkspaceController {
                 setViews({ sort });
             }
             if (n.includes(K_123) || n.includes(K_115)) ws.setOfflineEnabled(isOff(s));
+            if (n.includes(K_WL)) ws.refreshExtraActions();
         });
 
         const onEv = (/** @type {string} */ ev, /** @type {() => void} */ fn) => { const off = o.events?.on?.(ev, fn); if (typeof off === "function") sc.addCleanup(off); };
