@@ -43,6 +43,7 @@ export const SERVICE = Object.freeze({
     busImageLayout: createToken("service", "bus-image-layout"),
     events: createToken("service", "events"),
     profile: createToken("service", "profile"),
+    whatslink: createToken("service", "whatslink"),
 });
 
 export const REGISTRY = Object.freeze({
