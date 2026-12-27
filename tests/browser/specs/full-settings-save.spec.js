@@ -23,7 +23,10 @@ for (const host of ["https://javdb.com/", "https://www.javbus.com/"]) for (const
             expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
             const geometry = await panel.evaluate(node => ({ right: node.getBoundingClientRect().right, bodyRight: node.closest(".jhs-setting-body").getBoundingClientRect().right, contentWidth: node.querySelector(".jhs-setting-body-inner").getBoundingClientRect().width }));
             expect(Math.abs(geometry.right - geometry.bodyRight), "scroll region reaches the content area's right edge").toBeLessThanOrEqual(1);
-            expect(geometry.contentWidth).toBeLessThanOrEqual(640);
+            expect(geometry.contentWidth).toBeLessThanOrEqual(category === "cloud" ? 780 : 640);
+            if (category === "cloud" && info.project.name === "desktop-wide") {
+                expect(geometry.contentWidth).toBeGreaterThan(640);
+            }
         }
         await clickSettingsCategory(dialog.locator('[data-panel="appearance-panel"]'));
         if (host.includes("javdb") && ["desktop-wide", "mobile"].includes(info.project.name)) {

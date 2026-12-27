@@ -271,7 +271,7 @@ async function openHistoryOfflineTab(page) {
     return historyDialog;
 }
 
-test("cloud settings keeps 14 rows, 12 115 rows, 3 subdialog cards, and persists actor subdialog config including keyboard reorder", async ({ page, context }, testInfo) => {
+test("cloud settings keeps 14 rows, 12 115 rows, 4 subdialog cards, and persists actor and web subdialog config including keyboard reorder", async ({ page, context }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers actor settings persistence");
     const { assertZeroErrors } = await bootPage(page, context, { url: "https://javdb.com/" });
 
@@ -279,12 +279,44 @@ test("cloud settings keeps 14 rows, 12 115 rows, 3 subdialog cards, and persists
     await expect(dialog.locator("#cloud-settings-catalog .jhs-setting-row")).toHaveCount(14);
     const one115Group = dialog.locator('[data-jhs-cloud-group="115"]');
     await expect(one115Group.locator(".jhs-setting-row")).toHaveCount(12);
-    await expect(one115Group.locator("[data-jhs-115-subdialog-card]")).toHaveCount(3);
+    const subdialogCards = one115Group.locator(".jhs-115-subdialog-card");
+    await expect(subdialogCards).toHaveCount(4);
+    await expect(one115Group.locator("[data-jhs-115-subdialog-card]")).toHaveCount(4);
     await expect(one115Group.locator('[data-jhs-115-subdialog="organize"]')).toBeVisible();
     await expect(one115Group.locator('[data-jhs-115-subdialog="scrape"]')).toBeVisible();
     await expect(one115Group.locator('[data-jhs-115-subdialog="actor"]')).toBeVisible();
+    await expect(one115Group.locator('[data-jhs-115-subdialog="web"]')).toBeVisible();
+    await expect(one115Group.locator('[data-jhs-115-subdialog-card="web"] .jhs-115-subdialog-card__title')).toHaveText("115 站内增强");
 
     await one115Group.evaluate((node) => node.scrollIntoView({ block: "center" }));
+    await expect(one115Group).toBeInViewport({ ratio: 1 });
+    for (let index = 0; index < 4; index += 1) {
+        await expect(subdialogCards.nth(index)).toBeInViewport({ ratio: 1 });
+    }
+    await expect(dialog.locator(".jhs-setting-footer")).toBeInViewport({ ratio: 1 });
+    await expect(dialog.locator("#saveBtn")).toBeInViewport({ ratio: 1 });
+
+    // Open UI-02(4) web enhancement subdialog and verify controls, save, and close
+    await one115Group.locator('[data-jhs-115-subdialog="web"]').click();
+    const webSubdialog = page.locator("[data-jhs-115-subdialog-shell]");
+    await expect(webSubdialog).toBeVisible();
+    await expect(page.locator("#jhs-115-web-subdialog-style")).toHaveCount(1);
+    const webInfoMode = webSubdialog.locator('[data-jhs-web-field="oneOneFiveWebInfoMode"]');
+    await expect(webInfoMode).toHaveValue("off");
+    const webMenuMaster = webSubdialog.locator('[data-jhs-web-field="enable115WebContextMenu"]');
+    await expect(webMenuMaster).not.toBeChecked();
+    await expect(webSubdialog.locator('[data-jhs-web-field="enable115WebMenuMove"]')).toBeDisabled();
+    await webInfoMode.selectOption("compact");
+    await webMenuMaster.check();
+    await expect(webSubdialog.locator('[data-jhs-web-field="enable115WebMenuMove"]')).toBeEnabled();
+    await webSubdialog.locator('[data-jhs-web-field="enable115WebMenuMove"]').check();
+    await webSubdialog.locator("[data-jhs-115-subdialog-apply]").click();
+    await expect(webSubdialog).toHaveCount(0);
+    await expect(dialog.locator("#saveBtn")).toHaveAttribute("data-jhs-dirty-count", /[1-9]/);
+    await dialog.locator("#saveBtn").click();
+    await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().oneOneFiveWebInfoMode)).toBe("compact");
+    await expect.poll(() => page.evaluate(() => window.unsafeWindow.pluginManager.getBean("SettingPlugin").getRuntimeService("settings").snapshot().enable115WebMenuMove)).toBe(true);
+
     const cloudMetrics = await one115Group.evaluate((group) => {
         const grid = group.querySelector(".jhs-cloud-115-grid");
         const firstSwitch = group.querySelector('[data-jhs-setting="enableSubtitle115Upload"] input[type="checkbox"]');
@@ -395,6 +427,17 @@ test("cloud settings keeps 14 rows, 12 115 rows, 3 subdialog cards, and persists
     const persistedRows = await reopenedSub.locator("[data-jhs-actor-order-row]").evaluateAll((els) => els.map((el) => el.getAttribute("data-jhs-actor-order-row")));
     expect(persistedRows).toEqual(["manual", "actor", "custom"]);
     await expect(reopenedSub.locator('[data-jhs-actor-field="oneOneFiveActorAliases"]')).toHaveValue(aliasText);
+
+    // Close actor subdialog and confirm UI-02(4) web subdialog echoes persisted values cleanly
+    await reopenedSub.locator("[data-jhs-115-subdialog-cancel]").click();
+    await expect(reopenedSub).toHaveCount(0);
+    await reopened.locator('[data-jhs-115-subdialog="web"]').click();
+    const reopenedWebSub = page.locator("[data-jhs-115-subdialog-shell]");
+    await expect(reopenedWebSub).toBeVisible();
+    await expect(reopenedWebSub.locator('[data-jhs-web-field="oneOneFiveWebInfoMode"]')).toHaveValue("compact");
+    await expect(reopenedWebSub.locator('[data-jhs-web-field="enable115WebMenuMove"]')).toBeChecked();
+    await reopenedWebSub.locator("[data-jhs-115-subdialog-cancel]").click();
+    await expect(reopenedWebSub).toHaveCount(0);
 
     assertZeroErrors();
 });
