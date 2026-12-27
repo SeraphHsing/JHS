@@ -252,40 +252,41 @@ describe("OneOneFiveScrapeService", () => {
         });
 
         it("uses canonical JavBus URL through real createJavBusAdapter and ExternalUrlPolicy when movieRef carries JavDB url", async () => {
-            const sampleTrigger = {
-                closest: () => null,
-                getAttribute: (name) => (name === "href" ? "/pics/sample/ssis698_1.jpg" : null),
-                querySelector: (selector) => (
-                    selector === "img"
-                        ? { getAttribute: (name) => (name === "src" ? "/pics/sample/ssis698_1_s.jpg" : null) }
-                        : null
-                ),
-            };
-            const sampleContainer = {
-                querySelectorAll: (selector) => (selector === "#sample-waterfall a.sample-box" ? [sampleTrigger] : []),
-            };
-            const minimalJavBusDocument = {
-                querySelectorAll: (selector) => (
-                    selector === "span.header"
-                        ? [{ textContent: "識別碼:", parentElement: { textContent: "識別碼: SSIS-698" } }]
-                        : []
-                ),
-                querySelector: (selector) => {
-                    if (selector === "h3") return { textContent: "SSIS-698 JavBus Title" };
-                    if (selector === ".bigImage img[src], a.bigImage img[src]") {
-                        return { getAttribute: (name) => (name === "src" ? "/pics/cover/ssis698.jpg" : null) };
-                    }
-                    if (selector === "#magnet-table") {
-                        return { closest: (closestSelector) => (closestSelector === ".container" ? sampleContainer : null) };
-                    }
-                    return null;
-                },
-            };
+            const javbusDocument = new JSDOM(`<!doctype html>
+<html>
+<body>
+<main class="container">
+    <h3>SSIS-698 JavBus Title</h3>
+    <div class="row movie">
+        <div class="screencap">
+            <a class="bigImage" href="/pics/cover/ssis698.jpg">
+                <img src="/pics/cover/ssis698.jpg" alt="SSIS-698">
+            </a>
+        </div>
+        <div class="info">
+            <p><span class="header">識別碼:</span> SSIS-698</p>
+            <p><span class="header">發行日期:</span> 2026-08-14</p>
+            <p><span class="header">製作商:</span> <a href="/maker/s1">S1 NO.1 STYLE</a></p>
+            <p class="header">類別:</p>
+            <p><span class="genre"><a href="/genre/1">單體作品</a></span></p>
+            <p class="header">演員</p>
+            <p><span class="genre" onmouseover="star_1"><a href="/star/a1">Sample Actor</a></span></p>
+        </div>
+    </div>
+    <div id="magnet-table"></div>
+    <div id="sample-waterfall">
+        <a class="sample-box" href="/pics/sample/ssis698_1.jpg">
+            <img src="/pics/sample/ssis698_1_s.jpg" alt="SSIS-698 sample 1">
+        </a>
+    </div>
+</main>
+</body>
+</html>`, { url: "https://www.javbus.com/SSIS-698" }).window.document;
             const urlPolicy = new ExternalUrlPolicy();
             const http = {
                 request: vi.fn(async (options) => {
                     urlPolicy.assertAllowed(options.url, options.urlPolicy);
-                    return { data: minimalJavBusDocument, finalUrl: options.url };
+                    return { data: javbusDocument, finalUrl: options.url };
                 }),
             };
             const javbusAdapter = createJavBusAdapter(http);
