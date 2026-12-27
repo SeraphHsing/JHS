@@ -14,6 +14,23 @@ export function getImageView(naturalWidth, naturalHeight, width, height, mode = 
     return { ratio, x: (width - naturalWidth * ratio) / 2, y: wide ? 0 : (height - naturalHeight * ratio) / 2 };
 }
 
+/** @param {any} rawMetaBar @returns {{ title: string, items: string[] } | null} */
+function normalizeMetaBar(rawMetaBar) {
+    if (typeof rawMetaBar === "string") {
+        const title = rawMetaBar.trim();
+        return title ? { title, items: [] } : null;
+    }
+    if (!rawMetaBar || typeof rawMetaBar !== "object") return null;
+    const title = typeof rawMetaBar.title === "string" ? rawMetaBar.title.trim() : "";
+    const items = Array.isArray(rawMetaBar.items)
+        ? rawMetaBar.items
+            .filter((/** @type {any} */ entry) => typeof entry === "string")
+            .map((/** @type {string} */ entry) => entry.trim())
+            .filter(Boolean)
+        : [];
+    return title || items.length > 0 ? { title, items } : null;
+}
+
 /** @param {LifecycleScope} runtimeScope */
 export function createImageViewer(runtimeScope) {
     /** @type {any} */ let active = null;
@@ -59,6 +76,11 @@ export function createImageViewer(runtimeScope) {
         host.hidden = true;
         for (const item of images) {
             const image = document.createElement("img");
+            const policy = item.referrerPolicy || options.referrerPolicy;
+            if (typeof policy === "string" && policy) {
+                image.setAttribute("referrerpolicy", policy);
+                image.referrerPolicy = /** @type {ReferrerPolicy} */ (policy);
+            }
             image.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E";
             image.setAttribute("data-jhs-viewer-source", String(item.url));
             image.alt = String(item.alt || alt); host.appendChild(image);
@@ -151,7 +173,28 @@ export function createImageViewer(runtimeScope) {
             fitButtons.set("natural", button("原尺寸", "原尺寸", "", () => applyView("natural")));
             setFitState("");
             counter = document.createElement("span"); counter.className = "jhs-image-viewer-count";
-            counter.setAttribute("aria-live", "polite"); toolbar.appendChild(counter); viewer.footer.appendChild(toolbar);
+            counter.setAttribute("aria-live", "polite"); toolbar.appendChild(counter);
+            const meta = normalizeMetaBar(options.metaBar);
+            if (meta && !viewer.footer.querySelector("[data-jhs-viewer-meta]")) {
+                const metaBar = document.createElement("div");
+                metaBar.className = "jhs-image-viewer-meta";
+                metaBar.setAttribute("data-jhs-viewer-meta", "");
+                if (meta.title) {
+                    const titleNode = document.createElement("div");
+                    titleNode.className = "jhs-image-viewer-meta__title";
+                    titleNode.textContent = meta.title;
+                    titleNode.title = meta.title;
+                    metaBar.appendChild(titleNode);
+                }
+                if (meta.items.length > 0) {
+                    const detailsNode = document.createElement("div");
+                    detailsNode.className = "jhs-image-viewer-meta__details";
+                    detailsNode.textContent = meta.items.join(" · ");
+                    metaBar.appendChild(detailsNode);
+                }
+                viewer.footer.appendChild(metaBar);
+            }
+            viewer.footer.appendChild(toolbar);
             status = document.createElement("div"); status.className = "jhs-image-viewer-status"; status.setAttribute("role", "status"); status.hidden = true;
             root.appendChild(status);
             const failure = document.createElement("span"); status.appendChild(failure);
