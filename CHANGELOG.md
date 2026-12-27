@@ -21,6 +21,11 @@
 - **115 演员文件夹匹配核心、检索服务与配置子窗**。新增纯核心 `src/core/one-one-five-actor-match.js`（5 档打分 100/88/74/70/58、短拉丁词边界、多行别名合并收藏与维基别名、强匹配 `>=88` 早停）与检索服务 `OneOneFiveActorFolderService`（`SERVICE.offline.actorFolders`，填 `rootPath` 先只读 `ensureFolderPath` 再以纯数字 `cid` 限定 `searchFolders` 最多 2 页并强制本地父目录复检，未扫全返回 `truncated`、60 秒缓存/单飞/120 秒熔断）；维基别名新增零破坏性独立入口 `lookupAliases`（`actress-aliases:v1:`），未改动原 `info` 7 字段与 `actress-info:v4:` 缓存；新增 9 个 `surfaces: []` 演员匹配设置键与「演员文件夹匹配」二级弹窗（ID `"actor"`），云盘主面板维持 14 行不变。
 - **全站共享 115 目录选择器与常用目录钉选**。新增共享选择器弹窗 `open115FolderPicker`（支持面包屑回跳、10 条常用钉选、当前层本地搜索与按需翻页、原地改名及用户主动确认四参 `createFolder` 新建文件夹）与演员路由选择弹窗 `open115ActorRouteDialog`；新增本机账号隔离钉选服务 `OneOneFiveFolderPinsService`（`jhs_one115_folder_pins_v1`，`version: 1`、上限 10 条、`version > 1` fail-closed 拒写且不入 `PORTABLE_DATA_KEYS`）。
 - **统一单/批量手动离线弹窗与双入口**。新增纯核心 `src/core/one-one-five-manual-offline.js`（复用 `magnet-model.js` 与 `extractLocal115Code` 并剥离哈希噪声，支持 `magnet:`、严格 `ed2k://|file|文件名|大小|哈希|/`、裸 40 位 hex 与 32 位 base32 四种格式，批量按 `canonicalKey` 去重）、单窗合一的 `open115ManualOfflineDialog` 与按需命令清单 `one115-manual-offline`（`startup: "on-command"`、`providesCommands: ["offline.manual115"]`）；详情页与历史离线面板（含 `!history.length` 空态与有记录态工具栏）零跨 Feature 双入口挂载，支持 `allowMissingCode` 四道安全守卫（防背景详情页番号串台、无番号跳过整理/演员路由/模板、覆写或提取出番号正常走 Tier 1–4、空番号不调用 `state.patch`），并将授权/账号失配错误归一为 `AUTH_REQUIRED`、遇 `AUTH_REQUIRED`/`LOGIN_REQUIRED`/`RATE_LIMITED` 立即止批。
+- **115 网盘站内增强与现代界面适配**。新增 115 网盘站内专属增强能力（覆盖现代单页列表与经典版兼容分支，自动区分网格视图与窄屏并双向卸载/重挂）；在单页顶栏挂载同步设置气泡（「前往主站打开完整设置」通过新标签页打开主站，不在 115 页调用主站设置弹窗），并在无关子框架及框架异常时早退保护。
+- **115 站内跨源摘要桥与双向设置同步**。新增按版本号隔离的跨源只读摘要桥（上限 2000 演员头像与 3000 作品摘要）、跨源设置同步桥（物理分离 20 项可写配置与 9 项主站只读投影，支持世代与序号并发校验合并、主站导入刷新后自动递增世代丢弃气泡草稿、读/写异常保守锁定且 115 端不落本源数据库）与 115 端匿名公共元数据缓存（30 天命中 / 5 分钟缺失、上限 1500 条 LRU，仅存公共源数据）；设置页「清理全部缓存」联动清理只读摘要与公共缓存，保留用户手选设置与智能归档偏好。
+- **115 站内信息卡、演员头像、悬浮预览与行内播放**。列表行按需展示 4 种模式作品信息卡（支持封面与剧照宽度调节、番号复制与本页灯箱大图预览）、纯演员文件夹头像匹配（优先跨源摘要，其次头像源与兜底图标）、350 毫秒悬浮预览及行内 PotPlayer 快捷播放（仅在点击时按需分页查找播放码，页内内存缓存且最多扫描 10 页，超限回退官方网页播放）；防盗链图片经引用计数池与本框架灯箱安全回收。
+- **115 站内 1+8 右键工作流、按模板整理与智能演员归档**。新增右键菜单（总开关与子项动态显隐，避开行悬浮栏）承载移动并合并、按 5 模式模板整理（支持调整优先级与空夹回退）、智能演员归档（持久化双下拉规则与目标目录偏好）、规范改名对比（零富文本直拼，支持复制与带 BOM 文本导出）、字幕单视频锁定直传（扩展支持 115 站点并通过只读设置代理打开工作区）、伴生封面上传、外链跳转、预告片直连（失败提供外链回退）与预览图灯箱。
+- **云盘 115 站内增强二级弹窗与宽屏 4 列网格**。在「设置 → 云盘 → 115」新增「115 站内增强」二级配置弹窗（16 项站内设置默认保守关闭；另 4 项模板整理偏好在「按模板整理」弹窗中持久化，共同纳入 20 项跨源可写设置桥），宽屏仅放宽云盘设置容器至 780 像素上限并以 4 列紧凑卡片并排呈现 4 个二级配置入口，其余主分类宽度保持不变。
 
 ### 改进
 
@@ -42,6 +47,9 @@
 - **PR 3-R1 历史浏览器规格对齐与文档口径校准**。对齐 `offline-native-context`、`offline-mark-close` 与 `escape-ownership` 三份浏览器规格至当前默认磁力显示模式契约与真实迅雷字幕请求链路（显式指定 `magnetDisplayMode: "native-dialog"` 并拦截 `GM_xmlhttpRequest` 走真实字幕服务，零生产代码改动、保留原有全部断言）；同步校准开发文档中的 Dev 包体预算口径（4.0 MB 软限 / 5.0 MB 硬限，对齐 `performance-budget.json`）以及 ADR-015 中公共源出站引用白名单隔离契约、`parse115TimestampMs` 非法日顺延与非法月 `NaN` 区分、两处目录分页空页指纹（`""` 与 `"[]"`）边界描述。
 - **115 离线前演员路由接缝与目录搜索防风控**。`UnifiedOfflineController` 接入默认关闭的 Tier 1 演员路由（`custom` 路径只读探路不存在且未开整理时零建夹并提示安全回退 Tier 3/4；`enable115ActorMergeFolder` 仅在命中 `tier === "actor-folder"` 时并入 `flatten`）；`src/integrations/one115/manifest.js` 的 `searchFolders` 补齐可选纯数字 `cid`、`acquireSearchSlot`、`SEARCH_TIMEOUT_MS` 与 `retryCount: 0`；单飞取消 rejection 消费补齐 `debug` 日志以通过 `release-invariants`。
 - **PR 4 弹窗样式双登记与幂等自注入**。4 个新建弹窗模块（`one115-folder-picker.js`、`one115-actor-route-dialog.js`、`one115-manual-offline-dialog.js`、`one115-actor-subdialog.js`）均导出 `*_STYLES`、双登记于 `scripts/prebuild-styles.mjs` 与 `scripts/pack-static-resources.mjs`，并内置幂等样式自注入。
+- **115 移动写接口防重与双目录回查补试**。保持底层 115 移动接口不自动重试；站内移动并合并、模板整理与智能演员归档在移动失败或超时后先同时只读回查源目录与目标目录，已在目标目录落地直接记为成功；仅在目标目录完整未截断且确认未落地、错误属于限流/超时/网络异常时单次退避最多自动补试 1 次，其余情况交由用户显式点击「重试未完成项」。
+- **站内公共详情解析与防盗链图片生命周期管理**。抽取公共详情元数据解析逻辑并新增引用计数 Blob URL 回收池与本框架灯箱开关，确保跨框架页面中信息卡卸载不中断已打开灯箱且无残留对象链接。
+- **PR 5 静态样式双登记与气泡滑块节流**。6 个站内增强与二级弹窗样式模块统一双登记至样式预构建与静态资源打包清单；顶栏设置气泡滑块写入跨源设置桥按至少 200 毫秒节流，避免连续拖动高频写存储。
 
 ### 修复
 

@@ -2,7 +2,7 @@
 
 此表按 7.0 的 Feature catalog 列出装配和启动时机。Contribution ID 决定独立启停粒度。FeatureRuntime 在注册时核对各 ID 的归属，启动时将旧 Plugin 名迁移到 Contribution ID。没有贡献的 Feature 可以只提供命令或系统能力。见 [Feature catalog](../../src/features/catalog.js) 和 [ADR](adr/README.md)。
 
-`all` 表示 Feature manifest 未限制该字段；Contribution catalog 仍会进一步限定站点、路由和 Surface。下表按 catalog 顺序列出（共 `33` 项），修改 manifest 时应同步核对。
+`all` 表示 Feature manifest 未限制该字段；Contribution catalog 仍会进一步限定站点、路由和 Surface。下表按 catalog 顺序列出（共 `34` 项），修改 manifest 时应同步核对。
 
 `detail.shortcuts` 由 Detail Feature 所有；普通详情（含 JavDB 原生 `/v/<id>` FC2，由 `HostedDetailSurface` 承载）与无原页 FC2 自绘工作区在各自实例内挂载共享控制器。Contribution 资格包含列表上的无原页 FC2 弹窗，但不会因此在列表启动整个 Detail Feature。配置 `detailShortcuts` 由 SettingsService 持久化，默认全部留空；设置入口为“列表与详情 → 鉴定快捷键”。
 
@@ -22,7 +22,7 @@
 | `movie-selection` | feature | javdb, javbus | list | eager | — |
 | `movie-lists` | feature | javdb, javbus | all | eager | — |
 | `privacy` | feature | javdb, javbus | all | eager | — |
-| `subtitle-workspace` | feature | javdb, javbus | list, detail, owned-detail | on-command | — |
+| `subtitle-workspace` | feature | javdb, javbus, one115 | list, detail, owned-detail, other | on-command | — |
 | `detail` | feature | javdb, javbus | detail, owned-detail | eager | `detail.javdb-native`, `detail.workspace`, `detail.page-state-actions`, `detail.shortcuts`, `detail.javdb-preview`, `detail.javbus-preview`, `detail.reviews`, `detail.related`, `detail.native-magnets`, `detail.screenshot` |
 | `fc2-workspace` | feature | javdb | list, detail, owned-detail | eager | `detail.fc2-owned` |
 | `list` | feature | javdb, javbus | list | eager | `list.core`, `list.auto-page`, `detail.fc2-navigation`, `list.fold-category`, `list.actions`, `detail.javbus-images`, `detail.cover-state-actions` |
@@ -39,6 +39,7 @@
 | `one115-manual-offline` | feature | javdb, javbus | list, detail, owned-detail | on-command | — |
 | `fc2-catalog` | feature | javdb | all | idle | `detail.fc2-lookup` |
 | `one-one-five` | feature | javdb, javbus | list, detail, owned-detail | idle | `external-bridge.115-match` |
+| `one115-web` | feature | one115 | all | eager | — |
 | `external-sites` | feature | javdb, javbus | detail, owned-detail | eager | `detail.external-sites` |
 | `compatibility` | feature | javdb, javbus | all | eager | `compatibility.enhancements` |
 
@@ -67,7 +68,7 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 | FC2 Owned Detail | `list` / `detail` / `owned-detail` | Vitest owned-surface contract + browser fixture | 仅服务 123AV 及无 JavDB `/v/<id>` 原页的外部 FC2 条目（JavDB 原生 `/v/<id>` FC2 直达 `HostedDetailSurface`）；弹窗与独立工作区分别验证；第三方资源可能变化 |
 | Compact / landscape | profile-driven | Edge/Chromium fixture viewport matrix | 设备字体和浏览器 UI 可能不同 |
 
-`magnet-dialog` 通过 `magnet.open` 命令为列表卡片、详情及 FC2 工作区按需提供磁力聚合弹窗（受 `detail.external-magnets` 贡献开关门控）。`one115-manual-offline` 通过 `offline.manual115` 命令按需加载手动离线与目录选择器弹窗（`contributes: []`，由 `detail` 与 `library` 经 `isCommandAvailable`/`executeCommand` 零跨 Feature 调用，`external-bridge` 提供 `actorFolders`/`folderPins` 注入与离线提交路由）。`settings-entry` 同步向设置弹窗透传 `folderPins` 并挂载 `actor` 子弹窗。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由上负责 115 匹配、列表占位槽紧凑徽章、列表 115 四态筛选条、详情单行匹配栏及「115 匹配选择器」弹窗，严格保持页内内存缓存而不落入 L2 持久存储。
+`magnet-dialog` 通过 `magnet.open` 命令为列表卡片、详情及 FC2 工作区按需提供磁力聚合弹窗（受 `detail.external-magnets` 贡献开关门控）。`one115-manual-offline` 通过 `offline.manual115` 命令按需加载手动离线与目录选择器弹窗（`contributes: []`，由 `detail` 与 `library` 经 `isCommandAvailable`/`executeCommand` 零跨 Feature 调用，`external-bridge` 提供 `actorFolders`/`folderPins` 注入与离线提交路由）。`settings-entry` 同步向设置弹窗透传 `folderPins` 并挂载 `actor` 与 `web` 子弹窗。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由上负责 115 匹配、列表占位槽紧凑徽章、列表 115 四态筛选条、详情单行匹配栏及「115 匹配选择器」弹窗，严格保持页内内存缓存而不落入 L2 持久存储。`one115-web` 在 `115.com` 站点以 `routes: []`（即 `all`）与 `startup: "eager"` 自动激活，承载顶栏跨源设置气泡、站内信息卡、演员头像、悬浮预览、行内 `PotPlayer`、1+8 右键框架及 5 模式模板整理/智能演员归档；`subtitle-workspace` 在 `one115` 经 `createReadonlySettingsProxy(bridge)` 接收内存只读设置代理并由 `one115-web` 传入 `lockedMatch` 调用 `subtitle.open`。
 
 ## 115 离线刮削包与伴生封面（PR 3）
 
@@ -93,5 +94,18 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 | 统一手动离线与离线前路由接缝 | 详情页与历史面板（含空态 `!history.length` 与有记录态）双入口、单/多行批量推送、4 格式解析与严格 `ed2k` 校验、`allowMissingCode` 四道守卫与 `AUTH_REQUIRED` 止批 | `src/core/one-one-five-manual-offline.js`、`src/ui/detail/one115-manual-offline-dialog.js`、`src/features/external-bridge/one115-manual-offline-manifest.js`、`src/features/external-bridge/unified-offline-controller.js`、`src/features/external-bridge/manifest.js`、`src/features/detail/detail-page-actions-controller.js`、`src/features/detail/manifest.js`、`src/features/library/history-dialog-controller.js`、`src/features/library/manifest.js` | 命令 `offline.manual115`（`startup: "on-command"`）、`normalizeManualOfflineLine`、`parseManualOfflineBatch`、`allowMissingCode`、`bypassActorMatch`、`enable115ActorMergeFolder` 并入 `actor-folder` 专属 `flatten`、`custom` 未开整理零建夹回退 Tier 3/4 | `tests/one-one-five-manual-offline.test.js`、`tests/one-one-five-manual-offline-dialog.test.js`、`tests/detail-page-actions-manual-offline.test.js`、`tests/history-offline-manual-entry.test.js`、`tests/unified-offline-organize.test.js`、`tests/offline-provider.test.js`、`tests/architecture-runtime.test.js` |
 
 PR 4 四个新建样式弹窗（`src/ui/detail/one115-folder-picker.js`、`src/ui/detail/one115-actor-route-dialog.js`、`src/ui/detail/one115-manual-offline-dialog.js`、`src/ui/settings/one115-actor-subdialog.js`）均已双登记于 `scripts/prebuild-styles.mjs` 与 `scripts/pack-static-resources.mjs`，并内置幂等样式自注入。
+
+## 115.com 站内增强（PR 5）
+
+| 能力 | 入口与 UI 形态 | 核心模块与装配路径 | 设置键 / 命令 / 动作 | 对应测试 |
+| --- | --- | --- | --- | --- |
+| `UI-02④` 115 站内增强设置子窗与 4 列网格 | 设置 → 云盘 → 115 二级弹窗网格（ID `"web"`，宽屏 `#cloud-panel .jhs-setting-body-inner` 放宽至 `min(780px, 100%)`、4 列承载 `organize`/`scrape`/`actor`/`web`） | `src/ui/settings/one115-web-subdialog.js`、`src/ui/settings/one115-subdialogs.js`、`src/ui/settings/setting-styles.js`、`src/app/settings-catalog.js`、`src/services/resource-settings-service.js`、`src/features/settings/resource-settings-controller.js` | 二级弹窗承载 `ONE115_WEB_SETTING_KEYS`（16 项，在 `src/app/settings-catalog.js` 注册且均设 `surfaces: []`）；另 4 项整理偏好（`oneOneFiveOrgTargetDir`、`enable115OrgActorDetect`、`enable115OrgKeepCode`、`oneOneFiveOrgOrder`）在「按模板整理」弹窗（`src/features/one115-web/template-organize-dialog.js`）内读写持久化，共同构成 20 项 `ONE115_WEB_WRITABLE_KEYS` 跨源同步集合 | `tests/one-one-five-web-settings.test.js`、`tests/one-one-five-scrape-settings.test.js`、`tests/one-one-five-cloud-wiring.test.js`、`tests/one-one-five-actor-settings.test.js` |
+| 现代 SPA L1 宿主适配与可重入 frame 隔离 | `One115HostAdapter`（`.file-list-item[data-file-id]`、`[data-netdisk-folder-cid]`、右键 `div.fixed button[data-menu-action]`、`detectViewMode` 5 步、网格↔列表双向重挂、`MAX_PICKCODE_SCAN_PAGES = 10` 页内 `Map`） | `src/platform/hosts/one115-host-adapter.js`、`src/core/site-context.js`、`src/app/bootstrap.js`、`src/core/css-injection.js`、`src/features/system/settings-effects-controller.js` | `PORT.host`、`classifyOne15Frame`（`ignored-frame` 早于存储适配器退出）、`observeFrameRoleChange`、`resolveRowPickCode` | `tests/one115-host-adapter.test.js`、`tests/one115-site-isolation.test.js` |
+| 跨源摘要桥与 CAS 双向设置桥 | GM 共享存储桥（115 不落本源 `IndexedDB`；`#clean-all` 用 `storage.removeValue` 清理摘要与公共缓存） | `src/services/one-one-five-web-summary-service.js`、`src/services/one-one-five-web-settings-bridge.js`、`src/services/portable-backup-service.js`、`src/features/settings/settings-form-actions.js`、`src/app/create-app-context.js` | `jhs_one15_web_summary_v1`（2000/3000）、`jhs_one115_web_settings_v1`（`writable` 20 / `projection` 9、`(epoch, seq)` CAS 最多 3 次、`onAfterImport` 递增 `epoch`）、`jhs_one115_smart_actor_prefs_v1` | `tests/one-one-five-web-summary.test.js`、`tests/one-one-five-web-settings-bridge.test.js` |
+| 公共详情解析、防盗链图片池与本 frame 灯箱 | `JavBus` 详情纯解析、`object-url-pool.js` 引用计数回收与 `preferLocalDocument: true` 本 frame 灯箱 | `src/core/javbus-detail-metadata.js`、`src/platform/hosts/javbus-host-adapter.js`、`src/integrations/javbus/public-detail.js`、`src/core/object-url-pool.js`、`src/core/image-viewer.js` | `parseJavBusDetailMetadata`、`createObjectUrlPool`（`register`/`retain`/`release`/`releaseAll`）、`options.preferLocalDocument` | `tests/integrations/javbus.contract.test.js`、`tests/object-url-pool.test.js`、`tests/one115-image-viewer-local.test.js` |
+| 站内信息卡、头像、悬浮预览与行内 `PotPlayer` | 4 模式信息卡、纯演员夹头像（`gfriends`）、悬浮预览与按需 `pickCode` 播放（超限回退 `115vod`） | `src/features/one115-web/public-meta-loader.js`、`src/features/one115-web/info-card-controller.js`、`src/features/one115-web/avatar-and-preview-controller.js`、`src/features/one115-web/inline-potplayer-controller.js`、`src/features/one115-web/styles.js` | `jhs_one15_public_meta_cache_v1`（30 天命中 / 5 分钟缺失 / 1500 条 LRU，仅匿名公共源） | `tests/one115-web-info-card.test.js` |
+| 顶栏气泡、1+8 右键框架与字幕扩站 | `OwnedPopover` 同步气泡（`GM_openInTab` 前往主站，禁调 `openSettingsUi`）、移动并合并、改名对比导出、字幕/伴生封面/预告跳转与 5 模式整理/智能演员归档 | `src/features/one115-web/manifest.js`、`src/features/one115-web/quick-settings-popover.js`、`src/features/one115-web/context-menu-controller.js`、`src/features/one115-web/move-workflow.js`、`src/features/one115-web/rename-compare-dialog.js`、`src/features/one115-web/asset-and-jump-actions.js`、`src/features/one115-web/template-organize-dialog.js`、`src/features/one115-web/smart-actor-archive-dialog.js`、`src/features/detail/subtitle-workspace-manifest.js` | `SLIDER_THROTTLE_MS = 200`、`subtitle.open`（`routes` 含 `"other"` + `createReadonlySettingsProxy`）、底层 `moveItems` `retryCount: 0` + 双目录回查补试上限 1 次 | `tests/one115-web-quick-and-menu.test.js`、`tests/one115-web-workflows.test.js`、`tests/one115-web-organize-archive.test.js`、`tests/architecture-runtime.test.js` |
+
+PR 5 六个新建样式模块（`src/ui/settings/one115-web-subdialog.js`、`src/features/one115-web/styles.js`、`src/features/one115-web/rename-compare-dialog.js`、`src/features/one115-web/template-organize-dialog.js`、`src/features/one115-web/smart-actor-archive-dialog.js`、`src/features/one115-web/quick-settings-popover.js`）均已双登记于 `scripts/prebuild-styles.mjs` 与 `scripts/pack-static-resources.mjs`。
 
 性能与请求预算由 `performance-budget.json` 管理（包体软阈值 `4 MB` / 硬阈值 `5 MB`，由 `scripts/release-invariants.mjs` 校验），模块边界由 `npm run check:architecture` 校验。自动检查使用同一个独立 Dev 产物。正式发布验收另行记录登录实站结果和正式构建产物。
