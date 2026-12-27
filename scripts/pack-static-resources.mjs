@@ -44,6 +44,7 @@ const resourceOwners = new Set([
     "src/ui/detail/screenshot-panel.js", "src/ui/detail/magnet-results.js", "src/ui/detail/magnet-workspace.js", "src/ui/detail/fc2-detail-workspace.js",
     "src/ui/detail/one115-actor-route-dialog.js", "src/ui/detail/one115-folder-picker.js", "src/ui/detail/one115-manual-offline-dialog.js",
     "src/ui/detail/one115-organize-panel.js", "src/ui/detail/one115-rename-preview.js", "src/ui/detail/subtitle-workspace.js",
+    "src/ui/detail/whatslink-preview-dialog.js",
     "src/ui/settings/enhancement-settings.js", "src/ui/settings/media-connections.js",
     "src/ui/settings/one115-actor-subdialog.js", "src/ui/settings/one115-organize-subdialog.js", "src/ui/settings/one115-scrape-subdialog.js", "src/ui/settings/one115-subdialogs.js", "src/ui/settings/one115-web-subdialog.js",
     "src/ui/settings/privacy-controls.js", "src/ui/settings/translation-connections.js",
