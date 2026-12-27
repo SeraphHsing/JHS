@@ -13,6 +13,7 @@ import magnetDialog from "./external-bridge/magnet-dialog-manifest.js";
 import one115ManualOffline from "./external-bridge/one115-manual-offline-manifest.js";
 import fc2Catalog from "./external-bridge/fc2-catalog-manifest.js";
 import oneOneFive from "./external-bridge/one-one-five-manifest.js";
+import one115Web from "./one115-web/manifest.js";
 import actressInfo from "./identity/actress-info-manifest.js";
 import identity from "./identity/manifest.js";
 import compatibility from "./compatibility/manifest.js";
@@ -28,4 +29,4 @@ import externalSites from "./external-sites/manifest.js";
 import settingsEntry from "./settings/manifest.js";
 import { systemFeatureManifests } from "./system/catalog.js";
 
-export const featureManifests = Object.freeze([settingsEntry, ...systemFeatureManifests, enhancementSettings, translationTools, mediaLibrary, personalRatings, movieSelection, movieLists, privacy, subtitleWorkspace, detail, fc2Workspace, list, library, identity, actressInfo, discovery, ranking, newVideoFeature, schedulerFeature, translation, externalBridge, magnetDialog, one115ManualOffline, fc2Catalog, oneOneFive, externalSites, compatibility]);
+export const featureManifests = Object.freeze([settingsEntry, ...systemFeatureManifests, enhancementSettings, translationTools, mediaLibrary, personalRatings, movieSelection, movieLists, privacy, subtitleWorkspace, detail, fc2Workspace, list, library, identity, actressInfo, discovery, ranking, newVideoFeature, schedulerFeature, translation, externalBridge, magnetDialog, one115ManualOffline, fc2Catalog, oneOneFive, one115Web, externalSites, compatibility]);

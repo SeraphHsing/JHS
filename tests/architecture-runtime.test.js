@@ -83,7 +83,9 @@ describe("architecture runtime contracts", () => {
         expect(featureManifests.find(item => item.id === "movie-selection")).toMatchObject({ routes: ["list"] });
         expect(featureManifests.find(item => item.id === "privacy").providesCommands).toContain("privacy.toggle");
         expect(featureManifests.find(item => item.id === "enhancement-settings").providesCommands).toContain("media.configure");
-        expect(featureManifests.find(item => item.id === "subtitle-workspace")).toMatchObject({ startup: "on-command", providesCommands: ["subtitle.open"], contributes: [] });
+        expect(featureManifests.length).toBe(34);
+        expect(featureManifests.find(item => item.id === "subtitle-workspace")).toMatchObject({ sites: ["javdb", "javbus", "one115"], routes: ["list", "detail", "owned-detail", "other"], startup: "on-command", providesCommands: ["subtitle.open"], contributes: [] });
+        expect(featureManifests.find(item => item.id === "one115-web")).toMatchObject({ kind: "feature", sites: ["one115"], routes: [], startup: "eager", requires: expect.arrayContaining([PORT.host, PORT.style, SERVICE.offline, REGISTRY.integration]) });
         expect(featureManifests.find(item => item.id === "magnet-dialog")).toMatchObject({ sites: ["javdb", "javbus"], routes: ["list", "detail", "owned-detail"], startup: "on-command", providesCommands: ["magnet.open"], contributes: [] });
         expect(featureManifests.find(item => item.id === "one115-manual-offline")).toMatchObject({ sites: ["javdb", "javbus"], routes: ["list", "detail", "owned-detail"], startup: "on-command", providesCommands: ["offline.manual115"], contributes: [] });
         expect(featureManifests.find(item => item.id === "webdav-sync")).toMatchObject({ kind: "system", startup: "eager", disableable: false, requires: [SERVICE.settingsTools, PORT.host] });

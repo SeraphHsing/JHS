@@ -23,6 +23,7 @@ import { getVendorRuntime } from "../platform/userscript/vendor-runtime.js";
 import { patchLayerRuntime } from "../platform/userscript/layer-dialog-adapter.js";
 import { JavBusHostAdapter } from "../platform/hosts/javbus-host-adapter.js";
 import { JavDbHostAdapter } from "../platform/hosts/javdb-host-adapter.js";
+import { createOne115HostAdapter } from "../platform/hosts/one115-host-adapter.js";
 import { getBlacklistSubjectInfo, parseBlacklistFilterPage } from "../integrations/host-list/blacklist-parser.js";
 import { featureManifests } from "../features/catalog.js";
 import { attachCompatibilityFacade } from "./compatibility-facade.js";
@@ -156,8 +157,9 @@ export async function bootstrapJhs(options = {}) {
         });
         const javdbHostAdapter = options.platform?.javdbHost ?? new JavDbHostAdapter(document, window.location, blacklistParser), javbusHostAdapter = new JavBusHostAdapter(document, window.location, blacklistParser);
         if (options.platform?.javdbHost) javdbHostAdapter.blacklistParser = blacklistParser;
-        const hostAdapter = r ? javdbHostAdapter : l ? javbusHostAdapter : null;
-        const route = hostAdapter?.detectRoute() ?? "other";
+        const one115HostAdapter = isOne15 ? (options.platform?.one115Host ?? createOne115HostAdapter(document, window)) : null;
+        const hostAdapter = r ? javdbHostAdapter : l ? javbusHostAdapter : one115HostAdapter;
+        const route = isOne15 ? "other" : (hostAdapter?.detectRoute?.() ?? "other");
         let mobileMode = () => isMobileMode(initialSettings.mobileMode);
         const context = createAppContext({
             vendors,
