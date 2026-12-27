@@ -22,12 +22,15 @@ export function createImageViewer(runtimeScope) {
         if (runtimeScope.disposed || options.scope?.disposed) return;
         // The page-world facade lets a same-origin detail frame use the outer canvas.
         // Access to parent/frameElement is deliberately guarded for cross-origin frames.
-        try {
-            const parent = (/** @type {any} */ (globalThis)).unsafeWindow?.parent;
-            if (window.parent !== window && parent?.showImageViewer && parent.showImageViewer !== showImageViewer) {
-                return parent.showImageViewer(source, alt, options);
-            }
-        } catch { /* The current document remains a complete fallback. */ }
+        // Frame-local blob URLs must stay in the current document when preferLocalDocument is true.
+        if (options?.preferLocalDocument !== true) {
+            try {
+                const parent = (/** @type {any} */ (globalThis)).unsafeWindow?.parent;
+                if (window.parent !== window && parent?.showImageViewer && parent.showImageViewer !== showImageViewer) {
+                    return parent.showImageViewer(source, alt, options);
+                }
+            } catch { /* The current document remains a complete fallback. */ }
+        }
 
         const node = typeof source === "string" ? null : source?.jquery ? source[0] : source;
         const selected = node?.matches?.("img") ? node : node?.querySelector?.("img");
