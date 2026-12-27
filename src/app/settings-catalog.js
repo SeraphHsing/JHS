@@ -203,6 +203,19 @@ export function registerDefaultSettings(registry) {
         normalize: (/** @type {unknown} */ value) => MAGNET_SORT_MODES.includes(String(value)) ? String(value) : "quality",
         validateSync: magnetValidators.magnetSortMode,
     });
+    registry.register({
+        key: "enableWhatsLinkCheck",
+        owner: "MagnetFeature",
+        label: "WhatsLink 磁力验车预览",
+        description: "在磁力与 ED2K 条目显示「验车」按钮；仅以匿名请求向 whatslink.info 提交最小磁力指纹（不含文件名与 Tracker），默认关闭",
+        section: "detail",
+        type: "boolean",
+        defaultValue: false,
+        effect: "live",
+        surfaces: ["full"],
+        normalize: (/** @type {unknown} */ value) => parseBooleanSetting(value, false),
+        validateSync: (/** @type {unknown} */ value) => typeof value === "boolean",
+    });
 
     registry.register({ key: "privacyTargets", owner: "PrivacyFeature", label: "隐私遮罩目标", type: "json", defaultValue: ["title", "code", "actors", "images", "video"], effect: "live", surfaces: [], validateSync: (/** @type {any} */ value) => Array.isArray(value) && value.every(item => ["title", "code", "actors", "images", "video"].includes(item)) });
     registry.register({ key: "privacyShortcut", owner: "PrivacyFeature", label: "隐私遮罩快捷键", type: "json", defaultValue: null, effect: "live", surfaces: [], validateSync: (/** @type {any} */ value) => value === null || Boolean(value && resourceValidators.detailShortcuts({ favorite: value })) });
