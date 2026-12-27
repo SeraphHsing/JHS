@@ -1065,6 +1065,13 @@ export class MagnetWorkspace {
         this.aggregateView.setOfflineEnabled(this.options.offlineEnabled);
     }
 
+    /** Re-render extra action slots across all workspace result views without refetching data. */
+    refreshExtraActions() {
+        if (this.disposed) return;
+        this.nativeView?.refreshExtraActions();
+        this.aggregateView.refreshExtraActions();
+    }
+
     dispose() {
         if (this.disposed) return;
         this.disposed = true;

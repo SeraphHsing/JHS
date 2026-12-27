@@ -456,6 +456,22 @@ export class MagnetResultsView {
         this.render();
     }
 
+    /** @param {{ row: HTMLElement, record: Record<string, any>, refs: Record<string, any> }} entry */
+    _renderRowExtra(entry) {
+        entry.refs.extraSlot.replaceChildren();
+        if (this.renderExtraActions) {
+            this.renderExtraActions(entry.record, entry.refs.extraSlot, { row: entry.row, view: this, actionRow: entry.refs.copyBar });
+        }
+    }
+
+    /** Re-render each surviving row's extra action slot without rebuilding rows or refetching data. */
+    refreshExtraActions() {
+        if (this.disposed) return;
+        for (const entry of this.rows.values()) {
+            this._renderRowExtra(entry);
+        }
+    }
+
     /** @param {boolean} enabled */
     setOfflineEnabled(enabled) {
         this.offlineEnabled = Boolean(enabled);
@@ -617,10 +633,7 @@ export class MagnetResultsView {
         refs.copyBtn.setAttribute("data-magnet", record.magnet);
         if (this.jquery) this.jquery(refs.copyBtn).data("magnet", record.magnet);
 
-        refs.extraSlot.replaceChildren();
-        if (this.renderExtraActions) {
-            this.renderExtraActions(record, refs.extraSlot, { row: entry.row, view: this, actionRow: refs.copyBar });
-        }
+        this._renderRowExtra(entry);
 
         if (this.splitOfflineButtons && refs.offline115Btn && refs.offline123Btn) {
             refs.offline115Btn.setAttribute("data-resource", record.magnet);
