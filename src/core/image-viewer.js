@@ -76,8 +76,10 @@ export function createImageViewer(runtimeScope) {
         host.hidden = true;
         for (const item of images) {
             const image = document.createElement("img");
-            const policy = item.referrerPolicy || options.referrerPolicy;
-            if (typeof policy === "string" && policy) {
+            const itemPolicy = typeof item?.referrerPolicy === "string" ? item.referrerPolicy.trim() : "";
+            const fallbackPolicy = typeof options.referrerPolicy === "string" ? options.referrerPolicy.trim() : "";
+            const policy = itemPolicy || fallbackPolicy;
+            if (policy) {
                 image.setAttribute("referrerpolicy", policy);
                 image.referrerPolicy = /** @type {ReferrerPolicy} */ (policy);
             }

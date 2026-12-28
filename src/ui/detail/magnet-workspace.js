@@ -696,11 +696,14 @@ export class MagnetWorkspace {
     }
 
     _renderNative() {
-        if (!this.nativeView) return;
+        if (this.disposed || !this.nativeView || this.nativeView.disposed) return;
+        if (!this.root || !this.nativeHost || !this.root.contains(this.nativeHost)) return;
+        if (this.nativeView.element && this.nativeView.element.parentElement !== this.nativeHost) return;
         const hideListForState = this._renderNativeState();
         if (hideListForState) {
             if (this.nativeFilterBar) this.nativeFilterBar.hidden = true;
             if (this.nativeHost) this.nativeHost.hidden = true;
+            this.nativeView.update([], { offlineEnabled: this.options.offlineEnabled !== false });
             return;
         }
         if (this.nativeHost) this.nativeHost.hidden = false;
@@ -888,7 +891,7 @@ export class MagnetWorkspace {
         return next;
     }
 
-    /** Q14 in-memory metadata backfill hook (updates files/sizeBytes and triggers coalesced redraw).
+    /** In-memory metadata backfill hook (updates files/sizeBytes and triggers coalesced redraw).
      * @param {string} canonicalKey
      * @param {Record<string, any>} patch
      */

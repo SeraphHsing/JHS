@@ -654,7 +654,7 @@ describe("MagnetWorkspace", () => {
         ws2.dispose();
     });
 
-    it("supports Q14 patchMetadata with rAF coalescing, showHidden toggle, and safe dispose without late DOM writes", async () => {
+    it("supports patchMetadata with rAF coalescing, showHidden toggle, and safe dispose without late DOM writes", async () => {
         const hash = "d".repeat(40);
         let resolveSlow;
         const slowPromise = new Promise(done => { resolveSlow = done; });
@@ -694,7 +694,7 @@ describe("MagnetWorkspace", () => {
         toggleHidden.click();
         expect(container.querySelectorAll(".magnet-result")).toHaveLength(1);
 
-        // Q14 patchMetadata calls magnetService.patchResultMetadata and updates view via rAF
+        // patchMetadata calls magnetService.patchResultMetadata and updates view via rAF
         const patchSpy = vi.spyOn(service, "patchResultMetadata");
         ws.patchMetadata(`btih:${hash}`, { files: ["main.mp4", "sub.ass"], sizeBytes: 4_000_000_000, size: "3.73 GiB" });
         expect(patchSpy).toHaveBeenCalledTimes(1);
@@ -1084,6 +1084,76 @@ describe("MagnetWorkspace", () => {
         expect(ws4.activeTab).toBe("native");
         expect(aggSpy).not.toHaveBeenCalled();
         ws4.dispose();
+    });
+
+    it("clears stale native rows when hiding for error/loading states and ignores detached or disposed native renders", () => {
+        const { service } = createMockMagnetService();
+        const container = document.createElement("div");
+        const ws = createMagnetWorkspace({
+            container,
+            magnetService: service,
+            carNum: "GUARD-001",
+            mode: "tabs",
+            defaultTab: "native",
+            hideLowQuality: true,
+            nativeItems: [
+                { title: "GUARD-001 4K 中文", magnet: `magnet:?xt=urn:btih:${"1".repeat(40)}`, size: "6.0 GB", seeders: 20, tags: ["高清", "字幕"] },
+                { title: "GUARD-001", magnet: `magnet:?xt=urn:btih:${"2".repeat(40)}`, size: "1.0 GB", seeders: 1 },
+            ],
+        });
+
+        expect(ws.nativeFilterBar.hidden).toBe(false);
+        expect(ws.nativeHost.hidden).toBe(false);
+        expect(ws.nativeHost.querySelectorAll(".magnet-result")).toHaveLength(1);
+
+        // Transitioning to error with empty items clears stale rows and hides both filter bar and host
+        ws.setNativeItems([], { status: "error", message: "HTTP 502" });
+        expect(ws.nativeHost.hidden).toBe(true);
+        expect(ws.nativeFilterBar.hidden).toBe(true);
+        expect(ws.nativeHost.querySelectorAll(".magnet-result")).toHaveLength(0);
+
+        // Restoring items re-renders, and transitioning to loading with empty items clears stale rows again
+        ws.setNativeItems([
+            { title: "GUARD-001 4K 中文", magnet: `magnet:?xt=urn:btih:${"1".repeat(40)}`, size: "6.0 GB", seeders: 20, tags: ["高清", "字幕"] },
+        ], { status: "ready" });
+        expect(ws.nativeHost.hidden).toBe(false);
+        expect(ws.nativeHost.querySelectorAll(".magnet-result")).toHaveLength(1);
+
+        ws.setNativeItems([], { status: "loading" });
+        expect(ws.nativeHost.hidden).toBe(true);
+        expect(ws.nativeFilterBar.hidden).toBe(true);
+        expect(ws.nativeHost.querySelectorAll(".magnet-result")).toHaveLength(0);
+
+        // Detached nativeHost must not throw or rewrite stale view
+        ws.nativeHost.remove();
+        const detachedHtml = ws.nativeHost.innerHTML;
+        ws.nativeItems = [
+            { title: "GUARD-001 DETACHED", magnet: `magnet:?xt=urn:btih:${"3".repeat(40)}`, size: "2.0 GB", seeders: 5 },
+        ];
+        ws.nativeState = { status: "ready" };
+        expect(() => ws._renderNative()).not.toThrow();
+        expect(ws.nativeHost.innerHTML).toBe(detachedHtml);
+        ws.dispose();
+
+        // Disposed workspace _renderNative must be a no-op
+        const root = document.createElement("div");
+        const ws2 = createMagnetWorkspace({
+            container: root,
+            magnetService: service,
+            carNum: "GUARD-002",
+            mode: "tabs",
+            defaultTab: "native",
+            nativeItems: [
+                { title: "GUARD-002 initial", magnet: `magnet:?xt=urn:btih:${"4".repeat(40)}`, size: "1.5 GB", seeders: 3 },
+            ],
+        });
+        ws2.dispose();
+        const disposedHtml = ws2.nativeHost.innerHTML;
+        ws2.nativeItems = [
+            { title: "GUARD-002 AFTER_DISPOSE", magnet: `magnet:?xt=urn:btih:${"5".repeat(40)}`, size: "3.0 GB", seeders: 8 },
+        ];
+        expect(() => ws2._renderNative()).not.toThrow();
+        expect(ws2.nativeHost.innerHTML).toBe(disposedHtml);
     });
 });
 

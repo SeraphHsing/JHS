@@ -153,6 +153,87 @@ describe("image-viewer WhatsLink seam: referrerPolicy", () => {
         expect(hasAttr).toEqual([false]);
         session?.close(false);
     });
+
+    it("falls back to options.referrerPolicy when item.referrerPolicy is blank or non-string", () => {
+        /** @type {Array<string | null>} */
+        let policiesAtConstruct = [];
+        /** @type {Array<string>} */
+        let propsAtConstruct = [];
+        const { showImageViewer } = setupViewerEnv({
+            onConstruct(host) {
+                const imgs = [...host.querySelectorAll("img")];
+                policiesAtConstruct = imgs.map(img => img.getAttribute("referrerpolicy"));
+                propsAtConstruct = imgs.map(img => img.referrerPolicy);
+            },
+        });
+
+        const session = showImageViewer("https://whatslink.link/image/1", "shot-1", {
+            images: [
+                { url: "https://whatslink.link/image/1", alt: "blank", referrerPolicy: "   " },
+                { url: "https://whatslink.link/image/2", alt: "num", referrerPolicy: 123 },
+                { url: "https://whatslink.link/image/3", alt: "bool", referrerPolicy: true },
+                { url: "https://whatslink.link/image/4", alt: "obj", referrerPolicy: {} },
+            ],
+            referrerPolicy: "no-referrer",
+        });
+
+        expect(policiesAtConstruct).toEqual(["no-referrer", "no-referrer", "no-referrer", "no-referrer"]);
+        expect(propsAtConstruct).toEqual(["no-referrer", "no-referrer", "no-referrer", "no-referrer"]);
+        session?.close(false);
+    });
+
+    it("trims whitespace from item and options referrerPolicy before setting attribute and property", () => {
+        /** @type {Array<string | null>} */
+        let policiesAtConstruct = [];
+        /** @type {Array<string>} */
+        let propsAtConstruct = [];
+        const { showImageViewer } = setupViewerEnv({
+            onConstruct(host) {
+                const imgs = [...host.querySelectorAll("img")];
+                policiesAtConstruct = imgs.map(img => img.getAttribute("referrerpolicy"));
+                propsAtConstruct = imgs.map(img => img.referrerPolicy);
+            },
+        });
+
+        const session = showImageViewer("https://whatslink.link/image/1", "shot-1", {
+            images: [
+                { url: "https://whatslink.link/image/1", alt: "item-trim", referrerPolicy: "  strict-origin  " },
+                { url: "https://whatslink.link/image/2", alt: "fallback-trim", referrerPolicy: "  " },
+            ],
+            referrerPolicy: "  no-referrer  ",
+        });
+
+        expect(policiesAtConstruct).toEqual(["strict-origin", "no-referrer"]);
+        expect(propsAtConstruct).toEqual(["strict-origin", "no-referrer"]);
+        session?.close(false);
+    });
+
+    it("omits referrerpolicy when both item and options values are whitespace-only or non-string", () => {
+        const cases = [
+            { item: "   ", option: "   " },
+            { item: 123, option: {} },
+            { item: true, option: 456 },
+            { item: {}, option: null },
+        ];
+
+        for (const entry of cases) {
+            /** @type {Array<boolean>} */
+            let hasAttr = [];
+            const { showImageViewer } = setupViewerEnv({
+                onConstruct(host) {
+                    hasAttr = [...host.querySelectorAll("img")].map(img => img.hasAttribute("referrerpolicy"));
+                },
+            });
+
+            const session = showImageViewer("https://example.test/cover.jpg", "cover", {
+                images: [{ url: "https://example.test/cover.jpg", alt: "cover", referrerPolicy: entry.item }],
+                referrerPolicy: entry.option,
+            });
+
+            expect(hasAttr).toEqual([false]);
+            session?.close(false);
+        }
+    });
 });
 
 describe("image-viewer WhatsLink seam: metaBar", () => {
