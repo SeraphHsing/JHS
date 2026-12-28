@@ -208,16 +208,21 @@ function bindControlledShadeClose(scope, root, id, ui, cancelHandler, cancelCont
     });
 }
 
+/** @typedef {{size?: string, body?: string, autoHeight?: boolean, focus?: string, initialFocus?: HTMLElement | string | null, onDetach?: () => unknown, canShadeClose?: (root: HTMLElement, id: number) => boolean}} DialogUiOptions */
 /** 消费内部 UI 配置，保留 vendor 回调、返回值和关闭策略。 */
-/** @param {Record<string, any>} options @param {{getDialogArea?: (size: string) => string[], close?: (id: number) => unknown}} [utils] */
+/** @param {Record<string, any> & {ui?: DialogUiOptions}} options @param {{getDialogArea?: (size: string) => string[], close?: (id: number) => unknown}} [utils] */
 export function prepareDialogOptions(options = {}, utils = {}) {
     if (prepared.has(options) || prepared.has(options.success)) return options;
     const { ui, ...vendor } = options;
     vendor.zIndex ??= nextDialogZIndex();
     const lockScroll = vendor.scrollbar === false;
     if (lockScroll) vendor.scrollbar = true;
-    const body = ["scroll", "table", "media"].includes(ui?.body) ? ui.body : "scroll";
-    if (ui?.size && utils.getDialogArea) vendor.area = utils.getDialogArea(ui.size);
+    const body = ui?.body && ["scroll", "table", "media"].includes(ui.body) ? ui.body : "scroll";
+    const autoHeight = ui?.autoHeight === true;
+    if (ui?.size && utils.getDialogArea) {
+        const area = utils.getDialogArea(ui.size);
+        vendor.area = autoHeight ? [area[0], "auto"] : area;
+    }
     const allowShadeClose = vendor.shadeClose !== false && Number(vendor.type) !== 3 && vendor.shade !== false && vendor.shade !== 0;
     const closeDialog = typeof utils?.close === "function" ? utils.close : null;
     const cancelHandler = typeof vendor.cancel === "function" ? vendor.cancel : null;
@@ -264,7 +269,8 @@ export function prepareDialogOptions(options = {}, utils = {}) {
                 const viewportWidth = root.ownerDocument.documentElement.clientWidth || view?.innerWidth || 0;
                 const viewportHeight = root.ownerDocument.documentElement.clientHeight || view?.innerHeight || 0;
                 if (ui?.size && utils.getDialogArea) {
-                    const [width, height] = utils.getDialogArea(ui.size);
+                    const [width, presetHeight] = utils.getDialogArea(ui.size);
+                    const height = autoHeight ? "auto" : presetHeight;
                     Object.assign(root.style, { width, height });
                     const content = root.querySelector(".layui-layer-content"), frame = root.querySelector("iframe");
                     if (frame && content && height !== "auto") {
@@ -282,7 +288,7 @@ export function prepareDialogOptions(options = {}, utils = {}) {
                 if (ui?.size || rect.bottom > viewportHeight - 8 || rect.top < 8) root.style.top = `${root.offsetTop + Math.max(8, (viewportHeight - rect.height) / 2) - rect.top}px`;
             };
             if (view) scope.listen(view, "resize", resize);
-            if (ui?.size === "form" && view?.ResizeObserver) {
+            if ((ui?.size === "form" || autoHeight) && view?.ResizeObserver) {
                 const observer = new view.ResizeObserver(resize);
                 observer.observe(root);
                 scope.ownObserver(observer);

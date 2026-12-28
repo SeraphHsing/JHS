@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
-import { openOwnedDialog, prepareDialogOptions, trapDialogFocus } from "../src/core/dialog-shell.js";
+import { getDialogArea, openOwnedDialog, prepareDialogOptions, trapDialogFocus } from "../src/core/dialog-shell.js";
 import { DialogEscController } from "../src/core/dialog-esc-controller.js";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { OwnedPopover } from "../src/core/owned-popover.js";
@@ -281,6 +281,63 @@ it("recenters content-adaptive forms as their content grows and releases observa
     height = 500; resized(); expect(root.style.top).toBe("70px");
     expect(root.style.maxHeight).toBe("624px");
     options.end(); expect(disconnect).toHaveBeenCalledOnce();
+});
+
+it("keeps sm width with autoHeight, constrains maxHeight, recenters via ResizeObserver, and preserves 640px default", () => {
+    dom = new JSDOM('<div id="dialog"></div>'); vi.stubGlobal("window", dom.window);
+    const doc = dom.window.document, root = doc.querySelector("#dialog");
+    Object.defineProperty(doc.documentElement, "clientWidth", { configurable: true, value: 1440 });
+    Object.defineProperty(doc.documentElement, "clientHeight", { configurable: true, value: 900 });
+    Object.defineProperty(dom.window, "innerWidth", { configurable: true, value: 1440 });
+    Object.defineProperty(dom.window, "innerHeight", { configurable: true, value: 900 });
+    let height = 200, resized, observeCalls = 0;
+    const disconnect = vi.fn();
+    dom.window.ResizeObserver = class {
+        constructor(callback) { resized = callback; }
+        observe() { observeCalls += 1; }
+        disconnect = disconnect;
+    };
+    Object.defineProperty(root, "offsetLeft", { get: () => parseFloat(root.style.left) || 0 });
+    Object.defineProperty(root, "offsetTop", { get: () => parseFloat(root.style.top) || 0 });
+    root.getBoundingClientRect = () => new dom.window.DOMRect(root.offsetLeft, root.offsetTop, parseFloat(root.style.width) || 480, height);
+
+    const resolveArea = size => getDialogArea(size, dom.window);
+    const autoOptions = prepareDialogOptions({ type: 1, ui: { size: "sm", body: "scroll", autoHeight: true } }, { getDialogArea: resolveArea });
+    expect(autoOptions.area).toEqual(["480px", "auto"]);
+    autoOptions.success(root, 1);
+    expect(root.style.width).toBe("480px");
+    expect(root.style.height).toBe("auto");
+    expect(root.style.maxHeight).toBe("884px");
+    expect(root.style.left).toBe("480px");
+    expect(root.style.top).toBe("350px");
+    expect(observeCalls).toBe(1);
+
+    height = 520;
+    resized();
+    expect(root.style.top).toBe("190px");
+
+    Object.defineProperty(doc.documentElement, "clientWidth", { configurable: true, value: 390 });
+    Object.defineProperty(doc.documentElement, "clientHeight", { configurable: true, value: 844 });
+    Object.defineProperty(dom.window, "innerWidth", { configurable: true, value: 390 });
+    Object.defineProperty(dom.window, "innerHeight", { configurable: true, value: 844 });
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    expect(root.style.width).toBe("374px");
+    expect(root.style.height).toBe("auto");
+    expect(root.style.maxHeight).toBe("828px");
+    autoOptions.end();
+    expect(disconnect).toHaveBeenCalledOnce();
+
+    Object.defineProperty(doc.documentElement, "clientWidth", { configurable: true, value: 1440 });
+    Object.defineProperty(doc.documentElement, "clientHeight", { configurable: true, value: 900 });
+    Object.defineProperty(dom.window, "innerWidth", { configurable: true, value: 1440 });
+    Object.defineProperty(dom.window, "innerHeight", { configurable: true, value: 900 });
+    const defaultOptions = prepareDialogOptions({ type: 1, ui: { size: "sm", body: "scroll" } }, { getDialogArea: resolveArea });
+    expect(defaultOptions.area).toEqual(["480px", "640px"]);
+    defaultOptions.success(root, 2);
+    expect(root.style.width).toBe("480px");
+    expect(root.style.height).toBe("640px");
+    expect(observeCalls).toBe(1);
+    defaultOptions.end();
 });
 
 it("stops trapping focus while layer-anim-close is animating out and preserves focus moved to underlying dialog", async () => {

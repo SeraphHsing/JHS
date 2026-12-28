@@ -703,7 +703,7 @@ export function createWhatsLinkPreviewController(deps) {
                 title: "WhatsLink 验车预览",
                 content: jquery ? jquery(root) : root,
                 root,
-                ui: { size: "sm", body: "scroll" },
+                ui: { size: "sm", body: "scroll", autoHeight: true },
                 scrollbar: false,
                 success: (/** @type {unknown} */ _, /** @type {number} */ id) => {
                     session.layerId = id;

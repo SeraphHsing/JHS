@@ -347,6 +347,39 @@ async function assertDialogReadable(page, selector) {
     return metrics;
 }
 
+async function assertCompactCenteredDialog(page, info, stateLabel) {
+    await expect(async () => {
+        const metrics = await page.evaluate(() => {
+            const layer = document.querySelector(".layui-layer");
+            const root = layer?.querySelector(".jhs-whatslink-root");
+            if (!layer || !root) return null;
+            const layerRect = layer.getBoundingClientRect();
+            const rootRect = root.getBoundingClientRect();
+            return {
+                viewportWidth: window.innerWidth,
+                viewportHeight: window.innerHeight,
+                layerWidth: layerRect.width,
+                layerHeight: layerRect.height,
+                extraBottomSpace: Math.max(0, layerRect.bottom - rootRect.bottom),
+                centerOffsetY: Math.abs((layerRect.top + layerRect.height / 2) - window.innerHeight / 2),
+                centerOffsetX: Math.abs((layerRect.left + layerRect.width / 2) - window.innerWidth / 2),
+            };
+        });
+        expect(metrics, `${stateLabel}: dialog metrics missing`).not.toBeNull();
+        if (!metrics) return;
+        expect(metrics.extraBottomSpace, `${stateLabel}: trailing blank < 100px`).toBeLessThan(100);
+        expect(metrics.centerOffsetY, `${stateLabel}: vertical center offset <= 40px`).toBeLessThanOrEqual(40);
+        expect(metrics.centerOffsetX, `${stateLabel}: horizontal center offset <= 40px`).toBeLessThanOrEqual(40);
+        if (info.project.name === "desktop-wide") {
+            expect(metrics.layerWidth, `${stateLabel}: desktop width <= 481px`).toBeLessThanOrEqual(481);
+            expect(metrics.layerWidth, `${stateLabel}: desktop width >= 400px`).toBeGreaterThanOrEqual(400);
+            expect(metrics.layerHeight, `${stateLabel}: desktop dialog stays compact`).toBeLessThan(metrics.viewportHeight - 200);
+        } else {
+            expect(metrics.layerWidth, `${stateLabel}: mobile width fits viewport`).toBeLessThanOrEqual(metrics.viewportWidth - 14);
+        }
+    }).toPass({ timeout: 2000 });
+}
+
 test("default off leaves zero buttons and settings search live-toggles detail, native and FC2 entries", async ({ page, context }) => {
     const assertClean = attachErrorGuards(page);
     const rows = [
@@ -656,6 +689,7 @@ for (const theme of ["light", "dark"]) {
         await expect(page.locator(".jhs-whatslink-note")).toContainText("暂未提供该资源的预览截图");
         const metaMetrics = await assertDialogReadable(page, ".jhs-whatslink-root");
         expect(metaMetrics.scrollWidth).toBeLessThanOrEqual(metaMetrics.clientWidth + 1);
+        await assertCompactCenteredDialog(page, info, `meta-only (${theme})`);
         if (info.project.name === "mobile") {
             await assertMinTouchTargets(page.locator(".jhs-whatslink-root .jhs-btn"), 44);
             await assertNoHorizontalOverflow(page);
@@ -667,6 +701,11 @@ for (const theme of ["light", "dark"]) {
         await buttons.nth(1).click();
         await expect(page.locator(".jhs-whatslink-card--unindexed")).toBeVisible();
         await expect(page.locator(".jhs-whatslink-hash")).toContainText("00000000");
+        await assertCompactCenteredDialog(page, info, `unindexed (${theme})`);
+        if (info.project.name === "mobile") {
+            await assertMinTouchTargets(page.locator(".jhs-whatslink-root .jhs-btn"), 44);
+            await assertNoHorizontalOverflow(page);
+        }
         await page.locator(".jhs-whatslink-actions button", { hasText: "关闭" }).click();
         await expect(page.locator(".jhs-whatslink-root")).toHaveCount(0);
 
@@ -676,6 +715,7 @@ for (const theme of ["light", "dark"]) {
             await expect(page.locator(".jhs-whatslink-card--error")).toBeVisible();
             await expect(page.locator(".jhs-whatslink-card--error")).toContainText("WhatsLink 服务暂时不可用");
             await assertDialogReadable(page, ".jhs-whatslink-card--error");
+            await assertCompactCenteredDialog(page, info, `error-${attempt + 1} (${theme})`);
             await page.locator(".jhs-whatslink-actions button", { hasText: "关闭" }).click();
             await expect(page.locator(".jhs-whatslink-root")).toHaveCount(0);
         }
@@ -685,6 +725,7 @@ for (const theme of ["light", "dark"]) {
         await expect(page.locator(".jhs-whatslink-card--error")).toBeVisible();
         await expect(page.locator(".jhs-whatslink-card--error")).toContainText("熔断");
         await assertDialogReadable(page, ".jhs-whatslink-card--error");
+        await assertCompactCenteredDialog(page, info, `circuit-open (${theme})`);
         if (info.project.name === "mobile") {
             await assertMinTouchTargets(page.locator(".jhs-whatslink-root .jhs-btn"), 44);
             await assertNoHorizontalOverflow(page);
@@ -693,6 +734,8 @@ for (const theme of ["light", "dark"]) {
         await page.locator(".jhs-whatslink-actions button", { hasText: "重试" }).click();
         await expect(page.locator(".jhs-whatslink-meta")).toBeVisible();
         await expect(page.locator(".jhs-whatslink-meta")).toContainText("test.mp4");
+        await expect(page.locator(".layui-layer")).toHaveCount(1);
+        await assertCompactCenteredDialog(page, info, `post-retry meta-only (${theme})`);
         const requestsAfterRetry = await page.evaluate(() => window.__jhsWhatsLinkMock.requests.length);
         expect(requestsAfterRetry).toBe(requestsBeforeRetry + 1);
         await page.locator(".jhs-whatslink-actions button", { hasText: "关闭" }).click();

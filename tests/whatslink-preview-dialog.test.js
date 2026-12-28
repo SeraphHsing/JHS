@@ -256,7 +256,7 @@ describe("createWhatsLinkPreviewController: dialog shell & lifecycle", () => {
         expect(opens[0].options.type).toBe(1);
         expect(opens[0].options.title).toBe("WhatsLink 验车预览");
         expect(opens[0].options.scrollbar).toBe(false);
-        expect(opens[0].options.ui).toMatchObject({ size: "sm", body: "scroll" });
+        expect(opens[0].options.ui).toMatchObject({ size: "sm", body: "scroll", autoHeight: true });
 
         const root = /** @type {HTMLElement} */ (opens[0].options.content);
         expect(root.classList.contains("jhs-whatslink-root--pending")).toBe(true);
