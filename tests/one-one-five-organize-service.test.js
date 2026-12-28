@@ -3200,7 +3200,7 @@ describe("OneOneFiveOrganizeService", () => {
         });
     });
 
-    describe("PR 2.5-R2 C2.5.R13: FIFO scheduling, safe claiming, flat-bundle, FC2 outer folder & manual target API", () => {
+    describe("FIFO scheduling, safe claiming, flat-bundle, FC2 outer folder & manual target API", () => {
         it("persists extended job fields with schema version 1, strips credentials, and caps ambiguousCandidates at 50", async () => {
             const storage = createMemoryStorage();
             const h = createServiceHarness({ storage, locks: null });
@@ -5006,7 +5006,7 @@ describe("OneOneFiveOrganizeService", () => {
         });
     });
 
-    describe("PR 3-R1 large directory window, idempotency, picker priority, and scrape diagnostics", () => {
+    describe("large directory window, idempotency, picker priority, and scrape diagnostics", () => {
         it("deduplicates active/blocked jobs by accountId + infoHash/taskId/normalized resourceUrl while keeping distinct AVSA-472 magnets", async () => {
             const h = createServiceHarness({ locks: null });
             activeServices.push(h.service);

@@ -145,8 +145,8 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 
-describe("PR 5 web settings registration, defaults, and normalization", () => {
-    it("registers all 16 PR 5 keys with surfaces: [] and conservative defaults matching the GM bridge", () => {
+describe("115 web settings registration, defaults, and normalization", () => {
+    it("registers all 16 115 web keys with surfaces: [] and conservative defaults matching the GM bridge", () => {
         const registry = new SettingsRegistry();
         registerDefaultSettings(registry);
 
@@ -237,7 +237,7 @@ describe("PR 5 web settings registration, defaults, and normalization", () => {
     });
 });
 
-describe("cloud panel 4-column grid, localized 780px width, and UI-02(4) web subdialog", () => {
+describe("cloud panel 4-column grid, localized 780px width, and 115 web subdialog", () => {
     it("widens only #cloud-panel .jhs-setting-body-inner to min(780px, 100%) and keeps global max-width 640px", () => {
         expect(FULL_SETTINGS_STYLES).toMatch(/\.jhs-setting-body-inner\s*\{[^}]*max-width\s*:\s*640px/);
         expect(FULL_SETTINGS_STYLES).toMatch(/#cloud-panel\s+\.jhs-setting-body-inner\s*\{[^}]*max-width\s*:\s*min\(780px,\s*100%\)/);
@@ -386,7 +386,7 @@ describe("cloud panel 4-column grid, localized 780px width, and UI-02(4) web sub
         }
     });
 
-    it("discards dirty edits and closes cleanly when clicking cancel in UI-02(4) web subdialog", async () => {
+    it("discards dirty edits and closes cleanly when clicking cancel in 115 web subdialog", async () => {
         const dom = new JSDOM('<!doctype html><html><head></head><body><main><div id="cloud-settings-catalog"></div></main></body></html>', { url: "https://javdb.com/" });
         const $ = jquery(dom.window);
         const root = $("main");

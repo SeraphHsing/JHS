@@ -174,7 +174,7 @@ describe("115 offline organize settings catalog and sync validation", () => {
     });
 });
 
-describe("115 offline organize subdialog UI-02(1)", () => {
+describe("115 offline organize subdialog", () => {
     function createLayerHarness(doc) {
         let activeLayerId = 0;
         const layers = new Map();

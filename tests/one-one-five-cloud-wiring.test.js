@@ -183,7 +183,7 @@ async function flushMicrotasks(turns = 6) {
     }
 }
 
-describe("PR 4 Lane 3B: 115 actor folders & folder pins app/settings wiring", () => {
+describe("115 actor folders & folder pins app/settings wiring", () => {
     afterEach(() => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();

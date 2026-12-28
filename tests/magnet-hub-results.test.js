@@ -126,7 +126,7 @@ describe("magnet source results and recovery", () => {
         await settled(partial);
         expect(partial.find(".jhs-magnet-ws__source-errors").text()).toContain("Sukebei");
         expect(partial.find('.jhs-magnet-source-chip[data-source-id="sukebei"]')).toHaveLength(1);
-        // Q3: zero-result source chip is hidden while still available in source picker
+        // Zero-result source chip is hidden while still available in source picker
         expect(partial.find('.jhs-magnet-source-chip[data-source-id="u9a9"]')).toHaveLength(0);
         expect(partial.find('[data-role="source-picker-menu"] input[value="u9a9"]')).toHaveLength(1);
     });

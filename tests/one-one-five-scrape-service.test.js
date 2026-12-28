@@ -920,7 +920,7 @@ describe("OneOneFiveScrapeService", () => {
         });
     });
 
-    describe("round-1 regression boundaries", () => {
+    describe("scrape fallback, paging, and error boundary regressions", () => {
         it("does not retry generic movie.resolve when javdb resolve fails with AUTH_REQUIRED or RATE_LIMITED and falls back to javbus", async () => {
             for (const errCode of ["AUTH_REQUIRED", "RATE_LIMITED"]) {
                 const movie = {
@@ -1273,7 +1273,7 @@ describe("OneOneFiveScrapeService", () => {
         });
     });
 
-    describe("PR 3-R1 C3.R1.4 scrape guards", () => {
+    describe("scrape account precheck and asset guards", () => {
         it("skips redundant account precheck inside scrapeTarget while keeping public default and pre-delete verify", async () => {
             const bytes = makeJpegBytes([1, 2, 3]);
             const sha1 = await computeSha1(bytes);
@@ -1871,7 +1871,7 @@ describe("OneOneFiveScrapeService", () => {
         });
     });
 
-    describe("PR 3-R1 C3.R1.H1 extrafanart createFolder and summary preservation", () => {
+    describe("extrafanart createFolder and summary preservation", () => {
         it("creates extrafanart folder and uploads fanart1.jpg through real OfflineService integration contract", async () => {
             const jpeg = makeJpegBytes([1, 2, 3]);
             const croppedPoster = makeJpegBytes([9, 9, 9]);

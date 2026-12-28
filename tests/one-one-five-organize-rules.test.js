@@ -252,7 +252,7 @@ describe("preview115Rename backward-compatible extension", () => {
     });
 });
 
-describe("regression tests for round-1 defects", () => {
+describe("dedupe, path rendering, code extraction, and suffix regressions", () => {
     it("1) dedupe115TargetNames keeps case-insensitive uniqueness against generated .01/.02 and avoids splitting non-extension dot segments or folders", () => {
         const dedupedBatch = dedupe115TargetNames(["SSIS-402.mp4", "SSIS-402.mp4", "SSIS-402.01.mp4"]);
         expect(new Set(dedupedBatch.map((name) => name.toLowerCase())).size).toBe(3);
@@ -422,7 +422,7 @@ describe("regression tests for round-1 defects", () => {
     });
 });
 
-describe("regression tests for round-2 bare disc boundary hardening", () => {
+describe("bare disc boundary hardening regressions", () => {
     it("rejects space-separated numbers/letters, measurement units, title words, and out-of-range bare disc numbers", () => {
         expect(detect115SuffixTags("SSIS-402 8 GB Love Shack Bleak.mp4", "SSIS-402")).toEqual([]);
         expect(detect115SuffixTags("SSIS-402 60 FPS.mp4", "SSIS-402")).toEqual(["60FPS"]);
@@ -449,15 +449,15 @@ describe("regression tests for round-2 bare disc boundary hardening", () => {
     });
 });
 
-describe("regression tests for round-3 review findings (P1-1, P1-2, P1-3)", () => {
-    it("P1-1: extracts leading space-separated explicit disc tokens", () => {
+describe("disc token boundary and suffix extraction regressions", () => {
+    it("extracts leading space-separated explicit disc tokens", () => {
         expect(detect115SuffixTags("CD 2 - SSIS-402.mp4", "SSIS-402")).toEqual(["cd2"]);
         expect(detect115SuffixTags("[CD 2] SSIS-402.mp4", "SSIS-402")).toEqual(["cd2"]);
         expect(detect115SuffixTags("disc 2 - SSIS-402.mp4", "SSIS-402")).toEqual(["cd2"]);
         expect(detect115SuffixTags("CD2 - SSIS-402.mp4", "SSIS-402")).toEqual(["cd2"]);
     });
 
-    it("P1-2: extracts compact resolution+suffix after disc token and preserves C before resolution/fps", () => {
+    it("extracts compact resolution+suffix after disc token and preserves C before resolution/fps", () => {
         expect(detect115SuffixTags("SSIS-402-2-1080PUC.mp4", "SSIS-402")).toEqual(["C", "1080P", "破解", "cd2"]);
         expect(detect115SuffixTags("SSIS-402-1-4KUC.mp4", "SSIS-402")).toEqual(["C", "4K", "破解", "cd1"]);
         expect(detect115SuffixTags("SSIS-402-1-C-4K.mp4", "SSIS-402")).toEqual(["C", "4K", "cd1"]);
@@ -469,7 +469,7 @@ describe("regression tests for round-3 review findings (P1-1, P1-2, P1-3)", () =
         expect(detect115SuffixTags("SSIS-402-C1.mp4", "SSIS-402")).not.toContain("C");
     });
 
-    it("P1-3: prevents CJK title words after bare disc token from triggering C or cd*", () => {
+    it("prevents CJK title words after bare disc token from triggering C or cd*", () => {
         expect(detect115SuffixTags("SSIS-402-1-中文标题.mp4", "SSIS-402")).toEqual([]);
         expect(detect115SuffixTags("SSIS-402-1-中字.mp4", "SSIS-402")).toEqual(["C", "cd1"]);
         expect(detect115SuffixTags("SSIS-402-1-中文.mp4", "SSIS-402")).toEqual(["C", "cd1"]);
@@ -478,7 +478,7 @@ describe("regression tests for round-3 review findings (P1-1, P1-2, P1-3)", () =
     });
 });
 
-describe("C2.2 organize cleanup constants and classify115Item 6-level priority", () => {
+describe("organize cleanup constants and classify115Item 6-level priority", () => {
     it("exports frozen cleanup constants with exact counts and values", () => {
         expect(ONE115_ORGANIZE_MAX_DEPTH).toBe(4);
         expect(ONE115_ORGANIZE_MAX_FOLDERS).toBe(40);
@@ -690,7 +690,7 @@ describe("C2.2 organize cleanup constants and classify115Item 6-level priority",
     });
 });
 
-describe("C2.2 plan115OrganizeTree recursive planning, folding, safety lock, and flattenPlan", () => {
+describe("plan115OrganizeTree recursive planning, folding, safety lock, and flattenPlan", () => {
     const MB = 1024 * 1024;
 
     it("enforces maxDepth=4 by scanning depth 4 files while conservatively preserving depth > 4 subfolders", () => {

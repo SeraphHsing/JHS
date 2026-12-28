@@ -654,7 +654,7 @@ describe("unified offline button state", () => {
         };
 
         try {
-            // P1-1: button=null with coded magnet and organize enabled succeeds and enqueues organize
+            // button=null with coded magnet and organize enabled succeeds and enqueues organize
             const h1 = createRealManualHarness();
             const act1 = await manualManifest.activate({
                 [PORT.style]: { register: vi.fn(() => () => {}) },
@@ -681,7 +681,7 @@ describe("unified offline button state", () => {
             await expect(p1).resolves.toMatchObject({ succeeded: 1, failed: 0 });
             h1.scope.dispose();
 
-            // P1-2: on detail page with movieContext:null and bare magnet, must NOT steal SSIS-001
+            // on detail page with movieContext:null and bare magnet, must NOT steal SSIS-001
             const h2 = createRealManualHarness({ route: "detail" });
             const act2 = await manualManifest.activate({
                 [PORT.style]: { register: vi.fn(() => () => {}) },
@@ -711,7 +711,7 @@ describe("unified offline button state", () => {
             await expect(p2).resolves.toMatchObject({ succeeded: 1, failed: 0 });
             h2.scope.dispose();
 
-            // P2-2: TOKEN_EXPIRED and TOKEN_MISSING normalize to AUTH_REQUIRED and stop batch after 1 call
+            // TOKEN_EXPIRED and TOKEN_MISSING normalize to AUTH_REQUIRED and stop batch after 1 call
             for (const authCode of ["TOKEN_EXPIRED", "TOKEN_MISSING"]) {
                 const h3 = createRealManualHarness({
                     offlineApi: {

@@ -187,7 +187,7 @@ describe("115 scrape package settings catalog and sync validation", () => {
     });
 });
 
-describe("115 scrape package subdialog UI-02(2)", () => {
+describe("115 scrape package subdialog", () => {
     it("formats card summaries accurately across enabled and optional flags", () => {
         expect(formatOne15ScrapeSummary({})).toBe("未开启");
         expect(formatOne15ScrapeSummary({ enable115OfflineScrape: false, enable115ScrapeThumb: true })).toBe("未开启");

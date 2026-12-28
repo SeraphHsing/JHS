@@ -416,7 +416,7 @@ describe("MagnetService", () => {
         expect(patched[1]).toBe(initial[1]);
     });
 
-    it("supports all 7 sort modes and degrades gracefully without C2.5.2 adapter methods", async () => {
+    it("supports all 7 sort modes and degrades gracefully without optional adapter methods", async () => {
         const service = new MagnetService(null);
         const items = service.applyRules([
             { key: "btih:" + "1".repeat(40), title: "A 4K 中字", magnet: createMagnetLink("1"), sourceCount: 1, seeders: 10, date: "2026-10-01", sizeBytes: 500 },
@@ -511,7 +511,7 @@ describe("MagnetService", () => {
         expect(badProbe.errorCode).toBe("INVALID_URL");
     });
 
-    it("aligns javdb.searchMagnets call with C2.5.2 movieRef contract", async () => {
+    it("aligns javdb.searchMagnets call with movieRef contract", async () => {
         const javdbSearchMagnets = vi.fn(async (movieRef) => {
             if (!movieRef || typeof movieRef !== "object" || !movieRef.carNum) return [];
             return [{ title: `${movieRef.carNum} javdb`, magnet: createMagnetLink("6"), source: "javdb" }];
@@ -530,7 +530,7 @@ describe("MagnetService", () => {
             }),
         });
 
-        // C2.5.2 javdb.searchMagnets expects movieRef object as 1st arg, not a bare keyword string
+        // javdb.searchMagnets expects movieRef object as 1st arg, not a bare keyword string
         const agg = await service.aggregate({ carNum: "ABC-123", movieRef: { movieId: "m1", carNum: "ABC-123" } });
         expect(javdbSearchMagnets).toHaveBeenCalledWith(
             expect.objectContaining({ carNum: "ABC-123", movieId: "m1" }),
@@ -539,7 +539,7 @@ describe("MagnetService", () => {
         expect(agg.items).toHaveLength(1);
     });
 
-    it("aligns torrent-sources.probeSource call and error unwrapping with C2.5.2 contract", async () => {
+    it("aligns torrent-sources.probeSource call and error unwrapping with adapter contract", async () => {
         const probeSource = vi.fn(async (target, keyword, _opts = {}) => {
             if (target === "javdb") {
                 throw new JhsError("UNSUPPORTED", "未知磁力来源：javdb");
@@ -571,7 +571,7 @@ describe("MagnetService", () => {
         });
         const service = new MagnetService(integrations, { urlPolicy: new ExternalUrlPolicy() });
 
-        // C2.5.2 torrent-sources.probeSource expects (target, keywordString, optionsObject)
+        // torrent-sources.probeSource expects (target, keywordString, optionsObject)
         const okProbe = await service.testSource("u9a9", { keyword: "SSIS-001", baseUrl: "https://mirror.u9a9.example" });
         expect(probeSource).toHaveBeenCalledWith(
             "u9a9",
@@ -580,7 +580,7 @@ describe("MagnetService", () => {
         );
         expect(okProbe).toMatchObject({ ok: true, status: 200, itemCount: 1, error: "" });
 
-        // C2.5.2 probeSource failure returns error: { code, message }
+        // probeSource failure returns error: { code, message }
         const cfProbe = await service.testSource("u9a9", { keyword: "CF-001" });
         expect(cfProbe).toMatchObject({
             ok: false,
