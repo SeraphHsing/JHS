@@ -12,6 +12,11 @@ export const UNINDEXED_TTL_MS = 60 * 1000;
 
 const WHATSLINK_DOMAIN = "whatslink.info";
 
+/** @param {AbortSignal | undefined} signal @param {any} scope */
+function isCancelled(signal, scope) {
+    return Boolean(signal?.aborted || scope?.disposed || scope?.signal?.aborted);
+}
+
 /**
  * Shallow+screenshot copy so callers mutating a returned result never corrupt the in-memory cache.
  * @param {import("../core/whatslink-protocol.js").WhatsLinkPreviewResult} result
@@ -57,7 +62,7 @@ export class WhatsLinkService {
         if (!sanitized.ok) {
             throw createWhatsLinkError("INVALID_LINK", sanitized.message, { retryable: false });
         }
-        if (signal?.aborted || scope?.disposed) {
+        if (isCancelled(signal, scope)) {
             throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
         }
 
@@ -81,6 +86,9 @@ export class WhatsLinkService {
                 throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 服务未配置", { retryable: false });
             }
             const result = await this.fetchPreview(sanitized.link, { signal, scope });
+            if (isCancelled(signal, scope)) {
+                throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
+            }
             const ttlMs = result?.status === "unindexed" ? UNINDEXED_TTL_MS : HIT_TTL_MS;
             const entry = { result: clonePreviewResult(result), expiresAt: this.now() + ttlMs };
             this.cache.delete(sanitized.cacheKey);
@@ -92,6 +100,9 @@ export class WhatsLinkService {
             }
             return { result: clonePreviewResult(entry.result), cached: false };
         } catch (error) {
+            if (isCancelled(signal, scope)) {
+                throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
+            }
             const info = classifyWhatsLinkError(error);
             if (info.code !== "ABORTED") {
                 /** @type {Record<string, unknown>} */

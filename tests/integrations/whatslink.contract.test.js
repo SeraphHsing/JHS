@@ -126,7 +126,7 @@ describe("whatslink integration contract", () => {
         secondController.abort();
         expect(dualSignal.aborted).toBe(true);
         resolvePending(undefined);
-        await pendingPreview;
+        await expect(pendingPreview).rejects.toMatchObject({ code: "ABORTED" });
 
         await expect(adapter.preview(`magnet:?xt=urn:btih:${BBB_HEX}`, { scope, signal: secondController.signal }))
             .rejects.toMatchObject({ code: "ABORTED" });
@@ -138,6 +138,108 @@ describe("whatslink integration contract", () => {
         await expect(adapter.preview(`magnet:?xt=urn:btih:${BBB_HEX}`, { scope: disposedScope, signal: new AbortController().signal }))
             .rejects.toMatchObject({ code: "ABORTED" });
         expect(port.request).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects with ABORTED without returning a parsed result when scope is disposed while in flight", async () => {
+        /** @type {(value: any) => void} */
+        let resolvePending = () => {};
+        const port = {
+            request: vi.fn((portOptions) => new Promise((resolve) => {
+                resolvePending = () => resolve({ status: 200, finalUrl: portOptions.url, data: screenshotsOk });
+            })),
+        };
+        const httpService = new HttpService(port, new ExternalUrlPolicy());
+        const container = new DependencyContainer().register(SERVICE.http, httpService);
+        const diagnostics = { recordError: vi.fn() };
+        const registry = new IntegrationRegistry(container, /** @type {any} */ (diagnostics));
+        registry.register(whatslinkManifest);
+        const adapter = registry.getAdapter("whatslink");
+
+        const scope = new LifecycleScope("whatslink-in-flight-dispose");
+        const pendingPreview = adapter.preview(`magnet:?xt=urn:btih:${BBB_HEX}`, { scope });
+        await Promise.resolve();
+        expect(port.request).toHaveBeenCalledTimes(1);
+        expect(port.request.mock.calls[0][0].signal.aborted).toBe(false);
+
+        scope.dispose();
+        expect(port.request.mock.calls[0][0].signal.aborted).toBe(true);
+        resolvePending(undefined);
+
+        const [settled] = await Promise.allSettled([pendingPreview]);
+        expect(settled.status).toBe("rejected");
+        if (settled.status === "rejected") {
+            expect(settled.reason).toMatchObject({ code: "ABORTED" });
+        }
+        expect(port.request).toHaveBeenCalledTimes(1);
+    });
+
+    it("normalizes late transport rejections and custom scope.signal aborts to ABORTED", async () => {
+        const createAdapterHarness = (port) => {
+            const httpService = new HttpService(port, new ExternalUrlPolicy());
+            const container = new DependencyContainer().register(SERVICE.http, httpService);
+            const diagnostics = { recordError: vi.fn() };
+            const registry = new IntegrationRegistry(container, /** @type {any} */ (diagnostics));
+            registry.register(whatslinkManifest);
+            return registry.getAdapter("whatslink");
+        };
+
+        // 1. In-flight signal.abort() followed by late socket rejection
+        {
+            /** @type {(reason?: unknown) => void} */
+            let rejectPending = () => {};
+            const port = {
+                request: vi.fn(() => new Promise((_, reject) => {
+                    rejectPending = reject;
+                })),
+            };
+            const adapter = createAdapterHarness(port);
+            const controller = new AbortController();
+            const pendingPreview = adapter.preview(`magnet:?xt=urn:btih:${BBB_HEX}`, { signal: controller.signal });
+            await Promise.resolve();
+            expect(port.request).toHaveBeenCalledTimes(1);
+            controller.abort();
+            rejectPending(new Error("socket hang up"));
+            await expect(pendingPreview).rejects.toMatchObject({ code: "ABORTED" });
+        }
+
+        // 2. In-flight scope.dispose() followed by late socket rejection
+        {
+            /** @type {(reason?: unknown) => void} */
+            let rejectPending = () => {};
+            const port = {
+                request: vi.fn(() => new Promise((_, reject) => {
+                    rejectPending = reject;
+                })),
+            };
+            const adapter = createAdapterHarness(port);
+            const scope = new LifecycleScope("whatslink-in-flight-dispose-reject");
+            const pendingPreview = adapter.preview(`magnet:?xt=urn:btih:${BBB_HEX}`, { scope });
+            await Promise.resolve();
+            expect(port.request).toHaveBeenCalledTimes(1);
+            scope.dispose();
+            rejectPending(new Error("socket hang up"));
+            await expect(pendingPreview).rejects.toMatchObject({ code: "ABORTED" });
+        }
+
+        // 3. Custom scope with only signal (disposed stays false) aborted before late resolution
+        {
+            /** @type {(value: any) => void} */
+            let resolvePending = () => {};
+            const port = {
+                request: vi.fn((portOptions) => new Promise((resolve) => {
+                    resolvePending = () => resolve({ status: 200, finalUrl: portOptions.url, data: screenshotsOk });
+                })),
+            };
+            const adapter = createAdapterHarness(port);
+            const controller = new AbortController();
+            const scope = { disposed: false, signal: controller.signal, assertActive: () => {} };
+            const pendingPreview = adapter.preview(`magnet:?xt=urn:btih:${BBB_HEX}`, { scope });
+            await Promise.resolve();
+            expect(port.request).toHaveBeenCalledTimes(1);
+            controller.abort();
+            resolvePending(undefined);
+            await expect(pendingPreview).rejects.toMatchObject({ code: "ABORTED" });
+        }
     });
 
     it("handles L1 Sample B (unindexed) and Sample C (ed2k meta-only)", async () => {

@@ -316,6 +316,95 @@ describe("WhatsLinkService", () => {
         expect(diagnostics.recordError).not.toHaveBeenCalled();
     });
 
+    it("rejects with ABORTED without caching or recording diagnostics when cancelled while in flight", async () => {
+        const rawLink = `magnet:?xt=urn:btih:${BBB_HEX}`;
+
+        // 1. In-flight signal.abort() while fetchPreview still resolves
+        {
+            const diagnostics = createMockDiagnostics();
+            const controller = new AbortController();
+            /** @type {(value: import("../src/core/whatslink-protocol.js").WhatsLinkPreviewResult) => void} */
+            let resolveFetch = () => {};
+            const fetchPreview = vi.fn(() => new Promise((resolve) => {
+                resolveFetch = resolve;
+            }));
+            const service = new WhatsLinkService({ fetchPreview, diagnostics });
+
+            const pending = service.preview(rawLink, { signal: controller.signal });
+            await Promise.resolve();
+            controller.abort();
+            resolveFetch(makePreviewResult());
+
+            await expect(pending).rejects.toMatchObject({ code: "ABORTED", retryable: false });
+            expect(service.getCacheSize()).toBe(0);
+            expect(diagnostics.recordError).not.toHaveBeenCalled();
+        }
+
+        // 2. In-flight scope.disposed = true while fetchPreview still resolves
+        {
+            const diagnostics = createMockDiagnostics();
+            const scope = { disposed: false };
+            /** @type {(value: import("../src/core/whatslink-protocol.js").WhatsLinkPreviewResult) => void} */
+            let resolveFetch = () => {};
+            const fetchPreview = vi.fn(() => new Promise((resolve) => {
+                resolveFetch = resolve;
+            }));
+            const service = new WhatsLinkService({ fetchPreview, diagnostics });
+
+            const pending = service.preview(rawLink, { scope });
+            await Promise.resolve();
+            scope.disposed = true;
+            resolveFetch(makePreviewResult());
+
+            await expect(pending).rejects.toMatchObject({ code: "ABORTED", retryable: false });
+            expect(service.getCacheSize()).toBe(0);
+            expect(diagnostics.recordError).not.toHaveBeenCalled();
+        }
+
+        // 3. In-flight abort while fetchPreview rejects with NETWORK_ERROR
+        {
+            const diagnostics = createMockDiagnostics();
+            const controller = new AbortController();
+            /** @type {(reason?: unknown) => void} */
+            let rejectFetch = () => {};
+            const fetchPreview = vi.fn(() => new Promise((_, reject) => {
+                rejectFetch = reject;
+            }));
+            const service = new WhatsLinkService({ fetchPreview, diagnostics });
+
+            const pending = service.preview(rawLink, { signal: controller.signal });
+            await Promise.resolve();
+            controller.abort();
+            rejectFetch(createWhatsLinkError("NETWORK_ERROR", "late failure", { retryable: true }));
+
+            await expect(pending).rejects.toMatchObject({ code: "ABORTED", retryable: false });
+            expect(service.getCacheSize()).toBe(0);
+            expect(diagnostics.recordError).not.toHaveBeenCalled();
+        }
+
+        // 4. Custom scope carrying only signal (without setting disposed) aborted while fetchPreview still resolves
+        {
+            const diagnostics = createMockDiagnostics();
+            const controller = new AbortController();
+            const scope = { disposed: false, signal: controller.signal };
+            /** @type {(value: import("../src/core/whatslink-protocol.js").WhatsLinkPreviewResult) => void} */
+            let resolveFetch = () => {};
+            const fetchPreview = vi.fn(() => new Promise((resolve) => {
+                resolveFetch = resolve;
+            }));
+            const service = new WhatsLinkService({ fetchPreview, diagnostics });
+
+            const pending = service.preview(rawLink, { scope });
+            await Promise.resolve();
+            controller.abort();
+            resolveFetch(makePreviewResult());
+
+            await expect(pending).rejects.toMatchObject({ code: "ABORTED", retryable: false });
+            expect(service.getCacheSize()).toBe(0);
+            expect(diagnostics.recordError).not.toHaveBeenCalled();
+        }
+    });
+
     it("wires SERVICE.whatslink into createAppContext and clears real HttpService circuit breaker on forceRefresh", async () => {
         const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://javdb.com/" });
         dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });

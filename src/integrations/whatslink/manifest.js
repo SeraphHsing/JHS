@@ -14,8 +14,13 @@ const WHATSLINK_HOST = "whatslink.info";
 const WHATSLINK_API_ENDPOINT = `https://${WHATSLINK_HOST}/api/v1/link`;
 const WHATSLINK_TIMEOUT_MS = 20_000;
 
+/** @param {{ signal?: AbortSignal, scope?: any }} [options] */
+function isCancelled(options = {}) {
+    return Boolean(options.signal?.aborted || options.scope?.disposed || options.scope?.signal?.aborted);
+}
+
 /**
- * Build an HttpService-compatible `scope` (2nd arg) so `signal` is never overwritten by `scope?.signal` (W1A-1).
+ * Build an HttpService-compatible `scope` (2nd arg) so `signal` is never overwritten by `scope?.signal`.
  * @param {{ signal?: AbortSignal, scope?: any }} [options]
  * @returns {{ scope: any, cleanup: () => void }}
  */
@@ -142,7 +147,18 @@ export function createWhatsLinkAdapter(client) {
             if (!sanitized.ok) {
                 throw createWhatsLinkError("INVALID_LINK", sanitized.message, { retryable: false });
             }
-            const response = await client.fetchLinkInfo(sanitized.link, { signal: options.signal, scope: options.scope });
+            let response;
+            try {
+                response = await client.fetchLinkInfo(sanitized.link, { signal: options.signal, scope: options.scope });
+            } catch (error) {
+                if (isCancelled(options)) {
+                    throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
+                }
+                throw error;
+            }
+            if (isCancelled(options)) {
+                throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
+            }
             const payload = response?.data ?? response?.response;
             return parseWhatsLinkResponse(payload, sanitized);
         },
