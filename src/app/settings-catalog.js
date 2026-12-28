@@ -377,7 +377,7 @@ export function registerDefaultSettings(registry) {
         validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= ONE115_OFFLINE_MIN_SIZE_MAX,
     });
 
-    // ---- 115 媒体库刮削包（UI-02② 二级弹窗承载，不平铺主设置页） ----
+    // ---- 115 媒体库刮削包（二级弹窗承载，不平铺主设置页） ----
     registry.register({
         key: "enable115OfflineScrape", owner: "OfflineFeature", label: "离线后自动刮削",
         description: "115 离线整理落盘后自动生成 NFO 与封面资产",
@@ -408,7 +408,7 @@ export function registerDefaultSettings(registry) {
         validateSync: (/** @type {unknown} */ value) => Number.isSafeInteger(value) && Number(value) >= ONE115_SCRAPE_EXTRAFANART_MIN && Number(value) <= ONE115_SCRAPE_EXTRAFANART_MAX,
     });
 
-    // ---- 115 演员文件夹匹配（UI-02③ 二级弹窗承载，不平铺主设置页） ----
+    // ---- 115 演员文件夹匹配（二级弹窗承载，不平铺主设置页） ----
     registry.register({
         key: "enable115ActorFolderMatch", owner: "OfflineFeature", label: "演员文件夹匹配",
         description: "离线前自动匹配 115 网盘中的演员目录",
@@ -490,7 +490,7 @@ export function registerDefaultSettings(registry) {
         },
     });
 
-    // ---- 115 站内增强（UI-02④ 二级弹窗承载，不平铺主设置页） ----
+    // ---- 115 站内增强（二级弹窗承载，不平铺主设置页） ----
     registry.register({
         key: "oneOneFiveWebInfoMode", owner: "One115WebFeature", label: "信息卡展示模式",
         description: "控制 115.com 列表页作品信息卡显示密度（默认关闭）",

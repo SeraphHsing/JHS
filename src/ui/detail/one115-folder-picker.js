@@ -484,7 +484,7 @@ function ensure115FolderPickerStyles(doc, styles = null) {
 }
 
 /**
- * Open the shared 115 folder picker dialog (UI-08).
+ * Open the shared 115 folder picker dialog.
  * Returns the selected folder metadata, or null when cancelled / closed via Escape.
  * @param {Open115FolderPickerOptions} options
  * @returns {Promise<FolderPickerResult | null>}

@@ -323,7 +323,7 @@ function setControlDisabled(row, control, disabled) {
     row.classList.toggle("is-disabled", disabled);
 }
 
-/** Render the UI-02(4) 115 web enhancement subdialog body.
+/** Render the 115 web enhancement subdialog body.
  * @param {import("./one115-subdialogs.js").One115SubdialogRenderContext} context
  */
 function renderWebSubdialogBody({ document: doc, body, draft, scope }) {
@@ -460,7 +460,7 @@ function renderWebSubdialogBody({ document: doc, body, draft, scope }) {
     };
 }
 
-/** Idempotently register the UI-02(4) 115 web enhancement subdialog entry. */
+/** Idempotently register the 115 web enhancement subdialog entry. */
 export function ensureOne15WebSubdialogRegistered() {
     const existing = getRegisteredOne15SubdialogEntries().find((entry) => entry.id === ONE115_WEB_SUBDIALOG_ID);
     if (existing) return existing;

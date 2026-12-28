@@ -351,7 +351,7 @@ export class MagnetService {
         });
     }
 
-    /** Immutably patch in-memory result metadata (e.g., files/sizeBytes for PR 6 verification) and recalculate rules & score.
+    /** Immutably patch in-memory result metadata (e.g., files/sizeBytes from link verification) and recalculate rules & score.
      * @param {readonly MagnetRecord[] | { items: MagnetRecord[], allItems?: MagnetRecord[] }} resultsOrSnapshot
      * @param {string} canonicalKey
      * @param {MagnetRecord} [patch]
@@ -584,7 +584,7 @@ export class MagnetService {
                 validatePublicHttpsBaseUrl(customCfg.searchUrlTemplate.replace("{keyword}", "test"));
             }
 
-            // Prefer C2.5.2 `probeSource` for torrent-sources targets (never route `javdb` to torrent-sources.probeSource)
+            // Prefer `probeSource` for torrent-sources targets (never route `javdb` to torrent-sources.probeSource)
             const torrentAdapter = (!isCustom && sourceId === "javdb") ? null : this._findAdapterWithMethod("magnet.search", "probeSource");
             if (torrentAdapter) {
                 const probe = await torrentAdapter.probeSource(config, keyword, {

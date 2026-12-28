@@ -696,7 +696,7 @@ function renderActorSubdialogBody({ document: doc, body, draft, scope }) {
     };
 }
 
-/** Idempotently register the UI-02(3) 115 actor folder match subdialog entry.
+/** Idempotently register the 115 actor folder match subdialog entry.
  * @param {{ pickFolder?: One115ActorPickFolder | null }} [options]
  */
 export function ensureOne15ActorSubdialogRegistered(options = {}) {

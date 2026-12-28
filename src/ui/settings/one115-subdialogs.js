@@ -235,7 +235,7 @@ export const ONE115_SUBDIALOG_STYLES = `
 /** @type {Map<string, One115SubdialogEntry>} */
 const registeredEntries = new Map();
 
-/** Register a 115 advanced configuration subdialog entry for PR 2-5 extensions.
+/** Register a 115 advanced configuration subdialog entry.
  * @param {One115SubdialogEntry} entry
  */
 export function registerOne115SubdialogEntry(entry) {
@@ -360,7 +360,7 @@ function normalizeValidationResult(outcome) {
     return { valid: true, message: "", field: null };
 }
 
-/** Build the UI-02 reusable secondary configuration dialog shell synced to FullSettingsSession.
+/** Build the reusable secondary configuration dialog shell synced to FullSettingsSession.
  * @param {{
  *   document: Document,
  *   dialog: Pick<import("../../contracts/ports.js").DialogPort, "open" | "close">,

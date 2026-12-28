@@ -712,7 +712,7 @@ export class UnifiedOfflineController {
         };
     }
 
-    /** Resolve actor route using actorFolders service + optional autoSelect or UI-09 route dialog.
+    /** Resolve actor route using actorFolders service + optional autoSelect or actor route dialog.
      * @param {{info: Record<string, any>, metaSnapshot: Record<string, any>, accountId: string, actorSettings: ReturnType<UnifiedOfflineController["readActorRouteSettings"]>, organizeEnabled: boolean, trigger: any, active: () => boolean}} params
      * @returns {Promise<{ cancelled: boolean, route: { folderId?: string, folderPath?: string } | null }>}
      */

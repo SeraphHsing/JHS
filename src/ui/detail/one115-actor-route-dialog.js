@@ -354,7 +354,7 @@ function ensure115ActorRouteDialogStyles(doc, styles = null) {
 }
 
 /**
- * Open the 115 actor routing dialog (UI-09 first half).
+ * Open the 115 actor routing dialog.
  * @param {Open115ActorRouteDialogOptions} options
  * @returns {Promise<ActorRouteChoice | null>}
  */

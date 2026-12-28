@@ -78,7 +78,7 @@ function toNonNegativeSafeInt(value) {
 
 /**
  * Sanitize a magnet or ED2K file link to its minimal anonymous fingerprint for WhatsLink queries.
- * Reuses `parseMagnetResource` for magnet BTIH normalization and enforces dual-path anti-smuggling for ED2K (PG-3).
+ * Reuses `parseMagnetResource` for magnet BTIH normalization and enforces dual-path anti-smuggling for ED2K.
  * @param {unknown} rawLink
  * @returns {WhatsLinkSanitizeResult}
  */
@@ -272,7 +272,7 @@ export function parseWhatsLinkResponse(payload, sanitized) {
 }
 
 /**
- * Classify transport and domain errors for WhatsLink UI (PG-4).
+ * Classify transport and domain errors for WhatsLink UI.
  * Prioritizes `ABORTED`, `CIRCUIT_OPEN`, and HTTP status codes (`5xx` -> `SERVER_ERROR`, overriding `http-service.js`).
  * @param {unknown} error
  * @returns {WhatsLinkErrorInfo}

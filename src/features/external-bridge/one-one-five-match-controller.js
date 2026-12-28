@@ -849,7 +849,7 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** Render Q20 A single-line compact detail bar (or legacy empty-match retry text).
+    /** Render a single-line compact detail bar (or legacy empty-match retry text).
      * @param {{block: HTMLElement, label: HTMLElement, result: {matches: any[], complete: boolean, continuation: any}, carNum: string, scope: LifecycleScope, owner: LifecycleScope, surface?: any}} options
      */
     renderDetailBlock({ block, label, result, carNum, scope, owner, surface }) {
@@ -989,7 +989,7 @@ export class OneOneFiveMatchController {
         }
     }
 
-    /** Open UI-03 "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete, and companion covers.
+    /** Open "115 匹配选择器" modal with full actions, path lookup, sibling rename/delete, and companion covers.
      * @param {{carNum: string, matches: any[], trigger: HTMLElement, parent: LifecycleScope, movieMeta?: {title: string, actors: string, coverUrl?: string, movieId?: string}, sourceCard?: Element, sourceSurfaceKey?: Element, onSyncMatches?: (nextMatches: any[]) => void}} options
      */
     openChooserDialog({ carNum, matches, trigger, parent, movieMeta, sourceCard, sourceSurfaceKey, onSyncMatches }) {
@@ -2341,7 +2341,7 @@ export class OneOneFiveMatchController {
         });
     }
 
-    /** Render Q21 / UI-04 list slot: blank when unmatched, soft offline badge when downloading, compact neutral badge when matched.
+    /** Render list slot: blank when unmatched, soft offline badge when downloading, compact neutral badge when matched.
      * @param {Element} element @param {LifecycleScope} scope @param {{carNum: string, status: string, result: any, summaryOnly?: boolean, summary?: any}} entry
      */
     renderCardSlot(element, scope, entry) {

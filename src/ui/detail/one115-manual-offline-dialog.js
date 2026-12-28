@@ -512,7 +512,7 @@ function ensure115ManualOfflineDialogStyles(doc, styles = null) {
 }
 
 /**
- * Open the unified single/batch 115 manual offline dialog (UI-09 second half).
+ * Open the unified single/batch 115 manual offline dialog.
  * @param {Open115ManualOfflineDialogOptions} options
  * @returns {Promise<ManualOfflineDialogResult | null>}
  */

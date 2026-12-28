@@ -197,7 +197,7 @@ export const WHATSLINK_PREVIEW_STYLES = `
 `;
 
 /**
- * Module-private ref-counted style registry per Document (PG-1).
+ * Module-private ref-counted style registry per Document.
  * Avoids `BrowserStyleAdapter` throwing `Duplicate style` across multiple features.
  * @type {WeakMap<Document, Map<string, { count: number, release: (() => void) | null }>>}
  */
@@ -459,7 +459,7 @@ function renderErrorState(root, doc, info, { onClose, onRetry }) {
  */
 
 /**
- * Create a single-active-request WhatsLink three-state preview controller (PG-2).
+ * Create a single-active-request WhatsLink three-state preview controller.
  * @param {{
  *   whatslink: { preview: (rawLink: string, options?: { signal?: AbortSignal, scope?: LifecycleScope, forceRefresh?: boolean }) => Promise<any> },
  *   dialog: Pick<import("../../contracts/ports.js").DialogPort, "open" | "close">,

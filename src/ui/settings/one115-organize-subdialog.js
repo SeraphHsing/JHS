@@ -540,7 +540,7 @@ function renderOrganizeSubdialogBody({ document: doc, body, draft, scope }) {
     };
 }
 
-/** Idempotently register the UI-02(1) 115 offline organize subdialog entry. */
+/** Idempotently register the 115 offline organize subdialog entry. */
 export function ensureOne15OrganizeSubdialogRegistered() {
     const existing = getRegisteredOne15SubdialogEntries().find((entry) => entry.id === ONE115_ORGANIZE_SUBDIALOG_ID);
     if (existing) return existing;

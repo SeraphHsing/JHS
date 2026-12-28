@@ -332,7 +332,7 @@ function renderScrapeSubdialogBody({ document: doc, body, draft, scope }) {
     };
 }
 
-/** Idempotently register the UI-02(2) 115 scrape package subdialog entry. */
+/** Idempotently register the 115 scrape package subdialog entry. */
 export function ensureOne15ScrapeSubdialogRegistered() {
     const existing = getRegisteredOne15SubdialogEntries().find((entry) => entry.id === ONE115_SCRAPE_SUBDIALOG_ID);
     if (existing) return existing;

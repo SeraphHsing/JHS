@@ -810,7 +810,7 @@ export function dedupe115TargetNames(items, existingNames = []) {
 }
 
 // ============================================================================
-// C2.2: 4-depth / 40-folder recursive cleanup, subtitle protection & flatten
+// 4-depth / 40-folder recursive cleanup, subtitle protection & flatten
 // ============================================================================
 
 /** Default maximum recursion depth when planning 115 folder organization. */

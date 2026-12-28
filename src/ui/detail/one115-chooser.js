@@ -315,7 +315,7 @@ export function create115PlaySplitButton({
     return { group, main, caret, popover };
 }
 
-/** Build the UI-03 "115 匹配选择器" dialog content view.
+/** Build the "115 匹配选择器" dialog content view.
  * @param {{document: Document, scope: any, carNum: string, matches: any[], getDefaultMode: () => string, isMobile: () => boolean, onPlay: (match: any, mode: string, trigger: HTMLElement) => void, onOpenFolder: (match: any, trigger: HTMLElement) => void, onOpenSubtitle: (match: any, trigger: HTMLElement) => void, onUploadCover?: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onRename: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onDelete: (match: any, row: HTMLElement, trigger: HTMLElement) => Promise<void>, onRematch: (trigger: HTMLElement) => Promise<void>, onLoadPaths: (folderIds: string[]) => Promise<Record<string, string>>, onBatchRename: (matches: any[], trigger: HTMLElement) => void, onBatchUploadCover?: (matches: any[], trigger: HTMLElement) => Promise<void>}} options
  */
 export function create115Chooser({
