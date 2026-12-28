@@ -664,8 +664,8 @@ describe("one115-web inline-potplayer-controller", () => {
     });
 });
 
-describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
-    it("[P2-1] skips insertRowAvatar if view switched to grid, setting disabled, or row detached during async searchAvatars", async () => {
+describe("115 web info card async and style edge-case regressions", () => {
+    it("skips insertRowAvatar if view switched to grid, setting disabled, or row detached during async searchAvatars", async () => {
         vi.useFakeTimers();
         buildModernDom([
             { fileId: "601", isFolder: true, folderCid: "601", name: "波多野结衣" },
@@ -710,7 +710,7 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
         expect(insertSpy).not.toHaveBeenCalled();
     });
 
-    it("[P2-2] releases in-flight cover blob URL and skips mounting when a single row disappears before resolveImageUrl completes", async () => {
+    it("releases in-flight cover blob URL and skips mounting when a single row disappears before resolveImageUrl completes", async () => {
         const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
         vi.stubGlobal("IntersectionObserver", MockIO);
         buildModernDom([
@@ -764,7 +764,7 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
         expect(revoked).toContain("blob:https://115.com/stale-701");
     });
 
-    it("[P2-3] re-injects inline PotPlayer button when host replaces row DOM node with the same key", async () => {
+    it("re-injects inline PotPlayer button when host replaces row DOM node with the same key", async () => {
         buildModernDom([{ fileId: "801", isFolder: false, name: "REP-801.mp4" }]);
         const win = createWindowStub();
         const adapter = new One115HostAdapter(document, win);
@@ -787,7 +787,7 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
         expect(document.querySelectorAll("[data-jhs-115-potplayer]")).toHaveLength(1);
     });
 
-    it("[P3-1] matches gfriends avatar filenames exactly (no substring collision, strips AI-Fix- and suffix)", async () => {
+    it("matches gfriends avatar filenames exactly (no substring collision, strips AI-Fix- and suffix)", async () => {
         vi.useFakeTimers();
         buildModernDom([
             { fileId: "901", isFolder: true, folderCid: "901", name: "悠亚" },
@@ -818,7 +818,7 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
         expect(rowFull.querySelector("[data-jhs-115-avatar] img")?.getAttribute("src")).toContain("AI-Fix-");
     });
 
-    it("[P3-3] rejects deeply nested (>6 levels) forbidden fields and handles circular references safely", () => {
+    it("rejects deeply nested (>6 levels) forbidden fields and handles circular references safely", () => {
         const storage = createMemoryStorage();
         const loader = createOne115PublicMetaLoader({ storage });
 
@@ -832,7 +832,7 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
         expect(loader.writePublicCache("CIRC-1", { source: "javbus", meta: circular }).ok).toBe(true);
     });
 
-    it("[P3-4] idempotently injects and cleans up one115-web styles from inline-potplayer-controller standalone", () => {
+    it("idempotently injects and cleans up one115-web styles from inline-potplayer-controller standalone", () => {
         buildModernDom([{ fileId: "951", isFolder: false, name: "STY-951.mp4" }]);
         const win = createWindowStub();
         const adapter = new One115HostAdapter(document, win);
@@ -851,7 +851,7 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
         expect(document.querySelectorAll(`#${ONE115_WEB_STYLE_ID}`)).toHaveLength(0);
     });
 
-    it("[P3-5] expires negative avatar cache misses after 5-minute TTL so transient failures recover", async () => {
+    it("expires negative avatar cache misses after 5-minute TTL so transient failures recover", async () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date("2026-12-27T00:00:00Z"));
         buildModernDom([{ fileId: "961", isFolder: true, folderCid: "961", name: "波多野结衣" }]);
@@ -886,8 +886,8 @@ describe("C5.2b regression fixes (3 P2 + 4 P3)", () => {
     });
 });
 
-describe("C5.2b Code Gate R2 fixes (1 P2 + 2 P3)", () => {
-    it("[R2-P2] keeps open local lightbox blob URL alive across controller.destroy() and revokes only on session.close()", async () => {
+describe("115 web info card lightbox and hover image edge cases", () => {
+    it("keeps open local lightbox blob URL alive across controller.destroy() and revokes only on session.close()", async () => {
         const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
         vi.stubGlobal("IntersectionObserver", MockIO);
         buildModernDom([{ fileId: "1001", isFolder: false, name: "DST-001.mp4" }]);
@@ -940,7 +940,7 @@ describe("C5.2b Code Gate R2 fixes (1 P2 + 2 P3)", () => {
         expect(revoked).toEqual([blobUrl]);
     });
 
-    it("[R2-P3-hover] avoids viewport overflow on initial undecoded hover box, repositions on load, and hides on error", async () => {
+    it("avoids viewport overflow on initial undecoded hover box, repositions on load, and hides on error", async () => {
         vi.useFakeTimers();
         buildModernDom([{ fileId: "1002", isFolder: false, name: "HOV-002.mp4" }]);
         const win = createWindowStub();
@@ -1011,7 +1011,7 @@ describe("C5.2b Code Gate R2 fixes (1 P2 + 2 P3)", () => {
         expect(overlay.classList.contains("is-visible")).toBe(false);
     });
 
-    it("[R2-P3-img-error] removes failed full-mode stills, hides empty stills grid, and collapses failed cover", async () => {
+    it("removes failed full-mode stills, hides empty stills grid, and collapses failed cover", async () => {
         const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
         vi.stubGlobal("IntersectionObserver", MockIO);
         buildModernDom([{ fileId: "1003", isFolder: false, name: "ERR-003.mp4" }]);
@@ -1067,8 +1067,8 @@ describe("C5.2b Code Gate R2 fixes (1 P2 + 2 P3)", () => {
     });
 });
 
-describe("C5.2b Code Gate R3 fix (1 P3)", () => {
-    it("[R3-P3-overlay-stale-img] detaches stale overlay img listeners on teardown so late load/error cannot affect next hover", async () => {
+describe("115 web info card overlay listener cleanup", () => {
+    it("detaches stale overlay img listeners on teardown so late load/error cannot affect next hover", async () => {
         vi.useFakeTimers();
         const mountTarget = (url) => {
             const card = document.createElement("div");

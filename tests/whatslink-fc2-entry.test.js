@@ -395,7 +395,7 @@ describe("FC2 owned detail WhatsLink entry", () => {
         expect(ws).toBeTruthy();
         if (!ws) return;
 
-        // Default false: zero buttons and controller not eagerly created (P3-2).
+        // Default false: zero buttons and controller not eagerly created.
         expect(host.querySelectorAll(".jhs-whatslink-btn")).toHaveLength(0);
         expect(context.whatslinkPreview).toBeFalsy();
         const listCallsBeforeToggle = listNative.mock.calls.length;
@@ -675,7 +675,7 @@ describe("FC2 owned detail WhatsLink entry", () => {
         expect(host.querySelectorAll(".jhs-whatslink-btn")).toHaveLength(0);
         expect(activeSignal?.aborted).toBe(true);
 
-        // Guard: syncWhatsLinkNativeRows no-ops once context is destroyed (P3-4).
+        // Guard: syncWhatsLinkNativeRows no-ops once context is destroyed.
         context.destroy();
         settings.patch({ enableWhatsLinkCheck: true });
         service.syncWhatsLinkNativeRows(context);

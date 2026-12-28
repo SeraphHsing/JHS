@@ -2083,7 +2083,7 @@ function createInteractiveDialog(dom, onOpen) {
     };
 }
 
-describe("PR4 Wave 4A actor routing and Plan Gate errata", () => {
+describe("actor routing and offline organize safeguards", () => {
     it("does not invoke actorFolders or open route dialog when enable115ActorFolderMatch is disabled", async () => {
         const actorFolders = { matchActors: vi.fn() };
         const dialog = { open: vi.fn(() => 1), close: vi.fn() };

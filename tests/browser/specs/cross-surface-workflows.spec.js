@@ -422,7 +422,7 @@ test("115 cloud field validation blocks invalid subtitle dir and subdialog Esc/d
   await dirInput.press("Tab");
   await expect(dirInput).not.toHaveAttribute("aria-invalid", "true");
 
-  // Exercise UI-02 subdialog shell inside the live full-settings dialog (Esc only closes subdialog + restores trigger focus, cancel discards, validation blocks, apply updates draft only until save).
+  // Exercise nested subdialog shell inside the live full-settings dialog (Esc only closes subdialog + restores trigger focus, cancel discards, validation blocks, apply updates draft only until save).
   await page.evaluate(() => {
     const plugin = window.unsafeWindow.pluginManager.getBean("SettingPlugin");
     const root = plugin._settingsDialog.root;

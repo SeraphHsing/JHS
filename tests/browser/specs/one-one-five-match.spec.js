@@ -91,7 +91,7 @@ for (const theme of ["light", "dark"]) {
         await expect(bar.locator(".jhs-115-manage-all")).toHaveText("管理全部 (2)");
         await expect(block).not.toContainText("START-651");
 
-        // Q20 A compact detail bar layout & mobile 44px touch target check
+        // Compact detail bar layout & mobile 44px touch target check
         const barOverflow = await bar.evaluate(node => node.scrollWidth > node.clientWidth + 1);
         expect(barOverflow).toBe(false);
         if (info.project.name === "mobile") {
@@ -106,7 +106,7 @@ for (const theme of ["light", "dark"]) {
         }
         await bar.screenshot({ path: info.outputPath(`115-detail-${theme}.png`) });
 
-        // Right-click on Q20 A detail bar opens UI-03 chooser, Escape closes it
+        // Right-click on detail bar opens chooser dialog, Escape closes it
         await bar.locator(".jhs-115-detail-badge").click({ button: "right" });
         const chooserFromCtx = page.getByRole("dialog", { name: "START-657 的 115 匹配 (2)" });
         await expect(chooserFromCtx).toBeVisible();
@@ -211,7 +211,7 @@ test("115 desktop PotPlayer failure shows 1-click official fallback toast", asyn
     assertZeroErrors();
 });
 
-test("115 list slot renders compact neutral badge with version and subtitle tags and opens UI-03 chooser", async ({ page, context }, info) => {
+test("115 list slot renders compact neutral badge with version and subtitle tags and opens chooser dialog", async ({ page, context }, info) => {
     await boot(page, context, "list", candidates, true);
     const slot = page.locator(".jhs-card-match-slot").first();
     await expect(slot).toBeVisible();
@@ -243,7 +243,7 @@ test("115 unmatched list card keeps fixed 22px slot cleanly blank without button
     expect(page.url()).toBe("https://javdb.com/");
 });
 
-test("115 single-match list badge right-click opens UI-03 chooser without triggering coverContextMenu", async ({ page, context }) => {
+test("115 single-match list badge right-click opens chooser dialog without triggering coverContextMenu", async ({ page, context }) => {
     await boot(page, context, "list", [{ name: "start_657-C.mp4", fileId: "correct-c", videoId: "pick-c", folderId: "10" }], true);
     const badge = page.locator(".jhs-card-match-slot .jhs-115-badge").first();
     await expect(badge.locator(".jhs-115-badge__label")).toHaveText("115");

@@ -296,7 +296,7 @@ test("cloud settings keeps 14 rows, 12 115 rows, 4 subdialog cards, and persists
     await expect(dialog.locator(".jhs-setting-footer")).toBeInViewport({ ratio: 1 });
     await expect(dialog.locator("#saveBtn")).toBeInViewport({ ratio: 1 });
 
-    // Open UI-02(4) web enhancement subdialog and verify controls, save, and close
+    // Open web enhancement subdialog and verify controls, save, and close
     await one115Group.locator('[data-jhs-115-subdialog="web"]').click();
     const webSubdialog = page.locator("[data-jhs-115-subdialog-shell]");
     await expect(webSubdialog).toBeVisible();
@@ -428,7 +428,7 @@ test("cloud settings keeps 14 rows, 12 115 rows, 4 subdialog cards, and persists
     expect(persistedRows).toEqual(["manual", "actor", "custom"]);
     await expect(reopenedSub.locator('[data-jhs-actor-field="oneOneFiveActorAliases"]')).toHaveValue(aliasText);
 
-    // Close actor subdialog and confirm UI-02(4) web subdialog echoes persisted values cleanly
+    // Close actor subdialog and confirm web subdialog echoes persisted values cleanly
     await reopenedSub.locator("[data-jhs-115-subdialog-cancel]").click();
     await expect(reopenedSub).toHaveCount(0);
     await reopened.locator('[data-jhs-115-subdialog="web"]').click();
@@ -442,7 +442,7 @@ test("cloud settings keeps 14 rows, 12 115 rows, 4 subdialog cards, and persists
     assertZeroErrors();
 });
 
-test("actor route dialog handles weak match, cancel, UI-08 picker, custom dir, skip, root-missing, truncated, and strong auto-select", async ({ page, context }, testInfo) => {
+test("actor route dialog handles weak match, cancel, folder picker, custom dir, skip, root-missing, truncated, and strong auto-select", async ({ page, context }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers actor routing workflows");
     const { assertZeroErrors } = await bootPage(page, context, {
         settingOverrides: {
@@ -468,7 +468,7 @@ test("actor route dialog handles weak match, cancel, UI-08 picker, custom dir, s
     await expect(routeDialog).toHaveCount(0);
     expect(await page.evaluate(() => window.__jhsActorMock.submits.length)).toBe(0);
 
-    // 2. Switch to UI-08 picker from route dialog and submit selected folder
+    // 2. Switch to folder picker from route dialog and submit selected folder
     await nativeOfflineBtn.click();
     await expect(routeDialog).toBeVisible();
     await routeDialog.locator(".jhs-115-ar__manual-btn").click();
@@ -630,7 +630,7 @@ test("manual offline history entry toggles live, validates mixed batch, stops on
     expect(savedHistory).toHaveLength(1);
     expect(savedHistory[0].carNum).toBeNull();
 
-    // Close history dialog and test detail entry: mixed batch, invalid ed2k, UI-08 target, AUTH_REQUIRED stop-batch
+    // Close history dialog and test detail entry: mixed batch, invalid ed2k, folder picker target, AUTH_REQUIRED stop-batch
     await page.evaluate(() => window.layer.closeAll());
     await expect(historyDialog).toHaveCount(0);
     await expect(page.locator(".layui-layer-shade")).toHaveCount(0);
@@ -698,7 +698,7 @@ test("manual offline history entry toggles live, validates mixed batch, stops on
     await expect(manualDialog.locator(".jhs-115-mo__count-pill.is-invalid")).toContainText("非法 1");
     await expect(manualDialog.locator(".jhs-115-mo__submit")).toHaveText("推送离线 (4)");
 
-    // Select target directory via UI-08 picker
+    // Select target directory via folder picker
     await manualDialog.locator(".jhs-115-mo__pick-folder").click();
     const picker = page.locator(".jhs-115-folder-picker-dialog");
     await expect(picker).toBeVisible();

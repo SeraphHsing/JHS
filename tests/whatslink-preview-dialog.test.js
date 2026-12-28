@@ -103,7 +103,7 @@ afterEach(() => {
     document.body.innerHTML = "";
 });
 
-describe("WHATSLINK_PREVIEW_STYLES & acquireWhatsLinkPreviewStyles (PG-1)", () => {
+describe("WHATSLINK_PREVIEW_STYLES & acquireWhatsLinkPreviewStyles", () => {
     it("declares only design tokens without raw hex colors, numeric z-index, or missing responsive rules", () => {
         expect(WHATSLINK_PREVIEW_STYLES).toContain(".jhs-whatslink-root--pending");
         expect(WHATSLINK_PREVIEW_STYLES).toContain("overflow-wrap: anywhere");
@@ -231,7 +231,7 @@ describe("createWhatsLinkActionButton", () => {
     });
 });
 
-describe("createWhatsLinkPreviewController: PG-2 dialog shell & lifecycle", () => {
+describe("createWhatsLinkPreviewController: dialog shell & lifecycle", () => {
     it("opens via openOwnedDialog with sm size, pending class mounted to body, child scope isolation, and removes pending class on success", async () => {
         const parentScope = new LifecycleScope("parent-feature");
         cleanups.push(() => parentScope.dispose());
@@ -567,7 +567,7 @@ describe("createWhatsLinkPreviewController: three-state flow & race protection",
         await p;
     });
 
-    it("rejects open() instead of silently swallowing when openImageViewer throws (P2-1)", async () => {
+    it("rejects open() instead of silently swallowing when openImageViewer throws", async () => {
         const parentScope = new LifecycleScope("parent-viewer-throw");
         cleanups.push(() => parentScope.dispose());
         const sanitized = sanitizeWhatsLinkInput(SAMPLE_MAGNET_A);
@@ -592,7 +592,7 @@ describe("createWhatsLinkPreviewController: three-state flow & race protection",
         expect(parentScope.cleanups.size).toBe(1);
     });
 
-    it("awaits openImageViewer so async rejections propagate via open() with zero unhandledRejection (P2-1)", async () => {
+    it("awaits openImageViewer so async rejections propagate via open() with zero unhandledRejection", async () => {
         const parentScope = new LifecycleScope("parent-viewer-async-reject");
         cleanups.push(() => parentScope.dispose());
         const sanitized = sanitizeWhatsLinkInput(SAMPLE_MAGNET_A);
@@ -627,7 +627,7 @@ describe("createWhatsLinkPreviewController: three-state flow & race protection",
         expect(parentScope.cleanups.size).toBe(1);
     });
 
-    it("returns a rejected promise and cleans up without dialog.close(null) when dialog.open throws (P3-1)", async () => {
+    it("returns a rejected promise and cleans up without dialog.close(null) when dialog.open throws", async () => {
         const parentScope = new LifecycleScope("parent-dialog-open-throw");
         cleanups.push(() => parentScope.dispose());
         const closes = /** @type {Array<number | null | undefined>} */ ([]);
@@ -711,7 +711,7 @@ describe("createWhatsLinkPreviewController: three-state flow & race protection",
         }
     });
 
-    it("uses real default createImageViewer when openImageViewer is omitted without duplicating parentScope cleanups (P3-3)", async () => {
+    it("uses real default createImageViewer when openImageViewer is omitted without duplicating parentScope cleanups", async () => {
         const parentScope = new LifecycleScope("parent-default-viewer");
         cleanups.push(() => parentScope.dispose());
         const sanitized = sanitizeWhatsLinkInput(SAMPLE_MAGNET_A);
@@ -781,7 +781,7 @@ describe("createWhatsLinkPreviewController: three-state flow & race protection",
         expect(parentScope.cleanups.size).toBe(baselineCleanups + 1);
     });
 
-    it("preserves openOwnedDialog 200ms close delay for jquery-wrapped Layer content (P3-2)", async () => {
+    it("preserves openOwnedDialog 200ms close delay for jquery-wrapped Layer content", async () => {
         vi.useFakeTimers();
         cleanups.push(() => vi.useRealTimers());
 

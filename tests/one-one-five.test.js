@@ -210,7 +210,7 @@ describe("115 domain", () => {
         scope.dispose();
     });
 
-    it("renders multi-match chooser filenames inertly and opens UI-03 chooser on click", async () => {
+    it("renders multi-match chooser filenames inertly and opens chooser dialog on click", async () => {
         const searchFiles = vi.fn(async () => [{ name: "ABC-123 <img src=x onerror=alert(1)>.mp4", fileId: "1" }, { name: "ABC-123-CD2.mp4", fileId: "2" }]);
         const { controller, scope, settings, root, dialog } = createController({ route: "list", enabled: true, searchFiles });
         const item = document.createElement("div");
@@ -406,7 +406,7 @@ it("unlocks a single rename if opening its confirmation throws", async () => {
     scope.dispose();
 });
 
-describe("115 Q20 A detail bar, 3 play modes, and UI-03 chooser", () => {
+describe("115 compact detail bar, 3 play modes, and chooser dialog", () => {
     it("supports split play modes, desktop PotPlayer clipboard launch with fallback toast, and mobile downgrade", async () => {
         const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
         const searchFiles = vi.fn(async () => [{ name: "ABC-123.mp4", fileId: "f1", videoId: "pc1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 }]);
@@ -471,7 +471,7 @@ describe("115 Q20 A detail bar, 3 play modes, and UI-03 chooser", () => {
         }
     });
 
-    it("supports UI-03 chooser path expansion, subtitle lock, sibling rename, single-dialog sibling delete, and Esc stack", async () => {
+    it("supports chooser dialog path expansion, subtitle lock, sibling rename, single-dialog sibling delete, and Esc stack", async () => {
         const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
         const files = [
             { name: "ABC-123 <img src=x onerror=alert(1)>.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 3 * 1024 ** 3 },
@@ -497,7 +497,7 @@ describe("115 Q20 A detail bar, 3 play modes, and UI-03 chooser", () => {
         try {
             h.controller.start();
             await vi.waitFor(() => expect(h.summary.querySelector(".jhs-115-detail-bar")).not.toBeNull());
-            // Right-click on detail bar opens UI-03 chooser
+            // Right-click on detail bar opens chooser dialog
             h.summary.querySelector(".jhs-115-detail-bar").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
             await vi.waitFor(() => expect(document.querySelector(".jhs-115-chooser")).not.toBeNull());
 
@@ -600,8 +600,8 @@ describe("115 Q20 A detail bar, 3 play modes, and UI-03 chooser", () => {
     });
 });
 
-describe("115 C1.3 list slot, right-click chooser, state reuse, and 4-state filter", () => {
-    it("mounts .jhs-card-match-slot above .video-title, survives title translation, and opens UI-03 chooser on right-click without bubbling", async () => {
+describe("115 list slot, right-click chooser, state reuse, and 4-state filter", () => {
+    it("mounts .jhs-card-match-slot above .video-title, survives title translation, and opens chooser dialog on right-click without bubbling", async () => {
         const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
         const searchFiles = vi.fn(async (_p, kw) => kw === "ABC-123"
             ? [{ name: "ABC-123-4K-C.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 3 * 1024 ** 3 }]
@@ -635,7 +635,7 @@ describe("115 C1.3 list slot, right-click chooser, state reuse, and 4-state filt
             badge.click();
             expect(openSpy).toHaveBeenCalledWith("https://115vod.com/?pickcode=pc1&share_id=0", "_blank", "noopener,noreferrer");
 
-            // Right-click on single match forces UI-03 chooser and stops propagation
+            // Right-click on single match forces chooser dialog and stops propagation
             const ctxEvent = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
             badge.dispatchEvent(ctxEvent);
             expect(ctxEvent.defaultPrevented).toBe(true);
@@ -820,7 +820,7 @@ describe("115 C1.3 list slot, right-click chooser, state reuse, and 4-state filt
         }
     });
 
-    it("opens UI-03 chooser from detail bar contextmenu without bubbling and idempotently syncs [data-jhs-action='subtitles'] badge", async () => {
+    it("opens chooser dialog from detail bar contextmenu without bubbling and idempotently syncs [data-jhs-action='subtitles'] badge", async () => {
         const searchFiles = vi.fn(async () => [{ name: "ABC-123-C.mp4", fileId: "v1", videoId: "pc1", folderId: "10", accountId: "1", size: 2 * 1024 ** 3 }]);
         const h = createController({ route: "detail", enabled: true, searchFiles });
         const subBtn = document.createElement("button");
@@ -997,7 +997,7 @@ describe("115 C1.3 list slot, right-click chooser, state reuse, and 4-state filt
     });
 });
 
-describe("115 C1.16 badges, live subtitle/auth events, tooltip cleanup, and dialog tiers", () => {
+describe("115 badges, live subtitle/auth events, tooltip cleanup, and dialog tiers", () => {
     it("renders data-jhs-115-tag and shows subtitle badge on initial search when session external .srt exists", async () => {
         const searchFilePage = vi.fn(async (_p, kw) => ({
             items: [{ name: `${kw}-4K.mp4`, fileId: `v-${kw}`, videoId: `pc-${kw}`, folderId: "10", accountId: "1", size: 3 * 1024 ** 3 }],
@@ -1451,7 +1451,7 @@ describe("115 C1.16 badges, live subtitle/auth events, tooltip cleanup, and dial
     });
 });
 
-describe("115 C1.25 viewport pool, session summary restore, transient brake, and rename pipeline", () => {
+describe("115 viewport pool, session summary restore, transient brake, and rename pipeline", () => {
     it("defaults concurrency to 6, passes videoOnly according to oneOneFiveSearchScope, and hot-upgrades unmatched video cards on scope change", async () => {
         const list = createController({ route: "list", enabled: true });
         let searchScope = "list-video-detail-all";
@@ -2394,7 +2394,7 @@ describe("115 ${titlezh} three-tier resolution and 3 rename entrypoints", () => 
     });
 });
 
-describe("115 C3.3b companion cover (single & batch)", () => {
+describe("115 companion cover (single & batch)", () => {
     it("injects offline.scrape into OneOneFiveMatchController from feature manifest", async () => {
         const scrape = {
             fetchPublicCoverBytes: vi.fn(),
@@ -2990,7 +2990,7 @@ describe("115 C3.3b companion cover (single & batch)", () => {
         }
     });
 
-    it("P2-1: locks fileId during rename/delete sibling prep and open dialog, blocks batch cover, releases lock on cancel, and retries siblings on confirm only when initial list failed", async () => {
+    it("locks fileId during rename/delete sibling prep and open dialog, blocks batch cover, releases lock on cancel, and retries siblings on confirm only when initial list failed", async () => {
         const files = [
             { name: "COV-600.mp4", fileId: "v6", videoId: "pc6", folderId: "60", accountId: "1", size: 2 * 1024 ** 3 },
         ];
@@ -3099,7 +3099,7 @@ describe("115 C3.3b companion cover (single & batch)", () => {
         }
     });
 
-    it("P2-2: refreshes subtitle badges after batch cover for uploaded, skipped-identical, and folders completed before critical abort", async () => {
+    it("refreshes subtitle badges after batch cover for uploaded, skipped-identical, and folders completed before critical abort", async () => {
         const files = [
             { name: "COV-700-A.mp4", fileId: "v1", videoId: "pc1", folderId: "71", accountId: "1", size: 2 * 1024 ** 3 },
             { name: "COV-700-B.mp4", fileId: "v2", videoId: "pc2", folderId: "72", accountId: "1", size: 2 * 1024 ** 3 },
@@ -3154,7 +3154,7 @@ describe("115 C3.3b companion cover (single & batch)", () => {
         }
     });
 
-    it("P3-1 & P3-2: redacts schemeless data:/blob: and Basic credentials, and rejects zero-byte ArrayBuffer before uploading", async () => {
+    it("redacts schemeless data:/blob: and Basic credentials, and rejects zero-byte ArrayBuffer before uploading", async () => {
         const files = [
             { name: "COV-800.mp4", fileId: "v8", videoId: "pc8", folderId: "80", accountId: "1", size: 2 * 1024 ** 3 },
         ];

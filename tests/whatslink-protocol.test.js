@@ -62,7 +62,7 @@ describe("sanitizeWhatsLinkInput", () => {
         });
     });
 
-    it("sanitizes valid ed2k file links, strips optional tail fields, and rejects smuggling (PG-3)", () => {
+    it("sanitizes valid ed2k file links, strips optional tail fields, and rejects smuggling", () => {
         const md4Upper = "0123456789ABCDEF0123456789ABCDEF";
         const md4Lower = md4Upper.toLowerCase();
         expect(sanitizeWhatsLinkInput(`ed2k://|file|test.mp4|1024|${md4Upper}|s=http://secret.local/a|h=ABCD|p=123|/`)).toEqual({
@@ -82,7 +82,7 @@ describe("sanitizeWhatsLinkInput", () => {
             shortHash: "01234567",
         });
 
-        // PG-3 mandatory smuggling vector
+        // Mandatory smuggling vector
         const smuggled = "ed2k://|file|a%7C9%7C0123456789abcdef0123456789abcdef|1024|ffffffffffffffffffffffffffffffff|/";
         expect(sanitizeWhatsLinkInput(smuggled)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
 
@@ -99,13 +99,13 @@ describe("sanitizeWhatsLinkInput", () => {
         expect(sanitizeWhatsLinkInput(`ed2k://|file|%20|1024|${md4Lower}|/`)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
         expect(sanitizeWhatsLinkInput("ed2k://|file|test.mp4|1024|not-md4|/")).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
 
-        // W1A-2: reject ASCII control characters (raw and percent-encoded)
+        // Reject ASCII control characters (raw and percent-encoded)
         expect(sanitizeWhatsLinkInput(`ed2k://|file|test.mp4\n|1024|${md4Lower}|/`)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
         expect(sanitizeWhatsLinkInput(`ed2k://|file|%00|1024|${md4Lower}|/`)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
         expect(sanitizeWhatsLinkInput(`ed2k://|file|test%0Amp4|1024|${md4Lower}|/`)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
         expect(sanitizeWhatsLinkInput(`ed2k://|file|test%0Dmp4|1024|${md4Lower}|/`)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
 
-        // W1A-5: reject malformed percent-encoding
+        // Reject malformed percent-encoding
         expect(sanitizeWhatsLinkInput(`ed2k://|file|%E0%A4%A|1024|${md4Lower}|/`)).toMatchObject({ ok: false, reason: "INVALID_ED2K" });
     });
 
@@ -198,7 +198,7 @@ describe("parseWhatsLinkResponse", () => {
     });
 });
 
-describe("classifyWhatsLinkError (PG-4)", () => {
+describe("classifyWhatsLinkError", () => {
     it("prioritizes ABORTED and CIRCUIT_OPEN with countdown seconds", () => {
         expect(classifyWhatsLinkError({ code: "ABORTED" })).toEqual({
             code: "ABORTED",

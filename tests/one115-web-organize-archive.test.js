@@ -354,7 +354,7 @@ describe("template-organize-dialog: 5 模式规划与 strip 回退修复", () =>
     });
 });
 
-describe("executeMoveWithVerify: 主人决议 #1 双目录回查与最多单次退避自动补试", () => {
+describe("executeMoveWithVerify: 双目录回查与最多单次退避自动补试", () => {
     it("moveItems 超时但双目录回查确认已在目标落地时直接标成功不重发", async () => {
         const dirs = {
             "10": [{ fileId: "11", folderId: "10", name: "IPX-001.mp4", isFolder: false }],
@@ -621,8 +621,8 @@ describe("smart-actor-archive-dialog: 偏好双 fail-closed、分级预览、中
     });
 });
 
-describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
-    it("[P1-1] strip 遇到 truncated 或 cleanupBlocked 树必须回退，执行时外壳夹非空绝不删夹", async () => {
+describe("organize and archive edge-case regressions", () => {
+    it("strip 遇到 truncated 或 cleanupBlocked 树必须回退，执行时外壳夹非空绝不删夹", async () => {
         // cleanupBlocked 树（只有垃圾没有保留项）必须回退
         const blockedPlan = planTemplateOrganize([
             {
@@ -746,7 +746,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(res.failed).toHaveLength(1);
     });
 
-    it("[P1-2] custom 模式桥内已有 oneOneFiveOrgTargetDir 时先只读 ensureFolderPath 解析，缺失则报错", async () => {
+    it("custom 模式桥内已有 oneOneFiveOrgTargetDir 时先只读 ensureFolderPath 解析，缺失则报错", async () => {
         const dom = createTestDom();
         cleanups.push(() => dom.window.close());
         const storage = createMemoryStorage();
@@ -804,7 +804,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(failRes.failed[0].error).toContain("未找到已配置的自定义目录");
     });
 
-    it("[P1-3] 目标目录超过 1000 项分页截断或后轮目标读失败时严禁自动补试", async () => {
+    it("目标目录超过 1000 项分页截断或后轮目标读失败时严禁自动补试", async () => {
         // 截断场景：10 页每页返回 hasMore=true
         const offlineTrunc = createOfflineStub("u1", {}, async () => {
             throw Object.assign(new Error("timeout"), { code: "TIMEOUT" });
@@ -847,7 +847,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(r2.failed).toHaveLength(1);
     });
 
-    it("[P1-4] 文件夹缺 parentFolderId 时两弹窗均使用 currentFolderId 作为源目录回查", async () => {
+    it("文件夹缺 parentFolderId 时两弹窗均使用 currentFolderId 作为源目录回查", async () => {
         const dom = createTestDom();
         cleanups.push(() => dom.window.close());
         const storage = createMemoryStorage();
@@ -913,7 +913,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(offline2.listDirectory).not.toHaveBeenCalledWith("one115", "889", expect.anything());
     });
 
-    it("[P2-1] 优先走 styles.register 注册器，纯 DOM 回退使用引用计数防双作用域误删", () => {
+    it("优先走 styles.register 注册器，纯 DOM 回退使用引用计数防双作用域误删", () => {
         const dom = createTestDom();
         cleanups.push(() => dom.window.close());
         const doc = dom.window.document;
@@ -945,7 +945,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(doc.querySelectorAll(`#${ONE115_WEB_SMART_ARCHIVE_STYLE_ID}`).length).toBe(0);
     });
 
-    it("[P2-2] 可选补刮在 actor/custom 传 isSharedDir:true 与 movieRef，文件夹仅传真实视频名", async () => {
+    it("可选补刮在 actor/custom 传 isSharedDir:true 与 movieRef，文件夹仅传真实视频名", async () => {
         const dom = createTestDom();
         cleanups.push(() => dom.window.close());
         const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
@@ -994,19 +994,19 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         }));
     });
 
-    it("[P2-3/P2-4/P3-3/P3-4] matchActors 告警与参数透传、下拉往返联动、非法 ID 保留、抛错清理样式", async () => {
+    it("matchActors 告警与参数透传、下拉往返联动、非法 ID 保留、抛错清理样式", async () => {
         const dom = createTestDom();
         cleanups.push(() => dom.window.close());
         const doc = dom.window.document;
 
-        // P3-3: 非法 targetFolderId 保留既有合法值
+        // 非法 targetFolderId 保留既有合法值
         const prefStorage = createMemoryStorage();
         writeSmartActorPrefs(prefStorage, { targetFolderId: "12345", targetDirPath: "/演员" });
         const kept = writeSmartActorPrefs(prefStorage, { targetFolderId: "bad-id" });
         expect(kept.ok).toBe(true);
         expect(readSmartActorPrefs(prefStorage).prefs.targetFolderId).toBe("12345");
 
-        // P3-4: buildRows 抛错清理样式
+        // buildRows 抛错清理样式
         const badActors = { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) };
         await expect(open115SmartActorArchiveDialog({
             document: doc,
@@ -1017,7 +1017,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         })).rejects.toThrow("账号已切换");
         expect(doc.querySelectorAll(`#${ONE115_WEB_SMART_ARCHIVE_STYLE_ID}`).length).toBe(0);
 
-        // P2-3: matchActors 返回 status:"error" 时顶部展示告警并透传 rootPath / aliasesText
+        // matchActors 返回 status:"error" 时顶部展示告警并透传 rootPath / aliasesText
         const errActors = {
             matchActors: vi.fn(async () => ({
                 status: "error",
@@ -1039,7 +1039,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(errActors.matchActors).toHaveBeenCalledWith(["A"], expect.objectContaining({ rootPath: "/女优", aliasesText: "A=B" }));
         expect(errHandle.root.textContent).toContain("账号已切换");
 
-        // P2-4: 下拉往返联动与 skip 态选目录不强覆写未匹配行
+        // 下拉往返联动与 skip 态选目录不强覆写未匹配行
         const actorFolders2 = {
             matchActors: vi.fn(async () => ({
                 status: "matched",
@@ -1079,7 +1079,7 @@ describe("R1 全量回归锁：4 P1 + 5 P2 + 4 P3", () => {
         expect(sHandle.getPlan().find((r) => r.itemId === "u1")?.targetFolderId).toBe("999");
     });
 
-    it("[P3-1/P3-2] LOGIN_REQUIRED 识别为 auth-required，且执行后不重跑已成功项、close 单次关闭", async () => {
+    it("LOGIN_REQUIRED 识别为 auth-required，且执行后不重跑已成功项、close 单次关闭", async () => {
         expect(isAccountOrAuthError(Object.assign(new Error("login"), { code: "LOGIN_REQUIRED" }))).toBe("auth-required");
 
         const dom = createTestDom();
