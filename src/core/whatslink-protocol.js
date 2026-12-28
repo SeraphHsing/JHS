@@ -1,11 +1,37 @@
 // @ts-check
 
 import { parseMagnetResource } from "./magnet-model.js";
+import { isPlainObject } from "./serialized-data.js";
 
 const STRICT_ED2K_PATTERN = /^ed2k:\/\/\|file\|([^|]+)\|([1-9]\d*)\|([0-9a-f]{32})\|(?:[^|]*\|)*\/$/i;
 const RATE_LIMIT_MESSAGE_PATTERN = /rate|limit|too\s*many|429|frequent/i;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const CONTROL_OR_WHITESPACE_PATTERN = /[\u0000-\u001f\u007f\s]/;
+
+const DIAGNOSTIC_REASONS = new Set([
+    "http_5xx",
+    "http_redirect",
+    "empty_body",
+    "json_parse",
+    "non_object",
+    "remote_error",
+    "rate_limited",
+    "invalid_link",
+    "circuit_open",
+    "timeout",
+    "network_error",
+]);
+const PROTO_KINDS = new Set(["null", "object", "cross-realm-object", "other"]);
+const PAYLOAD_TYPES = new Set([
+    "undefined",
+    "object",
+    "boolean",
+    "number",
+    "bigint",
+    "string",
+    "symbol",
+    "function",
+]);
 
 const FILE_TYPE_LABELS = Object.freeze({
     video: "视频",
@@ -45,30 +71,138 @@ const RESOURCE_TYPE_LABELS = Object.freeze({
  *   screenshots: WhatsLinkScreenshot[],
  * }} WhatsLinkPreviewResult
  * @typedef {"ABORTED" | "INVALID_LINK" | "RATE_LIMITED" | "CIRCUIT_OPEN" | "TIMEOUT" | "SERVER_ERROR" | "NETWORK_ERROR"} WhatsLinkErrorCode
- * @typedef {{ code: WhatsLinkErrorCode, message: string, retryable: boolean, status?: number, remainingSeconds?: number }} WhatsLinkErrorInfo
+ * @typedef {"http_5xx" | "http_redirect" | "empty_body" | "json_parse" | "non_object" | "remote_error" | "rate_limited" | "invalid_link" | "circuit_open" | "timeout" | "network_error"} WhatsLinkErrorReason
+ * @typedef {"null" | "object" | "cross-realm-object" | "other"} WhatsLinkProtoKind
+ * @typedef {{
+ *   retryable?: boolean,
+ *   status?: number,
+ *   remainingSeconds?: number,
+ *   reason?: WhatsLinkErrorReason,
+ *   payloadType?: string,
+ *   isNull?: boolean,
+ *   hasErrorField?: boolean,
+ *   protoKind?: WhatsLinkProtoKind,
+ * }} WhatsLinkErrorMeta
+ * @typedef {{
+ *   code: WhatsLinkErrorCode,
+ *   message: string,
+ *   retryable: boolean,
+ *   status?: number,
+ *   remainingSeconds?: number,
+ *   reason?: WhatsLinkErrorReason,
+ *   payloadType?: string,
+ *   isNull?: boolean,
+ *   hasErrorField?: boolean,
+ *   protoKind?: WhatsLinkProtoKind,
+ * }} WhatsLinkErrorInfo
  */
+
+const OBJECT_CTOR_STRING = Function.prototype.toString.call(Object);
+
+/** @param {Record<string, any> | null} obj @param {string} key @returns {unknown} */
+function readOwnValue(obj, key) {
+    if (!obj || typeof obj !== "object") return undefined;
+    try {
+        if (!Object.hasOwn(obj, key)) return undefined;
+        return obj[key];
+    } catch {
+        return undefined;
+    }
+}
+
+/** @param {Record<string, any> | null} obj @returns {number | undefined} */
+function pickStatus(obj) {
+    const details = readOwnValue(obj, "details");
+    const detailsObj = details && typeof details === "object" ? /** @type {Record<string, any>} */ (details) : null;
+    const detailsStatus = readOwnValue(detailsObj, "status");
+    const raw = detailsStatus !== undefined ? detailsStatus : readOwnValue(obj, "status");
+    return typeof raw === "number" && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : undefined;
+}
+
+/** @param {unknown} value @returns {WhatsLinkProtoKind} */
+function getProtoKind(value) {
+    if (value === null) return "null";
+    if (typeof value !== "object") return "other";
+    try {
+        const proto = Object.getPrototypeOf(value);
+        if (proto === null) return "null";
+        if (proto === Object.prototype) return "object";
+        if (Object.getPrototypeOf(proto) !== null) return "other";
+        const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        const ctor = ctorDesc?.value;
+        if (!ctorDesc || ctorDesc.enumerable !== false || typeof ctor !== "function") return "other";
+        if (Function.prototype.toString.call(ctor) !== OBJECT_CTOR_STRING) return "other";
+        const hasOwnDesc = Object.getOwnPropertyDescriptor(proto, "hasOwnProperty");
+        if (!hasOwnDesc || hasOwnDesc.enumerable !== false || typeof hasOwnDesc.value !== "function") return "other";
+        return "cross-realm-object";
+    } catch {
+        return "other";
+    }
+}
+
+/**
+ * Copy only allowlisted, redacted diagnostic fields from an error-like object.
+ * Reads own properties only and never carries response bodies, URLs, or full hashes.
+ * @param {unknown} source
+ * @returns {Omit<WhatsLinkErrorMeta, "retryable" | "remainingSeconds">}
+ */
+export function pickWhatsLinkDiagnosticFields(source) {
+    const obj = source && typeof source === "object" ? /** @type {Record<string, any>} */ (source) : null;
+    if (!obj) return {};
+    /** @type {Omit<WhatsLinkErrorMeta, "retryable" | "remainingSeconds">} */
+    const result = {};
+    const status = pickStatus(obj);
+    if (status !== undefined) result.status = status;
+    const reason = readOwnValue(obj, "reason");
+    if (typeof reason === "string" && DIAGNOSTIC_REASONS.has(reason)) {
+        result.reason = /** @type {WhatsLinkErrorReason} */ (reason);
+    }
+    const payloadType = readOwnValue(obj, "payloadType");
+    if (typeof payloadType === "string" && PAYLOAD_TYPES.has(payloadType)) {
+        result.payloadType = payloadType;
+    }
+    const isNull = readOwnValue(obj, "isNull");
+    if (typeof isNull === "boolean") {
+        result.isNull = isNull;
+    }
+    const hasErrorField = readOwnValue(obj, "hasErrorField");
+    if (typeof hasErrorField === "boolean") {
+        result.hasErrorField = hasErrorField;
+    }
+    const protoKind = readOwnValue(obj, "protoKind");
+    if (typeof protoKind === "string" && PROTO_KINDS.has(protoKind)) {
+        result.protoKind = /** @type {WhatsLinkProtoKind} */ (protoKind);
+    }
+    return result;
+}
 
 /**
  * @param {WhatsLinkErrorCode} code
  * @param {string} message
- * @param {{ retryable?: boolean, status?: number, remainingSeconds?: number }} [meta]
+ * @param {WhatsLinkErrorMeta} [meta]
  * @returns {Error & WhatsLinkErrorInfo}
  */
 export function createWhatsLinkError(code, message, meta = {}) {
+    const safeMeta = meta && typeof meta === "object" ? /** @type {Record<string, any>} */ (meta) : {};
     const error = /** @type {Error & WhatsLinkErrorInfo} */ (new Error(message));
     error.name = "WhatsLinkError";
     error.code = code;
-    error.retryable = meta.retryable ?? (code !== "ABORTED" && code !== "INVALID_LINK");
-    if (meta.status !== undefined) error.status = meta.status;
-    if (meta.remainingSeconds !== undefined) error.remainingSeconds = meta.remainingSeconds;
+    const rawRetryable = readOwnValue(safeMeta, "retryable");
+    error.retryable = typeof rawRetryable === "boolean"
+        ? rawRetryable
+        : (code !== "ABORTED" && code !== "INVALID_LINK");
+    const diag = pickWhatsLinkDiagnosticFields(safeMeta);
+    if (diag.status !== undefined) error.status = diag.status;
+    if (diag.reason !== undefined) error.reason = diag.reason;
+    if (diag.payloadType !== undefined) error.payloadType = diag.payloadType;
+    if (diag.isNull !== undefined) error.isNull = diag.isNull;
+    if (diag.hasErrorField !== undefined) error.hasErrorField = diag.hasErrorField;
+    if (diag.protoKind !== undefined) error.protoKind = diag.protoKind;
+    const rawRemaining = readOwnValue(safeMeta, "remainingSeconds");
+    if (typeof rawRemaining === "number" && Number.isFinite(rawRemaining) && rawRemaining > 0) {
+        error.remainingSeconds = rawRemaining;
+    }
     return error;
-}
-
-/** @param {unknown} value @returns {value is Record<string, any>} */
-function isPlainObject(value) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
 }
 
 /** @param {unknown} value @returns {number} */
@@ -218,18 +352,37 @@ export function formatWhatsLinkFileType(fileType, type) {
  * Throws structured `WhatsLinkError` on non-plain payloads or non-empty `error` fields.
  * @param {unknown} payload
  * @param {{ protocol: WhatsLinkProtocol, cacheKey: string, shortHash: string }} sanitized
+ * @param {{ status?: number }} [meta]
  * @returns {WhatsLinkPreviewResult}
  */
-export function parseWhatsLinkResponse(payload, sanitized) {
+export function parseWhatsLinkResponse(payload, sanitized, meta = {}) {
+    const httpStatus = pickStatus(meta && typeof meta === "object" ? /** @type {Record<string, any>} */ (meta) : null);
     if (!isPlainObject(payload)) {
-        throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 响应格式无效", { retryable: true });
+        throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 响应格式无效", {
+            retryable: true,
+            status: httpStatus,
+            reason: "non_object",
+            payloadType: typeof payload,
+            isNull: payload === null,
+            protoKind: getProtoKind(payload),
+        });
     }
 
     if (typeof payload.error === "string" && payload.error.trim()) {
         if (RATE_LIMIT_MESSAGE_PATTERN.test(payload.error)) {
-            throw createWhatsLinkError("RATE_LIMITED", "WhatsLink 请求过于频繁，请稍后再试", { retryable: true });
+            throw createWhatsLinkError("RATE_LIMITED", "WhatsLink 请求过于频繁，请稍后再试", {
+                retryable: true,
+                status: httpStatus,
+                reason: "rate_limited",
+                hasErrorField: true,
+            });
         }
-        throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 服务暂时不可用，请稍后重试", { retryable: true });
+        throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 服务暂时不可用，请稍后重试", {
+            retryable: true,
+            status: httpStatus,
+            reason: "remote_error",
+            hasErrorField: true,
+        });
     }
 
     /** @type {Set<string>} */
@@ -293,33 +446,84 @@ export function classifyWhatsLinkError(error) {
             ? `whatslink.info 暂时熔断，请 ${remainingSeconds} 秒后再试`
             : "whatslink.info 暂时熔断，请稍后再试";
         return remainingSeconds !== undefined
-            ? { code: "CIRCUIT_OPEN", message, retryable: true, remainingSeconds }
-            : { code: "CIRCUIT_OPEN", message, retryable: true };
+            ? { code: "CIRCUIT_OPEN", message, retryable: true, remainingSeconds, reason: "circuit_open" }
+            : { code: "CIRCUIT_OPEN", message, retryable: true, reason: "circuit_open" };
     }
 
-    const status = Number(obj?.details?.status ?? obj?.status);
+    const diag = pickWhatsLinkDiagnosticFields(obj);
+    const { status, ...extra } = diag;
     if (status === 429) {
-        return { code: "RATE_LIMITED", message: "WhatsLink 请求过于频繁，请稍后再试", retryable: true, status: 429 };
+        return {
+            code: "RATE_LIMITED",
+            message: "WhatsLink 请求过于频繁，请稍后再试",
+            retryable: true,
+            status: 429,
+            ...extra,
+            reason: extra.reason ?? "rate_limited",
+        };
     }
     if (status === 400) {
-        return { code: "INVALID_LINK", message: "仅支持有效的磁力链接或 ED2K 文件链接", retryable: false, status: 400 };
+        return {
+            code: "INVALID_LINK",
+            message: "仅支持有效的磁力链接或 ED2K 文件链接",
+            retryable: false,
+            status: 400,
+            ...extra,
+            reason: extra.reason ?? "invalid_link",
+        };
     }
-    if (status >= 500 && status < 600) {
-        return { code: "SERVER_ERROR", message: "WhatsLink 服务暂时不可用，请稍后重试", retryable: true, status };
+    if (status !== undefined && status >= 500 && status < 600) {
+        return {
+            code: "SERVER_ERROR",
+            message: "WhatsLink 服务暂时不可用，请稍后重试",
+            retryable: true,
+            status,
+            ...extra,
+            reason: extra.reason ?? "http_5xx",
+        };
     }
 
     if (code === "INVALID_LINK") {
-        return { code: "INVALID_LINK", message: "仅支持有效的磁力链接或 ED2K 文件链接", retryable: false };
+        return {
+            code: "INVALID_LINK",
+            message: "仅支持有效的磁力链接或 ED2K 文件链接",
+            retryable: false,
+            ...diag,
+            reason: diag.reason ?? "invalid_link",
+        };
     }
     if (code === "RATE_LIMITED") {
-        return { code: "RATE_LIMITED", message: "WhatsLink 请求过于频繁，请稍后再试", retryable: true };
+        return {
+            code: "RATE_LIMITED",
+            message: "WhatsLink 请求过于频繁，请稍后再试",
+            retryable: true,
+            ...diag,
+            reason: diag.reason ?? "rate_limited",
+        };
     }
     if (code === "TIMEOUT") {
-        return { code: "TIMEOUT", message: "WhatsLink 查询超时（20 秒），请稍后重试", retryable: true };
+        return {
+            code: "TIMEOUT",
+            message: "WhatsLink 查询超时（20 秒），请稍后重试",
+            retryable: true,
+            ...diag,
+            reason: diag.reason ?? "timeout",
+        };
     }
     if (code === "SERVER_ERROR") {
-        return { code: "SERVER_ERROR", message: "WhatsLink 服务暂时不可用，请稍后重试", retryable: true };
+        return {
+            code: "SERVER_ERROR",
+            message: "WhatsLink 服务暂时不可用，请稍后重试",
+            retryable: true,
+            ...diag,
+        };
     }
 
-    return { code: "NETWORK_ERROR", message: "无法连接 WhatsLink 服务，请检查网络或代理设置", retryable: true };
+    return {
+        code: "NETWORK_ERROR",
+        message: "无法连接 WhatsLink 服务，请检查网络或代理设置",
+        retryable: true,
+        ...diag,
+        reason: diag.reason ?? "network_error",
+    };
 }

@@ -297,6 +297,7 @@ describe("WhatsLinkService", () => {
             source: "whatslink-service",
             code: "SERVER_ERROR",
             status: 503,
+            reason: "http_5xx",
             keyPrefix: BBB_HEX.slice(0, 8),
         });
         const serialized = JSON.stringify(logged);
@@ -314,6 +315,90 @@ describe("WhatsLinkService", () => {
         fetchPreview.mockRejectedValueOnce(createWhatsLinkError("ABORTED", "cancelled", { retryable: false }));
         await expect(service.preview(rawLink, { signal: controller.signal })).rejects.toMatchObject({ code: "ABORTED" });
         expect(diagnostics.recordError).not.toHaveBeenCalled();
+    });
+
+    it("propagates redacted 3xx redirect and malformed payload diagnostics end-to-end without leaking response content", async () => {
+        const diagnostics = createMockDiagnostics();
+        const secretBodySnippet = "SENSITIVE_BODY_TOKEN_987654";
+        const request = vi.fn()
+            .mockResolvedValueOnce({ status: 302, data: `<html>${secretBodySnippet}</html>` })
+            .mockResolvedValueOnce({ status: 200, data: "   " })
+            .mockResolvedValueOnce({ status: 200, data: `{"broken": "${secretBodySnippet}` })
+            .mockResolvedValueOnce({ status: 200, data: { error: `upstream ${secretBodySnippet}` } });
+        const adapter = whatslinkManifest.createAdapter(
+            whatslinkManifest.createClient({ [SERVICE.http]: { request } }),
+            {},
+        );
+        const service = new WhatsLinkService({
+            fetchPreview: (link, opts) => adapter.preview(link, opts),
+            diagnostics,
+        });
+        const rawMagnet = `magnet:?xt=urn:btih:${BBB_HEX}&dn=SecretName&tr=udp://tracker.example:80`;
+
+        const cases = [
+            {
+                expectedDiag: {
+                    source: "whatslink-service",
+                    code: "SERVER_ERROR",
+                    keyPrefix: BBB_HEX.slice(0, 8),
+                    status: 302,
+                    reason: "http_redirect",
+                    payloadType: "string",
+                    isNull: false,
+                },
+            },
+            {
+                expectedDiag: {
+                    source: "whatslink-service",
+                    code: "SERVER_ERROR",
+                    keyPrefix: BBB_HEX.slice(0, 8),
+                    status: 200,
+                    reason: "empty_body",
+                    payloadType: "string",
+                    isNull: false,
+                },
+            },
+            {
+                expectedDiag: {
+                    source: "whatslink-service",
+                    code: "SERVER_ERROR",
+                    keyPrefix: BBB_HEX.slice(0, 8),
+                    status: 200,
+                    reason: "json_parse",
+                    payloadType: "string",
+                    isNull: false,
+                },
+            },
+            {
+                expectedDiag: {
+                    source: "whatslink-service",
+                    code: "SERVER_ERROR",
+                    keyPrefix: BBB_HEX.slice(0, 8),
+                    status: 200,
+                    reason: "remote_error",
+                    hasErrorField: true,
+                },
+            },
+        ];
+
+        for (const [index, testCase] of cases.entries()) {
+            const thrown = await service.preview(rawMagnet).catch((err) => err);
+            expect(thrown).toMatchObject({
+                code: testCase.expectedDiag.code,
+                status: testCase.expectedDiag.status,
+                reason: testCase.expectedDiag.reason,
+            });
+            const logged = diagnostics.recordError.mock.calls[index][0];
+            expect(logged).toEqual(testCase.expectedDiag);
+            const serialized = JSON.stringify(logged);
+            expect(serialized).not.toContain(BBB_HEX);
+            expect(serialized).not.toContain("magnet:");
+            expect(serialized).not.toContain("ed2k:");
+            expect(serialized).not.toContain("dn=");
+            expect(serialized).not.toContain("tr=");
+            expect(serialized).not.toContain("?url=");
+            expect(serialized).not.toContain(secretBodySnippet);
+        }
     });
 
     it("rejects with ABORTED without caching or recording diagnostics when cancelled while in flight", async () => {

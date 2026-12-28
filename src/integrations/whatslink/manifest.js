@@ -7,6 +7,7 @@ import {
     classifyWhatsLinkError,
     createWhatsLinkError,
     parseWhatsLinkResponse,
+    pickWhatsLinkDiagnosticFields,
     sanitizeWhatsLinkInput,
 } from "../../core/whatslink-protocol.js";
 
@@ -122,6 +123,11 @@ export function createWhatsLinkClient(deps = {}) {
                     retryable: info.retryable,
                     status: info.status,
                     remainingSeconds: info.remainingSeconds,
+                    reason: info.reason,
+                    payloadType: info.payloadType,
+                    isNull: info.isNull,
+                    hasErrorField: info.hasErrorField,
+                    protoKind: info.protoKind,
                 });
             } finally {
                 cleanup();
@@ -159,8 +165,45 @@ export function createWhatsLinkAdapter(client) {
             if (isCancelled(options)) {
                 throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
             }
-            const payload = response?.data ?? response?.response;
-            return parseWhatsLinkResponse(payload, sanitized);
+            const status = pickWhatsLinkDiagnosticFields(response).status;
+            const rawPayload = response?.data !== undefined
+                ? response.data
+                : response?.response !== undefined
+                    ? response.response
+                    : response?.responseText;
+            if (status !== undefined && status >= 300 && status < 400) {
+                throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 服务返回异常重定向", {
+                    retryable: true,
+                    status,
+                    reason: "http_redirect",
+                    payloadType: typeof rawPayload,
+                    isNull: rawPayload === null,
+                });
+            }
+            let payload = rawPayload;
+            if (typeof rawPayload === "string") {
+                if (!rawPayload.trim()) {
+                    throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 响应格式无效", {
+                        retryable: true,
+                        status,
+                        reason: "empty_body",
+                        payloadType: "string",
+                        isNull: false,
+                    });
+                }
+                try {
+                    payload = JSON.parse(rawPayload);
+                } catch {
+                    throw createWhatsLinkError("SERVER_ERROR", "WhatsLink 响应格式无效", {
+                        retryable: true,
+                        status,
+                        reason: "json_parse",
+                        payloadType: "string",
+                        isNull: false,
+                    });
+                }
+            }
+            return parseWhatsLinkResponse(payload, sanitized, { status });
         },
     });
 }

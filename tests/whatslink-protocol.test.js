@@ -1,14 +1,17 @@
 // @ts-check
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
     classifyWhatsLinkError,
+    createWhatsLinkError,
     formatWhatsLinkBytes,
     formatWhatsLinkFileType,
     isSafeHttpsImageUrl,
     isWhatsLinkSupportedResource,
     parseWhatsLinkResponse,
+    pickWhatsLinkDiagnosticFields,
     sanitizeWhatsLinkInput,
 } from "../src/core/whatslink-protocol.js";
 
@@ -189,12 +192,160 @@ describe("parseWhatsLinkResponse", () => {
         ]);
     });
 
-    it("throws structured errors for non-plain payloads and synthetic non-empty error strings", () => {
-        expect(() => parseWhatsLinkResponse(null, magnetSanitized)).toThrow(expect.objectContaining({ code: "SERVER_ERROR" }));
-        expect(() => parseWhatsLinkResponse([], magnetSanitized)).toThrow(expect.objectContaining({ code: "SERVER_ERROR" }));
+    it("accepts cross-realm plain objects from vm contexts", () => {
+        const crossRealm = vm.runInNewContext(`(${JSON.stringify(screenshotsOk)})`);
+        const result = parseWhatsLinkResponse(crossRealm, magnetSanitized, { status: 200 });
+        expect(result.status).toBe("screenshots");
+        expect(result.name).toBe("Big Buck Bunny");
+        expect(result.screenshots).toHaveLength(5);
+    });
+
+    it("throws structured errors with redacted diagnostic metadata for non-plain payloads and synthetic error strings", () => {
+        expect(() => parseWhatsLinkResponse(null, magnetSanitized)).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "non_object",
+            payloadType: "object",
+            isNull: true,
+            protoKind: "null",
+        }));
+        expect(() => parseWhatsLinkResponse([], magnetSanitized, { status: 200 })).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "non_object",
+            status: 200,
+            payloadType: "object",
+            isNull: false,
+            protoKind: "other",
+        }));
+        expect(() => parseWhatsLinkResponse("raw-body", magnetSanitized, { status: 200 })).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "non_object",
+            status: 200,
+            payloadType: "string",
+            isNull: false,
+            protoKind: "other",
+        }));
+        const taggedObject = Object.defineProperty({}, Symbol.toStringTag, { value: "Custom" });
+        expect(() => parseWhatsLinkResponse(taggedObject, magnetSanitized)).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "non_object",
+            payloadType: "object",
+            isNull: false,
+            protoKind: "object",
+        }));
+        const crossRealmTagged = vm.runInNewContext('Object.defineProperty({}, Symbol.toStringTag, { value: "Foreign" })');
+        expect(() => parseWhatsLinkResponse(crossRealmTagged, magnetSanitized)).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "non_object",
+            payloadType: "object",
+            isNull: false,
+            protoKind: "cross-realm-object",
+        }));
+        const doubleNullProto = Object.create(Object.create(null));
+        expect(() => parseWhatsLinkResponse(doubleNullProto, magnetSanitized)).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "non_object",
+            payloadType: "object",
+            isNull: false,
+            protoKind: "other",
+        }));
         // Synthetic negative fixtures (not L1 captures)
-        expect(() => parseWhatsLinkResponse(errorPayload.rateLimited, magnetSanitized)).toThrow(expect.objectContaining({ code: "RATE_LIMITED" }));
-        expect(() => parseWhatsLinkResponse(errorPayload.serverError, magnetSanitized)).toThrow(expect.objectContaining({ code: "SERVER_ERROR" }));
+        expect(() => parseWhatsLinkResponse(errorPayload.rateLimited, magnetSanitized, { status: 200 })).toThrow(expect.objectContaining({
+            code: "RATE_LIMITED",
+            reason: "rate_limited",
+            status: 200,
+            hasErrorField: true,
+        }));
+        expect(() => parseWhatsLinkResponse(errorPayload.serverError, magnetSanitized, { status: 200 })).toThrow(expect.objectContaining({
+            code: "SERVER_ERROR",
+            reason: "remote_error",
+            status: 200,
+            hasErrorField: true,
+        }));
+    });
+});
+
+describe("createWhatsLinkError", () => {
+    it("filters diagnostic metadata through strict allowlists", () => {
+        const sanitizedErr = createWhatsLinkError("SERVER_ERROR", "failed", /** @type {any} */ ({
+            retryable: true,
+            status: 302,
+            reason: "http_redirect",
+            payloadType: "string",
+            isNull: false,
+            hasErrorField: false,
+            protoKind: "other",
+            remainingSeconds: 10,
+            body: "secret-response-body",
+            url: "https://whatslink.info/api/v1/link?url=secret",
+        }));
+        expect(sanitizedErr.status).toBe(302);
+        expect(sanitizedErr.reason).toBe("http_redirect");
+        expect(sanitizedErr.payloadType).toBe("string");
+        expect(sanitizedErr.isNull).toBe(false);
+        expect(sanitizedErr.hasErrorField).toBe(false);
+        expect(sanitizedErr.protoKind).toBe("other");
+        expect(sanitizedErr.remainingSeconds).toBe(10);
+        expect(/** @type {any} */ (sanitizedErr).body).toBeUndefined();
+        expect(/** @type {any} */ (sanitizedErr).url).toBeUndefined();
+
+        const rejected = createWhatsLinkError("SERVER_ERROR", "failed", /** @type {any} */ ({
+            status: 999,
+            reason: "arbitrary_body_leak",
+            payloadType: "not-a-js-type",
+            isNull: "yes",
+            hasErrorField: 1,
+            protoKind: "evil",
+        }));
+        expect(rejected.status).toBeUndefined();
+        expect(rejected.reason).toBeUndefined();
+        expect(rejected.payloadType).toBeUndefined();
+        expect(rejected.isNull).toBeUndefined();
+        expect(rejected.hasErrorField).toBeUndefined();
+        expect(rejected.protoKind).toBeUndefined();
+    });
+
+    it("rejects non-number status coercion, inherited properties, throwing getters, and null meta", () => {
+        expect(pickWhatsLinkDiagnosticFields({ status: [200] }).status).toBeUndefined();
+        expect(pickWhatsLinkDiagnosticFields({ status: "302" }).status).toBeUndefined();
+        expect(pickWhatsLinkDiagnosticFields({ status: " 200 " }).status).toBeUndefined();
+        expect(pickWhatsLinkDiagnosticFields({ status: { valueOf: () => 200 } }).status).toBeUndefined();
+        expect(pickWhatsLinkDiagnosticFields({ status: 200 }).status).toBe(200);
+
+        const inherited = Object.create({
+            reason: "http_redirect",
+            payloadType: "string",
+            isNull: false,
+            hasErrorField: true,
+            protoKind: "other",
+            status: 302,
+        });
+        expect(pickWhatsLinkDiagnosticFields(inherited)).toEqual({});
+
+        const hostile = {};
+        Object.defineProperty(hostile, "reason", {
+            get() {
+                throw new Error("getter boom");
+            },
+        });
+        Object.defineProperty(hostile, "details", {
+            get() {
+                throw new Error("details boom");
+            },
+        });
+        expect(pickWhatsLinkDiagnosticFields(hostile)).toEqual({});
+        expect(classifyWhatsLinkError(hostile)).toEqual({
+            code: "NETWORK_ERROR",
+            message: "无法连接 WhatsLink 服务，请检查网络或代理设置",
+            retryable: true,
+            reason: "network_error",
+        });
+
+        const nullMetaErr = createWhatsLinkError("SERVER_ERROR", "msg", /** @type {any} */ (null));
+        expect(nullMetaErr).toMatchObject({
+            code: "SERVER_ERROR",
+            message: "msg",
+            retryable: true,
+        });
     });
 });
 
@@ -211,11 +362,13 @@ describe("classifyWhatsLinkError", () => {
             message: "whatslink.info 暂时熔断，请 13 秒后再试",
             retryable: true,
             remainingSeconds: 13,
+            reason: "circuit_open",
         });
         expect(classifyWhatsLinkError({ code: "CIRCUIT_OPEN" })).toEqual({
             code: "CIRCUIT_OPEN",
             message: "whatslink.info 暂时熔断，请稍后再试",
             retryable: true,
+            reason: "circuit_open",
         });
     });
 
@@ -225,25 +378,52 @@ describe("classifyWhatsLinkError", () => {
             message: "WhatsLink 服务暂时不可用，请稍后重试",
             retryable: true,
             status: 502,
+            reason: "http_5xx",
         });
         expect(classifyWhatsLinkError({ code: "NETWORK_ERROR", details: { status: 429 } })).toMatchObject({
             code: "RATE_LIMITED",
             retryable: true,
             status: 429,
+            reason: "rate_limited",
         });
         expect(classifyWhatsLinkError({ code: "INVALID_RESPONSE", details: { status: 400 } })).toMatchObject({
             code: "INVALID_LINK",
             retryable: false,
             status: 400,
+            reason: "invalid_link",
         });
     });
 
-    it("falls back to semantic error codes and NETWORK_ERROR", () => {
-        expect(classifyWhatsLinkError({ code: "TIMEOUT" })).toMatchObject({ code: "TIMEOUT", retryable: true });
-        expect(classifyWhatsLinkError({ code: "RATE_LIMITED" })).toMatchObject({ code: "RATE_LIMITED", retryable: true });
-        expect(classifyWhatsLinkError({ code: "INVALID_LINK" })).toMatchObject({ code: "INVALID_LINK", retryable: false });
-        expect(classifyWhatsLinkError({ code: "SERVER_ERROR" })).toMatchObject({ code: "SERVER_ERROR", retryable: true });
-        expect(classifyWhatsLinkError({ code: "CF_BLOCKED" })).toMatchObject({ code: "NETWORK_ERROR", retryable: true });
+    it("falls back to semantic error codes and NETWORK_ERROR while preserving allowlisted diagnostics", () => {
+        expect(classifyWhatsLinkError({ code: "TIMEOUT" })).toMatchObject({ code: "TIMEOUT", retryable: true, reason: "timeout" });
+        expect(classifyWhatsLinkError({ code: "RATE_LIMITED" })).toMatchObject({ code: "RATE_LIMITED", retryable: true, reason: "rate_limited" });
+        expect(classifyWhatsLinkError({ code: "INVALID_LINK" })).toMatchObject({ code: "INVALID_LINK", retryable: false, reason: "invalid_link" });
+        expect(classifyWhatsLinkError({ code: "SERVER_ERROR" })).toEqual({
+            code: "SERVER_ERROR",
+            message: "WhatsLink 服务暂时不可用，请稍后重试",
+            retryable: true,
+        });
+        expect(classifyWhatsLinkError({
+            code: "SERVER_ERROR",
+            status: 302,
+            reason: "http_redirect",
+            payloadType: "string",
+            isNull: false,
+            hasErrorField: false,
+            protoKind: "other",
+            body: "secret-body",
+        })).toEqual({
+            code: "SERVER_ERROR",
+            message: "WhatsLink 服务暂时不可用，请稍后重试",
+            retryable: true,
+            status: 302,
+            reason: "http_redirect",
+            payloadType: "string",
+            isNull: false,
+            hasErrorField: false,
+            protoKind: "other",
+        });
+        expect(classifyWhatsLinkError({ code: "CF_BLOCKED" })).toMatchObject({ code: "NETWORK_ERROR", retryable: true, reason: "network_error" });
     });
 });
 

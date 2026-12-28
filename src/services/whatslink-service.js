@@ -3,6 +3,7 @@
 import {
     classifyWhatsLinkError,
     createWhatsLinkError,
+    pickWhatsLinkDiagnosticFields,
     sanitizeWhatsLinkInput,
 } from "../core/whatslink-protocol.js";
 
@@ -104,20 +105,21 @@ export class WhatsLinkService {
                 throw createWhatsLinkError("ABORTED", "已取消查询", { retryable: false });
             }
             const info = classifyWhatsLinkError(error);
+            const safeFields = pickWhatsLinkDiagnosticFields(info);
             if (info.code !== "ABORTED") {
                 /** @type {Record<string, unknown>} */
                 const diagnostic = {
                     source: "whatslink-service",
                     code: info.code,
                     keyPrefix: sanitized.shortHash,
+                    ...safeFields,
                 };
-                if (info.status !== undefined) diagnostic.status = info.status;
                 this.diagnostics?.recordError?.(diagnostic);
             }
             throw createWhatsLinkError(info.code, info.message, {
                 retryable: info.retryable,
-                status: info.status,
                 remainingSeconds: info.remainingSeconds,
+                ...safeFields,
             });
         }
     }
