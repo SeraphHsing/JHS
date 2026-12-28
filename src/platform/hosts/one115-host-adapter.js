@@ -53,6 +53,28 @@ function isAbortError(error) {
     return Boolean(error && typeof error === "object" && /** @type {{name?: string}} */ (error).name === "AbortError");
 }
 
+/** Resolve the active modern or classic 115.com toolbar mount target.
+ * @param {Document | null | undefined} doc
+ * @returns {{container: Element, before: Element | null} | null}
+ */
+function findTopBarTarget(doc) {
+    if (!doc) return null;
+    const toolbar = doc.querySelector(MODERN_TOOLBAR_SELECTOR);
+    if (toolbar) {
+        const uploadTrigger = toolbar.querySelector('button[data-netdisk-upload-trigger="true"]');
+        const leftGroup = uploadTrigger?.parentElement && toolbar.contains(uploadTrigger.parentElement)
+            ? uploadTrigger.parentElement
+            : toolbar.querySelector(":scope > div");
+        if (leftGroup) return { container: leftGroup, before: null };
+        const viewToggle = toolbar.querySelector('button[data-netdisk-view="list"], button[data-netdisk-view="grid"]');
+        if (viewToggle?.parentElement) return { container: viewToggle.parentElement, before: viewToggle };
+        return { container: toolbar, before: null };
+    }
+    const classicTarget = doc.querySelector(CLASSIC_TOP_PANEL_SELECTOR);
+    if (classicTarget) return { container: classicTarget, before: null };
+    return null;
+}
+
 /** Anti-corruption layer isolating all 115.com native DOM selectors and view transitions. */
 export class One115HostAdapter {
     /**
@@ -321,38 +343,75 @@ export class One115HostAdapter {
         return { ok: false, reason: "not-found", message: "当前目录未定位到该文件播放码，已回退官方网页播放" };
     }
 
-    /** Mount the JHS top-bar shortcut button into modern or classic toolbars.
+    /** Mount the JHS top-bar shortcut button into modern or classic toolbars with self-healing remount.
      * @param {Element} buttonEl
      * @param {import("../../core/lifecycle-scope.js").LifecycleScope} [scope]
      */
     mountTopBarEntry(buttonEl, scope) {
-        const toolbar = this.document?.querySelector(MODERN_TOOLBAR_SELECTOR);
-        if (toolbar) {
-            const uploadTrigger = toolbar.querySelector('button[data-netdisk-upload-trigger="true"]');
-            const leftGroup = uploadTrigger?.parentElement && toolbar.contains(uploadTrigger.parentElement)
-                ? uploadTrigger.parentElement
-                : toolbar.querySelector(":scope > div");
-            const viewToggle = toolbar.querySelector('button[data-netdisk-view="list"], button[data-netdisk-view="grid"]');
-            if (leftGroup) {
-                leftGroup.append(buttonEl);
-            } else if (viewToggle?.parentElement) {
-                viewToggle.parentElement.insertBefore(buttonEl, viewToggle);
-            } else {
-                toolbar.append(buttonEl);
+        scope?.assertActive?.();
+        const doc = this.document;
+        const win = this.window;
+        let disposed = false;
+        let scheduled = false;
+        let loggedMiss = false;
+
+        const ensureMounted = () => {
+            scheduled = false;
+            if (disposed) return;
+            const target = findTopBarTarget(doc);
+            if (!target) {
+                if (!loggedMiss) {
+                    loggedMiss = true;
+                    this.logger?.debug?.("one115 top bar mount skipped: toolbar not found");
+                }
+                return;
             }
-            const cleanup = () => { buttonEl.remove(); };
-            scope?.addCleanup(cleanup);
-            return cleanup;
+            if (buttonEl.isConnected && target.container.contains(buttonEl)) return;
+            if (target.before && target.container.contains(target.before)) {
+                target.container.insertBefore(buttonEl, target.before);
+            } else {
+                target.container.append(buttonEl);
+            }
+        };
+
+        const scheduleEnsure = () => {
+            if (scheduled || disposed) return;
+            scheduled = true;
+            queueMicrotask(ensureMounted);
+        };
+
+        // Attempt synchronous mount first so callers and existing suites see it immediately when present.
+        ensureMounted();
+
+        /** @type {MutationObserver | null} */
+        let observer = null;
+        if (doc?.body) {
+            observer = new MutationObserver(scheduleEnsure);
+            observer.observe(doc.body, { childList: true, subtree: true });
         }
-        const classicTarget = this.document?.querySelector(CLASSIC_TOP_PANEL_SELECTOR);
-        if (classicTarget) {
-            classicTarget.append(buttonEl);
-            const cleanup = () => { buttonEl.remove(); };
-            scope?.addCleanup(cleanup);
-            return cleanup;
+        if (win) {
+            win.addEventListener("popstate", scheduleEnsure);
+            win.addEventListener("hashchange", scheduleEnsure);
         }
-        this.logger?.debug?.("one115 top bar mount skipped: toolbar not found");
-        return () => {};
+
+        const cleanup = () => {
+            if (disposed) return;
+            disposed = true;
+            observer?.disconnect();
+            observer = null;
+            if (win) {
+                win.removeEventListener("popstate", scheduleEnsure);
+                win.removeEventListener("hashchange", scheduleEnsure);
+            }
+            buttonEl.remove();
+        };
+        try {
+            scope?.addCleanup(cleanup);
+        } catch (error) {
+            cleanup();
+            throw error;
+        }
+        return cleanup;
     }
 
     /** Locate a real context menu overlay, rejecting row hover action bars.

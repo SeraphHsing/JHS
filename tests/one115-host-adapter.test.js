@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import {
     MAX_PICKCODE_SCAN_PAGES,
@@ -120,6 +120,10 @@ function flushMicrotasks() {
 }
 
 describe("One115HostAdapter", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
     it("exports MAX_PICKCODE_SCAN_PAGES = 10 and factory helper", () => {
         expect(MAX_PICKCODE_SCAN_PAGES).toBe(10);
         const win = createWindowStub();
@@ -473,5 +477,212 @@ describe("One115HostAdapter", () => {
         expect(viewEvents.at(-1)).toMatchObject({ mode: "modern-list", modeChanged: true });
 
         scope.dispose();
+    });
+
+    it("mounts top bar entry asynchronously when toolbar appears later and logs miss only once", async () => {
+        document.body.innerHTML = "";
+        const debug = vi.fn();
+        const win = createWindowStub("https://115.com/storage/allfiles?cid=0&mode=wangpan");
+        const adapter = new One115HostAdapter(document, win, { logger: { debug } });
+        const scope = new LifecycleScope("delayed-topbar-test");
+        const btn = document.createElement("button");
+        btn.className = "jhs-115-topbar-btn";
+        btn.textContent = "JHS";
+
+        adapter.mountTopBarEntry(btn, scope);
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+        expect(debug).toHaveBeenCalledTimes(1);
+
+        // Unrelated DOM churn while toolbar is still absent must not spam debug logs.
+        document.body.append(document.createElement("div"));
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+        expect(debug).toHaveBeenCalledTimes(1);
+
+        // Modern toolbar arrives later via SPA render.
+        document.body.innerHTML = buildModernSpaHtml({ rows: [] });
+        await flushMicrotasks();
+        const mounted = document.querySelectorAll(".jhs-115-topbar-btn");
+        expect(mounted).toHaveLength(1);
+        expect(document.querySelector("[data-test-toolbar-left]")?.contains(btn)).toBe(true);
+
+        scope.dispose();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+    });
+
+    it("remounts top bar entry without duplicates when modern toolbar is replaced as a whole", async () => {
+        document.body.innerHTML = buildModernSpaHtml({ rows: [] });
+        const win = createWindowStub("https://115.com/storage/allfiles?cid=0&mode=wangpan");
+        const adapter = new One115HostAdapter(document, win);
+        const scope = new LifecycleScope("remount-topbar-test");
+        const btn = document.createElement("button");
+        btn.className = "jhs-115-topbar-btn";
+
+        adapter.mountTopBarEntry(btn, scope);
+        expect(document.querySelector("[data-test-toolbar-left]")?.contains(btn)).toBe(true);
+
+        // Replace toolbar subtree completely (simulating React re-render).
+        const oldToolbar = document.querySelector('[data-netdisk-toolbar="true"]');
+        oldToolbar?.remove();
+        expect(btn.isConnected).toBe(false);
+
+        const nextToolbar = document.createElement("div");
+        nextToolbar.setAttribute("data-netdisk-toolbar", "true");
+        const nextLeft = document.createElement("div");
+        nextLeft.setAttribute("data-test-toolbar-left", "next");
+        const uploadBtn = document.createElement("button");
+        uploadBtn.setAttribute("data-netdisk-upload-trigger", "true");
+        nextLeft.append(uploadBtn);
+        nextToolbar.append(nextLeft);
+        document.body.append(nextToolbar);
+
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(1);
+        expect(nextLeft.contains(btn)).toBe(true);
+
+        // Also heals on SPA route events (popstate / hashchange) when target exists.
+        btn.remove();
+        win.dispatchEvent(new Event("popstate"));
+        await flushMicrotasks();
+        expect(nextLeft.contains(btn)).toBe(true);
+
+        btn.remove();
+        win.dispatchEvent(new Event("hashchange"));
+        await flushMicrotasks();
+        expect(nextLeft.contains(btn)).toBe(true);
+
+        scope.dispose();
+    });
+
+    it("falls back to direct child div, viewToggle parent before (list or grid), or toolbar itself", () => {
+        document.body.innerHTML = `<div data-netdisk-toolbar="true"><div data-test-fallback-left="true"><span>左侧</span></div><div data-test-fallback-right="true"></div></div>`;
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        const btn = document.createElement("button");
+        const cleanupDiv = adapter.mountTopBarEntry(btn);
+        expect(document.querySelector("[data-test-fallback-left]")?.contains(btn)).toBe(true);
+        expect(document.querySelector("[data-test-fallback-right]")?.contains(btn)).toBe(false);
+        cleanupDiv();
+
+        document.body.innerHTML = `<div data-netdisk-toolbar="true"><span><button data-netdisk-view="list" type="button">list</button></span></div>`;
+        const cleanup1 = adapter.mountTopBarEntry(btn);
+        const listToggle = document.querySelector('button[data-netdisk-view="list"]');
+        expect(listToggle?.previousElementSibling).toBe(btn);
+        cleanup1();
+
+        document.body.innerHTML = `<div data-netdisk-toolbar="true"><span><button data-netdisk-view="grid" type="button">grid</button></span></div>`;
+        const cleanupGrid = adapter.mountTopBarEntry(btn);
+        const gridToggle = document.querySelector('button[data-netdisk-view="grid"]');
+        expect(gridToggle?.previousElementSibling).toBe(btn);
+        cleanupGrid();
+
+        document.body.innerHTML = `<div data-netdisk-toolbar="true"></div>`;
+        const cleanup2 = adapter.mountTopBarEntry(btn);
+        expect(document.querySelector('[data-netdisk-toolbar="true"]')?.firstElementChild).toBe(btn);
+        cleanup2();
+    });
+
+    it("mounts and remounts top bar entry asynchronously for classic toolbar replacement", async () => {
+        document.body.innerHTML = "";
+        const win = createWindowStub("https://115.com/?cid=0&offset=0&mode=wangpan");
+        const adapter = new One115HostAdapter(document, win);
+        const scope = new LifecycleScope("classic-remount-test");
+        const btn = document.createElement("button");
+        btn.className = "jhs-115-topbar-btn";
+
+        adapter.mountTopBarEntry(btn, scope);
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+
+        document.body.innerHTML = buildClassicHtml();
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(1);
+        expect(document.querySelector("#js_top_panel_box .left-tvf")?.contains(btn)).toBe(true);
+
+        const nextClassicPanel = document.createElement("div");
+        nextClassicPanel.id = "js_top_panel_box";
+        const nextClassicLeft = document.createElement("div");
+        nextClassicLeft.className = "left-tvf";
+        nextClassicPanel.append(nextClassicLeft);
+        document.querySelector("#js_top_panel_box")?.replaceWith(nextClassicPanel);
+
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(1);
+        expect(nextClassicLeft.contains(btn)).toBe(true);
+
+        scope.dispose();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+    });
+
+    it("cleanup is idempotent, disconnects observer once, unbinds route listeners once, and cancels queued remounts", async () => {
+        document.body.innerHTML = "";
+        const win = createWindowStub();
+        const removeSpy = vi.spyOn(win, "removeEventListener");
+        const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
+        const adapter = new One115HostAdapter(document, win);
+        const btn = document.createElement("button");
+        btn.className = "jhs-115-topbar-btn";
+
+        const cleanup = adapter.mountTopBarEntry(btn);
+        // Queue a microtask via both DOM insertion and popstate, then dispose before flushing.
+        document.body.innerHTML = buildModernSpaHtml({ rows: [] });
+        win.dispatchEvent(new Event("popstate"));
+        cleanup();
+        cleanup();
+
+        expect(disconnectSpy).toHaveBeenCalledTimes(1);
+        expect(removeSpy).toHaveBeenCalledTimes(2);
+        expect(removeSpy).toHaveBeenCalledWith("popstate", expect.any(Function));
+        expect(removeSpy).toHaveBeenCalledWith("hashchange", expect.any(Function));
+
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+
+        win.dispatchEvent(new Event("hashchange"));
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+    });
+
+    it("throws AbortError without mounting, observing, or listening when scope is already disposed", async () => {
+        document.body.innerHTML = buildModernSpaHtml({ rows: [] });
+        const win = createWindowStub();
+        const addSpy = vi.spyOn(win, "addEventListener");
+        const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
+        const adapter = new One115HostAdapter(document, win);
+        const disposedScope = new LifecycleScope("pre-disposed");
+        disposedScope.dispose();
+        const btn = document.createElement("button");
+        btn.className = "jhs-115-topbar-btn";
+
+        expect(() => adapter.mountTopBarEntry(btn, disposedScope)).toThrowError(
+            expect.objectContaining({ name: "AbortError", message: expect.stringMatching(/disposed/) }),
+        );
+        expect(btn.isConnected).toBe(false);
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+        expect(observeSpy).not.toHaveBeenCalled();
+        expect(addSpy).not.toHaveBeenCalled();
+
+        await flushMicrotasks();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+    });
+
+    it("rolls back DOM, observer, and listeners if scope.addCleanup throws", () => {
+        document.body.innerHTML = buildModernSpaHtml({ rows: [] });
+        const win = createWindowStub();
+        const removeSpy = vi.spyOn(win, "removeEventListener");
+        const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
+        const adapter = new One115HostAdapter(document, win);
+        const failingScope = /** @type {any} */ ({
+            addCleanup() {
+                throw new Error("addCleanup failed");
+            },
+        });
+        const btn = document.createElement("button");
+        btn.className = "jhs-115-topbar-btn";
+
+        expect(() => adapter.mountTopBarEntry(btn, failingScope)).toThrow("addCleanup failed");
+        expect(btn.isConnected).toBe(false);
+        expect(disconnectSpy).toHaveBeenCalledTimes(1);
+        expect(removeSpy).toHaveBeenCalledWith("popstate", expect.any(Function));
+        expect(removeSpy).toHaveBeenCalledWith("hashchange", expect.any(Function));
     });
 });

@@ -319,6 +319,8 @@ export function createOne115QuickSettingsPopover(deps) {
     let rootScope = null;
     /** @type {() => void} */
     let releaseStyles = () => {};
+    /** @type {() => void} */
+    let releaseTopBarMount = () => {};
     /** @type {OwnedPopover | null} */
     let ownedPopover = null;
     /** @type {HTMLButtonElement | null} */
@@ -662,7 +664,7 @@ export function createOne115QuickSettingsPopover(deps) {
         buildDom();
         if (!triggerBtn || !panelEl) return;
 
-        hostAdapter.mountTopBarEntry(triggerBtn, rootScope);
+        releaseTopBarMount = hostAdapter.mountTopBarEntry(triggerBtn, rootScope) ?? (() => {});
         doc.body.append(panelEl);
         ownedPopover = new OwnedPopover(triggerBtn, panelEl, {
             minWidth: 320,
@@ -670,6 +672,7 @@ export function createOne115QuickSettingsPopover(deps) {
         });
 
         rootScope.listen(triggerBtn, "click", (event) => {
+            if (!triggerBtn?.isConnected) return;
             event.preventDefault();
             event.stopPropagation();
             if (!ownedPopover) return;
@@ -696,8 +699,11 @@ export function createOne115QuickSettingsPopover(deps) {
         clearPendingDrafts();
         ownedPopover?.close(false);
         ownedPopover = null;
+        releaseTopBarMount();
+        releaseTopBarMount = () => {};
         panelEl?.remove();
         panelEl = null;
+        triggerBtn?.remove();
         triggerBtn = null;
         readonlyNoticeEl = null;
         statusEl = null;

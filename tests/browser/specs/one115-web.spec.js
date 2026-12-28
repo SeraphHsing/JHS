@@ -194,7 +194,7 @@ function buildPublicMetaCacheSeed() {
     };
 }
 
-async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false } = {}) {
+async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null } = {}) {
     const pageErrors = [];
     const consoleErrors = [];
     const abortedUrls = new Set();
@@ -219,7 +219,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
             return route.fulfill({
                 status: 200,
                 contentType: "text/html; charset=utf-8",
-                body: buildModern115Html(),
+                body: initialHtml ?? buildModern115Html(),
             });
         }
         abortedUrls.add(request.url());
@@ -741,6 +741,103 @@ test("1+8 context menu isolates fixed overlay from hover bar, toggles dynamic as
         },
     );
     await expect(page.locator("[data-jhs-context-menu]")).toHaveCount(0);
+
+    assertZeroErrors();
+});
+
+test("delayed toolbar mount, full toolbar replacement, grid/list and SPA route switches preserve clickable topbar entry", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers delayed topbar mounting and remounting");
+    const emptyShellHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>115生活 - 全部文件</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; }
+  .hidden { display: none; }
+  [data-netdisk-toolbar="true"] { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 16px; box-sizing: border-box; }
+  .toolbar-group { display: flex; align-items: center; gap: 8px; }
+</style>
+</head>
+<body><div id="app"></div></body>
+</html>`;
+
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        initialHtml: emptyShellHtml,
+        settingsSeed: buildSettingsBridgeSeed({ oneOneFiveWebInfoMode: "off" }),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+
+    await expect(page.locator(".jhs-115-topbar-btn")).toHaveCount(0);
+
+    // Inject modern toolbar asynchronously after userscript boot.
+    await page.evaluate(() => {
+        const app = document.getElementById("app");
+        app.innerHTML = `
+            <div class="toolbar-shell">
+                <div data-netdisk-toolbar="true">
+                    <div class="toolbar-group">
+                        <button type="button" data-netdisk-upload-trigger="true">上传</button>
+                    </div>
+                    <div class="toolbar-group">
+                        <button type="button" data-netdisk-view="list"><i class="icon-file-model ifm-list blue"></i></button>
+                        <button type="button" data-netdisk-view="grid"><i class="icon-file-model ifm-thumb"></i></button>
+                    </div>
+                </div>
+            </div>
+            <div id="netdisk-view-host">
+                <div class="file-list-wrap" data-netdisk-keyboard="true" data-netdisk-list-selectable="true"></div>
+            </div>
+        `;
+    });
+
+    const trigger = page.locator(".jhs-115-topbar-btn");
+    await expect(trigger).toHaveCount(1);
+    await expect(trigger).toBeVisible();
+
+    // Replace the entire toolbar subtree (simulating React remount).
+    await page.evaluate(() => {
+        const shell = document.querySelector(".toolbar-shell");
+        const nextToolbar = document.createElement("div");
+        nextToolbar.setAttribute("data-netdisk-toolbar", "true");
+        nextToolbar.innerHTML = `
+            <div class="toolbar-group" data-remounted="true">
+                <button type="button" data-netdisk-upload-trigger="true">上传</button>
+            </div>
+            <div class="toolbar-group">
+                <button type="button" data-netdisk-view="list"><i class="icon-file-model ifm-list blue"></i></button>
+                <button type="button" data-netdisk-view="grid"><i class="icon-file-model ifm-thumb"></i></button>
+            </div>
+        `;
+        shell.replaceChildren(nextToolbar);
+    });
+
+    await expect(page.locator(".jhs-115-topbar-btn")).toHaveCount(1);
+    await expect(page.locator('[data-remounted="true"] .jhs-115-topbar-btn')).toHaveCount(1);
+
+    // Toggle grid -> list and navigate SPA routes via popstate / hashchange.
+    await page.evaluate(() => {
+        document.querySelector('button[data-netdisk-view="list"] .ifm-list')?.classList.remove("blue");
+        document.querySelector('button[data-netdisk-view="grid"] .ifm-thumb')?.classList.add("blue");
+        window.history.pushState({}, "", "/storage/clouddownload");
+        window.dispatchEvent(new Event("popstate"));
+        window.history.replaceState({}, "", "/storage/clouddownload#tab=done");
+        window.dispatchEvent(new Event("hashchange"));
+    });
+
+    await expect(page.locator(".jhs-115-topbar-btn")).toHaveCount(1);
+
+    await page.evaluate(() => {
+        document.querySelector('button[data-netdisk-view="grid"] .ifm-thumb')?.classList.remove("blue");
+        document.querySelector('button[data-netdisk-view="list"] .ifm-list')?.classList.add("blue");
+        window.history.pushState({}, "", "/storage/allfiles?cid=0&mode=wangpan");
+        window.dispatchEvent(new Event("popstate"));
+    });
+
+    await expect(page.locator(".jhs-115-topbar-btn")).toHaveCount(1);
+    await trigger.click();
+    await expect(page.locator("[data-jhs-115-quick-popover='true']")).toBeVisible();
 
     assertZeroErrors();
 });

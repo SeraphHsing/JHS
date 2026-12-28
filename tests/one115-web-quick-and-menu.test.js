@@ -384,6 +384,94 @@ describe("quick-settings-popover", () => {
         expect(openInTab).toHaveBeenCalledWith("https://javdb.com/", { active: true, insert: true });
         popover.destroy();
     });
+
+    it("mounts lazily when toolbar appears later, reuses trigger after toolbar replacement and route switch, and cleans up on destroy", async () => {
+        document.body.innerHTML = "";
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "off" });
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const mountSpy = vi.spyOn(hostAdapter, "mountTopBarEntry");
+        const popover = createOne115QuickSettingsPopover({
+            hostAdapter,
+            settingsBridge: bridge,
+            doc: document,
+            win: window,
+        });
+        popover.start();
+
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+        const mountCleanup = mountSpy.mock.results[0]?.value;
+        expect(typeof mountCleanup).toBe("function");
+
+        // Toolbar mounts later.
+        buildModernToolbarDom();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const trigger1 = document.querySelector(".jhs-115-topbar-btn");
+        expect(trigger1).not.toBeNull();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(1);
+
+        // Toolbar gets replaced completely (e.g. React remount / route switch) while body-mounted panel stays put.
+        window.history.replaceState({}, "", "/storage/clouddownload");
+        const nextToolbar = document.createElement("div");
+        nextToolbar.setAttribute("data-netdisk-toolbar", "true");
+        nextToolbar.innerHTML = `
+            <div class="flex items-center">
+                <button type="button" data-netdisk-upload-trigger="true">上传</button>
+            </div>
+        `;
+        document.querySelector('[data-netdisk-toolbar="true"]')?.replaceWith(nextToolbar);
+        window.dispatchEvent(new Event("popstate"));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const trigger2 = document.querySelector(".jhs-115-topbar-btn");
+        expect(trigger2).toBe(trigger1);
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(1);
+
+        // Clicking reused trigger still opens popover.
+        trigger2.click();
+        const panel = document.querySelector("[data-jhs-115-quick-popover]");
+        expect(panel?.hidden).toBe(false);
+
+        // Calling click on a detached trigger is a safe no-op.
+        trigger2.remove();
+        trigger2.click();
+        expect(panel?.hidden).toBe(false);
+
+        popover.destroy();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+        expect(document.querySelector("[data-jhs-115-quick-popover]")).toBeNull();
+
+        // Subsequent toolbar mount after destroy must not re-inject the button.
+        buildModernToolbarDom();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+    });
+
+    it("does not remount or throw when destroy runs while a mount microtask is already queued", async () => {
+        document.body.innerHTML = "";
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "off" });
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const popover = createOne115QuickSettingsPopover({
+            hostAdapter,
+            settingsBridge: bridge,
+            doc: document,
+            win: window,
+        });
+        popover.start();
+
+        // Queue remount via toolbar insertion and popstate, then destroy before flushing microtasks.
+        buildModernToolbarDom();
+        window.dispatchEvent(new Event("popstate"));
+        popover.destroy();
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
+        expect(document.querySelector("[data-jhs-115-quick-popover]")).toBeNull();
+    });
 });
 
 describe("context-menu-controller (1+8)", () => {
