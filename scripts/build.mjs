@@ -13,6 +13,62 @@ const packagePath = join(repoRoot, "package.json");
 const distDir = join(repoRoot, "dist");
 const distPath = join(distDir, "JHS.user.js");
 const rootPath = join(repoRoot, "JHS.user.js");
+const vendorStyleEntries = [
+  "layui-layer/layer.css",
+  "toastify-js/src/toastify.css",
+  "viewerjs/dist/viewer.css",
+  "tabulator-tables/dist/css/tabulator_semanticui.css",
+];
+
+const stripLayerRelativeUrlsPlugin = {
+  name: "strip-layer-relative-urls",
+  setup(build) {
+    build.onLoad({ filter: /layui-layer[\\/]layer\.css$/ }, async (args) => {
+      const raw = await readFile(args.path, "utf8");
+      const contents = raw
+        .replace(/background\s*:\s*url\(\s*['"]?loading-1\.gif['"]?\s*\)\s*#eee\s+center\s+center\s+no-repeat\s*;/gi, "background-color: #eee;")
+        .replace(/background\s*:\s*url\(\s*['"]?(?:icon\.png|icon-ext\.png|loading-[012]\.gif)['"]?\s*\)\s*no-repeat\s*;/gi, "");
+      return { contents, loader: "css" };
+    });
+  },
+};
+
+function assertNoRelativeCssUrls(css) {
+  for (const match of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi)) {
+    const target = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (!/^(?:data:|#|https?:\/\/)/i.test(target)) {
+      throw new Error(`Vendor CSS contains relative url(${target})`);
+    }
+  }
+}
+
+let vendorCssPromise = null;
+
+function buildVendorCss() {
+  if (!vendorCssPromise) {
+    vendorCssPromise = esbuild.build({
+      stdin: {
+        contents: vendorStyleEntries.map((path) => `@import "${path}";`).join("\n"),
+        resolveDir: join(repoRoot, "node_modules"),
+        loader: "css",
+      },
+      bundle: true,
+      minify: true,
+      legalComments: "none",
+      write: false,
+      logLevel: "silent",
+      plugins: [stripLayerRelativeUrlsPlugin],
+    }).then((result) => {
+      const css = result.outputFiles[0].text.trim();
+      assertNoRelativeCssUrls(css);
+      return css;
+    }).catch((error) => {
+      vendorCssPromise = null;
+      throw error;
+    });
+  }
+  return vendorCssPromise;
+}
 
 export async function buildUserscript({ outputPaths = [distPath, rootPath], transformMetadata = (value) => value, transformBundle = (value) => value, packStaticResources = false } = {}) {
   const source = await readFile(srcPath, "utf8");
@@ -30,11 +86,16 @@ export async function buildUserscript({ outputPaths = [distPath, rootPath], tran
   const metadata = transformMetadata(sourceMetadata);
   const resourceRegistry = new Map();
   const worker = await esbuild.build({ entryPoints: [join(repoRoot, "src/platform/userscript/sync-computation-worker.js")], bundle: true, format: "iife", target: "es2020", minify: true, write: false, logLevel: "silent" });
+  const vendorCss = await buildVendorCss();
+  const vendorCssBytes = Buffer.byteLength(vendorCss, "utf8");
   const buildResult = await esbuild.build({
     entryPoints: [srcPath],
     absWorkingDir: repoRoot,
     bundle: true,
-    define: { __JHS_SYNC_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text) },
+    define: {
+      __JHS_SYNC_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text),
+      __JHS_VENDOR_CSS__: JSON.stringify(vendorCss),
+    },
     format: "iife",
     target: "es2020",
     charset: "utf8",
@@ -80,12 +141,12 @@ export async function buildUserscript({ outputPaths = [distPath, rootPath], tran
   const modules = Object.entries(Object.values(buildResult.metafile.outputs)[0].inputs)
     .map(([path, value]) => ({ path, unpackedBytes: value.bytesInOutput }))
     .sort((left, right) => right.unpackedBytes - left.unpackedBytes);
-  return { output, outputBytes, outputPaths, analysis: { outputBytes, sha256: sha256(output), packStaticResources, unpackedBodyBytes: Buffer.byteLength(rawBundle), modules, packing: packed?.report ?? { resourceCount: 0 } } };
+  return { output, outputBytes, outputPaths, analysis: { outputBytes, sha256: sha256(output), packStaticResources, unpackedBodyBytes: Buffer.byteLength(rawBundle), vendorCssBytes, modules, packing: packed?.report ?? { resourceCount: 0 } } };
 }
 
 export { distPath, repoRoot, rootPath, srcPath };
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const result = await buildUserscript();
-  console.log(`Built dist/JHS.user.js and JHS.user.js (${result.outputBytes} bytes)`);
+  console.log(`Built dist/JHS.user.js and JHS.user.js (${result.outputBytes} bytes, vendor CSS ${result.analysis.vendorCssBytes} bytes)`);
 }

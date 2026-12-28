@@ -147,7 +147,7 @@ export async function bootstrapJhs(options = {}) {
         patchLayerRuntime(vendors.layer, dialogEsc, document);
         // 先退出整包 IIFE 调用栈，避免首个资源请求为整包同步生成调试源位置。
         await Promise.resolve();
-        if (!options.bundledStyles) importVendorStyles();
+        if (!options.bundledStyles) importVendorStyles(document);
         markPhase("pre-settings");
         const disabled = migrateDisabledPlugins(parseDisabledPlugins(initialSettings.disabledPlugins));
         const localOriginSettings = resolveLocalOrigins(initialSettings);

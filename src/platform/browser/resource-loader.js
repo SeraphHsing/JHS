@@ -18,11 +18,15 @@ export function importResource(url, doc = document) {
     }
 }
 
-export function importVendorStyles() {
-    for (const url of [
-        "https://cdn.jsdelivr.net/npm/layui-layer@1.0.9/layer.min.css",
-        "https://cdn.jsdelivr.net/npm/toastify-js@1.12.0/src/toastify.min.css",
-        "https://cdn.jsdelivr.net/npm/viewerjs@1.11.1/dist/viewer.min.css",
-        "https://cdn.jsdelivr.net/npm/tabulator-tables@6.3.1/dist/css/tabulator_semanticui.min.css",
-    ]) importResource(url);
+const VENDOR_STYLE_ID = "jhs-vendor-styles";
+
+/** @param {Document} [doc] */
+export function importVendorStyles(doc = document) {
+    if (doc.getElementById(VENDOR_STYLE_ID)) return;
+    const css = typeof __JHS_VENDOR_CSS__ === "string" ? __JHS_VENDOR_CSS__ : "";
+    if (!css) return;
+    const style = doc.createElement("style");
+    style.id = VENDOR_STYLE_ID;
+    style.textContent = css;
+    doc.head.appendChild(style);
 }
