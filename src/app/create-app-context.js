@@ -183,6 +183,8 @@ export function createAppContext(runtime) {
             const result = one115WebSettingsBridge.projectFromMain(enriched, options);
             if (result && result.ok === false && result.reason === "conflict") {
                 diagnostics.recordError({ source: "one115-web-bridge", message: "设置桥 CAS 重试耗尽，已保留远端最新值" });
+            } else if (result && result.ok === false && result.reason === "readonly-locked") {
+                diagnostics.recordError({ source: "one115-web-bridge", message: "设置桥处于只读保护态，主站设置未写入" });
             }
         } catch (error) {
             diagnostics.recordError({ source: "one115-web-bridge", message: "向 115 设置桥投影主站设置失败", error });

@@ -2,6 +2,7 @@
 
 import { createObjectUrlPool } from "../../core/object-url-pool.js";
 import { isAbortError } from "../../core/jhs-error.js";
+import { isPlainObject } from "../../core/serialized-data.js";
 
 export const ONE115_PUBLIC_META_CACHE_KEY = "jhs_one15_public_meta_cache_v1";
 export const ONE115_PUBLIC_META_CACHE_VERSION = 1;
@@ -57,13 +58,6 @@ const FORBIDDEN_CACHE_FIELDS = new Set([
 /** @typedef {"javbus" | "javdb" | "fc2"} PublicMetaSourceId */
 /** @typedef {{ code: string, title?: string, titleZh?: string, coverUrl?: string, actors?: string[], date?: string, director?: string, duration?: string | number, maker?: string, publisher?: string, series?: string, tags?: string[], sampleImages?: Array<{url: string, thumbnail: string | null}>, stills?: string[] }} PublicMetaRecord */
 /** @typedef {{ version: number, entries: Record<string, { miss: boolean, source: PublicMetaSourceId, meta: PublicMetaRecord | null, updatedAt: number, lastAccessAt: number }> }} PublicMetaCachePayload */
-
-/** @param {unknown} value @returns {value is Record<string, any>} */
-function isPlainObject(value) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
-}
 
 /** @param {string} hostname @returns {boolean} */
 function isPrivateHost(hostname) {

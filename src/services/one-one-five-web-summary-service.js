@@ -1,5 +1,7 @@
 // @ts-check
 
+import { isPlainObject } from "../core/serialized-data.js";
+
 export const ONE115_WEB_SUMMARY_KEY = "jhs_one15_web_summary_v1";
 export const ONE115_PUBLIC_META_CACHE_KEY = "jhs_one15_public_meta_cache_v1";
 export const ONE115_WEB_SUMMARY_VERSION = 1;
@@ -11,13 +13,6 @@ export const MAX_ONE115_SUMMARY_MOVIES = 3000;
 /** @typedef {{ version: number, updatedAt: number, avatars: Record<string, One115SummaryAvatarEntry>, movies: Record<string, One115SummaryMovieEntry>, readonlyLocked?: boolean }} One115SummarySnapshot */
 /** @typedef {{ getValue: (key: string, fallback?: unknown) => unknown, setValue: (key: string, value: unknown) => void, removeValue: (key: string) => void }} SummaryGmStoragePort */
 /** @typedef {{ ok: true, count: number, avatars: number, movies: number } | { ok: false, reason: "readonly-locked" }} SummaryWriteResult */
-
-/** @param {unknown} value @returns {value is Record<string, any>} */
-function isPlainObject(value) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
-}
 
 /** @param {unknown} value @returns {string} */
 function normalizeActorKey(value) {

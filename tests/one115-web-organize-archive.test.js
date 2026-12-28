@@ -1,4 +1,5 @@
 // @ts-check
+import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import {
@@ -486,6 +487,49 @@ describe("smart-actor-archive-dialog: 偏好双 fail-closed、分级预览、中
         expect(readSmartActorPrefs(corruptStorage).readonlyLocked).toBe(true);
         expect(writeSmartActorPrefs(corruptStorage, { targetFolderId: "123" }).ok).toBe(false);
         expect(corruptStorage.store.get(ONE115_SMART_ACTOR_PREFS_KEY)).toBe("{broken");
+    });
+
+    it("兼容跨 realm 偏好对象并拒收 Date / Map / RegExp 非纯对象", () => {
+        const serialized = new Map();
+        const storage = {
+            getValue: vi.fn((key, fallback) => {
+                if (!serialized.has(key)) return fallback;
+                return vm.runInNewContext(`(${serialized.get(key)})`);
+            }),
+            setValue: vi.fn((key, value) => {
+                serialized.set(key, JSON.stringify(value));
+            }),
+        };
+        const foreignPatch = vm.runInNewContext('({ multiActorPolicy: "skip", unmatchedPolicy: "custom", targetDirPath: "/归档", targetFolderId: "789" })');
+        expect(writeSmartActorPrefs(storage, foreignPatch).ok).toBe(true);
+
+        const loaded = readSmartActorPrefs(storage);
+        expect(loaded.readonlyLocked).toBe(false);
+        expect(loaded.prefs).toEqual({
+            version: 1,
+            multiActorPolicy: "skip",
+            unmatchedPolicy: "custom",
+            targetDirPath: "/归档",
+            targetFolderId: "789",
+        });
+
+        for (const nonPlain of [
+            Object.assign(new Date(), { version: 1, multiActorPolicy: "skip" }),
+            Object.assign(new Map(), { version: 1, multiActorPolicy: "skip" }),
+            Object.assign(/abc/, { version: 1, multiActorPolicy: "skip" }),
+        ]) {
+            const badStorage = createMemoryStorage({ [ONE115_SMART_ACTOR_PREFS_KEY]: nonPlain });
+            expect(readSmartActorPrefs(badStorage).readonlyLocked).toBe(true);
+            expect(writeSmartActorPrefs(badStorage, { multiActorPolicy: "first" })).toEqual({ ok: false, reason: "readonly-locked" });
+            expect(badStorage.store.get(ONE115_SMART_ACTOR_PREFS_KEY)).toBe(nonPlain);
+        }
+
+        // Passing non-plain objects as partial patch must be ignored without altering saved prefs
+        for (const nonPlain of [Object.assign(new Date(), { multiActorPolicy: "manual" }), Object.assign(new Map(), { multiActorPolicy: "manual" }), Object.assign(/abc/, { multiActorPolicy: "manual" })]) {
+            const res = writeSmartActorPrefs(storage, /** @type {any} */ (nonPlain));
+            expect(res.ok).toBe(true);
+            expect(res.prefs?.multiActorPolicy).toBe("skip");
+        }
     });
 
     it("正确区分强匹配 >=88 / 弱匹配 >=70 && <88 / 未匹配 <70", () => {

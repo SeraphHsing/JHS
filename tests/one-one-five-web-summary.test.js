@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import jqueryFactory from "jquery";
@@ -150,6 +151,31 @@ describe("One115WebSummaryService", () => {
         expect(service.rebuild({ avatars: {}, movies: {} })).toEqual({ ok: false, reason: "readonly-locked" });
         expect(storage.setValue).not.toHaveBeenCalled();
         expect(storage.store.get(ONE115_WEB_SUMMARY_KEY)).toEqual(payload);
+    });
+
+    it("reads and updates cross-realm summary objects without locking", () => {
+        const serialized = new Map();
+        const storage = {
+            getValue: vi.fn((key, fallback) => {
+                if (!serialized.has(key)) return fallback;
+                return vm.runInNewContext(`(${serialized.get(key)})`);
+            }),
+            setValue: vi.fn((key, value) => {
+                serialized.set(key, JSON.stringify(value));
+            }),
+            removeValue: vi.fn((key) => { serialized.delete(key); }),
+        };
+        const service = new One115WebSummaryService({ storage, now: () => 2000 });
+        const foreignAvatars = vm.runInNewContext('({ Alice: { url: "https://img.example/a.jpg", updatedAt: 10 } })');
+        const foreignMovies = vm.runInNewContext('({ "ABC-1": { code: "ABC-1", title: "Demo", updatedAt: 20 } })');
+
+        expect(service.upsertActors(foreignAvatars)).toEqual({ ok: true, count: 1, avatars: 1, movies: 0 });
+        expect(service.readonlyLocked).toBe(false);
+        expect(service.upsertMovies(foreignMovies)).toEqual({ ok: true, count: 1, avatars: 1, movies: 1 });
+        expect(service.readonlyLocked).toBe(false);
+        expect(service.getAvatar("Alice")?.url).toBe("https://img.example/a.jpg");
+        expect(service.getMovie("ABC-1")?.title).toBe("Demo");
+        expect(service.read().readonlyLocked).toBeFalsy();
     });
 
     it("clears summary key via storage.removeValue and unlocks writes", () => {

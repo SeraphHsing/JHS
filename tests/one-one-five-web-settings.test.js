@@ -1,4 +1,5 @@
 // @ts-check
+import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import jquery from "jquery";
@@ -657,6 +658,96 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
             expect(dom.window.document.documentElement.getAttribute("data-jhs-theme")).toBe("light");
             expect(storage.set).not.toHaveBeenCalled();
             expect(storage.setValue).not.toHaveBeenCalled();
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it("projects cold-start and subsequent saves cleanly when GM returns cross-realm objects", async () => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        const storage = createFullMemoryStorage({
+            data_version: 1,
+            setting: { themeMode: "dark", enable115WebContextMenu: false },
+        });
+        /** @type {Map<string, string>} */
+        const serializedGm = new Map();
+        storage.getValue = vi.fn((key, fallback) => {
+            if (!serializedGm.has(key)) return fallback;
+            return vm.runInNewContext(`(${serializedGm.get(key)})`);
+        });
+        storage.setValue = vi.fn((key, value) => {
+            serializedGm.set(key, JSON.stringify(value));
+        });
+
+        const ctx = createAppContext({
+            gmRequest: vi.fn(),
+            storage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+        });
+
+        try {
+            await ctx.services.settings.load();
+            const afterLoad = JSON.parse(serializedGm.get(ONE115_WEB_SETTINGS_KEY) ?? "null");
+            expect(afterLoad.epoch).toBe(0);
+            expect(afterLoad.seq).toBe(0);
+            expect(ctx.services.one115WebSettingsBridge.readonlyLocked).toBe(false);
+
+            await ctx.services.settings.set("enable115WebContextMenu", true);
+            const afterSave = JSON.parse(serializedGm.get(ONE115_WEB_SETTINGS_KEY) ?? "null");
+            expect(afterSave.epoch).toBe(0);
+            expect(afterSave.seq).toBe(1);
+            expect(afterSave.writable.enable115WebContextMenu).toBe(true);
+            expect(ctx.services.one115WebSettingsBridge.readonlyLocked).toBe(false);
+            expect(ctx.services.diagnostics.errors.filter((entry) => entry.source === "one115-web-bridge")).toEqual([]);
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it.each([
+        ["corrupt JSON string", "{broken"],
+        ["higher version 99", { version: 99, epoch: 1, seq: 1, writable: {}, projection: {} }],
+    ])("records one115-web-bridge diagnostic when settings bridge is readonly-locked (%s)", async (_label, rawPayload) => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        const storage = createFullMemoryStorage(
+            { data_version: 1, setting: { themeMode: "light", enable115WebContextMenu: false } },
+            { [ONE115_WEB_SETTINGS_KEY]: rawPayload },
+        );
+        const ctx = createAppContext({
+            gmRequest: vi.fn(),
+            storage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+        });
+
+        try {
+            await ctx.services.settings.load();
+            expect(ctx.services.one115WebSettingsBridge.readonlyLocked).toBe(true);
+            expect(storage.setValue).not.toHaveBeenCalled();
+            expect(storage.gm.get(ONE115_WEB_SETTINGS_KEY)).toEqual(rawPayload);
+            expect(ctx.services.diagnostics.errors).toEqual(expect.arrayContaining([
+                expect.objectContaining({
+                    source: "one115-web-bridge",
+                    message: "设置桥处于只读保护态，主站设置未写入",
+                }),
+            ]));
         } finally {
             ctx.rootScope.dispose();
             dom.window.close();

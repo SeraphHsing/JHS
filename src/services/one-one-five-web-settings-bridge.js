@@ -1,5 +1,7 @@
 // @ts-check
 
+import { isPlainObject } from "../core/serialized-data.js";
+
 export const ONE115_WEB_SETTINGS_KEY = "jhs_one115_web_settings_v1";
 export const ONE115_SMART_ACTOR_PREFS_KEY = "jhs_one115_smart_actor_prefs_v1";
 export const ONE115_WEB_SETTINGS_VERSION = 1;
@@ -82,13 +84,6 @@ const DEFAULT_PROJECTION = Object.freeze({
 /** @typedef {{ version: number, epoch: number, seq: number, writerId: string, updatedAt: number, writable: SettingsMap, projection: SettingsMap, readonlyLocked?: boolean }} One115WebSettingsSnapshot */
 /** @typedef {{ cleared: boolean, readonlyLocked: boolean, remote: boolean, epoch: number, seq: number, epochIncreased: boolean, writable: SettingsMap, projection: SettingsMap, changedNames: string[] }} One115WebSettingsChangeEvent */
 /** @typedef {{ getValue: (key: string, fallback?: unknown) => unknown, setValue: (key: string, value: unknown) => void, removeValue?: (key: string) => void, listenValue?: (key: string, cb: (name: string, oldVal: unknown, newVal: unknown, remote: boolean) => void) => any, unlistenValue?: (handle: any) => void }} SettingsBridgeStoragePort */
-
-/** @param {unknown} value @returns {value is SettingsMap} */
-function isPlainObject(value) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
-}
 
 /** @param {unknown} value @returns {any} */
 function cloneValue(value) {
@@ -276,7 +271,7 @@ export class One115WebSettingsBridge {
         this.readonlyLocked = parsed.readonlyLocked;
         if (parsed.readonlyLocked) {
             this.#cached = null;
-            this.logger?.warn?.("[One115WebSettingsBridge] unsupported or corrupt payload; locking read-only");
+            this.logger?.warn?.(`[One115WebSettingsBridge] unsupported or corrupt payload (${parsed.status}); locking read-only`);
             return {
                 readonlyLocked: true,
                 status: parsed.status,

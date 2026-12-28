@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { SNAPSHOTS_KEY } from "../src/core/portable-snapshots.js";
@@ -116,6 +117,65 @@ describe("One115WebSettingsBridge", () => {
         expect(bridge.projectFromMain({ themeMode: "dark" })).toEqual({ ok: false, reason: "readonly-locked" });
         expect(storage.setValue).not.toHaveBeenCalled();
         expect(storage.store.get(ONE115_WEB_SETTINGS_KEY)).toEqual(raw);
+    });
+
+    it("logs safe status (invalid or unsupported) when locking read-only", () => {
+        const cases = [
+            ["corrupt JSON string", "{bad", "invalid"],
+            ["array root", [], "invalid"],
+            ["primitive root", 42, "invalid"],
+            ["higher version 99", { version: 99, epoch: 1, seq: 1, writable: {}, projection: {} }, "unsupported"],
+        ];
+        for (const [_label, raw, expectedStatus] of cases) {
+            const warn = vi.fn();
+            const storage = createGmBus({ [ONE115_WEB_SETTINGS_KEY]: raw });
+            const bridge = new One115WebSettingsBridge({ storage, writerId: "w1", logger: { warn } });
+            expect(bridge.read().readonlyLocked).toBe(true);
+            expect(warn).toHaveBeenCalledTimes(1);
+            expect(String(warn.mock.calls[0][0])).toContain(expectedStatus);
+        }
+    });
+
+    it("reads and writes cross-realm plain objects without locking and increments seq on subsequent saves", () => {
+        const serialized = new Map();
+        const storage = {
+            getValue: vi.fn((key, fallback) => {
+                if (!serialized.has(key)) return fallback;
+                return vm.runInNewContext(`(${serialized.get(key)})`);
+            }),
+            setValue: vi.fn((key, value) => {
+                serialized.set(key, JSON.stringify(value));
+            }),
+        };
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "w1", now: () => 1000 });
+
+        // Cold-start first write produces epoch: 0, seq: 0 and reloads cross-realm object cleanly
+        const first = bridge.projectFromMain({ themeMode: "dark", enable115WebContextMenu: false });
+        expect(first).toMatchObject({ ok: true, epoch: 0, seq: 0, noop: false });
+        expect(bridge.readonlyLocked).toBe(false);
+
+        // Second save must read cross-realm object and increment seq 0 -> 1
+        const second = bridge.projectFromMain(
+            { themeMode: "dark", enable115WebContextMenu: true },
+            { changedNames: ["enable115WebContextMenu"] },
+        );
+        expect(second).toMatchObject({ ok: true, epoch: 0, seq: 1, noop: false });
+        expect(bridge.readonlyLocked).toBe(false);
+
+        // Direct read and patchWritable also stay unlocked across realms
+        const snap = bridge.read();
+        expect(bridge.readonlyLocked).toBe(false);
+        expect(snap.readonlyLocked).toBeFalsy();
+        expect(snap.epoch).toBe(0);
+        expect(snap.seq).toBe(1);
+        expect(snap.writable.enable115WebContextMenu).toBe(true);
+
+        const patched = bridge.patchWritable({ enable115WebActressAvatar: true });
+        expect(patched).toMatchObject({ ok: true, epoch: 0, seq: 2, noop: false });
+        expect(bridge.read().writable.enable115WebActressAvatar).toBe(true);
+
+        const foreignRecord = vm.runInNewContext('({ version: 1, writable: { enable115WebCoverHover: true, themeMode: "light" }, projection: { themeMode: "light" } })');
+        expect(extractRemoteWritablePatch(foreignRecord)).toEqual({ enable115WebCoverHover: true });
     });
 
     it("fills missing fields in memory for valid v1 without rewriting storage", () => {

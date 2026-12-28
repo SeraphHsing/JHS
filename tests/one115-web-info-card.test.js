@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { One115HostAdapter } from "../src/platform/hosts/one115-host-adapter.js";
 import { createObjectUrlPool } from "../src/core/object-url-pool.js";
@@ -248,6 +249,34 @@ describe("one115-web public-meta-loader", () => {
                 reason: "readonly-locked",
             });
         }
+    });
+
+    it("reads and writes cross-realm cache and source meta objects without locking", async () => {
+        const serialized = new Map();
+        const storage = {
+            getValue: vi.fn((key, fallback) => {
+                if (!serialized.has(key)) return fallback;
+                return vm.runInNewContext(`(${serialized.get(key)})`);
+            }),
+            setValue: vi.fn((key, value) => {
+                serialized.set(key, JSON.stringify(value));
+            }),
+        };
+        const sources = {
+            javbus: vi.fn(async () => vm.runInNewContext('({ source: "javbus", code: "ABC-002", title: "Foreign Title" })')),
+        };
+        const loader = createOne115PublicMetaLoader({ storage, sources, now: () => 5000 });
+        const foreignMeta = vm.runInNewContext('({ code: "ABC-001", title: "Cached Title" })');
+        expect(loader.writePublicCache("ABC-001", { source: "javbus", meta: foreignMeta }).ok).toBe(true);
+        expect(loader.isCacheReadonlyLocked()).toBe(false);
+
+        const cached = await loader.loadMetadata("ABC-001");
+        expect(loader.isCacheReadonlyLocked()).toBe(false);
+        expect(cached.meta?.title).toBe("Cached Title");
+
+        const fetched = await loader.loadMetadata("ABC-002");
+        expect(loader.isCacheReadonlyLocked()).toBe(false);
+        expect(fetched.meta?.title).toBe("Foreign Title");
     });
 
     it("blocks writing 115 logged-in fields or non-allowlisted sources into public meta cache", () => {

@@ -2,6 +2,7 @@
 
 import { openOwnedDialog } from "../../core/dialog-shell.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
+import { isPlainObject } from "../../core/serialized-data.js";
 import { ACTOR_STRONG_MATCH_SCORE } from "../../core/one-one-five-actor-match.js";
 import { redactSensitiveXmlTags } from "../../core/one-one-five-diagnostic-redact.js";
 import { extractLocal115Code } from "../../core/one-one-five-organize-rules.js";
@@ -143,11 +144,6 @@ export const ONE115_WEB_SMART_ARCHIVE_STYLES = `
 `;
 
 /** @typedef {"strong" | "weak" | "unmatched"} ActorMatchTier */
-
-/** @param {unknown} value @returns {value is Record<string, any>} */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /**
  * Parse and validate `jhs_one115_smart_actor_prefs_v1` fail-closed.
