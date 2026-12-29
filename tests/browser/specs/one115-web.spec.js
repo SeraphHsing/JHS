@@ -1314,14 +1314,17 @@ test("desktop topbar, context menu, and interactive states survive host button r
 
         // Active pressed states (.jhs-btn:active and .toast-close:active).
         await withActivePress(page, secondaryBtn, async () => {
-            const s = await readButtonStyles(secondaryBtn);
-            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(secondaryBtn);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-surface-hover"], hasShadow: true });
         });
         await withActivePress(page, page.locator("#probe-btn-primary"), async () => {
-            const s = await readButtonStyles(page.locator("#probe-btn-primary"));
-            expect(s.backgroundColor).toBe(tokens["--jhs-accent-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            const primaryBtn = page.locator("#probe-btn-primary");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(primaryBtn);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-accent-hover"], hasShadow: true });
         });
 
         // Move retry busy disabled cursor.
@@ -1335,9 +1338,10 @@ test("desktop topbar, context menu, and interactive states survive host button r
             return { border: s.borderTopColor, bg: s.backgroundColor };
         }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-hover"] });
         await withActivePress(page, loggerToggle, async () => {
-            const s = await readButtonStyles(loggerToggle);
-            expect(s.backgroundColor).toBe(tokens["--jhs-accent-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(loggerToggle);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-accent-hover"], hasShadow: true });
         });
 
         const loggerFilter = page.locator("#probe-logger-filter");
@@ -1350,9 +1354,10 @@ test("desktop topbar, context menu, and interactive states survive host button r
         expect(loggerFilterActive.borderTopColor).toBe(tokens["--jhs-accent"]);
         expect(loggerFilterActive.backgroundColor).toBe(tokens["--jhs-accent-tint"]);
         await withActivePress(page, loggerFilter, async () => {
-            const s = await readButtonStyles(loggerFilter);
-            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(loggerFilter);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-surface-hover"], hasShadow: true });
         });
 
         // Folder picker 4 non-.jhs-btn buttons.
@@ -1402,9 +1407,10 @@ test("desktop topbar, context menu, and interactive states survive host button r
         await toastClose.hover();
         await expect.poll(async () => (await readButtonStyles(toastClose)).backgroundColor).not.toBe(toastBaseBg);
         await withActivePress(page, toastClose, async () => {
-            const s = await readButtonStyles(toastClose);
-            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(toastClose);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-surface-hover"], hasShadow: true });
         });
     } finally {
         await page.locator("#jhs-reset-audit-probes").evaluate((el) => el.remove());
@@ -1461,9 +1467,10 @@ test("mobile shared feedback UI probes keep reset-safe hover, active, and disabl
         await toastClose.hover();
         await expect.poll(async () => (await readButtonStyles(toastClose)).backgroundColor).not.toBe(toastBaseBg);
         await withActivePress(page, toastClose, async () => {
-            const s = await readButtonStyles(toastClose);
-            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(toastClose);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-surface-hover"], hasShadow: true });
         });
 
         const loggerFilter = page.locator("#mobile-logger-filter");
@@ -1476,9 +1483,10 @@ test("mobile shared feedback UI probes keep reset-safe hover, active, and disabl
         expect(activeFilter.borderTopColor).toBe(tokens["--jhs-accent"]);
         expect(activeFilter.backgroundColor).toBe(tokens["--jhs-accent-tint"]);
         await withActivePress(page, loggerFilter, async () => {
-            const s = await readButtonStyles(loggerFilter);
-            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
-            expect(s.boxShadow).not.toBe("none");
+            await expect.poll(async () => {
+                const s = await readButtonStyles(loggerFilter);
+                return { bg: s.backgroundColor, hasShadow: s.boxShadow !== "none" };
+            }).toEqual({ bg: tokens["--jhs-surface-hover"], hasShadow: true });
         });
 
         const viewerClose = await readButtonStyles(page.locator("#mobile-viewer-close"));
