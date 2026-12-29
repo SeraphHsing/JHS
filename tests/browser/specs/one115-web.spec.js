@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { injectUserscriptRuntime } from "../harness/runtime.js";
 import { injectRealLayer } from "../harness/real-layer.js";
+import { ONE115_FOLDER_PICKER_STYLES } from "../../../src/ui/detail/one115-folder-picker.js";
 
 test.beforeEach(({}, info) => {
     test.skip(!["desktop-wide", "mobile"].includes(info.project.name), "desktop-wide and mobile cover 115.com web enhancements");
@@ -12,6 +13,7 @@ const PUBLIC_META_CACHE_KEY = "jhs_one15_public_meta_cache_v1";
 const COVER_URL = "https://pics.jhs-fixture.example/abc-123-cover.png";
 const STILL_URL = "https://pics.jhs-fixture.example/abc-123-still-1.png";
 const SAMPLE_CODE = "ABC-123";
+const HOST_RESET_CSS = String.raw`button:not(#\#):not(#\#):not(#\#) { cursor: pointer; background-color: #0000; border: none; padding: 0; }`;
 
 // Valid 2x2 opaque PNG bytes (decodable in real Chrome with naturalWidth > 0).
 const TINY_PNG_BASE64 =
@@ -25,13 +27,22 @@ function buildModern115Html() {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>115生活 - 全部文件</title>
 <style>
+  ${HOST_RESET_CSS}
   body { margin: 0; font-family: system-ui, sans-serif; }
   .hidden { display: none; }
+  .relative { position: relative; }
+  .flex { display: flex; }
+  .items-center { align-items: center; }
+  .justify-between { justify-content: space-between; }
+  .space-x-2\.5 > :not([hidden]) ~ :not([hidden]) { margin-left: 10px; }
   .file-list-wrap { display: block; width: 100%; }
   .file-list-item { box-sizing: border-box; }
   [data-netdisk-list-row="true"] { display: flex; align-items: center; gap: 8px; padding: 8px 16px; min-height: 44px; }
   [data-netdisk-toolbar="true"] { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 16px; box-sizing: border-box; }
   .toolbar-group { display: flex; align-items: center; gap: 8px; }
+  [data-netdisk-toolbar="true"] .relative > button:not(#n1):not(#n2):not(#n3) { box-sizing: border-box; display: inline-flex; align-items: center; height: 32px; padding: 0 12px; }
+  [data-jhs-mock-context-menu="true"] button[data-menu-action]:not(#m1):not(#m2):not(#m3) { box-sizing: border-box; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 28px; padding: 6px 12px; font-family: system-ui, sans-serif; font-size: 13px; text-align: left; white-space: nowrap; }
+  [data-jhs-mock-context-menu="true"] button[data-menu-action] svg { flex: none; width: 16px; height: 16px; }
 </style>
 </head>
 <body>
@@ -40,8 +51,12 @@ function buildModern115Html() {
     <div class="absolute top-0 left-0 right-0 bg-white z-10 hidden" data-multiselect-overlay="true"></div>
     <div data-netdisk-toolbar="true" class="flex items-center justify-between w-full pl-6 pr-5">
       <div class="toolbar-group flex items-center space-x-2.5">
-        <button type="button" data-netdisk-upload-trigger="true">上传</button>
-        <button type="button">新建</button>
+        <div class="relative">
+          <button type="button" data-netdisk-upload-trigger="true">上传</button>
+        </div>
+        <div class="relative">
+          <button type="button">+ 新建</button>
+        </div>
       </div>
       <div class="toolbar-group flex items-center space-x-2.5">
         <button type="button" data-netdisk-view="list" class="bg-[#EEF0FF]"><i class="icon-file-model ifm-list blue"></i></button>
@@ -344,7 +359,7 @@ async function openMockContextMenu(page, rowIndex = 0) {
             const btn = document.createElement("button");
             btn.type = "button";
             btn.setAttribute("data-menu-action", action);
-            btn.textContent = label;
+            btn.innerHTML = `<svg width="16" height="16" aria-hidden="true"></svg><span>${label}</span>`;
             menu.append(btn);
         }
         document.body.append(menu);
@@ -389,6 +404,91 @@ async function computeContrast(locator) {
         const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
         return { ratio, bgAlpha: bg?.a ?? 0, fg: style.color, bg: style.backgroundColor };
     });
+}
+
+async function assertHostResetActive(page) {
+    const probe = await page.evaluate(() => {
+        const btn = document.createElement("button");
+        btn.id = "reset-probe";
+        btn.type = "button";
+        btn.textContent = "probe";
+        document.body.append(btn);
+        const s = getComputedStyle(btn);
+        const result = {
+            borderTopWidth: s.borderTopWidth,
+            paddingLeft: s.paddingLeft,
+            backgroundColor: s.backgroundColor,
+        };
+        btn.remove();
+        return result;
+    });
+    expect(probe.borderTopWidth, "host reset borderTopWidth").toBe("0px");
+    expect(probe.paddingLeft, "host reset paddingLeft").toBe("0px");
+    expect(probe.backgroundColor, "host reset backgroundColor").toBe("rgba(0, 0, 0, 0)");
+    await expect(page.locator("[data-jhs-host]")).toHaveCount(0);
+}
+
+async function resolveTokenColors(page, tokenNames) {
+    return page.evaluate((names) => {
+        const out = {};
+        const probe = document.createElement("div");
+        probe.style.cssText = "position:fixed;top:-9999px;left:-9999px;pointer-events:none;";
+        document.body.append(probe);
+        for (const name of names) {
+            probe.style.backgroundColor = `var(${name})`;
+            out[name] = getComputedStyle(probe).backgroundColor;
+        }
+        probe.remove();
+        return out;
+    }, tokenNames);
+}
+
+async function readButtonStyles(locator) {
+    return locator.evaluate((el) => {
+        const s = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return {
+            borderTopWidth: s.borderTopWidth,
+            borderTopStyle: s.borderTopStyle,
+            borderTopColor: s.borderTopColor,
+            borderLeftWidth: s.borderLeftWidth,
+            backgroundColor: s.backgroundColor,
+            color: s.color,
+            paddingLeft: s.paddingLeft,
+            paddingTop: s.paddingTop,
+            gap: s.gap,
+            whiteSpace: s.whiteSpace,
+            cursor: s.cursor,
+            fontSize: s.fontSize,
+            minHeight: s.minHeight,
+            boxShadow: s.boxShadow,
+            opacity: s.opacity,
+            justifyContent: s.justifyContent,
+            textAlign: s.textAlign,
+            height: r.height,
+        };
+    });
+}
+
+async function triggerFocusVisible(page, locator) {
+    await locator.scrollIntoViewIfNeeded();
+    await page.keyboard.press("Shift");
+    await locator.focus();
+    await expect.poll(() => locator.evaluate((el) => el.matches(":focus-visible"))).toBe(true);
+}
+
+async function withActivePress(page, locator, assertFn) {
+    await locator.scrollIntoViewIfNeeded();
+    const box = await locator.boundingBox();
+    expect(box, "active target bounding box").not.toBeNull();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    try {
+        await expect.poll(() => locator.evaluate((el) => el.matches(":active"))).toBe(true);
+        await assertFn();
+    } finally {
+        await page.mouse.up();
+    }
 }
 
 async function assertNoHorizontalOverflow(locator, label) {
@@ -607,71 +707,119 @@ test("320px quick popover syncs bidirectionally, throttles sliders, and opens ma
         settingsSeed: buildSettingsBridgeSeed({ oneOneFiveWebInfoMode: "off" }),
         cacheSeed: buildPublicMetaCacheSeed(),
     });
+    await assertHostResetActive(page);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    try {
+        const tokens = await resolveTokenColors(page, ["--jhs-accent", "--jhs-accent-tint"]);
+        await page.locator("[data-jhs-115-quick-trigger='true']").click();
+        const popover = page.locator("[data-jhs-115-quick-popover='true']");
+        await expect(popover).toBeVisible();
+        const box = await popover.boundingBox();
+        expect(box?.width ?? 0).toBeGreaterThanOrEqual(318);
+        expect(box?.width ?? 0).toBeLessThanOrEqual(322);
 
-    await page.locator("[data-jhs-115-quick-trigger='true']").click();
-    const popover = page.locator("[data-jhs-115-quick-popover='true']");
-    await expect(popover).toBeVisible();
-    const box = await popover.boundingBox();
-    expect(box?.width ?? 0).toBeGreaterThanOrEqual(318);
-    expect(box?.width ?? 0).toBeLessThanOrEqual(322);
+        const metrics = await popover.evaluate((el) => {
+            const s = getComputedStyle(el);
+            const switchInput = el.querySelector('input.jhs-switch[role="switch"]');
+            const switchLabel = switchInput?.closest("label.jhs-115-popover__row");
+            const checkInput = el.querySelector("input.jhs-checkbox");
+            const checkLabel = checkInput?.closest("label.jhs-115-popover__check");
+            return {
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+                maxHeight: parseFloat(s.maxHeight),
+                hasSwitch: Boolean(switchInput && switchLabel),
+                switchRowMinHeight: switchLabel ? getComputedStyle(switchLabel).minHeight : "",
+                hasCheck: Boolean(checkInput && checkLabel),
+                checkRowMinHeight: checkLabel ? getComputedStyle(checkLabel).minHeight : "",
+            };
+        });
+        expect(metrics.scrollHeight, "popover must not overflow vertically at 1280x800").toBeLessThanOrEqual(metrics.clientHeight);
+        expect(metrics.maxHeight, "popover max-height limit").toBeLessThanOrEqual(640);
+        expect(metrics.hasSwitch, "top-level switch input inside popover row label").toBe(true);
+        expect(metrics.switchRowMinHeight).toBe("26px");
+        expect(metrics.hasCheck, "compact child checkbox inside popover check label").toBe(true);
+        expect(metrics.checkRowMinHeight).toBe("26px");
 
-    // Toggle info mode on from popover -> list updates & GM key persisted.
-    await popover.locator('[data-setting-key="oneOneFiveWebInfoMode"]').selectOption("compact");
-    await expect(page.locator(".jhs-115-info-card")).toHaveCount(1);
-    await expect(page.locator(".jhs-115-info-card")).toHaveAttribute("data-mode", "compact");
+        // Toggle info mode on from popover -> list updates & GM key persisted.
+        await popover.locator('[data-setting-key="oneOneFiveWebInfoMode"]').selectOption("compact");
+        await expect(page.locator(".jhs-115-info-card")).toHaveCount(1);
+        await expect(page.locator(".jhs-115-info-card")).toHaveAttribute("data-mode", "compact");
 
-    // Rapid consecutive slider input events: UI output updates immediately, GM settings writes are throttled (>=200ms).
-    const sliderResult = await page.evaluate((settingsKey) => {
-        const beforeCalls = window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey);
-        const startedAt = Date.now();
-        const slider = document.querySelector('[data-jhs-115-quick-popover="true"] [data-setting-key="oneOneFiveWebCoverWidth"]');
-        for (const v of [200, 220, 240, 260, 280]) {
-            slider.value = String(v);
-            slider.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-        const immediate = window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey).length;
-        const output = document.querySelector('[data-jhs-115-quick-popover="true"] [data-output-for="oneOneFiveWebCoverWidth"]')?.textContent || "";
-        return { before: beforeCalls.length, immediate, output, startedAt };
-    }, SETTINGS_KEY);
-    expect(sliderResult.output).toBe("280px");
-    expect(sliderResult.immediate - sliderResult.before, "rapid slider inputs must not write GM synchronously per event").toBe(0);
+        // Rapid consecutive slider input events: UI output updates immediately, GM settings writes are throttled (>=200ms).
+        const sliderResult = await page.evaluate((settingsKey) => {
+            const beforeCalls = window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey);
+            const startedAt = Date.now();
+            const slider = document.querySelector('[data-jhs-115-quick-popover="true"] [data-setting-key="oneOneFiveWebCoverWidth"]');
+            for (const v of [200, 220, 240, 260, 280]) {
+                slider.value = String(v);
+                slider.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            const immediate = window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey).length;
+            const output = document.querySelector('[data-jhs-115-quick-popover="true"] [data-output-for="oneOneFiveWebCoverWidth"]')?.textContent || "";
+            return { before: beforeCalls.length, immediate, output, startedAt };
+        }, SETTINGS_KEY);
+        expect(sliderResult.output).toBe("280px");
+        expect(sliderResult.immediate - sliderResult.before, "rapid slider inputs must not write GM synchronously per event").toBe(0);
 
-    // Wait past throttle window -> single throttled write occurs; change event commits immediately.
-    await expect.poll(
-        () => page.evaluate((settingsKey) => window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey).length, SETTINGS_KEY),
-        { timeout: 1500 },
-    ).toBe(sliderResult.before + 1);
-    const throttledCall = await page.evaluate((settingsKey) => {
-        const calls = window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey);
-        return calls[calls.length - 1] ?? null;
-    }, SETTINGS_KEY);
-    expect(throttledCall?.at - sliderResult.startedAt, "throttled GM write should wait >= 180ms").toBeGreaterThanOrEqual(180);
-    const throttledValue = await page.evaluate(
-        (key) => JSON.parse(window.localStorage.getItem(`__jhs_fixture_gm_${key}`)).writable.oneOneFiveWebCoverWidth,
-        SETTINGS_KEY,
-    );
-    expect(throttledValue).toBe(280);
+        // Wait past throttle window -> single throttled write occurs; change event commits immediately.
+        await expect.poll(
+            () => page.evaluate((settingsKey) => window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey).length, SETTINGS_KEY),
+            { timeout: 1500 },
+        ).toBe(sliderResult.before + 1);
+        const throttledCall = await page.evaluate((settingsKey) => {
+            const calls = window.__jhs115Test.gmSetCalls.filter((c) => c.key === settingsKey);
+            return calls[calls.length - 1] ?? null;
+        }, SETTINGS_KEY);
+        expect(throttledCall?.at - sliderResult.startedAt, "throttled GM write should wait >= 180ms").toBeGreaterThanOrEqual(180);
+        const throttledValue = await page.evaluate(
+            (key) => JSON.parse(window.localStorage.getItem(`__jhs_fixture_gm_${key}`)).writable.oneOneFiveWebCoverWidth,
+            SETTINGS_KEY,
+        );
+        expect(throttledValue).toBe(280);
 
-    await page.evaluate(() => {
-        const slider = document.querySelector('[data-jhs-115-quick-popover="true"] [data-setting-key="oneOneFiveWebCoverWidth"]');
-        slider.value = "300";
-        slider.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await expect.poll(() =>
-        page.evaluate((key) => JSON.parse(window.localStorage.getItem(`__jhs_fixture_gm_${key}`)).writable.oneOneFiveWebCoverWidth, SETTINGS_KEY),
-    ).toBe(300);
+        await page.evaluate(() => {
+            const slider = document.querySelector('[data-jhs-115-quick-popover="true"] [data-setting-key="oneOneFiveWebCoverWidth"]');
+            slider.value = "300";
+            slider.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await expect.poll(() =>
+            page.evaluate((key) => JSON.parse(window.localStorage.getItem(`__jhs_fixture_gm_${key}`)).writable.oneOneFiveWebCoverWidth, SETTINGS_KEY),
+        ).toBe(300);
 
-    // Decision #4: safe external navigation via GM_openInTab, never invoking openSettingsUi.
-    const fullSettingsBtn = popover.locator('[data-jhs-open-main-settings="true"]');
-    await expect(fullSettingsBtn).toHaveText("前往主站打开完整设置");
-    await fullSettingsBtn.click();
-    const openCalls = await page.evaluate(() => window.__jhs115Test.openInTabCalls);
-    expect(openCalls.length).toBe(1);
-    expect(openCalls[0].url).toBe("https://javdb.com/");
-    await expect(page.locator(".jhs-setting-dialog")).toHaveCount(0);
-    await expect(page.locator("#saveBtn")).toHaveCount(0);
+        // Decision #4: safe external navigation via GM_openInTab, never invoking openSettingsUi.
+        const fullSettingsBtn = popover.locator('[data-jhs-open-main-settings="true"]');
+        await expect(fullSettingsBtn).toHaveText("前往主站打开完整设置");
+        const linkBase = await readButtonStyles(fullSettingsBtn);
+        expect(linkBase.justifyContent).toBe("center");
+        expect(linkBase.textAlign).toBe("center");
 
-    assertZeroErrors();
+        await fullSettingsBtn.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(fullSettingsBtn);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"] });
+
+        await page.mouse.move(0, 0);
+        await triggerFocusVisible(page, fullSettingsBtn);
+        await expect.poll(async () => {
+            const s = await readButtonStyles(fullSettingsBtn);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"] });
+
+        await fullSettingsBtn.click();
+        const openCalls = await page.evaluate(() => window.__jhs115Test.openInTabCalls);
+        expect(openCalls.length).toBe(1);
+        expect(openCalls[0].url).toBe("https://javdb.com/");
+        await expect(page.locator(".jhs-setting-dialog")).toHaveCount(0);
+        await expect(page.locator("#saveBtn")).toHaveCount(0);
+
+        assertZeroErrors();
+    } finally {
+        if (originalViewport) await page.setViewportSize(originalViewport);
+    }
 });
 
 test("1+8 context menu isolates fixed overlay from hover bar, toggles dynamic assets group, and opens rename compare dialog", async ({ page, context }, testInfo) => {
@@ -754,10 +902,13 @@ test("delayed toolbar mount, full toolbar replacement, grid/list and SPA route s
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>115生活 - 全部文件</title>
 <style>
+  ${HOST_RESET_CSS}
   body { margin: 0; font-family: system-ui, sans-serif; }
   .hidden { display: none; }
+  .relative { position: relative; }
   [data-netdisk-toolbar="true"] { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 16px; box-sizing: border-box; }
   .toolbar-group { display: flex; align-items: center; gap: 8px; }
+  [data-netdisk-toolbar="true"] .relative > button:not(#n1):not(#n2):not(#n3) { box-sizing: border-box; display: inline-flex; align-items: center; height: 32px; padding: 0 12px; }
 </style>
 </head>
 <body><div id="app"></div></body>
@@ -768,6 +919,7 @@ test("delayed toolbar mount, full toolbar replacement, grid/list and SPA route s
         settingsSeed: buildSettingsBridgeSeed({ oneOneFiveWebInfoMode: "off" }),
         cacheSeed: buildPublicMetaCacheSeed(),
     });
+    await assertHostResetActive(page);
 
     await expect(page.locator(".jhs-115-topbar-btn")).toHaveCount(0);
 
@@ -778,7 +930,12 @@ test("delayed toolbar mount, full toolbar replacement, grid/list and SPA route s
             <div class="toolbar-shell">
                 <div data-netdisk-toolbar="true">
                     <div class="toolbar-group">
-                        <button type="button" data-netdisk-upload-trigger="true">上传</button>
+                        <div class="relative">
+                            <button type="button" data-netdisk-upload-trigger="true">上传</button>
+                        </div>
+                        <div class="relative">
+                            <button type="button">+ 新建</button>
+                        </div>
                     </div>
                     <div class="toolbar-group">
                         <button type="button" data-netdisk-view="list"><i class="icon-file-model ifm-list blue"></i></button>
@@ -803,7 +960,12 @@ test("delayed toolbar mount, full toolbar replacement, grid/list and SPA route s
         nextToolbar.setAttribute("data-netdisk-toolbar", "true");
         nextToolbar.innerHTML = `
             <div class="toolbar-group" data-remounted="true">
-                <button type="button" data-netdisk-upload-trigger="true">上传</button>
+                <div class="relative">
+                    <button type="button" data-netdisk-upload-trigger="true">上传</button>
+                </div>
+                <div class="relative">
+                    <button type="button">+ 新建</button>
+                </div>
             </div>
             <div class="toolbar-group">
                 <button type="button" data-netdisk-view="list"><i class="icon-file-model ifm-list blue"></i></button>
@@ -814,7 +976,8 @@ test("delayed toolbar mount, full toolbar replacement, grid/list and SPA route s
     });
 
     await expect(page.locator(".jhs-115-topbar-btn")).toHaveCount(1);
-    await expect(page.locator('[data-remounted="true"] .jhs-115-topbar-btn')).toHaveCount(1);
+    await expect(page.locator('[data-remounted="true"] > .jhs-115-topbar-btn')).toHaveCount(1);
+    expect(await page.locator(".jhs-115-topbar-btn").evaluate((btn) => btn.closest(".relative") === null)).toBe(true);
 
     // Toggle grid -> list and navigate SPA routes via popstate / hashchange.
     await page.evaluate(() => {
@@ -857,12 +1020,478 @@ test("mobile viewport (<768px) automatically unloads all 115.com list enhancemen
         }),
         cacheSeed: buildPublicMetaCacheSeed(),
     });
+    await assertHostResetActive(page);
 
     await openMockContextMenu(page, 0);
     await expect(page.locator(".jhs-115-info-card")).toHaveCount(0);
     await expect(page.locator(".jhs-115-potplayer-btn")).toHaveCount(0);
     await expect(page.locator(".jhs-115-avatar-group")).toHaveCount(0);
     await expect(page.locator("[data-jhs-context-menu]")).toHaveCount(0);
+
+    assertZeroErrors();
+});
+
+test("desktop topbar, context menu, and interactive states survive host button reset without host attribute", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers full geometry and interactive state matrix");
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        realFeedback: true,
+        settingsSeed: buildSettingsBridgeSeed({
+            oneOneFiveWebInfoMode: "standard",
+            oneOneFiveWebInfoTarget: "all",
+            enable115WebContextMenu: true,
+            enable115WebMenuMove: true,
+            enable115WebMenuRename: true,
+            enable115WebMenuSubtitle: true,
+        }),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+    await assertHostResetActive(page);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+
+    const tokens = await resolveTokenColors(page, [
+        "--jhs-accent",
+        "--jhs-accent-hover",
+        "--jhs-accent-tint",
+        "--jhs-accent-text-on",
+        "--jhs-border",
+        "--jhs-surface",
+        "--jhs-surface-2",
+        "--jhs-surface-hover",
+        "--jhs-text",
+        "--jhs-text-muted",
+        "--jhs-success",
+        "--jhs-success-tint",
+        "--jhs-danger-tint",
+        "--jhs-danger-text",
+        "--jhs-overlay",
+    ]);
+
+    // 1. Topbar button mount, vertical alignment, dimensions, and hover/focus-visible states.
+    const topbarBtn = page.locator(".jhs-115-topbar-btn");
+    await expect(topbarBtn).toBeVisible();
+    const topbarGeometry = await page.evaluate(() => {
+        const jhsBtn = document.querySelector(".jhs-115-topbar-btn");
+        const uploadBtn = document.querySelector('button[data-netdisk-upload-trigger="true"]');
+        const uploadWrapper = uploadBtn?.closest(".relative") ?? null;
+        const jhsRect = jhsBtn?.getBoundingClientRect() ?? null;
+        const uploadRect = uploadBtn?.getBoundingClientRect() ?? null;
+        const s = jhsBtn ? getComputedStyle(jhsBtn) : null;
+        return {
+            sameParent: Boolean(jhsBtn && uploadWrapper && jhsBtn.parentElement === uploadWrapper.parentElement),
+            outsideRelative: Boolean(jhsBtn && jhsBtn.closest(".relative") === null),
+            centerDelta: jhsRect && uploadRect
+                ? Math.abs((jhsRect.top + jhsRect.height / 2) - (uploadRect.top + uploadRect.height / 2))
+                : Number.POSITIVE_INFINITY,
+            height: jhsRect?.height ?? 0,
+            borderTopWidth: s?.borderTopWidth ?? "",
+            borderTopStyle: s?.borderTopStyle ?? "",
+            backgroundColor: s?.backgroundColor ?? "",
+            paddingLeft: s?.paddingLeft ?? "",
+        };
+    });
+    expect(topbarGeometry.sameParent, "topbar button shares horizontal group parent with upload wrapper").toBe(true);
+    expect(topbarGeometry.outsideRelative, "topbar button sits outside .relative wrapper").toBe(true);
+    expect(topbarGeometry.centerDelta, "topbar vertical center delta <= 2px").toBeLessThanOrEqual(2);
+    expect(Math.abs(topbarGeometry.height - 32), "topbar height 32px +- 1px").toBeLessThanOrEqual(1);
+    expect(topbarGeometry.borderTopWidth).not.toBe("0px");
+    expect(topbarGeometry.borderTopStyle).not.toBe("none");
+    expect(topbarGeometry.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    expect(topbarGeometry.paddingLeft).not.toBe("0px");
+
+    await topbarBtn.hover();
+    await expect.poll(async () => {
+        const s = await readButtonStyles(topbarBtn);
+        return { border: s.borderTopColor, bg: s.backgroundColor, color: s.color };
+    }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"], color: tokens["--jhs-accent"] });
+
+    await page.mouse.move(0, 0);
+    await triggerFocusVisible(page, topbarBtn);
+    await expect.poll(async () => {
+        const s = await readButtonStyles(topbarBtn);
+        return { border: s.borderTopColor, bg: s.backgroundColor, color: s.color };
+    }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"], color: tokens["--jhs-accent"] });
+
+    // 2. Context menu item alignment, label offset vs native item, hover/focus-visible, and group header isolation.
+    await openMockContextMenu(page, 0);
+    const menuOverlay = page.locator("[data-jhs-mock-context-menu='true']");
+    const menuItem = menuOverlay.locator('button.jhs-115-menu-item[data-jhs-menu-id="move"]');
+    await expect(menuItem).toBeVisible();
+    const menuHeader = menuOverlay.locator("div.jhs-115-menu-item.jhs-115-menu-item--header").first();
+    await expect(menuHeader).toBeVisible();
+
+    const menuMetrics = await page.evaluate(() => {
+        const item = document.querySelector('[data-jhs-mock-context-menu="true"] button.jhs-115-menu-item[data-jhs-menu-id="move"]');
+        const itemLabel = item?.querySelector(".jhs-115-menu-item__label");
+        const nativeDeleteLabel = document.querySelector('[data-jhs-mock-context-menu="true"] button[data-menu-action="delete"] span');
+        const header = document.querySelector('[data-jhs-mock-context-menu="true"] div.jhs-115-menu-item.jhs-115-menu-item--header');
+        const itemStyle = item ? getComputedStyle(item) : null;
+        const headerStyle = header ? getComputedStyle(header) : null;
+        return {
+            svgCount: item?.querySelectorAll("svg").length ?? 0,
+            paddingLeft: itemStyle?.paddingLeft ?? "",
+            gap: itemStyle?.gap ?? "",
+            whiteSpace: itemStyle?.whiteSpace ?? "",
+            itemFontSize: itemStyle?.fontSize ?? "",
+            labelLeftDelta: itemLabel && nativeDeleteLabel
+                ? Math.abs(itemLabel.getBoundingClientRect().left - nativeDeleteLabel.getBoundingClientRect().left)
+                : Number.POSITIVE_INFINITY,
+            headerPaddingLeft: headerStyle?.paddingLeft ?? "",
+            headerFontSize: headerStyle?.fontSize ?? "",
+            headerCursor: headerStyle?.cursor ?? "",
+        };
+    });
+    expect(menuMetrics.svgCount).toBe(1);
+    expect(menuMetrics.paddingLeft).toBe("12px");
+    expect(menuMetrics.gap).toBe("12px");
+    expect(menuMetrics.whiteSpace).toBe("nowrap");
+    expect(menuMetrics.labelLeftDelta, "menu item label aligns with native delete span <= 2px").toBeLessThanOrEqual(2);
+    expect(menuMetrics.headerPaddingLeft).toBe("12px");
+    expect(menuMetrics.headerFontSize).toBe(menuMetrics.itemFontSize);
+    expect(menuMetrics.headerCursor).toBe("default");
+
+    await menuItem.hover();
+    await expect.poll(async () => (await readButtonStyles(menuItem)).backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+    await page.mouse.move(0, 0);
+    await triggerFocusVisible(page, menuItem);
+    await expect.poll(async () => (await readButtonStyles(menuItem)).backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+
+    await menuHeader.hover();
+    expect((await readButtonStyles(menuHeader)).backgroundColor).not.toBe(tokens["--jhs-surface-hover"]);
+    await menuOverlay.evaluate((el) => el.remove());
+
+    // 3. Real rendered info card code badge (:hover, :focus-visible, copied success state).
+    const codeBtn = page.locator(".jhs-115-info-card__code");
+    await expect(codeBtn).toBeVisible();
+    await codeBtn.hover();
+    await expect.poll(async () => {
+        const s = await readButtonStyles(codeBtn);
+        return { border: s.borderTopColor, bg: s.backgroundColor };
+    }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-surface-hover"] });
+    await page.mouse.move(0, 0);
+    await triggerFocusVisible(page, codeBtn);
+    await expect.poll(async () => {
+        const s = await readButtonStyles(codeBtn);
+        return { border: s.borderTopColor, bg: s.backgroundColor };
+    }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-surface-hover"] });
+    await codeBtn.click();
+    await expect(codeBtn).toHaveAttribute("data-copied", "true");
+    await expect.poll(async () => {
+        const s = await readButtonStyles(codeBtn);
+        return { bg: s.backgroundColor, border: s.borderTopColor, color: s.color };
+    }).toEqual({ bg: tokens["--jhs-success-tint"], border: tokens["--jhs-success"], color: tokens["--jhs-success"] });
+
+    // 4. Real rendered PotPlayer button (:hover, :focus-visible, aria-busy cursor).
+    const firstHoverOps = page.locator('.file-list-item[data-file-id="9000000000000000001"] [data-hover-ops="true"]');
+    await firstHoverOps.evaluate((el) => {
+        el.classList.remove("hidden");
+        el.style.display = "flex";
+    });
+    const potBtn = page.locator(".jhs-115-potplayer-btn");
+    try {
+        await expect(potBtn).toBeVisible();
+        await potBtn.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(potBtn);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"] });
+        await page.mouse.move(0, 0);
+        await triggerFocusVisible(page, potBtn);
+        await expect.poll(async () => {
+            const s = await readButtonStyles(potBtn);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"] });
+        await potBtn.evaluate((el) => el.setAttribute("aria-busy", "true"));
+        expect((await readButtonStyles(potBtn)).cursor).toBe("progress");
+    } finally {
+        await firstHoverOps.evaluate((el) => {
+            el.style.display = "";
+            el.classList.add("hidden");
+        });
+    }
+
+    // 5. Reachable variant, pressed/selected, logger, folder picker, image viewer, and toast probes.
+    await page.evaluate((folderPickerCss) => {
+        if (!document.getElementById("jhs-115-folder-picker-style")) {
+            const style = document.createElement("style");
+            style.id = "jhs-115-folder-picker-style";
+            style.textContent = folderPickerCss;
+            document.head.append(style);
+        }
+        const host = document.createElement("div");
+        host.id = "jhs-reset-audit-probes";
+        host.innerHTML = `
+            <div class="jhs-115-folder-picker jhs-ui" style="position:fixed;top:56px;left:16px;width:680px;height:auto;z-index:9999999;">
+                <div class="jhs-115-fp__header">
+                    <div class="jhs-115-fp__breadcrumbs">
+                        <button type="button" class="jhs-115-fp__crumb" id="probe-crumb">根目录</button>
+                        <button type="button" class="jhs-115-fp__crumb" id="probe-crumb-current" aria-current="page">当前目录</button>
+                    </div>
+                    <button type="button" class="jhs-btn jhs-btn--secondary jhs-btn--sm jhs-115-fp__pin-toggle" id="probe-pin-toggle" aria-pressed="true">已钉选</button>
+                </div>
+                <div class="jhs-115-fp__pins">
+                    <span class="jhs-115-fp__pin-chip">
+                        <button type="button" class="jhs-115-fp__pin-jump" id="probe-pin-jump">常用目录</button>
+                        <button type="button" class="jhs-115-fp__pin-remove" id="probe-pin-remove">×</button>
+                    </span>
+                </div>
+                <div class="jhs-115-fp__body">
+                    <div class="jhs-115-fp__row">
+                        <button type="button" class="jhs-115-fp__row-enter" id="probe-row-enter">子目录</button>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;">
+                        <button type="button" class="jhs-btn jhs-btn--primary" id="probe-btn-primary">主操作</button>
+                        <button type="button" class="jhs-btn jhs-btn--secondary" id="probe-btn-secondary">次操作</button>
+                        <button type="button" class="jhs-btn jhs-btn--ghost" id="probe-btn-ghost">幽灵</button>
+                        <button type="button" class="jhs-btn jhs-btn--secondary jhs-btn--sm" id="probe-btn-sm">小按钮</button>
+                    </div>
+                </div>
+            </div>
+            <div class="jhs-subtitles jhs-ui" style="position:fixed;top:300px;left:16px;z-index:9999999;">
+                <button type="button" class="jhs-btn jhs-btn--secondary" id="probe-subtitle-pressed" aria-pressed="true">字幕已选中</button>
+            </div>
+            <div class="jhs-115-move-retry jhs-ui" style="position:fixed;top:350px;left:16px;z-index:9999999;">
+                <button type="button" class="jhs-btn jhs-btn--primary" id="probe-move-retry-busy" aria-busy="true" disabled>重试中</button>
+            </div>
+            <div class="console-logger-container" style="right:16px;bottom:16px;">
+                <button type="button" class="console-logger-toggle" id="probe-logger-toggle">日志</button>
+                <div class="console-logger-window" style="height:auto;width:280px;">
+                    <div class="console-logger-filters">
+                        <button type="button" class="console-logger-filter" id="probe-logger-filter">警告</button>
+                        <button type="button" class="console-logger-filter active" id="probe-logger-filter-active">全部</button>
+                    </div>
+                </div>
+            </div>
+            <div class="jhs-image-viewer" style="position:fixed;top:430px;left:16px;width:180px;height:64px;z-index:9999999;">
+                <button type="button" class="jhs-btn jhs-image-viewer-close" id="probe-viewer-close">×</button>
+                <button type="button" class="jhs-btn jhs-image-viewer-nav jhs-image-viewer-prev" id="probe-viewer-prev" disabled>&lt;</button>
+            </div>
+            <div class="toastify jhs-toast jhs-toast--error" style="position:fixed;top:510px;left:16px;z-index:9999999;">
+                <span class="jhs-toast__message">提示消息</span>
+                <button type="button" class="toast-close" id="probe-toast-close">×</button>
+            </div>
+        `;
+        document.body.append(host);
+    }, ONE115_FOLDER_PICKER_STYLES);
+
+    try {
+        // Button variants & sm padding.
+        const primary = await readButtonStyles(page.locator("#probe-btn-primary"));
+        expect(primary.borderTopColor).toBe(tokens["--jhs-accent"]);
+        expect(primary.backgroundColor).toBe(tokens["--jhs-accent"]);
+        expect(primary.color).toBe(tokens["--jhs-accent-text-on"]);
+
+        const secondaryBtn = page.locator("#probe-btn-secondary");
+        const secondaryBase = await readButtonStyles(secondaryBtn);
+        expect(secondaryBase.borderTopColor).toBe(tokens["--jhs-border"]);
+        expect(secondaryBase.backgroundColor).toBe(tokens["--jhs-surface"]);
+        expect(secondaryBase.color).toBe(tokens["--jhs-text"]);
+        await secondaryBtn.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(secondaryBtn);
+            return { border: s.borderTopColor, bg: s.backgroundColor, color: s.color };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-surface-2"], color: tokens["--jhs-accent"] });
+
+        const ghostBtn = page.locator("#probe-btn-ghost");
+        const ghostBase = await readButtonStyles(ghostBtn);
+        expect(ghostBase.borderTopColor).toBe("rgba(0, 0, 0, 0)");
+        expect(ghostBase.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+        expect(ghostBase.color).toBe(tokens["--jhs-text-muted"]);
+        await ghostBtn.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(ghostBtn);
+            return { border: s.borderTopColor, bg: s.backgroundColor, color: s.color };
+        }).toEqual({ border: "rgba(0, 0, 0, 0)", bg: tokens["--jhs-surface-2"], color: tokens["--jhs-text"] });
+
+        expect((await readButtonStyles(page.locator("#probe-btn-sm"))).paddingLeft).toBe("8px");
+
+        // Selected aria-pressed="true" states (.jhs-subtitles and .jhs-115-fp__pin-toggle).
+        for (const selector of ["#probe-subtitle-pressed", "#probe-pin-toggle"]) {
+            const s = await readButtonStyles(page.locator(selector));
+            expect(s.borderTopColor, `${selector} border`).toBe(tokens["--jhs-accent"]);
+            expect(s.backgroundColor, `${selector} background`).toBe(tokens["--jhs-accent-tint"]);
+            expect(s.color, `${selector} color`).toBe(tokens["--jhs-accent"]);
+        }
+
+        // Active pressed states (.jhs-btn:active and .toast-close:active).
+        await withActivePress(page, secondaryBtn, async () => {
+            const s = await readButtonStyles(secondaryBtn);
+            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+        await withActivePress(page, page.locator("#probe-btn-primary"), async () => {
+            const s = await readButtonStyles(page.locator("#probe-btn-primary"));
+            expect(s.backgroundColor).toBe(tokens["--jhs-accent-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+
+        // Move retry busy disabled cursor.
+        expect((await readButtonStyles(page.locator("#probe-move-retry-busy"))).cursor).toBe("progress");
+
+        // Logger toggle & filter states.
+        const loggerToggle = page.locator("#probe-logger-toggle");
+        await loggerToggle.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(loggerToggle);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-hover"] });
+        await withActivePress(page, loggerToggle, async () => {
+            const s = await readButtonStyles(loggerToggle);
+            expect(s.backgroundColor).toBe(tokens["--jhs-accent-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+
+        const loggerFilter = page.locator("#probe-logger-filter");
+        await loggerFilter.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(loggerFilter);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-surface-2"] });
+        const loggerFilterActive = await readButtonStyles(page.locator("#probe-logger-filter-active"));
+        expect(loggerFilterActive.borderTopColor).toBe(tokens["--jhs-accent"]);
+        expect(loggerFilterActive.backgroundColor).toBe(tokens["--jhs-accent-tint"]);
+        await withActivePress(page, loggerFilter, async () => {
+            const s = await readButtonStyles(loggerFilter);
+            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+
+        // Folder picker 4 non-.jhs-btn buttons.
+        const crumbBtn = page.locator("#probe-crumb");
+        expect((await readButtonStyles(crumbBtn)).paddingLeft).toBe("8px");
+        await crumbBtn.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(crumbBtn);
+            return { bg: s.backgroundColor, border: s.borderTopColor };
+        }).toEqual({ bg: tokens["--jhs-surface-hover"], border: tokens["--jhs-border"] });
+        expect((await readButtonStyles(page.locator("#probe-crumb-current"))).color).toBe(tokens["--jhs-text"]);
+
+        const pinJump = page.locator("#probe-pin-jump");
+        expect((await readButtonStyles(pinJump)).paddingLeft).toBe("8px");
+        await pinJump.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(pinJump);
+            return { bg: s.backgroundColor, color: s.color };
+        }).toEqual({ bg: tokens["--jhs-surface-hover"], color: tokens["--jhs-accent"] });
+
+        const pinRemove = page.locator("#probe-pin-remove");
+        expect((await readButtonStyles(pinRemove)).borderLeftWidth).toBe("1px");
+        await pinRemove.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(pinRemove);
+            return { bg: s.backgroundColor, color: s.color };
+        }).toEqual({ bg: tokens["--jhs-danger-tint"], color: tokens["--jhs-danger-text"] });
+
+        const rowEnter = page.locator("#probe-row-enter");
+        expect((await readButtonStyles(rowEnter)).paddingLeft).toBe("8px");
+        await rowEnter.hover();
+        await expect.poll(async () => (await readButtonStyles(rowEnter)).color).toBe(tokens["--jhs-accent"]);
+
+        // Image viewer close/nav padding and disabled state.
+        const viewerClose = await readButtonStyles(page.locator("#probe-viewer-close"));
+        expect(viewerClose.paddingLeft).toBe("0px");
+        expect(viewerClose.paddingTop).toBe("0px");
+        const viewerPrev = await readButtonStyles(page.locator("#probe-viewer-prev"));
+        expect(viewerPrev.paddingLeft).toBe("0px");
+        expect(viewerPrev.cursor).toBe("default");
+        expect(viewerPrev.opacity).toBe("0.45");
+        expect(viewerPrev.backgroundColor).toBe(tokens["--jhs-overlay"]);
+
+        // Toast close hover and active states.
+        const toastClose = page.locator("#probe-toast-close");
+        const toastBaseBg = (await readButtonStyles(toastClose)).backgroundColor;
+        await toastClose.hover();
+        await expect.poll(async () => (await readButtonStyles(toastClose)).backgroundColor).not.toBe(toastBaseBg);
+        await withActivePress(page, toastClose, async () => {
+            const s = await readButtonStyles(toastClose);
+            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+    } finally {
+        await page.locator("#jhs-reset-audit-probes").evaluate((el) => el.remove());
+    }
+
+    assertZeroErrors();
+});
+
+test("mobile shared feedback UI probes keep reset-safe hover, active, and disabled states", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile", "mobile project verifies shared UI probes without desktop list");
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        realFeedback: true,
+        settingsSeed: buildSettingsBridgeSeed(),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+    await assertHostResetActive(page);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+
+    const tokens = await resolveTokenColors(page, [
+        "--jhs-accent",
+        "--jhs-accent-tint",
+        "--jhs-surface-2",
+        "--jhs-surface-hover",
+        "--jhs-overlay",
+    ]);
+
+    await page.evaluate(() => {
+        const host = document.createElement("div");
+        host.id = "jhs-mobile-ui-probes";
+        host.innerHTML = `
+            <div class="toastify jhs-toast jhs-toast--error" style="position:fixed;top:16px;left:16px;z-index:9999999;">
+                <span class="jhs-toast__message">提示消息</span>
+                <button type="button" class="toast-close" id="mobile-toast-close">×</button>
+            </div>
+            <div class="console-logger-container" style="right:16px;bottom:16px;">
+                <div class="console-logger-window" style="height:auto;width:300px;">
+                    <div class="console-logger-filters">
+                        <button type="button" class="console-logger-filter" id="mobile-logger-filter">警告</button>
+                        <button type="button" class="console-logger-filter active" id="mobile-logger-filter-active">全部</button>
+                    </div>
+                </div>
+            </div>
+            <div class="jhs-image-viewer" style="position:fixed;top:120px;left:16px;width:180px;height:64px;z-index:9999999;">
+                <button type="button" class="jhs-btn jhs-image-viewer-close" id="mobile-viewer-close">×</button>
+                <button type="button" class="jhs-btn jhs-image-viewer-nav jhs-image-viewer-prev" id="mobile-viewer-prev" disabled>&lt;</button>
+            </div>
+        `;
+        document.body.append(host);
+    });
+
+    try {
+        const toastClose = page.locator("#mobile-toast-close");
+        const toastBaseBg = (await readButtonStyles(toastClose)).backgroundColor;
+        await toastClose.hover();
+        await expect.poll(async () => (await readButtonStyles(toastClose)).backgroundColor).not.toBe(toastBaseBg);
+        await withActivePress(page, toastClose, async () => {
+            const s = await readButtonStyles(toastClose);
+            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+
+        const loggerFilter = page.locator("#mobile-logger-filter");
+        await loggerFilter.hover();
+        await expect.poll(async () => {
+            const s = await readButtonStyles(loggerFilter);
+            return { border: s.borderTopColor, bg: s.backgroundColor };
+        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-surface-2"] });
+        const activeFilter = await readButtonStyles(page.locator("#mobile-logger-filter-active"));
+        expect(activeFilter.borderTopColor).toBe(tokens["--jhs-accent"]);
+        expect(activeFilter.backgroundColor).toBe(tokens["--jhs-accent-tint"]);
+        await withActivePress(page, loggerFilter, async () => {
+            const s = await readButtonStyles(loggerFilter);
+            expect(s.backgroundColor).toBe(tokens["--jhs-surface-hover"]);
+            expect(s.boxShadow).not.toBe("none");
+        });
+
+        const viewerClose = await readButtonStyles(page.locator("#mobile-viewer-close"));
+        expect(viewerClose.paddingLeft).toBe("0px");
+        expect(viewerClose.paddingTop).toBe("0px");
+        const viewerPrev = await readButtonStyles(page.locator("#mobile-viewer-prev"));
+        expect(viewerPrev.paddingLeft).toBe("0px");
+        expect(viewerPrev.cursor).toBe("default");
+        expect(viewerPrev.opacity).toBe("0.45");
+        expect(viewerPrev.backgroundColor).toBe(tokens["--jhs-overlay"]);
+    } finally {
+        await page.locator("#jhs-mobile-ui-probes").evaluate((el) => el.remove());
+    }
 
     assertZeroErrors();
 });
