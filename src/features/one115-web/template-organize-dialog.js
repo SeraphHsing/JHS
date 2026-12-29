@@ -34,6 +34,12 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLE_ID = "jhs-115-web-template-org-style"
 export const DEFAULT_VERIFY_DELAYS_MS = Object.freeze([0, 800, 1600, 3200]);
 
 const MAX_VERIFY_SCAN_PAGES = 10;
+const MAX_CODE_LOOKUP_PAGES = 2;
+const CODE_LOOKUP_PAGE_LIMIT = 100;
+const CODE_FOLDER_TRUNCATED_CONFLICT_MSG = "目录项数较多，无法确认是否已有同名目录，请前往目标目录核对";
+const CODE_FOLDER_AMBIGUOUS_CONFLICT_MSG = "目标目录存在多个同名目录，无法确认复用目标，请前往目标目录核对";
+const CUSTOM_DIR_MISSING_HINT = "已启用「自定义目录」，请先点击选择目标目录，否则将自动回退";
+const RETRY_GUIDANCE_SUFFIX = "请点击「重试失败项」或重新选择目标目录";
 const TRANSIENT_MOVE_ERROR_CODES = new Set(["RATE_LIMITED", "TIMEOUT", "NETWORK_ERROR"]);
 const ACCOUNT_CHANGE_ERROR_CODES = new Set([
     "SUBMISSION_ACCOUNT_CHANGED",
@@ -46,6 +52,9 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
     display: flex;
     flex-direction: column;
     gap: var(--jhs-space-3);
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
     padding: var(--jhs-space-3) var(--jhs-space-4);
     background: var(--jhs-surface);
     color: var(--jhs-text);
@@ -57,9 +66,18 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
 }
 .jhs-115-torg__header {
     display: flex;
+    flex: 0 0 auto;
     align-items: center;
     justify-content: space-between;
     gap: var(--jhs-space-2);
+}
+.jhs-115-torg__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--jhs-space-3);
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
 }
 .jhs-115-torg__title {
     margin: 0;
@@ -74,6 +92,15 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
     border: 1px solid var(--jhs-border);
     border-radius: var(--jhs-radius-sm);
     background: var(--jhs-surface-2);
+}
+.jhs-115-torg__order-details {
+    display: block;
+}
+.jhs-115-torg__order-details > .jhs-115-torg__section-title {
+    cursor: pointer;
+}
+.jhs-115-torg__order-details[open] > .jhs-115-torg__order-list {
+    margin-top: var(--jhs-space-2);
 }
 .jhs-115-torg__section-title {
     margin: 0;
@@ -123,6 +150,18 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.jhs-115-torg__hint--error {
+    flex: 1 0 100%;
+    color: var(--jhs-danger-text);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
+.jhs-115-torg__fallback-hint {
+    margin-top: 2px;
+    color: var(--jhs-warning-text);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
 .jhs-115-torg__switches {
     display: flex;
     flex-wrap: wrap;
@@ -136,8 +175,9 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
     cursor: pointer;
 }
 .jhs-115-torg__table-wrap {
+    flex: 1 1 auto;
+    min-height: 140px;
     overflow: auto;
-    max-height: 320px;
     border: 1px solid var(--jhs-border);
     border-radius: var(--jhs-radius-xs);
     background: var(--jhs-surface);
@@ -175,6 +215,7 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
     color: var(--jhs-warning-text);
 }
 .jhs-115-torg__status {
+    flex: 0 0 auto;
     min-height: 1.4em;
     color: var(--jhs-text-muted);
     font-size: var(--jhs-font-size-xs);
@@ -185,6 +226,7 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
 }
 .jhs-115-torg__footer {
     display: flex;
+    flex: 0 0 auto;
     align-items: center;
     justify-content: flex-end;
     flex-wrap: wrap;
@@ -324,6 +366,214 @@ export function formatSafeError(error, fallback = "操作失败") {
         : (typeof error === "string" ? error : fallback);
     const cleaned = redactSensitiveXmlTags(String(raw || fallback)).trim();
     return cleaned || fallback;
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isFolderExistsConflictError(error) {
+    if (readErrorCode(error) === "TASK_EXISTS") return true;
+    const text = formatSafeError(error, "");
+    return /该目录名称已存在|目录已存在|名称已存在|文件夹已存在/.test(text);
+}
+
+/** @param {any} entry @returns {string} */
+function formatFallbackHint(entry) {
+    if (!entry?.fallbackFrom) return "";
+    if (entry.fallbackFrom === "code" && entry.fallbackReason === "missing-code") {
+        return entry.mode === "original"
+            ? "未识别到番号，已回退原位置"
+            : "未识别到番号，已回退";
+    }
+    if (entry.fallbackFrom === "actor" && entry.fallbackReason === "actor-detect-disabled") {
+        return "未开启「启用演员文件夹识别」，已回退";
+    }
+    if (entry.fallbackFrom === "actor" && entry.fallbackReason === "no-strong-actor-match") {
+        return "未匹配演员目录，已回退";
+    }
+    if (entry.fallbackFrom === "custom" && entry.fallbackReason === "missing-custom-dir") {
+        return "未选择自定义目录，已回退";
+    }
+    return "";
+}
+
+/**
+ * Read-only lookup for an existing folder with matching name under `sourceFolderId`.
+ * Prefers `offline.searchFolders` (verifies `parentFolderId`); falls back to
+ * `offline.listDirectory` (verifies `isFolder === true`, since listDirectory omits `parentFolderId`).
+ * @param {any} offline
+ * @param {string} sourceFolderId
+ * @param {string} folderName
+ * @param {{ scope?: any, maxPages?: number, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ folderId: string, truncated: boolean, ambiguous?: boolean, unavailable?: boolean, aborted?: boolean }>}
+ */
+async function lookupExistingCodeFolder(offline, sourceFolderId, folderName, options = {}) {
+    const normalizedSourceId = String(sourceFolderId ?? "0").trim() || "0";
+    const targetName = String(folderName ?? "").trim();
+    const targetLower = targetName.toLowerCase();
+    const maxPages = Math.max(1, Math.trunc(Number(options.maxPages) || MAX_CODE_LOOKUP_PAGES));
+    if (!targetLower) return { folderId: "", truncated: false };
+    if (options.signal?.aborted) return { folderId: "", truncated: false, aborted: true };
+
+    const useSearch = typeof offline?.searchFolders === "function";
+    const useList = !useSearch && typeof offline?.listDirectory === "function";
+    if (!useSearch && !useList) return { folderId: "", truncated: false, unavailable: true };
+
+    /** @type {Set<string>} */
+    const matchedIds = new Set();
+    let offset = 0;
+
+    for (let page = 0; page < maxPages; page += 1) {
+        if (options.signal?.aborted) return { folderId: "", truncated: false, aborted: true };
+        const res = useSearch
+            ? await offline.searchFolders("one115", targetName, {
+                cid: normalizedSourceId,
+                offset,
+                limit: CODE_LOOKUP_PAGE_LIMIT,
+                scope: options.scope,
+                ...(options.signal ? { signal: options.signal } : {}),
+            })
+            : await offline.listDirectory("one115", normalizedSourceId, {
+                offset,
+                limit: CODE_LOOKUP_PAGE_LIMIT,
+                scope: options.scope,
+                ...(options.signal ? { signal: options.signal } : {}),
+            });
+        if (options.signal?.aborted) return { folderId: "", truncated: false, aborted: true };
+        const items = Array.isArray(res?.items) ? res.items : [];
+        for (const item of items) {
+            if (!item || typeof item !== "object") continue;
+            const nameLower = String(item.name ?? "").trim().toLowerCase();
+            if (nameLower !== targetLower) continue;
+            if (useSearch) {
+                if (String(item.parentFolderId ?? "").trim() !== normalizedSourceId) continue;
+            } else if (item.isFolder !== true) {
+                continue;
+            }
+            const candidateId = String(item.folderId ?? item.cid ?? "").trim();
+            if (candidateId) matchedIds.add(candidateId);
+        }
+        if (matchedIds.size > 1) {
+            return { folderId: "", truncated: false, ambiguous: true };
+        }
+        if (!res?.hasMore) {
+            return { folderId: matchedIds.size === 1 ? [...matchedIds][0] : "", truncated: false };
+        }
+        if (!items.length) {
+            return { folderId: matchedIds.size === 1 ? [...matchedIds][0] : "", truncated: true };
+        }
+        const nextOffset = Number(res.nextOffset);
+        offset = Number.isFinite(nextOffset) && nextOffset > offset ? nextOffset : offset + items.length;
+    }
+
+    return { folderId: matchedIds.size === 1 ? [...matchedIds][0] : "", truncated: true };
+}
+
+/**
+ * Reuse an existing code folder (batch cache first, then bounded read-only lookup) or create it once.
+ * Never passes `retryCount` to `createFolder` (remains locked to 0 in adapter).
+ * @param {any} offline
+ * @param {string} sourceFolderId
+ * @param {string} folderName
+ * @param {{ cache: Map<string, string>, expectedAccountId?: string, scope?: any, signal?: AbortSignal }} options
+ * @returns {Promise<{ folderId: string, error?: string, truncatedConflict?: boolean, ambiguousConflict?: boolean, aborted?: boolean }>}
+ */
+async function resolveOrCreateCodeFolder(offline, sourceFolderId, folderName, options) {
+    const normalizedSourceId = String(sourceFolderId ?? "0").trim() || "0";
+    const normalizedName = String(folderName ?? "").trim();
+    const cacheKey = `${normalizedSourceId}\0${normalizedName.toLowerCase()}`;
+    const cachedId = options.cache.get(cacheKey);
+    if (cachedId) return { folderId: cachedId };
+    if (options.signal?.aborted) return { folderId: "", aborted: true };
+
+    /** @type {{ folderId: string, truncated: boolean, ambiguous?: boolean, unavailable?: boolean, aborted?: boolean }} */
+    let lookup;
+    try {
+        lookup = await lookupExistingCodeFolder(offline, normalizedSourceId, normalizedName, {
+            scope: options.scope,
+            maxPages: MAX_CODE_LOOKUP_PAGES,
+            signal: options.signal,
+        });
+    } catch (lookupError) {
+        if (isAccountOrAuthError(lookupError)) throw lookupError;
+        if (options.signal?.aborted) return { folderId: "", aborted: true };
+        throw lookupError;
+    }
+    if (lookup.aborted || options.signal?.aborted) {
+        return { folderId: "", aborted: true };
+    }
+    if (lookup.ambiguous) {
+        return {
+            folderId: "",
+            error: CODE_FOLDER_AMBIGUOUS_CONFLICT_MSG,
+            ambiguousConflict: true,
+        };
+    }
+    if (lookup.folderId) {
+        options.cache.set(cacheKey, lookup.folderId);
+        return { folderId: lookup.folderId };
+    }
+    if (options.signal?.aborted) return { folderId: "", aborted: true };
+
+    const createCtx = {
+        ...(options.expectedAccountId ? { expectedAccountId: options.expectedAccountId } : {}),
+        scope: options.scope,
+    };
+    try {
+        const created = await offline.createFolder("one115", normalizedName, normalizedSourceId, createCtx);
+        const createdId = String(created?.folderId ?? "").trim();
+        if (createdId) {
+            options.cache.set(cacheKey, createdId);
+        }
+        return { folderId: createdId };
+    } catch (error) {
+        if (isAccountOrAuthError(error)) throw error;
+        if (options.signal?.aborted) return { folderId: "", aborted: true };
+        if (!isFolderExistsConflictError(error)) {
+            throw error;
+        }
+        const rawMsg = formatSafeError(error, "创建同名目录冲突");
+        /** @type {{ folderId: string, truncated: boolean, ambiguous?: boolean, unavailable?: boolean, aborted?: boolean }} */
+        let recheck;
+        try {
+            recheck = await lookupExistingCodeFolder(offline, normalizedSourceId, normalizedName, {
+                scope: options.scope,
+                maxPages: 1,
+                signal: options.signal,
+            });
+        } catch (recheckError) {
+            if (isAccountOrAuthError(recheckError)) throw recheckError;
+            if (options.signal?.aborted) return { folderId: "", aborted: true };
+            const recheckMsg = formatSafeError(recheckError, "回查同名目录失败");
+            return {
+                folderId: "",
+                error: `${rawMsg}（回查失败：${recheckMsg}）`,
+            };
+        }
+        if (recheck.aborted || options.signal?.aborted) {
+            return { folderId: "", aborted: true };
+        }
+        if (recheck.folderId) {
+            options.cache.set(cacheKey, recheck.folderId);
+            return { folderId: recheck.folderId };
+        }
+        if (recheck.ambiguous) {
+            return {
+                folderId: "",
+                error: `${rawMsg}；${CODE_FOLDER_AMBIGUOUS_CONFLICT_MSG}`,
+                ambiguousConflict: true,
+            };
+        }
+        if (lookup.truncated || recheck.truncated) {
+            return {
+                folderId: "",
+                error: `${rawMsg}；${CODE_FOLDER_TRUNCATED_CONFLICT_MSG}`,
+                truncatedConflict: true,
+            };
+        }
+        return {
+            folderId: "",
+            error: `${rawMsg}（未查到唯一同名目录，请前往目标目录核对或重试）`,
+        };
+    }
 }
 
 /** @param {unknown} item @returns {string} */
@@ -880,6 +1130,9 @@ export function open115TemplateOrganizeDialog(options) {
 
     const root = document.createElement("div");
     root.className = "jhs-115-torg jhs-ui";
+    root.style.height = "100%";
+    root.style.minHeight = "0";
+    root.style.overflow = "hidden";
 
     const header = document.createElement("div");
     header.className = "jhs-115-torg__header";
@@ -888,11 +1141,17 @@ export function open115TemplateOrganizeDialog(options) {
     title.textContent = "按模板整理（5 模式）";
     header.append(title);
 
-    const orderSection = document.createElement("section");
-    orderSection.className = "jhs-115-torg__section";
-    const orderTitle = document.createElement("h4");
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "jhs-115-torg__body";
+    bodyEl.style.flex = "1 1 auto";
+    bodyEl.style.minHeight = "0";
+    bodyEl.style.overflowY = "auto";
+
+    const orderSection = document.createElement("details");
+    orderSection.className = "jhs-115-torg__section jhs-115-torg__order-details";
+    const orderTitle = document.createElement("summary");
     orderTitle.className = "jhs-115-torg__section-title";
-    orderTitle.textContent = "模式优先级（越靠前优先命中，无法执行时自动回退）";
+    orderTitle.textContent = "模式优先级（点击展开调整，无法执行时自动回退）";
     const orderList = document.createElement("ol");
     orderList.className = "jhs-115-torg__order-list";
     orderSection.append(orderTitle, orderList);
@@ -911,7 +1170,12 @@ export function open115TemplateOrganizeDialog(options) {
     pickDirBtn.className = "jhs-btn";
     pickDirBtn.setAttribute("data-jhs-org-pick-dir", "true");
     pickDirBtn.textContent = "选择…";
-    dirRow.append(dirLabel, dirValue, pickDirBtn);
+    const customDirHint = document.createElement("div");
+    customDirHint.className = "jhs-115-torg__hint--error";
+    customDirHint.setAttribute("data-jhs-org-custom-dir-hint", "true");
+    customDirHint.textContent = CUSTOM_DIR_MISSING_HINT;
+    customDirHint.hidden = true;
+    dirRow.append(dirLabel, dirValue, pickDirBtn, customDirHint);
 
     const switchRow = document.createElement("div");
     switchRow.className = "jhs-115-torg__switches";
@@ -954,9 +1218,11 @@ export function open115TemplateOrganizeDialog(options) {
 
     const statusEl = document.createElement("div");
     statusEl.className = "jhs-115-torg__status";
+    statusEl.style.flex = "0 0 auto";
 
     const footer = document.createElement("div");
     footer.className = "jhs-115-torg__footer";
+    footer.style.flex = "0 0 auto";
     const abortBtn = document.createElement("button");
     abortBtn.type = "button";
     abortBtn.className = "jhs-btn";
@@ -966,7 +1232,7 @@ export function open115TemplateOrganizeDialog(options) {
     retryBtn.type = "button";
     retryBtn.className = "jhs-btn";
     retryBtn.setAttribute("data-jhs-org-retry", "true");
-    retryBtn.textContent = "重试未完成项";
+    retryBtn.textContent = "重试失败项";
     retryBtn.hidden = true;
     const runBtn = document.createElement("button");
     runBtn.type = "button";
@@ -979,7 +1245,8 @@ export function open115TemplateOrganizeDialog(options) {
     closeBtn.textContent = "关闭";
     footer.append(abortBtn, retryBtn, runBtn, closeBtn);
 
-    root.append(header, orderSection, configSection, tableWrap, statusEl, footer);
+    bodyEl.append(orderSection, configSection, tableWrap);
+    root.append(header, bodyEl, statusEl, footer);
 
     /** @param {string} message @param {boolean} [isError] */
     const setStatus = (message, isError = false) => {
@@ -1000,7 +1267,12 @@ export function open115TemplateOrganizeDialog(options) {
         }
     };
 
+    const updateCustomDirHint = () => {
+        customDirHint.hidden = !(order.includes("custom") && !targetDir && !targetFolderId);
+    };
+
     const renderPlan = () => {
+        updateCustomDirHint();
         currentPlan = planTemplateOrganize(items, {
             order,
             targetDir,
@@ -1034,6 +1306,13 @@ export function open115TemplateOrganizeDialog(options) {
                 : "jhs-115-torg__badge";
             badge.textContent = entry.sourceLabel;
             tdSource.append(badge);
+            const fallbackHint = formatFallbackHint(entry);
+            if (fallbackHint) {
+                const hintEl = document.createElement("div");
+                hintEl.className = "jhs-115-torg__fallback-hint";
+                hintEl.textContent = fallbackHint;
+                tdSource.append(hintEl);
+            }
 
             const tdTarget = document.createElement("td");
             tdTarget.textContent = entry.targetPath;
@@ -1149,6 +1428,8 @@ export function open115TemplateOrganizeDialog(options) {
         const succeeded = [];
         /** @type {any[]} */
         const failed = [];
+        /** @type {Map<string, string>} */
+        const codeFolderCache = new Map();
         /** @type {"" | "aborted" | "account-changed" | "auth-required"} */
         let stoppedReason = "";
         let stopMessage = "";
@@ -1246,11 +1527,30 @@ export function open115TemplateOrganizeDialog(options) {
 
                     let destFolderId = entry.targetFolderId;
                     if (entry.mode === "code" && !destFolderId) {
-                        const created = await offline.createFolder("one115", entry.targetName || entry.code, sourceFolderId, {
-                            ...(expectedAccountId ? { expectedAccountId } : {}),
-                            scope: dialogScope,
-                        });
-                        destFolderId = String(created?.folderId ?? "").trim();
+                        const folderResult = await resolveOrCreateCodeFolder(
+                            offline,
+                            sourceFolderId,
+                            entry.targetName || entry.code,
+                            { cache: codeFolderCache, expectedAccountId, scope: dialogScope, signal },
+                        );
+                        if (folderResult.aborted || signal.aborted) {
+                            stoppedReason = "aborted";
+                            stopMessage = "已中止剩余整理任务";
+                            failed.push({ ...entry, error: stopMessage });
+                            rowStatuses.set(entry.itemId, stopMessage);
+                            break;
+                        }
+                        if (folderResult.error) {
+                            failed.push({
+                                ...entry,
+                                error: folderResult.error,
+                                ...(folderResult.truncatedConflict ? { truncatedConflict: true } : {}),
+                                ...(folderResult.ambiguousConflict ? { ambiguousConflict: true } : {}),
+                            });
+                            rowStatuses.set(entry.itemId, folderResult.error);
+                            continue;
+                        }
+                        destFolderId = folderResult.folderId;
                     } else if (entry.mode === "custom" && !destFolderId && entry.targetName) {
                         if (typeof offline.ensureFolderPath === "function") {
                             const resolved = await offline.ensureFolderPath("one115", entry.targetName, {
@@ -1370,16 +1670,26 @@ export function open115TemplateOrganizeDialog(options) {
                     succeeded.push(entry);
                 } catch (error) {
                     const stopKind = isAccountOrAuthError(error);
-                    const safeMsg = formatSafeError(error, "整理失败");
-                    failed.push({ ...entry, error: safeMsg });
-                    rowStatuses.set(entry.itemId, safeMsg);
                     if (stopKind) {
+                        const safeMsg = formatSafeError(error, "整理失败");
+                        failed.push({ ...entry, error: safeMsg });
+                        rowStatuses.set(entry.itemId, safeMsg);
                         stoppedReason = /** @type {any} */ (stopKind);
                         stopMessage = stopKind === "account-changed"
                             ? "115 账号已切换，已立即停止后续整理"
                             : "115 登录态已失效，已立即停止后续整理";
                         break;
                     }
+                    if (signal.aborted) {
+                        stoppedReason = "aborted";
+                        stopMessage = "已中止剩余整理任务";
+                        failed.push({ ...entry, error: stopMessage });
+                        rowStatuses.set(entry.itemId, stopMessage);
+                        break;
+                    }
+                    const safeMsg = formatSafeError(error, "整理失败");
+                    failed.push({ ...entry, error: safeMsg });
+                    rowStatuses.set(entry.itemId, safeMsg);
                 }
             }
         } finally {
@@ -1393,7 +1703,22 @@ export function open115TemplateOrganizeDialog(options) {
             if (stopMessage) {
                 setStatus(stopMessage, true);
             } else if (failed.length > 0) {
-                setStatus(`完成 ${succeeded.length} 项，未完成 ${failed.length} 项`, true);
+                const hasTruncatedConflict = failed.some((item) => item?.truncatedConflict);
+                const hasAmbiguousConflict = failed.some((item) => item?.ambiguousConflict);
+                const otherFailures = failed.filter((item) => !item?.truncatedConflict && !item?.ambiguousConflict);
+                /** @type {string[]} */
+                const summaryParts = [];
+                if (hasTruncatedConflict) summaryParts.push(CODE_FOLDER_TRUNCATED_CONFLICT_MSG);
+                if (hasAmbiguousConflict) summaryParts.push(CODE_FOLDER_AMBIGUOUS_CONFLICT_MSG);
+                if (otherFailures.length > 0) {
+                    if (summaryParts.length > 0) {
+                        summaryParts.push(`其余失败项${RETRY_GUIDANCE_SUFFIX}`);
+                    } else {
+                        const firstReason = formatSafeError(otherFailures[0]?.error, "操作失败");
+                        summaryParts.push(`${firstReason}。${RETRY_GUIDANCE_SUFFIX}`);
+                    }
+                }
+                setStatus(`完成 ${succeeded.length} 项，未完成 ${failed.length} 项：${summaryParts.join("；")}`, true);
             } else {
                 setStatus(`整理完成，共 ${succeeded.length} 项`);
             }
@@ -1438,7 +1763,7 @@ export function open115TemplateOrganizeDialog(options) {
             content: jquery(root),
             root,
             area: ui?.getDialogArea ? ui.getDialogArea("lg") : ["760px", "640px"],
-            ui,
+            ui: { body: "table" },
             success: () => {
                 root.style.display = "";
             },

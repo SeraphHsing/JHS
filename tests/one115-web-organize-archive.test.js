@@ -1271,3 +1271,872 @@ describe("organize and archive edge-case regressions", () => {
         expect(actorDialog.close).not.toHaveBeenCalled();
     });
 });
+
+describe("template-organize-dialog: 同番号建夹复用、大目录查重、底栏固定与引导", () => {
+    it("同批 4 条同番号仅建夹 1 次并全部移入同一目录", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [
+                { fileId: "m1", folderId: "10", name: "SSIS-001-cd1.mp4", isFolder: false },
+                { fileId: "m2", folderId: "10", name: "SSIS-001-cd2.mp4", isFolder: false },
+                { fileId: "m3", folderId: "10", name: "ssis-001-cd3.mp4", isFolder: false },
+                { fileId: "m4", folderId: "10", name: "SSIS-001-cd4.mp4", isFolder: false },
+            ],
+        };
+        const offline = {
+            ...createOfflineStub("acct-1", dirs),
+            searchFolders: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, total: 0 })),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                { id: "m1", fileId: "m1", folderId: "10", isFolder: false, name: "SSIS-001-cd1.mp4", code: "SSIS-001", parentFolderId: "10" },
+                { id: "m2", fileId: "m2", folderId: "10", isFolder: false, name: "SSIS-001-cd2.mp4", code: "SSIS-001", parentFolderId: "10" },
+                { id: "m3", fileId: "m3", folderId: "10", isFolder: false, name: "ssis-001-cd3.mp4", code: "ssis-001", parentFolderId: "10" },
+                { id: "m4", fileId: "m4", folderId: "10", isFolder: false, name: "SSIS-001-cd4.mp4", code: "SSIS-001", parentFolderId: "10" },
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(4);
+        expect(res.failed).toHaveLength(0);
+        expect(offline.searchFolders).toHaveBeenCalledTimes(1);
+        expect(offline.searchFolders).toHaveBeenCalledWith(
+            "one115",
+            "SSIS-001",
+            expect.objectContaining({ cid: "10", offset: 0, limit: 100 }),
+        );
+        expect(offline.createFolder).toHaveBeenCalledTimes(1);
+        const targetIds = new Set(offline.moveItems.mock.calls.map((call) => call[2]));
+        expect(targetIds.size).toBe(1);
+    });
+
+    it("优先使用 searchFolders 按父目录复检复用已有同名番号夹并忽略其他父目录同名夹", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [{ fileId: "s1", folderId: "10", name: "MIDV-123.mp4", isFolder: false }],
+            "888": [],
+        };
+        const offline = {
+            ...createOfflineStub("acct-1", dirs),
+            searchFolders: vi.fn(async () => ({
+                items: [
+                    { folderId: "777", parentFolderId: "99", name: "MIDV-123" },
+                    { folderId: "888", parentFolderId: "10", name: "midv-123" },
+                ],
+                hasMore: false,
+                nextOffset: 2,
+                total: 2,
+            })),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "s1", fileId: "s1", folderId: "10", isFolder: false, name: "MIDV-123.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(1);
+        expect(offline.createFolder).not.toHaveBeenCalled();
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["s1"], "888", expect.anything());
+    });
+
+    it("无 searchFolders 的替身下退化调用 listDirectory，忽略同名文件并直接复用已有同名夹", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [
+                { fileId: "f1", folderId: "10", name: "ABW-200.mp4", isFolder: false },
+                { fileId: "f2", folderId: "10", name: "ABW-200", isFolder: false },
+                { fileId: "", folderId: "555", name: "abw-200", isFolder: true },
+            ],
+            "555": [],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "f1", fileId: "f1", folderId: "10", isFolder: false, name: "ABW-200.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(1);
+        expect(offline.listDirectory).toHaveBeenCalledWith("one115", "10", expect.objectContaining({ offset: 0, limit: 100 }));
+        expect(offline.createFolder).not.toHaveBeenCalled();
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["f1"], "555", expect.anything());
+    });
+
+    it("大目录截断下限制查重最多 2 页，建夹报已存在冲突后回查复用唯一同名夹", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [{ fileId: "b1", folderId: "10", name: "SSNI-266.mp4", isFolder: false }],
+            "666": [],
+        };
+        let searchCount = 0;
+        const offline = {
+            ...createOfflineStub("acct-1", dirs),
+            searchFolders: vi.fn(async (integrationId, keyword, opts) => {
+                void integrationId;
+                void keyword;
+                searchCount += 1;
+                if (searchCount <= 2) {
+                    return {
+                        items: Array.from({ length: 100 }, (_, i) => ({
+                            folderId: `10${searchCount}${i}`,
+                            parentFolderId: "10",
+                            name: `OTHER-${searchCount}-${i}`,
+                        })),
+                        hasMore: true,
+                        nextOffset: Number(opts?.offset || 0) + 100,
+                        total: 8606,
+                    };
+                }
+                return {
+                    items: [{ folderId: "666", parentFolderId: "10", name: "SSNI-266" }],
+                    hasMore: false,
+                    nextOffset: 1,
+                    total: 1,
+                };
+            }),
+            createFolder: vi.fn(async () => {
+                const err = Object.assign(new Error("该目录名称已存在。"), { code: "TASK_EXISTS" });
+                throw err;
+            }),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "b1", fileId: "b1", folderId: "10", isFolder: false, name: "SSNI-266.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(1);
+        expect(res.failed).toHaveLength(0);
+        expect(offline.searchFolders).toHaveBeenCalledTimes(3);
+        expect(offline.createFolder).toHaveBeenCalledTimes(1);
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["b1"], "666", expect.anything());
+    });
+
+    it("大目录截断且冲突回查仍无法确认时保留原报错并在行状态与底栏明示核对引导", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [{ fileId: "b2", folderId: "10", name: "STARS-100.mp4", isFolder: false }],
+        };
+        const offline = {
+            ...createOfflineStub("acct-1", dirs),
+            searchFolders: vi.fn(async (integrationId, keyword, opts) => {
+                void integrationId;
+                void keyword;
+                const offset = Number(opts?.offset || 0);
+                return {
+                    items: Array.from({ length: 100 }, (_, i) => ({
+                        folderId: `20${offset}${i}`,
+                        parentFolderId: "10",
+                        name: `OTHER-${offset}-${i}`,
+                    })),
+                    hasMore: true,
+                    nextOffset: offset + 100,
+                    total: 8606,
+                };
+            }),
+            createFolder: vi.fn(async () => {
+                const err = Object.assign(new Error("该目录名称已存在。"), { code: "TASK_EXISTS" });
+                throw err;
+            }),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "b2", fileId: "b2", folderId: "10", isFolder: false, name: "STARS-100.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(0);
+        expect(res.failed).toHaveLength(1);
+        expect(offline.searchFolders).toHaveBeenCalledTimes(3);
+        expect(offline.createFolder).toHaveBeenCalledTimes(1);
+        const guidance = "目录项数较多，无法确认是否已有同名目录，请前往目标目录核对";
+        expect(res.failed[0].error).toContain("该目录名称已存在。");
+        expect(res.failed[0].error).toContain(guidance);
+        const rowText = handle.root.querySelector('[data-jhs-org-row="b2"]')?.textContent || "";
+        const statusText = handle.root.querySelector(".jhs-115-torg__status")?.textContent || "";
+        expect(rowText).toContain(guidance);
+        expect(statusText).toContain(guidance);
+    });
+
+    it("弹窗传字面量 ui:{body:table}、固定底栏且模式优先级包入默认折叠 details", () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        const offline = createOfflineStub("acct-1", { "10": [] });
+        const fakeJq = (el) => ({ jquery: "test", 0: el, closest: () => null });
+        const uiService = {
+            getDialogArea: vi.fn(() => ["900px", "680px"]),
+            extraInternalFlag: "must-not-spread",
+        };
+        /** @type {any[]} */
+        const opens = [];
+        const dialogMock = {
+            open: vi.fn((opts) => {
+                opens.push(opts);
+                opts.success?.(opts.content[0], 7);
+                return 7;
+            }),
+            close: vi.fn(),
+        };
+
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            dialog: dialogMock,
+            ui: uiService,
+            jquery: fakeJq,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [],
+        });
+        cleanups.push(() => handle.close());
+
+        expect(opens).toHaveLength(1);
+        expect(opens[0].ui.body).toBe("table");
+        expect(opens[0].ui.extraInternalFlag).toBeUndefined();
+
+        const details = handle.root.querySelector("details");
+        expect(details).not.toBeNull();
+        expect(details?.hasAttribute("open")).toBe(false);
+        expect(details?.querySelector("summary")?.textContent).toContain("模式优先级");
+
+        expect(handle.root.style.height).toBe("100%");
+        expect(handle.root.style.minHeight).toBe("0");
+        expect(handle.root.style.overflow).toBe("hidden");
+        const body = /** @type {HTMLElement | null} */ (handle.root.querySelector(".jhs-115-torg__body"));
+        const status = /** @type {HTMLElement | null} */ (handle.root.querySelector(".jhs-115-torg__status"));
+        const footer = /** @type {HTMLElement | null} */ (handle.root.querySelector(".jhs-115-torg__footer"));
+        expect(body?.style.flex).toBe("1 1 auto");
+        expect(body?.style.minHeight).toBe("0");
+        expect(body?.style.overflowY).toBe("auto");
+        expect(status?.style.flex).toBe("0 0 auto");
+        expect(footer?.style.flex).toBe("0 0 auto");
+    });
+
+    it("明示自定义目录未选、缺番号/缺演员回退原因与失败重试指引", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "actor", "custom", "original", "strip"],
+            enable115OrgActorDetect: true,
+        });
+        const openFolderPicker = vi.fn(async () => ({
+            folderId: "900",
+            name: "整理目标",
+            path: "/整理目标",
+        }));
+        const offline = {
+            ...createOfflineStub("acct-1", {
+                "10": [
+                    { fileId: "n1", folderId: "10", name: "无番号视频.mp4", isFolder: false },
+                ],
+            }),
+            searchFolders: vi.fn(async () => {
+                throw new Error("目标目录读取异常");
+            }),
+        };
+
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            openFolderPicker,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                { id: "n1", fileId: "n1", folderId: "10", isFolder: false, name: "无番号视频.mp4", parentFolderId: "10" },
+                { id: "n2", fileId: "n2", folderId: "10", isFolder: false, name: "SSIS-777.mp4", parentFolderId: "10" },
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        const customHint = /** @type {HTMLElement | null} */ (handle.root.querySelector("[data-jhs-org-custom-dir-hint]"));
+        expect(customHint).not.toBeNull();
+        expect(customHint?.hidden).toBe(false);
+        expect(customHint?.textContent).toContain("已启用「自定义目录」，请先点击选择目标目录，否则将自动回退");
+
+        const noCodeRowText = handle.root.querySelector('[data-jhs-org-row="n1"]')?.textContent || "";
+        expect(noCodeRowText).toContain("未识别到番号，已回退原位置");
+
+        // 切换为 actor 优先且无强匹配演员目录
+        bridge.patchWritable({ oneOneFiveOrgOrder: ["actor", "original", "code", "custom", "strip"] });
+        const handleActor = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "a1", fileId: "a1", folderId: "10", isFolder: false, name: "SSIS-778.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handleActor.close());
+        const actorRowText = handleActor.root.querySelector('[data-jhs-org-row="a1"]')?.textContent || "";
+        expect(actorRowText).toContain("未匹配演员目录，已回退");
+
+        // 选目录后标红提示消失
+        /** @type {HTMLButtonElement} */ (handle.root.querySelector("[data-jhs-org-pick-dir]")).click();
+        await flushMicrotasks();
+        expect(customHint?.hidden).toBe(true);
+
+        // 普通失败时底栏汇总失败原因与重试指引
+        const failRes = await handle.runExecution();
+        expect(failRes.failed).toHaveLength(1);
+        const retryBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector("[data-jhs-org-retry]"));
+        expect(retryBtn?.textContent).toBe("重试失败项");
+        const statusText = handle.root.querySelector(".jhs-115-torg__status")?.textContent || "";
+        expect(statusText).toContain("目标目录读取异常");
+        expect(statusText).toContain("点击「重试失败项」或重新选择目标目录");
+    });
+
+    it("非截断冲突回查区分空结果、回查异常与多重同名且不误报目录项数较多", async () => {
+        const makeHandle = (offline, itemId, code) => {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+            bridge.patchWritable({
+                oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+                enable115OrgKeepCode: true,
+            });
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{ id: itemId, fileId: itemId, folderId: "10", isFolder: false, name: `${code}.mp4`, code, parentFolderId: "10" }],
+            });
+            cleanups.push(() => handle.close());
+            return handle;
+        };
+
+        // 1. 非截断冲突且回查为空
+        let calls1 = 0;
+        const offlineEmpty = {
+            ...createOfflineStub("acct-1", { "10": [{ fileId: "e1", folderId: "10", name: "AAA-101.mp4", isFolder: false }] }),
+            searchFolders: vi.fn(async () => {
+                calls1 += 1;
+                return { items: [], hasMore: false, nextOffset: 0, total: 0 };
+            }),
+            createFolder: vi.fn(async () => { throw Object.assign(new Error("该目录名称已存在。"), { code: "TASK_EXISTS" }); }),
+        };
+        const h1 = makeHandle(offlineEmpty, "e1", "AAA-101");
+        const r1 = await h1.runExecution();
+        expect(calls1).toBe(2);
+        expect(r1.failed[0].truncatedConflict).toBeUndefined();
+        expect(r1.failed[0].error).toContain("该目录名称已存在。");
+        expect(r1.failed[0].error).not.toContain("目录项数较多");
+        expect(h1.root.querySelector(".jhs-115-torg__status")?.textContent || "").not.toContain("目录项数较多");
+
+        // 2. 非截断冲突且回查抛异常
+        let calls2 = 0;
+        const offlineErr = {
+            ...createOfflineStub("acct-1", { "10": [{ fileId: "e2", folderId: "10", name: "AAA-102.mp4", isFolder: false }] }),
+            searchFolders: vi.fn(async () => {
+                calls2 += 1;
+                if (calls2 === 1) return { items: [], hasMore: false, nextOffset: 0, total: 0 };
+                throw Object.assign(new Error("502 Bad Gateway"), { code: "NETWORK_ERROR" });
+            }),
+            createFolder: vi.fn(async () => { throw Object.assign(new Error("该目录名称已存在。"), { code: "TASK_EXISTS" }); }),
+        };
+        const h2 = makeHandle(offlineErr, "e2", "AAA-102");
+        const r2 = await h2.runExecution();
+        expect(r2.failed[0].truncatedConflict).toBeUndefined();
+        expect(r2.failed[0].error).toContain("502 Bad Gateway");
+        expect(r2.failed[0].error).not.toContain("目录项数较多");
+        expect(h2.root.querySelector(".jhs-115-torg__status")?.textContent || "").toContain("502 Bad Gateway");
+
+        // 3. 冲突回查命中多重同名目录
+        let calls3 = 0;
+        const offlineAmbRecheck = {
+            ...createOfflineStub("acct-1", { "10": [{ fileId: "e3", folderId: "10", name: "AAA-103.mp4", isFolder: false }] }),
+            searchFolders: vi.fn(async () => {
+                calls3 += 1;
+                if (calls3 === 1) return { items: [], hasMore: false, nextOffset: 0, total: 0 };
+                return {
+                    items: [
+                        { folderId: "501", parentFolderId: "10", name: "AAA-103" },
+                        { folderId: "502", parentFolderId: "10", name: "aaa-103" },
+                    ],
+                    hasMore: false,
+                    nextOffset: 2,
+                    total: 2,
+                };
+            }),
+            createFolder: vi.fn(async () => { throw Object.assign(new Error("该目录名称已存在。"), { code: "TASK_EXISTS" }); }),
+        };
+        const h3 = makeHandle(offlineAmbRecheck, "e3", "AAA-103");
+        const r3 = await h3.runExecution();
+        expect(r3.failed[0].truncatedConflict).toBeUndefined();
+        expect(r3.failed[0].ambiguousConflict).toBe(true);
+        expect(r3.failed[0].error).toContain("多个同名目录");
+        expect(h3.root.querySelector(".jhs-115-torg__status")?.textContent || "").toContain("多个同名目录");
+        expect(h3.root.querySelector(".jhs-115-torg__status")?.textContent || "").not.toContain("目录项数较多");
+    });
+
+    it("初查命中多个同名目录时拒绝复用且底栏汇总与多重同名提示一致（支持混合截断冲突）", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const offline = {
+            ...createOfflineStub("acct-1", {
+                "10": [
+                    { fileId: "m1", folderId: "10", name: "DUP-101.mp4", isFolder: false },
+                    { fileId: "m2", folderId: "10", name: "TRC-102.mp4", isFolder: false },
+                ],
+            }),
+            searchFolders: vi.fn(async (integrationId, keyword, opts) => {
+                void integrationId;
+                if (keyword === "DUP-101") {
+                    return {
+                        items: [
+                            { folderId: "901", parentFolderId: "10", name: "DUP-101" },
+                            { folderId: "902", parentFolderId: "10", name: "dup-101" },
+                        ],
+                        hasMore: false,
+                        nextOffset: 2,
+                        total: 2,
+                    };
+                }
+                const offset = Number(opts?.offset || 0);
+                return {
+                    items: Array.from({ length: 100 }, (_, i) => ({
+                        folderId: `30${offset}${i}`,
+                        parentFolderId: "10",
+                        name: `OTHER-${offset}-${i}`,
+                    })),
+                    hasMore: true,
+                    nextOffset: offset + 100,
+                    total: 8606,
+                };
+            }),
+            createFolder: vi.fn(async () => { throw Object.assign(new Error("该目录名称已存在。"), { code: "TASK_EXISTS" }); }),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                { id: "m1", fileId: "m1", folderId: "10", isFolder: false, name: "DUP-101.mp4", code: "DUP-101", parentFolderId: "10" },
+                { id: "m2", fileId: "m2", folderId: "10", isFolder: false, name: "TRC-102.mp4", code: "TRC-102", parentFolderId: "10" },
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.failed).toHaveLength(2);
+        expect(res.failed[0].ambiguousConflict).toBe(true);
+        expect(res.failed[0].truncatedConflict).toBeUndefined();
+        expect(res.failed[1].truncatedConflict).toBe(true);
+        expect(offline.createFolder).toHaveBeenCalledTimes(1);
+        const statusText = handle.root.querySelector(".jhs-115-torg__status")?.textContent || "";
+        expect(statusText).toContain("多个同名目录");
+        expect(statusText).toContain("目录项数较多");
+    });
+
+    it("查重第 1 页挂起期间中止后不再发起第 2 页查重或 createFolder", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        /** @type {(() => void) | null} */
+        let releasePage1 = null;
+        /** @type {Array<AbortSignal | undefined>} */
+        const seenSignals = [];
+        const offline = {
+            ...createOfflineStub("acct-1", {
+                "10": [{ fileId: "ab1", folderId: "10", name: "ABT-001.mp4", isFolder: false }],
+            }),
+            searchFolders: vi.fn(async (integrationId, keyword, opts) => {
+                void integrationId;
+                void keyword;
+                seenSignals.push(opts?.signal);
+                await new Promise((resolve) => {
+                    releasePage1 = () => resolve(undefined);
+                });
+                return {
+                    items: Array.from({ length: 100 }, (_, i) => ({
+                        folderId: `40${i}`,
+                        parentFolderId: "10",
+                        name: `OTHER-${i}`,
+                    })),
+                    hasMore: true,
+                    nextOffset: 100,
+                    total: 8606,
+                };
+            }),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "ab1", fileId: "ab1", folderId: "10", isFolder: false, name: "ABT-001.mp4", code: "ABT-001", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const execPromise = handle.runExecution();
+        await flushMicrotasks();
+        handle.abort();
+        expect(seenSignals[0]?.aborted).toBe(true);
+        releasePage1?.();
+        const res = await execPromise;
+
+        expect(res.stoppedReason).toBe("aborted");
+        expect(offline.searchFolders).toHaveBeenCalledTimes(1);
+        expect(offline.createFolder).not.toHaveBeenCalled();
+    });
+
+    it("actor-detect-disabled 提示开启演员识别开关而非误报未匹配演员目录", () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["actor", "original", "code", "custom", "strip"],
+            enable115OrgActorDetect: false,
+        });
+        const offline = createOfflineStub("acct-1", { "10": [] });
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [{ id: "ad1", fileId: "ad1", folderId: "10", isFolder: false, name: "SSIS-888.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const rowText = handle.root.querySelector('[data-jhs-org-row="ad1"]')?.textContent || "";
+        expect(rowText).toContain("未开启「启用演员文件夹识别」，已回退");
+        expect(rowText).not.toContain("未匹配演员目录");
+    });
+
+    it("退化 listDirectory 命中多个同名目录时拒绝复用且底栏汇总与行状态一致", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [
+                { fileId: "lf1", folderId: "10", name: "ABP-501.mp4", isFolder: false },
+                { fileId: "lf2", folderId: "10", name: "ABP-501", isFolder: false },
+                { fileId: "", folderId: "ld1", name: "ABP-501", isFolder: true },
+                { fileId: "", folderId: "ld2", name: "abp-501", isFolder: true },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "lf1", fileId: "lf1", folderId: "10", isFolder: false, name: "ABP-501.mp4", code: "ABP-501", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(0);
+        expect(res.failed).toHaveLength(1);
+        expect(res.failed[0].ambiguousConflict).toBe(true);
+        expect(res.failed[0].truncatedConflict).toBeUndefined();
+        expect(offline.createFolder).not.toHaveBeenCalled();
+        const msg = "目标目录存在多个同名目录，无法确认复用目标，请前往目标目录核对";
+        expect(handle.root.querySelector('[data-jhs-org-row="lf1"]')?.textContent || "").toContain(msg);
+        expect(handle.root.querySelector(".jhs-115-torg__status")?.textContent || "").toContain(msg);
+        expect(handle.root.querySelector(".jhs-115-torg__status")?.textContent || "").not.toContain("目录项数较多");
+    });
+
+    it("createFolder 非冲突错误零回查、不传 retryCount 并透传 expectedAccountId 与 scope", async () => {
+        const cases = [
+            { code: "RATE_LIMITED", message: "触发频控", expectedStop: "" },
+            { code: "AUTH_REQUIRED", message: "登录失效", expectedStop: "auth-required" },
+            { code: "NETWORK_ERROR", message: "网络断开", expectedStop: "" },
+        ];
+        for (const spec of cases) {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+            bridge.patchWritable({
+                oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+                enable115OrgKeepCode: true,
+            });
+            /** @type {any} */
+            let capturedCtx = null;
+            const offline = {
+                ...createOfflineStub("acct-1", { "10": [] }),
+                searchFolders: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, total: 0 })),
+                createFolder: vi.fn(async (integrationId, name, pid, ctx) => {
+                    void integrationId;
+                    void name;
+                    void pid;
+                    capturedCtx = ctx;
+                    throw Object.assign(new Error(spec.message), { code: spec.code });
+                }),
+            };
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{ id: `nc-${spec.code}`, fileId: `nc-${spec.code}`, folderId: "10", isFolder: false, name: "NC-001.mp4", code: "NC-001", parentFolderId: "10" }],
+            });
+            cleanups.push(() => handle.close());
+
+            const res = await handle.runExecution();
+            expect(offline.searchFolders).toHaveBeenCalledTimes(1);
+            expect(offline.createFolder).toHaveBeenCalledTimes(1);
+            expect("retryCount" in (capturedCtx || {})).toBe(false);
+            expect(capturedCtx?.expectedAccountId).toBe("acct-1");
+            expect(capturedCtx?.scope).toBeTruthy();
+            expect(res.stoppedReason).toBe(spec.expectedStop);
+            expect(res.failed).toHaveLength(1);
+            expect(res.failed[0].error).toContain(spec.message);
+            expect(res.failed[0].truncatedConflict).toBeUndefined();
+            expect(res.failed[0].ambiguousConflict).toBeUndefined();
+        }
+    });
+
+    it("codeFolderCache 按 sourceFolderId 隔离，且部分失败后重试新建缓存不复用失败目录", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        /** @type {string[]} */
+        const searchKeys = [];
+        /** @type {string[]} */
+        const createdIds = [];
+        let failOnce = true;
+        /** @type {Record<string, any[]>} */
+        const dirs = { "10": [], "20": [] };
+        const offline = {
+            ...createOfflineStub("acct-1", dirs, async (integrationId, ids, targetCid) => {
+                void integrationId;
+                if (failOnce && ids.includes("ci-2")) {
+                    failOnce = false;
+                    throw Object.assign(new Error("目标移动失败"), { code: "UNSUPPORTED" });
+                }
+                if (!dirs[targetCid]) dirs[targetCid] = [];
+                for (const id of ids) dirs[targetCid].push({ fileId: id, folderId: targetCid, name: id, isFolder: false });
+                return { success: true, moved: ids.length };
+            }),
+            searchFolders: vi.fn(async (integrationId, keyword, opts) => {
+                void integrationId;
+                searchKeys.push(`${opts?.cid}:${keyword}`);
+                return { items: [], hasMore: false, nextOffset: 0, total: 0 };
+            }),
+            createFolder: vi.fn(async (integrationId, name, pid) => {
+                void integrationId;
+                void name;
+                const folderId = `cf-${pid}-${createdIds.length + 1}`;
+                createdIds.push(folderId);
+                dirs[folderId] = [];
+                return { folderId };
+            }),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                { id: "ci-1", fileId: "ci-1", folderId: "10", isFolder: false, name: "ISO-001-a.mp4", code: "ISO-001", parentFolderId: "10" },
+                { id: "ci-2", fileId: "ci-2", folderId: "20", isFolder: false, name: "iso-001-b.mp4", code: "iso-001", parentFolderId: "20" },
+                { id: "ci-3", fileId: "ci-3", folderId: "10", isFolder: false, name: "iso-001-c.mp4", code: "iso-001", parentFolderId: "10" },
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        const firstRun = await handle.runExecution();
+        expect(firstRun.succeeded).toHaveLength(2);
+        expect(firstRun.failed).toHaveLength(1);
+        expect(searchKeys).toEqual(["10:ISO-001", "20:iso-001"]);
+        expect(createdIds).toEqual(["cf-10-1", "cf-20-2"]);
+
+        const retryBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector("[data-jhs-org-retry]"));
+        expect(retryBtn?.hidden).toBe(false);
+        retryBtn?.click();
+        await flushMicrotasks();
+
+        expect(searchKeys).toEqual(["10:ISO-001", "20:iso-001", "20:iso-001"]);
+        expect(createdIds).toEqual(["cf-10-1", "cf-20-2", "cf-20-3"]);
+        expect(retryBtn?.hidden).toBe(true);
+    });
+
+    it("details 展开后 ▲/▼ 调序同步持久化，缺番号回退非 original 显示诚实提示", () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "custom", "original", "actor", "strip"],
+            oneOneFiveOrgTargetDir: "/目标",
+            enable115OrgKeepCode: true,
+        });
+        const offline = createOfflineStub("acct-1", { "10": [] });
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [{ id: "no-1", fileId: "no-1", folderId: "10", isFolder: false, name: "无番号.mp4", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const rowText = handle.root.querySelector('[data-jhs-org-row="no-1"]')?.textContent || "";
+        expect(rowText).toContain("未识别到番号，已回退");
+        expect(rowText).not.toContain("已回退原位置");
+
+        const details = handle.root.querySelector("details");
+        expect(details?.hasAttribute("open")).toBe(false);
+        details?.setAttribute("open", "");
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-down="code"]'))?.click();
+        expect(handle.getOrder().slice(0, 2)).toEqual(["custom", "code"]);
+        expect(bridge.getMergedSnapshot().oneOneFiveOrgOrder.slice(0, 2)).toEqual(["custom", "code"]);
+        expect(details?.hasAttribute("open")).toBe(true);
+
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-up="code"]'))?.click();
+        expect(handle.getOrder().slice(0, 2)).toEqual(["code", "custom"]);
+        expect(bridge.getMergedSnapshot().oneOneFiveOrgOrder.slice(0, 2)).toEqual(["code", "custom"]);
+    });
+
+    it("单条查重尊重 AbortSignal 在 abort 时 reject 时报已中止而非普通失败重试", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const offline = {
+            ...createOfflineStub("acct-1", {
+                "10": [{ fileId: "ab-rej-1", folderId: "10", name: "ABT-999.mp4", isFolder: false }],
+            }),
+            searchFolders: vi.fn((integrationId, keyword, opts) => {
+                void integrationId;
+                void keyword;
+                return new Promise((resolve, reject) => {
+                    void resolve;
+                    const onAbort = () => reject(Object.assign(new Error("请求已取消"), { code: "ABORTED" }));
+                    if (opts?.signal?.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    opts?.signal?.addEventListener?.("abort", onAbort, { once: true });
+                });
+            }),
+        };
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "ab-rej-1", fileId: "ab-rej-1", folderId: "10", isFolder: false, name: "ABT-999.mp4", code: "ABT-999", parentFolderId: "10" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const execPromise = handle.runExecution();
+        await flushMicrotasks();
+        handle.abort();
+        const res = await execPromise;
+
+        expect(offline.searchFolders).toHaveBeenCalledTimes(1);
+        expect(offline.createFolder).not.toHaveBeenCalled();
+        expect(res.stoppedReason).toBe("aborted");
+        expect(res.stopMessage).toBe("已中止剩余整理任务");
+        expect(res.failed).toHaveLength(1);
+        expect(res.failed[0].error).toBe("已中止剩余整理任务");
+        const statusText = handle.root.querySelector(".jhs-115-torg__status")?.textContent || "";
+        expect(statusText).toBe("已中止剩余整理任务");
+        expect(statusText).not.toContain("重试失败项");
+    });
+});
