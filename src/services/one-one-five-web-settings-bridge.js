@@ -156,6 +156,108 @@ function createStaleEpochError(currentEpoch, expectedEpoch, currentSeq) {
     });
 }
 
+/** @typedef {{ rawType: string, isNull: boolean, isArray: boolean, protoKind: "null" | "object" | "cross-realm-object" | "other", hasVersion: boolean, versionType: string }} SettingsPayloadShape */
+/** @typedef {"suppressed" | "noop" | "readonly-locked" | "conflict" | "stale-epoch" | "exception" | "written"} ProjectDiagnosticReason */
+/** @typedef {{
+ *   reason: ProjectDiagnosticReason,
+ *   epoch: number,
+ *   seq: number,
+ *   attempts: number,
+ *   changedWritableCount: number,
+ *   changedProjectionCount: number,
+ *   remoteApplyDepth: number,
+ *   setValueCalled: boolean,
+ *   postWriteStatus: "empty" | "ok" | "invalid" | "unsupported" | null,
+ *   payloadShape: Readonly<SettingsPayloadShape> | null,
+ *   errorName: string | null,
+ *   errorCode: string | null,
+ *   updatedAt: number,
+ * }} ProjectDiagnostic */
+
+export const FALLBACK_PAYLOAD_SHAPE = Object.freeze({
+    rawType: "unknown",
+    isNull: false,
+    isArray: false,
+    protoKind: /** @type {"other"} */ ("other"),
+    hasVersion: false,
+    versionType: "unknown",
+});
+
+/**
+ * Inspect raw GM settings payload metadata without reading values or triggering getters.
+ * Returns `FALLBACK_PAYLOAD_SHAPE` when probing itself throws (e.g. revoked or trapping Proxy).
+ * @param {unknown} raw
+ * @returns {Readonly<SettingsPayloadShape>}
+ */
+export function describePayloadShape(raw) {
+    try {
+        if (raw === null) {
+            return Object.freeze({
+                rawType: "object",
+                isNull: true,
+                isArray: false,
+                protoKind: "other",
+                hasVersion: false,
+                versionType: "undefined",
+            });
+        }
+        const rawType = typeof raw;
+        if (rawType !== "object") {
+            return Object.freeze({
+                rawType,
+                isNull: false,
+                isArray: false,
+                protoKind: "other",
+                hasVersion: false,
+                versionType: "undefined",
+            });
+        }
+        const obj = /** @type {object} */ (raw);
+        const isArray = Array.isArray(obj);
+        const proto = Object.getPrototypeOf(obj);
+        /** @type {SettingsPayloadShape["protoKind"]} */
+        const protoKind = proto === null
+            ? "null"
+            : proto === Object.prototype
+                ? "object"
+                : isPlainObject(obj)
+                    ? "cross-realm-object"
+                    : "other";
+        const versionDesc = Object.getOwnPropertyDescriptor(obj, "version");
+        const hasVersion = versionDesc !== undefined;
+        const versionType = !versionDesc
+            ? "undefined"
+            : (Object.hasOwn(versionDesc, "get") || Object.hasOwn(versionDesc, "set"))
+                ? "accessor"
+                : typeof versionDesc.value;
+        return Object.freeze({
+            rawType,
+            isNull: false,
+            isArray,
+            protoKind,
+            hasVersion,
+            versionType,
+        });
+    } catch {
+        return FALLBACK_PAYLOAD_SHAPE;
+    }
+}
+
+/** @param {unknown} error */
+function safeErrorMeta(error) {
+    if (!error || (typeof error !== "object" && typeof error !== "function")) {
+        return { errorName: null, errorCode: null };
+    }
+    const err = /** @type {Record<string, unknown>} */ (error);
+    /** @type {string | null} */
+    let errorName = null;
+    /** @type {string | null} */
+    let errorCode = null;
+    try { if (typeof err.name === "string" && err.name) errorName = err.name; } catch { /* Ignore throwing error metadata. */ }
+    try { if (typeof err.code === "string" && err.code) errorCode = err.code; } catch { /* Ignore throwing error metadata. */ }
+    return { errorName, errorCode };
+}
+
 /**
  * Extract only whitelisted writable keys from a remote GM record or partial patch.
  * Always discards all projection fields.
@@ -250,6 +352,8 @@ export class One115WebSettingsBridge {
         this.#subscribers = new Set();
         /** @type {any} */
         this.#listenerHandle = null;
+        /** @type {Readonly<ProjectDiagnostic> | null} */
+        this.#lastProjectDiagnostic = null;
     }
 
     /** @type {{ epoch: number, seq: number, writable: SettingsMap, projection: SettingsMap } | null} */
@@ -260,21 +364,39 @@ export class One115WebSettingsBridge {
     #subscribers;
     /** @type {any} */
     #listenerHandle;
+    /** @type {Readonly<ProjectDiagnostic> | null} */
+    #lastProjectDiagnostic;
+
+    /** @returns {Readonly<ProjectDiagnostic> | null} */
+    get lastProjectDiagnostic() {
+        return this.#lastProjectDiagnostic;
+    }
+
+    /** @param {Omit<ProjectDiagnostic, "updatedAt">} entry */
+    #recordProjectDiagnostic(entry) {
+        this.#lastProjectDiagnostic = Object.freeze({
+            ...entry,
+            updatedAt: this.now(),
+        });
+    }
 
     /**
      * @param {{ updateCache?: boolean }} [options]
-     * @returns {{ readonlyLocked: boolean, status: "empty" | "ok" | "invalid" | "unsupported", epoch: number, seq: number, writerId: string, updatedAt: number, writable: SettingsMap, projection: SettingsMap }}
+     * @returns {{ readonlyLocked: boolean, status: "empty" | "ok" | "invalid" | "unsupported", payloadShape?: Readonly<SettingsPayloadShape>, epoch: number, seq: number, writerId: string, updatedAt: number, writable: SettingsMap, projection: SettingsMap }}
      */
     #loadState(options = {}) {
         const updateCache = options.updateCache !== false;
-        const parsed = parseSettingsRecord(this.storage.getValue(ONE115_WEB_SETTINGS_KEY, null), this.defaults);
+        const raw = this.storage.getValue(ONE115_WEB_SETTINGS_KEY, null);
+        const parsed = parseSettingsRecord(raw, this.defaults);
         this.readonlyLocked = parsed.readonlyLocked;
         if (parsed.readonlyLocked) {
             this.#cached = null;
-            this.logger?.warn?.(`[One115WebSettingsBridge] unsupported or corrupt payload (${parsed.status}); locking read-only`);
+            const payloadShape = describePayloadShape(raw);
+            this.logger?.warn?.(`[One115WebSettingsBridge] unsupported or corrupt payload (${parsed.status}); locking read-only`, payloadShape);
             return {
                 readonlyLocked: true,
                 status: parsed.status,
+                payloadShape,
                 epoch: 0,
                 seq: 0,
                 writerId: "",
@@ -505,36 +627,99 @@ export class One115WebSettingsBridge {
      */
     projectFromMain(snapshot, options = {}) {
         if (this.isApplyingRemote()) {
+            this.#recordProjectDiagnostic({
+                reason: "suppressed",
+                epoch: this.#cached?.epoch ?? 0,
+                seq: this.#cached?.seq ?? 0,
+                attempts: 0,
+                changedWritableCount: 0,
+                changedProjectionCount: 0,
+                remoteApplyDepth: this.#remoteApplyDepth,
+                setValueCalled: false,
+                postWriteStatus: null,
+                payloadShape: null,
+                errorName: null,
+                errorCode: null,
+            });
             return { ok: true, suppressed: true };
         }
-        const source = isPlainObject(snapshot) ? snapshot : {};
-        const bumpEpoch = options.bumpEpoch === true;
-        const changedSet = options.changedNames ? new Set(options.changedNames) : null;
-        const nextProjection = fillDefaults(this.defaults.projection, source, ONE115_WEB_READONLY_PROJECTION_KEYS);
+        let attempts = 0;
+        let lastEpoch = 0;
+        let lastSeq = 0;
+        let changedWritableCount = 0;
+        let changedProjectionCount = 0;
+        let setValueCalled = false;
+        /** @type {"empty" | "ok" | "invalid" | "unsupported" | null} */
+        let postWriteStatus = null;
+        /** @type {Readonly<SettingsPayloadShape> | null} */
+        let lastPayloadShape = null;
 
-        for (let attempt = 1; attempt <= MAX_CAS_RETRIES; attempt += 1) {
-            const current = this.#loadState();
-            if (current.readonlyLocked) return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
+        try {
+            const source = isPlainObject(snapshot) ? snapshot : {};
+            const bumpEpoch = options.bumpEpoch === true;
+            const changedSet = options.changedNames ? new Set(options.changedNames) : null;
+            const nextProjection = fillDefaults(this.defaults.projection, source, ONE115_WEB_READONLY_PROJECTION_KEYS);
 
-            const isFirstWrite = current.status === "empty";
-            /** @type {SettingsMap} */
-            let nextWritable;
-            if (bumpEpoch || isFirstWrite) {
-                nextWritable = fillDefaults(this.defaults.writable, source, ONE115_WEB_WRITABLE_KEYS);
-            } else {
-                nextWritable = cloneValue(current.writable);
-                if (changedSet) {
-                    for (const name of changedSet) {
-                        if (!WRITABLE_KEY_SET.has(name)) continue;
-                        nextWritable[name] = cloneValue(Object.hasOwn(source, name) ? source[name] : this.defaults.writable[name]);
+            for (let attempt = 1; attempt <= MAX_CAS_RETRIES; attempt += 1) {
+                attempts = attempt;
+                const current = this.#loadState();
+                postWriteStatus = current.status;
+                lastPayloadShape = current.payloadShape ?? null;
+                lastEpoch = current.epoch;
+                lastSeq = current.seq;
+                if (current.readonlyLocked) {
+                    this.#recordProjectDiagnostic({
+                        reason: "readonly-locked",
+                        epoch: lastEpoch,
+                        seq: lastSeq,
+                        attempts,
+                        changedWritableCount,
+                        changedProjectionCount,
+                        remoteApplyDepth: this.#remoteApplyDepth,
+                        setValueCalled,
+                        postWriteStatus,
+                        payloadShape: lastPayloadShape,
+                        errorName: null,
+                        errorCode: null,
+                    });
+                    return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
+                }
+
+                const isFirstWrite = current.status === "empty";
+                /** @type {SettingsMap} */
+                let nextWritable;
+                if (bumpEpoch || isFirstWrite) {
+                    nextWritable = fillDefaults(this.defaults.writable, source, ONE115_WEB_WRITABLE_KEYS);
+                } else {
+                    nextWritable = cloneValue(current.writable);
+                    if (changedSet) {
+                        for (const name of changedSet) {
+                            if (!WRITABLE_KEY_SET.has(name)) continue;
+                            nextWritable[name] = cloneValue(Object.hasOwn(source, name) ? source[name] : this.defaults.writable[name]);
+                        }
                     }
                 }
-            }
 
-            if (!bumpEpoch && !isFirstWrite) {
                 const changedWritable = diffAllowedKeys(current.writable, nextWritable, ONE115_WEB_WRITABLE_KEYS);
                 const changedProjection = diffAllowedKeys(current.projection, nextProjection, ONE115_WEB_READONLY_PROJECTION_KEYS);
-                if (!changedWritable.length && !changedProjection.length) {
+                changedWritableCount = changedWritable.length;
+                changedProjectionCount = changedProjection.length;
+
+                if (!bumpEpoch && !isFirstWrite && !changedWritableCount && !changedProjectionCount) {
+                    this.#recordProjectDiagnostic({
+                        reason: "noop",
+                        epoch: current.epoch,
+                        seq: current.seq,
+                        attempts: attempt - 1,
+                        changedWritableCount: 0,
+                        changedProjectionCount: 0,
+                        remoteApplyDepth: this.#remoteApplyDepth,
+                        setValueCalled,
+                        postWriteStatus,
+                        payloadShape: null,
+                        errorName: null,
+                        errorCode: null,
+                    });
                     return {
                         ok: true,
                         noop: true,
@@ -545,49 +730,119 @@ export class One115WebSettingsBridge {
                         projection: cloneValue(current.projection),
                     };
                 }
-            }
 
-            const targetEpoch = bumpEpoch ? (isFirstWrite ? 1 : current.epoch + 1) : (isFirstWrite ? 0 : current.epoch);
-            const targetSeq = bumpEpoch || isFirstWrite ? 0 : current.seq + 1;
-            const nextRecord = {
-                version: ONE115_WEB_SETTINGS_VERSION,
-                epoch: targetEpoch,
-                seq: targetSeq,
-                writerId: this.writerId,
-                updatedAt: this.now(),
-                writable: nextWritable,
-                projection: nextProjection,
-            };
-            this.storage.setValue(ONE115_WEB_SETTINGS_KEY, nextRecord);
-
-            const after = this.#loadState();
-            if (after.readonlyLocked) return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
-            if (!bumpEpoch && after.epoch > targetEpoch) {
-                throw createStaleEpochError(after.epoch, targetEpoch, after.seq);
-            }
-            if (after.status === "ok" && after.epoch === targetEpoch && after.seq === targetSeq && after.writerId === this.writerId) {
-                return {
-                    ok: true,
-                    noop: false,
-                    attempts: attempt,
-                    epoch: after.epoch,
-                    seq: after.seq,
-                    writable: cloneValue(after.writable),
-                    projection: cloneValue(after.projection),
+                const targetEpoch = bumpEpoch ? (isFirstWrite ? 1 : current.epoch + 1) : (isFirstWrite ? 0 : current.epoch);
+                const targetSeq = bumpEpoch || isFirstWrite ? 0 : current.seq + 1;
+                const nextRecord = {
+                    version: ONE115_WEB_SETTINGS_VERSION,
+                    epoch: targetEpoch,
+                    seq: targetSeq,
+                    writerId: this.writerId,
+                    updatedAt: this.now(),
+                    writable: nextWritable,
+                    projection: nextProjection,
                 };
-            }
-        }
+                setValueCalled = true;
+                this.storage.setValue(ONE115_WEB_SETTINGS_KEY, nextRecord);
 
-        const latest = this.#loadState();
-        return {
-            ok: false,
-            reason: /** @type {const} */ ("conflict"),
-            attempts: MAX_CAS_RETRIES,
-            epoch: latest.epoch,
-            seq: latest.seq,
-            writable: cloneValue(latest.writable),
-            projection: cloneValue(latest.projection),
-        };
+                const after = this.#loadState();
+                postWriteStatus = after.status;
+                lastPayloadShape = after.payloadShape ?? null;
+                lastEpoch = after.epoch;
+                lastSeq = after.seq;
+                if (after.readonlyLocked) {
+                    this.#recordProjectDiagnostic({
+                        reason: "readonly-locked",
+                        epoch: lastEpoch,
+                        seq: lastSeq,
+                        attempts,
+                        changedWritableCount,
+                        changedProjectionCount,
+                        remoteApplyDepth: this.#remoteApplyDepth,
+                        setValueCalled,
+                        postWriteStatus,
+                        payloadShape: lastPayloadShape,
+                        errorName: null,
+                        errorCode: null,
+                    });
+                    return { ok: false, reason: /** @type {const} */ ("readonly-locked") };
+                }
+                if (!bumpEpoch && after.epoch > targetEpoch) {
+                    throw createStaleEpochError(after.epoch, targetEpoch, after.seq);
+                }
+                if (after.status === "ok" && after.epoch === targetEpoch && after.seq === targetSeq && after.writerId === this.writerId) {
+                    this.#recordProjectDiagnostic({
+                        reason: "written",
+                        epoch: after.epoch,
+                        seq: after.seq,
+                        attempts,
+                        changedWritableCount,
+                        changedProjectionCount,
+                        remoteApplyDepth: this.#remoteApplyDepth,
+                        setValueCalled,
+                        postWriteStatus,
+                        payloadShape: null,
+                        errorName: null,
+                        errorCode: null,
+                    });
+                    return {
+                        ok: true,
+                        noop: false,
+                        attempts: attempt,
+                        epoch: after.epoch,
+                        seq: after.seq,
+                        writable: cloneValue(after.writable),
+                        projection: cloneValue(after.projection),
+                    };
+                }
+            }
+
+            const latest = this.#loadState();
+            postWriteStatus = latest.status;
+            lastPayloadShape = latest.payloadShape ?? null;
+            lastEpoch = latest.epoch;
+            lastSeq = latest.seq;
+            this.#recordProjectDiagnostic({
+                reason: "conflict",
+                epoch: latest.epoch,
+                seq: latest.seq,
+                attempts: MAX_CAS_RETRIES,
+                changedWritableCount,
+                changedProjectionCount,
+                remoteApplyDepth: this.#remoteApplyDepth,
+                setValueCalled,
+                postWriteStatus,
+                payloadShape: lastPayloadShape,
+                errorName: null,
+                errorCode: null,
+            });
+            return {
+                ok: false,
+                reason: /** @type {const} */ ("conflict"),
+                attempts: MAX_CAS_RETRIES,
+                epoch: latest.epoch,
+                seq: latest.seq,
+                writable: cloneValue(latest.writable),
+                projection: cloneValue(latest.projection),
+            };
+        } catch (error) {
+            const { errorName, errorCode } = safeErrorMeta(error);
+            this.#recordProjectDiagnostic({
+                reason: errorCode === "STALE_EPOCH" ? "stale-epoch" : "exception",
+                epoch: lastEpoch,
+                seq: lastSeq,
+                attempts,
+                changedWritableCount,
+                changedProjectionCount,
+                remoteApplyDepth: this.#remoteApplyDepth,
+                setValueCalled,
+                postWriteStatus,
+                payloadShape: lastPayloadShape,
+                errorName,
+                errorCode,
+            });
+            throw error;
+        }
     }
 
     /**

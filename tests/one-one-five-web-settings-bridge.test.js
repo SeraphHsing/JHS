@@ -5,6 +5,7 @@ import { SNAPSHOTS_KEY } from "../src/core/portable-snapshots.js";
 import { PortableBackupService } from "../src/services/portable-backup-service.js";
 import { StorageMutationCoordinator } from "../src/core/storage-mutation-coordinator.js";
 import {
+    FALLBACK_PAYLOAD_SHAPE,
     ONE115_SMART_ACTOR_PREFS_KEY,
     ONE115_WEB_READONLY_PROJECTION_KEYS,
     ONE115_WEB_SETTINGS_KEY,
@@ -12,6 +13,7 @@ import {
     ONE115_WEB_WRITABLE_KEYS,
     One115WebSettingsBridge,
     createReadonlySettingsProxy,
+    describePayloadShape,
     extractRemoteWritablePatch,
 } from "../src/services/one-one-five-web-settings-bridge.js";
 
@@ -626,5 +628,405 @@ describe("One115WebSettingsBridge", () => {
         expect(events).toHaveLength(1);
         expect(web.getMergedSnapshot().enable115WebContextMenu).toBe(true);
         expect(web.getMergedSnapshot().enable115WebCoverHover).toBe(true);
+    });
+
+    it("describes payload shapes safely without reading values or triggering getters", () => {
+        expect(Object.isFrozen(FALLBACK_PAYLOAD_SHAPE)).toBe(true);
+        expect(FALLBACK_PAYLOAD_SHAPE).toEqual({
+            rawType: "unknown",
+            isNull: false,
+            isArray: false,
+            protoKind: "other",
+            hasVersion: false,
+            versionType: "unknown",
+        });
+
+        const nullProto = Object.create(null);
+        expect(describePayloadShape(nullProto)).toEqual({
+            rawType: "object",
+            isNull: false,
+            isArray: false,
+            protoKind: "null",
+            hasVersion: false,
+            versionType: "undefined",
+        });
+
+        const taggedObj = {};
+        Object.defineProperty(taggedObj, Symbol.toStringTag, {
+            get() { throw new Error("tag-secret"); },
+            enumerable: true,
+        });
+        expect(describePayloadShape(taggedObj)).toEqual({
+            rawType: "object",
+            isNull: false,
+            isArray: false,
+            protoKind: "object",
+            hasVersion: false,
+            versionType: "undefined",
+        });
+
+        expect(describePayloadShape(null)).toEqual({
+            rawType: "object",
+            isNull: true,
+            isArray: false,
+            protoKind: "other",
+            hasVersion: false,
+            versionType: "undefined",
+        });
+
+        expect(describePayloadShape([1, "secret"])).toEqual({
+            rawType: "object",
+            isNull: false,
+            isArray: true,
+            protoKind: "other",
+            hasVersion: false,
+            versionType: "undefined",
+        });
+
+        const secretShape = describePayloadShape("secret-payload-value");
+        expect(secretShape).toEqual({
+            rawType: "string",
+            isNull: false,
+            isArray: false,
+            protoKind: "other",
+            hasVersion: false,
+            versionType: "undefined",
+        });
+        expect(JSON.stringify(secretShape)).not.toContain("secret-payload-value");
+
+        const crossRealm = vm.runInNewContext("({ version: 2 })");
+        expect(describePayloadShape(crossRealm)).toEqual({
+            rawType: "object",
+            isNull: false,
+            isArray: false,
+            protoKind: "cross-realm-object",
+            hasVersion: true,
+            versionType: "number",
+        });
+
+        const versionSecret = describePayloadShape({ version: "top-secret-token" });
+        expect(versionSecret.hasVersion).toBe(true);
+        expect(versionSecret.versionType).toBe("string");
+        expect(JSON.stringify(versionSecret)).not.toContain("top-secret-token");
+
+        const revocable = Proxy.revocable({}, {});
+        revocable.revoke();
+        const revokedShape = describePayloadShape(revocable.proxy);
+        expect(revokedShape).toEqual(FALLBACK_PAYLOAD_SHAPE);
+        expect(Object.isFrozen(revokedShape)).toBe(true);
+
+        const throwingDescProxy = new Proxy({}, {
+            getOwnPropertyDescriptor() { throw new TypeError("desc trap"); },
+        });
+        const throwingDescShape = describePayloadShape(throwingDescProxy);
+        expect(throwingDescShape).toEqual(FALLBACK_PAYLOAD_SHAPE);
+        expect(Object.isFrozen(throwingDescShape)).toBe(true);
+
+        const throwingProtoProxy = new Proxy({}, {
+            getPrototypeOf() { throw new TypeError("proto trap"); },
+        });
+        const throwingProtoShape = describePayloadShape(throwingProtoProxy);
+        expect(throwingProtoShape).toEqual(FALLBACK_PAYLOAD_SHAPE);
+        expect(Object.isFrozen(throwingProtoShape)).toBe(true);
+
+        let getterCalls = 0;
+        const throwingGetterObj = {};
+        Object.defineProperty(throwingGetterObj, "version", {
+            get() {
+                getterCalls += 1;
+                throw new Error("getter-boom");
+            },
+            enumerable: true,
+        });
+        const accessorShape = describePayloadShape(throwingGetterObj);
+        expect(getterCalls).toBe(0);
+        expect(accessorShape).toEqual({
+            rawType: "object",
+            isNull: false,
+            isArray: false,
+            protoKind: "object",
+            hasVersion: true,
+            versionType: "accessor",
+        });
+        expect(Object.isFrozen(accessorShape)).toBe(true);
+    });
+
+    it("passes payloadShape as second warn argument on readonly-locked payloads", () => {
+        const warn = vi.fn();
+        const storage = createGmBus({
+            [ONE115_WEB_SETTINGS_KEY]: { version: 99, epoch: 1, seq: 1, writable: {}, projection: {} },
+        });
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "w1", logger: { warn } });
+        expect(bridge.read().readonlyLocked).toBe(true);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toContain("unsupported");
+        expect(warn.mock.calls[0][1]).toEqual({
+            rawType: "object",
+            isNull: false,
+            isArray: false,
+            protoKind: "object",
+            hasVersion: true,
+            versionType: "number",
+        });
+    });
+
+    it("records frozen lastProjectDiagnostic across all projectFromMain exit paths", () => {
+        let tick = 100;
+        const storage = createGmBus();
+        const warn = vi.fn();
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "main", now: () => ++tick, logger: { warn } });
+        expect(bridge.lastProjectDiagnostic).toBeNull();
+
+        // written (first write)
+        const written = bridge.projectFromMain({ themeMode: "dark", enable115WebContextMenu: false });
+        expect(written.ok).toBe(true);
+        expect(Object.isFrozen(bridge.lastProjectDiagnostic)).toBe(true);
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "written",
+            epoch: 0,
+            seq: 0,
+            attempts: 1,
+            changedProjectionCount: 1,
+            remoteApplyDepth: 0,
+            setValueCalled: true,
+            postWriteStatus: "ok",
+            payloadShape: null,
+            errorName: null,
+            errorCode: null,
+        });
+        expect(typeof bridge.lastProjectDiagnostic.updatedAt).toBe("number");
+
+        // noop
+        const noop = bridge.projectFromMain({ themeMode: "dark" }, { changedNames: ["themeMode"] });
+        expect(noop).toMatchObject({ ok: true, noop: true });
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "noop",
+            epoch: 0,
+            seq: 0,
+            attempts: 0,
+            changedWritableCount: 0,
+            changedProjectionCount: 0,
+            remoteApplyDepth: 0,
+            setValueCalled: false,
+            postWriteStatus: "ok",
+            payloadShape: null,
+            errorName: null,
+            errorCode: null,
+        });
+
+        // suppressed
+        bridge.withRemoteApplySuppressed(() => {
+            expect(bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] })).toEqual({ ok: true, suppressed: true });
+            expect(bridge.lastProjectDiagnostic).toMatchObject({
+                reason: "suppressed",
+                attempts: 0,
+                changedWritableCount: 0,
+                changedProjectionCount: 0,
+                remoteApplyDepth: 1,
+                setValueCalled: false,
+                postWriteStatus: null,
+                payloadShape: null,
+                errorName: null,
+                errorCode: null,
+            });
+        });
+
+        // readonly-locked before write
+        storage.store.set(ONE115_WEB_SETTINGS_KEY, { version: 2, epoch: 0, seq: 0, writable: {}, projection: {} });
+        expect(bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] })).toEqual({ ok: false, reason: "readonly-locked" });
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "readonly-locked",
+            attempts: 1,
+            setValueCalled: false,
+            postWriteStatus: "unsupported",
+            payloadShape: {
+                rawType: "object",
+                isNull: false,
+                isArray: false,
+                protoKind: "object",
+                hasVersion: true,
+                versionType: "number",
+            },
+            errorName: null,
+            errorCode: null,
+        });
+
+        // readonly-locked on post-write readback
+        storage.store.set(ONE115_WEB_SETTINGS_KEY, {
+            version: 1,
+            epoch: 0,
+            seq: 0,
+            writerId: "main",
+            updatedAt: 1,
+            writable: {},
+            projection: { themeMode: "dark" },
+        });
+        const baseSetValue = storage.setValue.getMockImplementation();
+        storage.setValue.mockImplementationOnce((key) => {
+            storage.store.set(key, "{corrupt");
+        });
+        expect(bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] })).toEqual({ ok: false, reason: "readonly-locked" });
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "readonly-locked",
+            attempts: 1,
+            setValueCalled: true,
+            postWriteStatus: "invalid",
+            payloadShape: {
+                rawType: "string",
+                isNull: false,
+                isArray: false,
+                protoKind: "other",
+                hasVersion: false,
+                versionType: "undefined",
+            },
+            errorName: null,
+            errorCode: null,
+        });
+
+        // conflict after 3 CAS retries
+        storage.store.set(ONE115_WEB_SETTINGS_KEY, {
+            version: 1,
+            epoch: 0,
+            seq: 0,
+            writerId: "main",
+            updatedAt: 1,
+            writable: {},
+            projection: { themeMode: "dark" },
+        });
+        let remoteSeq = 1;
+        storage.setValue.mockImplementation((key, value) => {
+            storage.store.set(key, {
+                ...value,
+                writerId: "other-tab",
+                seq: remoteSeq++,
+                projection: { ...value.projection, themeMode: "dark" },
+            });
+        });
+        const conflict = bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] });
+        expect(conflict.ok).toBe(false);
+        expect(conflict.reason).toBe("conflict");
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "conflict",
+            attempts: 3,
+            setValueCalled: true,
+            postWriteStatus: "ok",
+            payloadShape: null,
+            errorName: null,
+            errorCode: null,
+        });
+
+        // stale-epoch (STALE_EPOCH rethrown)
+        storage.setValue.mockImplementationOnce((key, value) => {
+            storage.store.set(key, {
+                ...value,
+                writerId: "other-tab",
+                epoch: 5,
+                seq: 0,
+            });
+        });
+        expect(() => bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] }))
+            .toThrowError(expect.objectContaining({ code: "STALE_EPOCH" }));
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "stale-epoch",
+            epoch: 5,
+            seq: 0,
+            attempts: 1,
+            setValueCalled: true,
+            postWriteStatus: "ok",
+            payloadShape: null,
+            errorName: "Error",
+            errorCode: "STALE_EPOCH",
+        });
+
+        // exception (setValue synchronous throw rethrown)
+        storage.store.set(ONE115_WEB_SETTINGS_KEY, {
+            version: 1,
+            epoch: 0,
+            seq: 0,
+            writerId: "main",
+            updatedAt: 1,
+            writable: {},
+            projection: { themeMode: "dark" },
+        });
+        const writeError = Object.assign(new RangeError("quota exceeded"), { code: "QUOTA_ERR" });
+        storage.setValue.mockImplementationOnce(() => { throw writeError; });
+        expect(() => bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] })).toThrow(writeError);
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "exception",
+            attempts: 1,
+            setValueCalled: true,
+            postWriteStatus: "ok",
+            payloadShape: null,
+            errorName: "RangeError",
+            errorCode: "QUOTA_ERR",
+        });
+
+        // throwing version getter injected via storage.getValue hits exception branch with payloadShape: null
+        storage.setValue.mockImplementation(baseSetValue);
+        const throwingGetterObj = {};
+        Object.defineProperty(throwingGetterObj, "version", {
+            get() { throw new Error("getter-boom"); },
+            enumerable: true,
+        });
+        const baseGetValue = storage.getValue.getMockImplementation();
+        storage.getValue.mockImplementationOnce(() => throwingGetterObj);
+        expect(() => bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] })).toThrow("getter-boom");
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "exception",
+            attempts: 1,
+            setValueCalled: false,
+            postWriteStatus: null,
+            payloadShape: null,
+            errorName: "Error",
+            errorCode: null,
+        });
+        storage.getValue.mockImplementation(baseGetValue);
+    });
+
+    it("refreshes lastProjectDiagnostic to exception when preprocessing throws after a prior stale-epoch", () => {
+        let tick = 200;
+        const storage = createGmBus({
+            [ONE115_WEB_SETTINGS_KEY]: {
+                version: 1,
+                epoch: 0,
+                seq: 0,
+                writerId: "main",
+                updatedAt: 1,
+                writable: {},
+                projection: { themeMode: "dark" },
+            },
+        });
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "main", now: () => ++tick });
+
+        storage.setValue.mockImplementationOnce((key, value) => {
+            storage.store.set(key, {
+                ...value,
+                writerId: "other-tab",
+                epoch: 5,
+                seq: 0,
+            });
+        });
+        expect(() => bridge.projectFromMain({ themeMode: "light" }, { changedNames: ["themeMode"] }))
+            .toThrowError(expect.objectContaining({ code: "STALE_EPOCH" }));
+        expect(bridge.lastProjectDiagnostic?.reason).toBe("stale-epoch");
+        expect(bridge.lastProjectDiagnostic?.errorCode).toBe("STALE_EPOCH");
+
+        const badSnap = {};
+        Object.defineProperty(badSnap, "themeMode", {
+            get() { throw new RangeError("bad-snap"); },
+            enumerable: true,
+        });
+        expect(() => bridge.projectFromMain(badSnap, { changedNames: ["themeMode"] })).toThrow(RangeError);
+        expect(bridge.lastProjectDiagnostic).toMatchObject({
+            reason: "exception",
+            epoch: 0,
+            seq: 0,
+            attempts: 0,
+            setValueCalled: false,
+            postWriteStatus: null,
+            payloadShape: null,
+            errorName: "RangeError",
+            errorCode: null,
+        });
     });
 });

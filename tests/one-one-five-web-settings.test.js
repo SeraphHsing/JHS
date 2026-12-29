@@ -715,19 +715,22 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
     });
 
     it.each([
-        ["corrupt JSON string", "{broken"],
-        ["higher version 99", { version: 99, epoch: 1, seq: 1, writable: {}, projection: {} }],
-    ])("records one115-web-bridge diagnostic when settings bridge is readonly-locked (%s)", async (_label, rawPayload) => {
+        ["corrupt JSON string", "{broken", "invalid", { rawType: "string", isNull: false, isArray: false, protoKind: "other", hasVersion: false, versionType: "undefined" }],
+        ["higher version 99", { version: 99, epoch: 1, seq: 1, writable: {}, projection: {} }, "unsupported", { rawType: "object", isNull: false, isArray: false, protoKind: "object", hasVersion: true, versionType: "number" }],
+    ])("records one115-web-bridge diagnostic when settings bridge is readonly-locked (%s)", async (_label, rawPayload, expectedStatus, expectedShape) => {
         const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
         dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
         vi.stubGlobal("window", dom.window);
         vi.stubGlobal("document", dom.window.document);
 
+        const clog = { log: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+        const show = { error: vi.fn(), info: vi.fn(), ok: vi.fn() };
         const storage = createFullMemoryStorage(
             { data_version: 1, setting: { themeMode: "light", enable115WebContextMenu: false } },
             { [ONE115_WEB_SETTINGS_KEY]: rawPayload },
         );
         const ctx = createAppContext({
+            createFeedback: () => ({ clog, show }),
             gmRequest: vi.fn(),
             storage,
             storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
@@ -746,8 +749,313 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
                 expect.objectContaining({
                     source: "one115-web-bridge",
                     message: "设置桥处于只读保护态，主站设置未写入",
+                    bridgeReason: "readonly-locked",
+                    diag: expect.objectContaining({
+                        reason: "readonly-locked",
+                        postWriteStatus: expectedStatus,
+                        payloadShape: expectedShape,
+                    }),
+                    errorName: null,
+                    errorCode: null,
+                    changedKeysCount: 0,
                 }),
             ]));
+            expect(clog.error).toHaveBeenCalledWith("[one115-web-bridge]", {
+                bridgeReason: "readonly-locked",
+                reason: "readonly-locked",
+                postWriteStatus: expectedStatus,
+                errorName: null,
+                errorCode: null,
+                changedKeysCount: 0,
+            });
+            expect(show.error).toHaveBeenCalledTimes(1);
+            expect(show.error).toHaveBeenCalledWith("115 站内设置同步未写入，请在高级与诊断查看详情", {});
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it("does not reuse stale failure diagnostic when snapshot or changedNames fails before projectFromMain and preserves one-shot iterables", async () => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        const clog = { log: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+        const show = { error: vi.fn(), info: vi.fn(), ok: vi.fn() };
+        const storage = createFullMemoryStorage(
+            { data_version: 1, setting: { themeMode: "dark", enable115WebContextMenu: false } },
+            {
+                [ONE115_WEB_SETTINGS_KEY]: {
+                    version: 1,
+                    epoch: 0,
+                    seq: 0,
+                    writerId: "seed",
+                    updatedAt: 1,
+                    writable: { enable115WebContextMenu: false },
+                    projection: { themeMode: "dark" },
+                },
+            },
+        );
+        const ctx = createAppContext({
+            createFeedback: () => ({ clog, show }),
+            gmRequest: vi.fn(),
+            storage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+        });
+
+        try {
+            // 1. Trigger STALE_EPOCH through the real bridge
+            const baseSetValue = storage.setValue.getMockImplementation();
+            storage.setValue.mockImplementationOnce((key, value) => {
+                storage.gm.set(key, {
+                    ...value,
+                    writerId: "other-tab",
+                    epoch: 5,
+                    seq: 0,
+                });
+            });
+            await ctx.services.settings.set("enable115WebContextMenu", true);
+            expect(ctx.services.one115WebSettingsBridge.lastProjectDiagnostic?.reason).toBe("stale-epoch");
+            expect(show.error).toHaveBeenCalledTimes(1);
+
+            // 2. Snapshot getter throws before projectFromMain is called -> must not reuse stale-epoch diag or suppress toast
+            const explodingSnapshot = {};
+            Object.defineProperty(explodingSnapshot, "explode", {
+                get() { throw new RangeError("snap-explode"); },
+                enumerable: true,
+            });
+            ctx.services.settings.dispatchEvent(new CustomEvent("settings.changed", {
+                detail: { names: ["enable115WebCoverHover"], snapshot: explodingSnapshot },
+            }));
+            expect(show.error).toHaveBeenCalledTimes(2);
+            expect(ctx.services.diagnostics.errors.at(-1)).toMatchObject({
+                source: "one115-web-bridge",
+                message: "向 115 设置桥投影主站设置失败",
+                bridgeReason: "exception",
+                diag: null,
+                errorName: "RangeError",
+                errorCode: null,
+                changedKeysCount: 1,
+            });
+            expect(clog.error).toHaveBeenLastCalledWith("[one115-web-bridge]", {
+                bridgeReason: "exception",
+                reason: null,
+                postWriteStatus: null,
+                errorName: "RangeError",
+                errorCode: null,
+                changedKeysCount: 1,
+            });
+
+            // 3. One-shot generator changedNames must not be exhausted before projectFromMain
+            storage.setValue.mockImplementation(baseSetValue);
+            storage.gm.set(ONE115_WEB_SETTINGS_KEY, {
+                version: 1,
+                epoch: 0,
+                seq: 0,
+                writerId: "seed",
+                updatedAt: 2,
+                writable: { enable115WebContextMenu: false },
+                projection: { themeMode: "dark" },
+            });
+            function* oneShotNames() {
+                yield "enable115WebContextMenu";
+            }
+            const oneShotIterable = Object.assign(oneShotNames(), { includes: () => false, some: () => false });
+            ctx.services.settings.dispatchEvent(new CustomEvent("settings.changed", {
+                detail: {
+                    names: oneShotIterable,
+                    snapshot: { themeMode: "dark", enable115WebContextMenu: true },
+                },
+            }));
+            expect(ctx.services.one115WebSettingsBridge.lastProjectDiagnostic?.reason).toBe("written");
+            expect(storage.gm.get(ONE115_WEB_SETTINGS_KEY).writable.enable115WebContextMenu).toBe(true);
+            expect(storage.gm.get(ONE115_WEB_SETTINGS_KEY).seq).toBe(1);
+
+            // 4. Throwing changedNames iterable must be caught inside projectMainSettings with diag: null
+            const throwingIterable = {
+                includes: () => false,
+                some: () => false,
+                [Symbol.iterator]() {
+                    throw new TypeError("iter-boom");
+                },
+            };
+            expect(() => {
+                ctx.services.settings.dispatchEvent(new CustomEvent("settings.changed", {
+                    detail: {
+                        names: throwingIterable,
+                        snapshot: { themeMode: "dark" },
+                    },
+                }));
+            }).not.toThrow();
+            expect(ctx.services.diagnostics.errors.at(-1)).toMatchObject({
+                source: "one115-web-bridge",
+                message: "向 115 设置桥投影主站设置失败",
+                bridgeReason: "exception",
+                diag: null,
+                errorName: "TypeError",
+                errorCode: null,
+                changedKeysCount: 0,
+            });
+            expect(show.error).toHaveBeenCalledTimes(3);
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it("alerts via clog.error, diagnostics, and deduplicated toast on bridge failures, resets after success, and stays silent on noop or suppressed", async () => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        const storage = createFullMemoryStorage({
+            data_version: 1,
+            setting: { themeMode: "dark", enable115WebContextMenu: false },
+        });
+        const clog = { log: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+        const show = { error: vi.fn(), info: vi.fn(), ok: vi.fn() };
+        const callOrder = [];
+        let mockDiag = null;
+        /** @type {(snapshot: unknown, options?: Record<string, unknown>) => any} */
+        let projectImpl = () => {
+            mockDiag = Object.freeze({ reason: "written", epoch: 0, seq: 0, attempts: 1, postWriteStatus: "ok", errorName: null, errorCode: null });
+            return { ok: true, noop: false, epoch: 0, seq: 0 };
+        };
+        const bridge = {
+            get lastProjectDiagnostic() {
+                callOrder.push("lastProjectDiagnostic");
+                return mockDiag;
+            },
+            projectFromMain: vi.fn((snapshot, options) => {
+                callOrder.push("projectFromMain");
+                return projectImpl(snapshot, options);
+            }),
+            subscribe: vi.fn(() => () => {}),
+            withRemoteApplySuppressed: vi.fn((fn) => fn()),
+        };
+
+        const ctx = createAppContext({
+            createFeedback: () => ({ clog, show }),
+            gmRequest: vi.fn(),
+            storage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+            platform: { one115WebSettingsBridge: bridge },
+        });
+
+        try {
+            // Cold start succeeds silently
+            await ctx.services.settings.load();
+            expect(ctx.services.diagnostics.errors.filter((e) => e.source === "one115-web-bridge")).toEqual([]);
+            expect(clog.error).not.toHaveBeenCalled();
+            expect(show.error).not.toHaveBeenCalled();
+
+            // First conflict alerts once across diagnostics, clog.error, and toast
+            callOrder.length = 0;
+            projectImpl = () => {
+                mockDiag = Object.freeze({ reason: "conflict", epoch: 0, seq: 2, attempts: 3, postWriteStatus: "ok", errorName: null, errorCode: null });
+                return { ok: false, reason: "conflict" };
+            };
+            await ctx.services.settings.set("enable115WebContextMenu", true);
+            expect(callOrder[0]).toBe("projectFromMain");
+            expect(callOrder[1]).toBe("lastProjectDiagnostic");
+            expect(show.error).toHaveBeenCalledTimes(1);
+            expect(show.error).toHaveBeenCalledWith("115 站内设置同步未写入，请在高级与诊断查看详情", {});
+            expect(clog.error).toHaveBeenCalledTimes(1);
+            expect(clog.error).toHaveBeenCalledWith("[one115-web-bridge]", {
+                bridgeReason: "conflict",
+                reason: "conflict",
+                postWriteStatus: "ok",
+                errorName: null,
+                errorCode: null,
+                changedKeysCount: 1,
+            });
+            expect(ctx.services.diagnostics.errors.at(-1)).toMatchObject({
+                source: "one115-web-bridge",
+                message: "设置桥 CAS 重试耗尽，已保留远端最新值",
+                bridgeReason: "conflict",
+                diag: { reason: "conflict", postWriteStatus: "ok" },
+                errorName: null,
+                errorCode: null,
+                changedKeysCount: 1,
+            });
+
+            // Repeated conflict deduplicates toast but still records error and clog.error
+            await ctx.services.settings.set("enable115WebCoverHover", true);
+            expect(show.error).toHaveBeenCalledTimes(1);
+            expect(clog.error).toHaveBeenCalledTimes(2);
+            expect(ctx.services.diagnostics.errors).toHaveLength(2);
+
+            // Successful write resets toast deduplication
+            projectImpl = () => {
+                mockDiag = Object.freeze({ reason: "written", epoch: 0, seq: 3, attempts: 1, postWriteStatus: "ok", errorName: null, errorCode: null });
+                return { ok: true, noop: false, epoch: 0, seq: 3 };
+            };
+            await ctx.services.settings.set("enable115WebActressAvatar", true);
+
+            // Same conflict reason after success triggers toast again
+            projectImpl = () => {
+                mockDiag = Object.freeze({ reason: "conflict", epoch: 0, seq: 4, attempts: 3, postWriteStatus: "ok", errorName: null, errorCode: null });
+                return { ok: false, reason: "conflict" };
+            };
+            await ctx.services.settings.set("enable115WebActressAvatar", false);
+            expect(show.error).toHaveBeenCalledTimes(2);
+
+            // Throw after prior written must not reuse stale written diag
+            mockDiag = Object.freeze({ reason: "written", epoch: 0, seq: 5, attempts: 1, postWriteStatus: "ok", errorName: null, errorCode: null });
+            callOrder.length = 0;
+            projectImpl = () => {
+                throw Object.assign(new TypeError("boom secret"), { code: "STALE_EPOCH" });
+            };
+            await ctx.services.settings.set("enable115WebMenuMove", true);
+            expect(callOrder[0]).toBe("projectFromMain");
+            expect(callOrder[1]).toBe("lastProjectDiagnostic");
+            expect(show.error).toHaveBeenCalledTimes(3);
+            expect(ctx.services.diagnostics.errors.at(-1)).toMatchObject({
+                source: "one115-web-bridge",
+                message: "向 115 设置桥投影主站设置失败",
+                bridgeReason: "stale-epoch",
+                diag: null,
+                errorName: "TypeError",
+                errorCode: "STALE_EPOCH",
+                changedKeysCount: 1,
+            });
+            expect(clog.error).toHaveBeenLastCalledWith("[one115-web-bridge]", {
+                bridgeReason: "stale-epoch",
+                reason: null,
+                postWriteStatus: null,
+                errorName: "TypeError",
+                errorCode: "STALE_EPOCH",
+                changedKeysCount: 1,
+            });
+
+            // noop and suppressed emit zero diagnostics, zero clog.error, zero toast
+            const errCountBefore = ctx.services.diagnostics.errors.length;
+            const clogCountBefore = clog.error.mock.calls.length;
+            const toastCountBefore = show.error.mock.calls.length;
+            projectImpl = () => {
+                mockDiag = Object.freeze({ reason: "noop", epoch: 0, seq: 5, attempts: 0, postWriteStatus: "ok", errorName: null, errorCode: null });
+                return { ok: true, noop: true };
+            };
+            await ctx.services.settings.set("enable115WebMenuRename", true);
+            projectImpl = () => {
+                mockDiag = Object.freeze({ reason: "suppressed", epoch: 0, seq: 5, attempts: 0, postWriteStatus: null, errorName: null, errorCode: null });
+                return { ok: true, suppressed: true };
+            };
+            await ctx.services.settings.set("enable115WebMenuSubtitle", true);
+            expect(ctx.services.diagnostics.errors).toHaveLength(errCountBefore);
+            expect(clog.error).toHaveBeenCalledTimes(clogCountBefore);
+            expect(show.error).toHaveBeenCalledTimes(toastCountBefore);
         } finally {
             ctx.rootScope.dispose();
             dom.window.close();

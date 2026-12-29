@@ -166,10 +166,41 @@ export function createAppContext(runtime) {
     const one115WebSummary = platform.one115WebSummary ?? new One115WebSummaryService({ storage, logger: feedback.clog });
     const one115WebSettingsBridge = platform.one115WebSettingsBridge ?? new One115WebSettingsBridge({ storage, logger: feedback.clog });
     const canSyncOne15Bridge = Boolean(platform.one115WebSettingsBridge || hasGmSettingsStore);
+    let lastAlertedBridgeReason = "";
     /** @param {unknown} snapshot @param {{ changedNames?: Iterable<string>, bumpEpoch?: boolean }} [options] */
     const projectMainSettings = (snapshot, options) => {
         if (isOne15Site || !canSyncOne15Bridge) return;
+        let changedKeysCount = 0;
+        let projectCalled = false;
+        /** @param {string} bridgeReason @param {string} message @param {any} rawDiag @param {string | null} errorName @param {string | null} errorCode */
+        const reportBridgeFailure = (bridgeReason, message, rawDiag, errorName, errorCode) => {
+            const diag = rawDiag?.reason === "written" ? null : rawDiag;
+            diagnostics.recordError({
+                source: "one115-web-bridge",
+                message,
+                bridgeReason,
+                diag,
+                errorName,
+                errorCode,
+                changedKeysCount,
+            });
+            feedback.clog?.error?.("[one115-web-bridge]", {
+                bridgeReason,
+                reason: diag?.reason ?? null,
+                postWriteStatus: diag?.postWriteStatus ?? null,
+                errorName,
+                errorCode,
+                changedKeysCount,
+            });
+            if (lastAlertedBridgeReason !== bridgeReason) {
+                lastAlertedBridgeReason = bridgeReason;
+                notifications.error?.("115 站内设置同步未写入，请在高级与诊断查看详情");
+            }
+        };
         try {
+            const changedNamesList = options?.changedNames ? [...options.changedNames] : null;
+            changedKeysCount = changedNamesList ? changedNamesList.length : 0;
+            const projectOptions = changedNamesList ? { ...options, changedNames: changedNamesList } : options;
             const source = snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
                 ? /** @type {Record<string, unknown>} */ (snapshot)
                 : {};
@@ -180,14 +211,33 @@ export function createAppContext(runtime) {
                 const defaultValue = settingsRegistry.get(key)?.defaultValue;
                 if (defaultValue !== undefined) enriched[key] = defaultValue;
             }
-            const result = one115WebSettingsBridge.projectFromMain(enriched, options);
-            if (result && result.ok === false && result.reason === "conflict") {
-                diagnostics.recordError({ source: "one115-web-bridge", message: "设置桥 CAS 重试耗尽，已保留远端最新值" });
+            projectCalled = true;
+            const result = one115WebSettingsBridge.projectFromMain(enriched, projectOptions);
+            if (result && result.ok === true && result.noop === false) {
+                lastAlertedBridgeReason = "";
+            } else if (result && result.ok === false && result.reason === "conflict") {
+                const diag = one115WebSettingsBridge.lastProjectDiagnostic ?? null;
+                reportBridgeFailure("conflict", "设置桥 CAS 重试耗尽，已保留远端最新值", diag, diag?.errorName ?? null, diag?.errorCode ?? null);
             } else if (result && result.ok === false && result.reason === "readonly-locked") {
-                diagnostics.recordError({ source: "one115-web-bridge", message: "设置桥处于只读保护态，主站设置未写入" });
+                const diag = one115WebSettingsBridge.lastProjectDiagnostic ?? null;
+                reportBridgeFailure("readonly-locked", "设置桥处于只读保护态，主站设置未写入", diag, diag?.errorName ?? null, diag?.errorCode ?? null);
             }
         } catch (error) {
-            diagnostics.recordError({ source: "one115-web-bridge", message: "向 115 设置桥投影主站设置失败", error });
+            const rawDiag = projectCalled ? (one115WebSettingsBridge.lastProjectDiagnostic ?? null) : null;
+            const diag = rawDiag?.reason === "written" ? null : rawDiag;
+            /** @type {string | null} */
+            let errorName = null;
+            /** @type {string | null} */
+            let errorCode = null;
+            if (error && (typeof error === "object" || typeof error === "function")) {
+                const err = /** @type {Record<string, unknown>} */ (error);
+                try { if (typeof err.name === "string" && err.name) errorName = err.name; } catch { /* Ignore throwing error metadata. */ }
+                try { if (typeof err.code === "string" && err.code) errorCode = err.code; } catch { /* Ignore throwing error metadata. */ }
+            }
+            if (!errorName && diag?.errorName) errorName = diag.errorName;
+            if (!errorCode && diag?.errorCode) errorCode = diag.errorCode;
+            const bridgeReason = errorCode === "STALE_EPOCH" ? "stale-epoch" : "exception";
+            reportBridgeFailure(bridgeReason, "向 115 设置桥投影主站设置失败", diag, errorName, errorCode);
         }
     };
     const backup = platform.backup ?? new PortableBackupService({
