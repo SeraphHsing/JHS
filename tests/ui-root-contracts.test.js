@@ -75,6 +75,60 @@ describe("owned UI boundaries",()=>{
     popover.open(); owner.remove(); await Promise.resolve();
     expect(popover.opened).toBe(false); expect(doc.querySelector('.jhs-owned-popover')).toBeNull();
   });
+  const openSizedPopover = ({ width = 1280, height = 800, rect = { left: 100, top: 40, right: 180, bottom: 72, width: 80, height: 32 }, scrollHeight = 500, options } = {}) => {
+    popover?.close();
+    dom?.window.close();
+    dom = new JSDOM('<button id="anchor">菜单</button><div id="menu"><button>动作</button></div>');
+    Object.defineProperty(dom.window, "innerWidth", { value: width });
+    Object.defineProperty(dom.window, "innerHeight", { value: height });
+    const doc = dom.window.document, anchor = doc.querySelector("#anchor"), menu = doc.querySelector("#menu");
+    anchor.getBoundingClientRect = () => rect;
+    Object.defineProperty(menu, "scrollHeight", { value: scrollHeight });
+    menu.getBoundingClientRect = () => ({ width: 200, height: Math.min(scrollHeight, parseFloat(menu.style.maxHeight) || scrollHeight) });
+    popover = new OwnedPopover(anchor, menu, options);
+    popover.open();
+    return menu;
+  };
+  it("keeps default 320px maxHeight and 360px maxWidth limits when options are omitted", () => {
+    const menu = openSizedPopover();
+    expect(menu.style.maxHeight).toBe("320px");
+    expect(menu.style.maxWidth).toBe("360px");
+    const stayedBelow = openSizedPopover({ rect: { left: 100, top: 420, right: 180, bottom: 452, width: 80, height: 32 }, scrollHeight: 500 });
+    expect(stayedBelow.style.maxHeight).toBe("320px");
+    expect(stayedBelow.style.top).toBe("460px");
+  });
+  it("clamps custom maxHeight against available viewport space", () => {
+    expect(openSizedPopover({ options: { maxHeight: 640 } }).style.maxHeight).toBe("640px");
+    const clampedBelow = openSizedPopover({ rect: { left: 100, top: 268, right: 180, bottom: 300, width: 80, height: 32 }, options: { maxHeight: 640 } });
+    expect(clampedBelow.style.maxHeight).toBe("484px");
+    const flippedAbove = openSizedPopover({ rect: { left: 100, top: 600, right: 180, bottom: 632, width: 80, height: 32 }, scrollHeight: 500, options: { maxHeight: 640 } });
+    expect(flippedAbove.style.maxHeight).toBe("584px");
+    expect(parseFloat(flippedAbove.style.top)).toBeLessThan(600);
+  });
+  it("uses only viewport bounds when maxHeight is null and flips based on scrollHeight", () => {
+    const tallViewport = openSizedPopover({ height: 1000, scrollHeight: 500, options: { maxHeight: null } });
+    expect(tallViewport.style.maxHeight).toBe("912px");
+    const flippedAbove = openSizedPopover({ rect: { left: 100, top: 420, right: 180, bottom: 452, width: 80, height: 32 }, scrollHeight: 500, options: { maxHeight: null } });
+    expect(flippedAbove.style.maxHeight).toBe("404px");
+    expect(parseFloat(flippedAbove.style.top)).toBeLessThan(420);
+  });
+  it("clamps custom maxWidth to narrow viewports and handles zero or invalid limits", () => {
+    const desktopLocked = openSizedPopover({ width: 1280, options: { minWidth: 320, maxWidth: 320 } });
+    expect(desktopLocked.style.minWidth).toBe("320px");
+    expect(desktopLocked.style.maxWidth).toBe("320px");
+    const narrowClamped = openSizedPopover({ width: 240, options: { minWidth: 320, maxWidth: 320 } });
+    expect(narrowClamped.style.maxWidth).toBe("224px");
+    expect(narrowClamped.style.minWidth).toBe("224px");
+    expect(openSizedPopover({ options: { maxHeight: 0 } }).style.maxHeight).toBe("0px");
+    expect(openSizedPopover({ options: { maxHeight: -20 } }).style.maxHeight).toBe("0px");
+    expect(openSizedPopover({ options: { maxWidth: -20 } }).style.maxWidth).toBe("0px");
+    const invalidFallback = openSizedPopover({ options: { maxHeight: Number.NaN, maxWidth: Number.NaN } });
+    expect(invalidFallback.style.maxHeight).toBe("320px");
+    expect(invalidFallback.style.maxWidth).toBe("360px");
+    const infinityFallback = openSizedPopover({ options: { maxHeight: Number.POSITIVE_INFINITY, maxWidth: Number.POSITIVE_INFINITY } });
+    expect(infinityFallback.style.maxHeight).toBe("320px");
+    expect(infinityFallback.style.maxWidth).toBe("360px");
+  });
   it("canceling a media session settles readiness and ignores late media events",async()=>{
     dom=new JSDOM(''); const session=new MediaPreviewSession(), video=dom.window.document.createElement('video');
     const pending=session.waitReady(video,60000); session.dispose();
