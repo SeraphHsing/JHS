@@ -42,6 +42,8 @@ export const ONE115_WEB_READONLY_PROJECTION_KEYS = Object.freeze([
     "oneOneFiveActorAliases",
     "enableSubtitle115Upload",
     "translateTitle",
+    "enable115ActorFolderMatch",
+    "oneOneFiveOfflineFolderId",
 ]);
 
 const WRITABLE_KEY_SET = new Set(ONE115_WEB_WRITABLE_KEYS);
@@ -81,6 +83,8 @@ const DEFAULT_PROJECTION = Object.freeze({
     oneOneFiveActorAliases: "",
     enableSubtitle115Upload: false,
     translateTitle: false,
+    enable115ActorFolderMatch: false,
+    oneOneFiveOfflineFolderId: "",
 });
 
 /** @typedef {Record<string, any>} SettingsMap */
@@ -361,7 +365,7 @@ function parseSettingsRecord(raw, defaults) {
 
 /**
  * Bidirectional cross-origin GM settings bridge with physically separated
- * `writable` (20 keys) and `projection` (10 keys), fail-closed version checks,
+ * `writable` (20 keys) and `projection` (12 keys), fail-closed version checks,
  * and `(epoch, seq)` CAS field-level merge retries.
  */
 export class One115WebSettingsBridge {
@@ -667,7 +671,7 @@ export class One115WebSettingsBridge {
 
     /**
      * Project main-origin settings into GM bridge.
-     * - `bumpEpoch: true` (import/restore): increments `epoch`, resets `seq = 0`, syncs all 20 writable + 10 projection keys.
+     * - `bumpEpoch: true` (import/restore): increments `epoch`, resets `seq = 0`, syncs all 20 writable + 12 projection keys.
      * - `bumpEpoch: false` (cold start / regular save): keeps `epoch`, updates projection keys, and merges only `changedNames` within writable keys.
      * @param {unknown} snapshot
      * @param {{ changedNames?: Iterable<string>, bumpEpoch?: boolean }} [options]
