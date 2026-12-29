@@ -687,3 +687,85 @@ it("hardens searchFolders cid forwarding, timeout, retryCount=0, pacing throttle
         vi.useRealTimers();
     }
 });
+
+it("blocks self-move only when folderIds explicitly contains target pid and keeps same-number file moves working", async () => {
+    const request = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+        if (options.url === "https://webapi.115.com/files/move") return { data: { state: true } };
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const adapter = createOne115Adapter({ request });
+
+    await expect(adapter.moveItems(["20"], "20", {
+        expectedAccountId: "1",
+        folderIds: [" 20 "],
+    })).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        message: "不能将文件夹移入自身",
+    });
+    await expect(adapter.moveItems(["20"], "20", {
+        expectedAccountId: "1",
+        folderIds: ["0"],
+    })).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+    });
+    expect(request).not.toHaveBeenCalled();
+
+    await expect(adapter.moveItems(["20"], "20", {
+        expectedAccountId: "1",
+    })).resolves.toEqual({ success: true, moved: 1 });
+    await expect(adapter.moveItems(["30"], "20", {
+        expectedAccountId: "1",
+        folderIds: ["30"],
+    })).resolves.toEqual({ success: true, moved: 1 });
+
+    const moveCalls = request.mock.calls.filter(([options]) => options.url === "https://webapi.115.com/files/move");
+    expect(moveCalls).toHaveLength(2);
+    expect(moveCalls[0][0]).toMatchObject({ method: "POST", retryCount: 0, capability: "file.move" });
+    expect(new URLSearchParams(moveCalls[0][0].body).get("fid[0]")).toBe("20");
+    expect(new URLSearchParams(moveCalls[0][0].body).get("pid")).toBe("20");
+});
+
+it("blocks leading-zero and double-zero folder self-moves with zero network requests", async () => {
+    const gmRequest = vi.fn(async (options) => {
+        if (options.url.includes("ct=offline&ac=space")) return { data: { sign: "s", uid: 1 } };
+        if (options.url === "https://webapi.115.com/files/move") return { data: { state: true } };
+        throw new Error(`Unexpected request: ${options.url}`);
+    });
+    const adapter = createOne115Adapter({ request: gmRequest });
+
+    await expect(adapter.moveItems(["20"], "020", {
+        expectedAccountId: "1",
+        folderIds: ["20"],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "不能将文件夹移入自身" });
+    await expect(adapter.moveItems(["020"], "20", {
+        expectedAccountId: "1",
+        folderIds: ["020"],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "不能将文件夹移入自身" });
+    await expect(adapter.moveItems(["00"], "0", {
+        expectedAccountId: "1",
+        folderIds: ["00"],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "不能将文件夹移入自身" });
+    await expect(adapter.moveItems(["20"], "0", {
+        expectedAccountId: "1",
+        folderIds: [/** @type {any} */ (20n)],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "115 移动条目 ID 无效" });
+    await expect(adapter.moveItems(["20"], "30", {
+        expectedAccountId: "1",
+        folderIds: ["00"],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "115 移动条目 ID 无效" });
+    await expect(adapter.moveItems(["20"], "30", {
+        expectedAccountId: "1",
+        folderIds: ["000"],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "115 移动条目 ID 无效" });
+    await expect(adapter.moveItems(["00"], "20", {
+        expectedAccountId: "1",
+        folderIds: ["00"],
+    })).rejects.toMatchObject({ code: "UNSUPPORTED", message: "115 移动条目 ID 无效" });
+    await expect(adapter.moveItems(["00"], "20")).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        message: "115 移动条目 ID 无效",
+    });
+
+    expect(gmRequest).not.toHaveBeenCalled();
+});

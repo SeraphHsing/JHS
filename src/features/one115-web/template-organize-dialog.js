@@ -12,6 +12,7 @@ import {
     sanitize115Segment,
 } from "../../core/one-one-five-organize-rules.js";
 import { open115FolderPicker } from "../../ui/detail/one115-folder-picker.js";
+import { validateMoveTarget } from "./move-workflow.js";
 
 export const ONE115_ORG_MODES = Object.freeze(/** @type {const} */ ([
     "original",
@@ -199,7 +200,7 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
 `;
 
 /** @typedef {"original" | "code" | "strip" | "actor" | "custom"} OrgMode */
-/** @typedef {{ itemId: string, name?: string, isFolder: boolean, sourceFolderId: string, targetFolderId: string, conflictPolicy?: string | Record<string, string> }} MoveTask */
+/** @typedef {{ itemId: string, name?: string, isFolder: boolean, sourceFolderId: string, targetFolderId: string, targetAncestorIds?: readonly string[], requireTargetAncestors?: boolean, conflictPolicy?: string | Record<string, string> }} MoveTask */
 /** @typedef {{ succeeded: Array<MoveTask & { verifiedLanded?: boolean, retried?: boolean }>, failed: Array<MoveTask & { error: string, code: string }>, stoppedReason: "" | "aborted" | "account-changed" | "auth-required", stopMessage: string }} MoveExecutionResult */
 
 /** @param {number} ms @param {AbortSignal | null | undefined} [signal] @returns {Promise<void>} */
@@ -223,6 +224,12 @@ function defaultSleep(ms, signal) {
             }
         }
     });
+}
+
+/** @param {unknown} raw @returns {string} */
+function canonicalizeNumericId(raw) {
+    const text = String(raw ?? "").trim();
+    return /^\d+$/.test(text) ? (text.replace(/^0+/, "") || "0") : text;
 }
 
 /** @param {unknown} error @returns {string} */
@@ -407,6 +414,21 @@ export async function executeMoveWithVerify(tasks, options) {
     let stoppedReason = "";
     let stopMessage = "";
 
+    const expectedAccountId = String(accountId || "").trim();
+    if (!expectedAccountId) {
+        const authMessage = "未能确认 115 账号，请登录或刷新后重试";
+        return {
+            succeeded: [],
+            failed: tasks.map((task) => ({
+                ...task,
+                code: "AUTH_REQUIRED",
+                error: authMessage,
+            })),
+            stoppedReason: "auth-required",
+            stopMessage: authMessage,
+        };
+    }
+
     const total = tasks.length;
     for (let i = 0; i < total; i += 1) {
         const task = tasks[i];
@@ -416,9 +438,45 @@ export async function executeMoveWithVerify(tasks, options) {
             break;
         }
 
-        const expectedAccountId = String(accountId || "").trim();
+        if (task.isFolder && task.requireTargetAncestors === true && !Array.isArray(task.targetAncestorIds)) {
+            failed.push({
+                ...task,
+                code: "ANCESTOR_UNVERIFIED",
+                error: "目标目录祖先链未核验，已阻止移动文件夹",
+            });
+            onProgress?.({ index: i, total, task, status: "failed" });
+            continue;
+        }
+        const canonicalItemId = canonicalizeNumericId(task.itemId);
+        const canonicalSourceId = canonicalizeNumericId(task.sourceFolderId);
+        const canonicalTargetId = canonicalizeNumericId(task.targetFolderId);
+        const canonicalAncestorIds = Array.isArray(task.targetAncestorIds)
+            ? task.targetAncestorIds.map((id) => canonicalizeNumericId(id))
+            : [];
+        const validation = validateMoveTarget({
+            items: [{
+                isFolder: Boolean(task.isFolder),
+                fileId: canonicalItemId,
+                folderId: canonicalItemId,
+                parentFolderId: canonicalSourceId,
+            }],
+            targetFolderId: canonicalTargetId,
+            sourceFolderId: canonicalSourceId,
+            targetAncestorIds: canonicalAncestorIds,
+        });
+        if (!validation.ok) {
+            failed.push({
+                ...task,
+                code: validation.reason,
+                error: validation.message,
+            });
+            onProgress?.({ index: i, total, task, status: "failed" });
+            continue;
+        }
+
         const moveOptions = {
-            ...(expectedAccountId ? { expectedAccountId } : {}),
+            expectedAccountId,
+            ...(task.isFolder === true ? { folderIds: [task.itemId] } : {}),
             ...(scope ? { scope } : {}),
             ...(task.conflictPolicy ? { conflictPolicy: task.conflictPolicy } : {}),
         };
