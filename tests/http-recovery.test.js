@@ -21,12 +21,77 @@ describe("HTTP recovery regressions", () => {
         expect(request.mock.calls[0][0].signal.aborted).toBe(true);
         await vi.waitFor(() => expect(http.inflight.size).toBe(0));
     });
-    it.each([401, 404, 429])("releases a half-open probe after HTTP %s", async status => {
+    it.each([401, 404])("releases a half-open probe after HTTP %s", async status => {
         const request = vi.fn(async () => ({ status })), http = new HttpService({ request }, new ExternalUrlPolicy());
         Object.assign(http.ensureCircuit("api.example.test"), { state: "half-open" });
         await expect(http.request(options)).rejects.toBeDefined();
         request.mockResolvedValue({ status: 200 });
         await expect(http.request(options)).resolves.toMatchObject({ status: 200 });
+    });
+    it("reopens a half-open circuit on HTTP 429 and recovers after cooldown expires", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            const request = vi.fn(async () => ({ status: 429 })), http = new HttpService({ request }, new ExternalUrlPolicy());
+            Object.assign(http.ensureCircuit("api.example.test"), { state: "half-open", rateLimitStreak: 1 });
+            await expect(http.request(options)).rejects.toMatchObject({
+                code: "RATE_LIMITED",
+                retryable: false,
+                details: { status: 429, remainingSeconds: 30 },
+            });
+            expect(http.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({
+                state: "open",
+                probing: false,
+                rateLimitStreak: 2,
+            });
+            request.mockResolvedValue({ status: 200 });
+            await expect(http.request(options)).rejects.toMatchObject({
+                code: "CIRCUIT_OPEN",
+                details: { remainingSeconds: 30 },
+            });
+            expect(request).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            await expect(http.request(options)).resolves.toMatchObject({ status: 200 });
+            expect(http.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({
+                state: "closed",
+                probing: false,
+                rateLimitStreak: 0,
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+    it("reopens a half-open circuit using Retry-After duration on HTTP 429", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            const request = vi.fn(async () => ({ status: 429, responseHeaders: "Retry-After: 45" }));
+            const http = new HttpService({ request }, new ExternalUrlPolicy());
+            Object.assign(http.ensureCircuit("api.example.test"), { state: "half-open" });
+            await expect(http.request(options)).rejects.toMatchObject({
+                code: "RATE_LIMITED",
+                retryable: false,
+                details: { status: 429, retryAfterMs: 45_000, remainingSeconds: 45 },
+            });
+            expect(http.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({
+                state: "open",
+                probing: false,
+            });
+            request.mockResolvedValue({ status: 200 });
+            await vi.advanceTimersByTimeAsync(44_999);
+            await expect(http.request(options)).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { remainingSeconds: 1 } });
+            expect(request).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(1);
+            await expect(http.request(options)).resolves.toMatchObject({ status: 200 });
+            expect(http.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({
+                state: "closed",
+                probing: false,
+                rateLimitStreak: 0,
+            });
+        } finally {
+            vi.useRealTimers();
+        }
     });
     it("allows the probe owner to retry", async () => {
         const request = vi.fn().mockResolvedValueOnce({ status: 503 }).mockResolvedValue({ status: 200 });

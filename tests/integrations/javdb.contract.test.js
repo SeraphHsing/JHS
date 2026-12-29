@@ -3,6 +3,7 @@ import { JSDOM } from "jsdom";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { JhsError } from "../../src/core/jhs-error.js";
 import { createJavDbAdapter } from "../../src/integrations/javdb/manifest.js";
 import { parseJavDbWebDetail, parseJavDbWebMagnets as parseJavDbWebDetailMagnets } from "../../src/integrations/javdb/web-detail.js";
 import { parseJavDbWebMagnets } from "../../src/integrations/javdb/web-magnets.js";
@@ -622,4 +623,39 @@ it("coalesces concurrent getDetail + listMagnets over HttpService facade, isolat
     // refreshCache bypasses TTL cache and issues a fresh web request
     await adapter.getDetail({ movieId: "m-fc2" }, { refreshCache: true });
     expect(request.mock.calls.filter((call) => call[0].url === "https://javdb.com/v/m-fc2")).toHaveLength(2);
+});
+
+it("does not fall back to web endpoints when the App API reports RATE_LIMITED or CIRCUIT_OPEN", async () => {
+    for (const error of [
+        new JhsError("RATE_LIMITED", "HTTP 429", { source: "javdb", retryable: false, details: { status: 429, remainingSeconds: 15 } }),
+        new JhsError("INVALID_RESPONSE", "HTTP 429", { source: "javdb", retryable: false, details: { status: 429 } }),
+        new JhsError("CIRCUIT_OPEN", "circuit open", { source: "javdb", retryable: false, details: { domain: "jdforrepam.com", remainingSeconds: 15 } }),
+    ]) {
+        const request = vi.fn(async (opts) => {
+            if (opts.url.includes("jdforrepam.com")) throw error;
+            throw new Error(`web fallback must not run for ${error.code} (${opts.url})`);
+        });
+        const adapter = createJavDbAdapter({ request }, () => "signature");
+        await expect(adapter.resolveMovie({ carNum: "ABC-123" })).rejects.toBe(error);
+        await expect(adapter.getDetail({ movieId: "m-1" })).rejects.toBe(error);
+        await expect(adapter.listMagnets({ movieId: "m-1" })).rejects.toBe(error);
+        expect(request.mock.calls.every((call) => call[0].url.includes("jdforrepam.com"))).toBe(true);
+    }
+});
+
+it("does not fall back from searchMagnets to web pages when the App API reports RATE_LIMITED, HTTP 429, or CIRCUIT_OPEN", async () => {
+    for (const error of [
+        new JhsError("RATE_LIMITED", "HTTP 429", { source: "javdb", retryable: false, details: { status: 429, remainingSeconds: 15 } }),
+        new JhsError("INVALID_RESPONSE", "HTTP 429", { source: "javdb", retryable: false, details: { status: 429 } }),
+        new JhsError("CIRCUIT_OPEN", "circuit open", { source: "javdb", retryable: false, details: { domain: "jdforrepam.com", remainingSeconds: 15 } }),
+    ]) {
+        const request = vi.fn(async (opts) => {
+            if (opts.url.includes("jdforrepam.com")) throw error;
+            throw new Error(`web fallback must not run for ${error.code} (${opts.url})`);
+        });
+        const adapter = createJavDbAdapter({ request }, () => "signature");
+        await expect(adapter.searchMagnets({ carNum: "ABC-123" })).rejects.toBe(error);
+        await expect(adapter.searchMagnets({ movieId: "m-1" })).rejects.toBe(error);
+        expect(request.mock.calls.every((call) => call[0].url.includes("jdforrepam.com"))).toBe(true);
+    }
 });

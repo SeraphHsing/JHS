@@ -4,7 +4,7 @@ import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { CacheService } from "../src/services/cache-service.js";
 import { DiagnosticsService } from "../src/services/diagnostics-service.js";
 import { ExternalUrlPolicy } from "../src/services/external-url-policy.js";
-import { canonicalizeUrl, createRequestKey, HttpService, isCloudflareChallenge } from "../src/services/http-service.js";
+import { canonicalizeUrl, createRequestKey, HttpService, isCloudflareChallenge, parseRetryAfterMs } from "../src/services/http-service.js";
 import { SettingsService } from "../src/services/settings-service.js";
 import { deferred } from "./helpers/deferred.js";
 
@@ -205,8 +205,16 @@ describe("HTTP, URL and settings contracts", () => {
         const policy = new ExternalUrlPolicy(), options = { providerId: "example", url: "https://api.example.test/data", urlPolicy: { trustClass: "builtin-public", hosts: ["api.example.test"] }, cacheScope: "none" };
         const unauthorized = new HttpService({ request: async () => ({ status: 401, finalUrl: options.url }) }, policy);
         await expect(unauthorized.request(options)).rejects.toMatchObject({ code: "AUTH_REQUIRED", retryable: false, details: { status: 401 } });
-        const limited = new HttpService({ request: async () => ({ status: 429, finalUrl: options.url }) }, policy);
-        await expect(limited.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: true, details: { status: 429 } });
+        const forbidden = new HttpService({ request: async () => ({ status: 403, finalUrl: options.url }) }, policy);
+        await expect(forbidden.request(options)).rejects.toMatchObject({ code: "AUTH_REQUIRED", retryable: false, details: { status: 403 } });
+        const limitedRequest = vi.fn(async () => ({ status: 429, finalUrl: options.url }));
+        const limited = new HttpService({ request: limitedRequest }, policy);
+        await expect(limited.request({ ...options, retryCount: 2, retryDelayMs: 0 })).rejects.toMatchObject({
+            code: "RATE_LIMITED",
+            retryable: false,
+            details: { status: 429, retryAfterMs: 0, remainingSeconds: 15 },
+        });
+        expect(limitedRequest).toHaveBeenCalledTimes(1);
     });
 
     it("accepts declared WebDAV statuses and counts one breaker failure per logical request", async () => {
@@ -221,9 +229,326 @@ describe("HTTP, URL and settings contracts", () => {
         expect(request).toHaveBeenCalledTimes(3);
         expect(failed.getCircuitBreakerStatus()["dav.example.test"]).toMatchObject({ failCount: 1, state: "closed" });
 
-        const limited = new HttpService({ request: async () => ({ status: 429, finalUrl: options.url }) }, policy);
-        await expect(limited.request({ ...options, retryCount: 0 })).rejects.toMatchObject({ code: "RATE_LIMITED" });
-        expect(limited.getCircuitBreakerStatus()["dav.example.test"]).toMatchObject({ failCount: 0, state: "closed" });
+        const limitedRequest = vi.fn(async () => ({ status: 429, finalUrl: options.url }));
+        const limited = new HttpService({ request: limitedRequest }, policy);
+        await expect(limited.request({ ...options, retryCount: 0 })).rejects.toMatchObject({
+            code: "RATE_LIMITED",
+            retryable: false,
+            details: { status: 429, retryAfterMs: 0, remainingSeconds: 15 },
+        });
+        expect(limited.getCircuitBreakerStatus()["dav.example.test"]).toMatchObject({
+            state: "open",
+            rateLimitStreak: 1,
+            probing: false,
+        });
+        await expect(limited.request({ ...options, retryCount: 0 })).rejects.toMatchObject({
+            code: "CIRCUIT_OPEN",
+            details: { domain: "dav.example.test", remainingSeconds: 15 },
+        });
+        expect(limitedRequest).toHaveBeenCalledTimes(1);
+    });
+
+    it("parses Retry-After from raw CRLF headers, Headers, and objects with clamping", () => {
+        const now = Date.UTC(2026, 11, 30, 0, 0, 0);
+        expect(parseRetryAfterMs("fake-retry-after: 99\r\nRetry-After: 12\r\ncontent-type: text/plain", now)).toBe(12_000);
+        expect(parseRetryAfterMs("x-retry-after: 99\nretry-after: 8\ncontent-type: text/plain", now)).toBe(8_000);
+        expect(parseRetryAfterMs("x-retry-after: 99", now)).toBe(0);
+        expect(parseRetryAfterMs("retry-after: 0", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After:   \r\ncontent-type: text/plain", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: 999", now)).toBe(300_000);
+        expect(parseRetryAfterMs(`Retry-After: ${new Date(now + 45_000).toUTCString()}`, now)).toBe(45_000);
+        expect(parseRetryAfterMs(`Retry-After: ${new Date(now + 600_000).toUTCString()}`, now)).toBe(300_000);
+        expect(parseRetryAfterMs(`Retry-After: ${new Date(now).toUTCString()}`, now)).toBe(0);
+        expect(parseRetryAfterMs(`Retry-After: ${new Date(now - 5_000).toUTCString()}`, now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: -5", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: 1.5", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: 1e3", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: +5", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: 5s", now)).toBe(0);
+        expect(parseRetryAfterMs("Retry-After: not-a-date", now)).toBe(0);
+        expect(parseRetryAfterMs(new Headers({ "Retry-After": "25" }), now)).toBe(25_000);
+        expect(parseRetryAfterMs({ "retry-after": "30" }, now)).toBe(30_000);
+        expect(parseRetryAfterMs(null, now)).toBe(0);
+    });
+
+    it("escalates 429 cooldown across 15s, 30s, and 60s steps and resets after success", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            const policy = new ExternalUrlPolicy();
+            const request = vi.fn(async () => ({ status: 429, finalUrl: "https://api.example.test/data" }));
+            const service = new HttpService({ request }, policy);
+            const options = { providerId: "example", url: "https://api.example.test/data", cacheScope: "none", retryCount: 2, urlPolicy: { trustClass: "builtin-public", hosts: ["api.example.test"] } };
+
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { retryAfterMs: 0, remainingSeconds: 15 } });
+            await expect(service.request(options)).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { remainingSeconds: 15 } });
+            expect(request).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(15_000);
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { remainingSeconds: 30 } });
+            await expect(service.request(options)).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { remainingSeconds: 30 } });
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { remainingSeconds: 60 } });
+            await expect(service.request(options)).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { remainingSeconds: 60 } });
+
+            await vi.advanceTimersByTimeAsync(60_000);
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { remainingSeconds: 60 } });
+
+            await vi.advanceTimersByTimeAsync(60_000);
+            request.mockResolvedValueOnce({ status: 200, data: "ok", finalUrl: options.url });
+            await expect(service.request(options)).resolves.toMatchObject({ status: 200 });
+            expect(service.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({ state: "closed", rateLimitStreak: 0 });
+
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { remainingSeconds: 15 } });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("applies Retry-After floor of 15s and cap of 300s without overwriting normal circuit cooldown", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            const policy = new ExternalUrlPolicy();
+            const request = vi.fn()
+                .mockResolvedValueOnce({ status: 429, responseHeaders: "Retry-After: 5", finalUrl: "https://api.example.test/a" })
+                .mockResolvedValueOnce({ status: 429, responseHeaders: "Retry-After: 600", finalUrl: "https://api.example.test/a" })
+                .mockResolvedValueOnce({ status: 200, data: "ok", finalUrl: "https://api.example.test/a" })
+                .mockResolvedValueOnce({ status: 503, finalUrl: "https://api.example.test/a" });
+            const service = new HttpService({ request }, policy);
+            const options = { providerId: "example", url: "https://api.example.test/a", cacheScope: "none", retryCount: 0, circuitThreshold: 1, circuitCooldownMs: 40_000, urlPolicy: { trustClass: "builtin-public", hosts: ["api.example.test"] } };
+
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { retryAfterMs: 5_000, remainingSeconds: 15 } });
+            await vi.advanceTimersByTimeAsync(15_000);
+
+            await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", details: { retryAfterMs: 300_000, remainingSeconds: 300 } });
+            await expect(service.request(options)).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { remainingSeconds: 300 } });
+            await vi.advanceTimersByTimeAsync(300_000);
+
+            await expect(service.request(options)).resolves.toMatchObject({ status: 200 });
+            await expect(service.request(options)).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+            await expect(service.request(options)).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { remainingSeconds: 40 } });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("does not advance the fallback cooldown streak when a 429 response supplies Retry-After", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            const policy = new ExternalUrlPolicy();
+            const request = vi.fn()
+                .mockResolvedValueOnce({ status: 429, responseHeaders: "Retry-After: 20", finalUrl: "https://api.example.test/streak" })
+                .mockResolvedValue({ status: 429, finalUrl: "https://api.example.test/streak" });
+            const service = new HttpService({ request }, policy);
+            const options = { providerId: "example", url: "https://api.example.test/streak", cacheScope: "none", retryCount: 0, urlPolicy: { trustClass: "builtin-public", hosts: ["api.example.test"] } };
+
+            await expect(service.request(options)).rejects.toMatchObject({
+                code: "RATE_LIMITED",
+                details: { retryAfterMs: 20_000, remainingSeconds: 20 },
+            });
+            expect(service.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({ state: "open", rateLimitStreak: 0 });
+
+            await vi.advanceTimersByTimeAsync(20_000);
+            await expect(service.request(options)).rejects.toMatchObject({
+                code: "RATE_LIMITED",
+                details: { retryAfterMs: 0, remainingSeconds: 15 },
+            });
+            expect(service.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({ state: "open", rateLimitStreak: 1 });
+
+            await vi.advanceTimersByTimeAsync(15_000);
+            await expect(service.request(options)).rejects.toMatchObject({
+                code: "RATE_LIMITED",
+                details: { retryAfterMs: 0, remainingSeconds: 30 },
+            });
+            expect(service.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({ state: "open", rateLimitStreak: 2 });
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            await expect(service.request(options)).rejects.toMatchObject({
+                code: "RATE_LIMITED",
+                details: { retryAfterMs: 0, remainingSeconds: 60 },
+            });
+            expect(service.getCircuitBreakerStatus()["api.example.test"]).toMatchObject({ state: "open", rateLimitStreak: 3 });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("gates default scraping domains by concurrency and min interval and aborts queued callers cleanly", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            let active = 0;
+            let peak = 0;
+            /** @type {number[]} */
+            const starts = [];
+            /** @type {Array<(value: any) => void>} */
+            const resolvers = [];
+            const request = vi.fn((opts) => new Promise((resolve) => {
+                active += 1;
+                peak = Math.max(peak, active);
+                starts.push(Date.now());
+                resolvers.push((value) => { active -= 1; resolve({ ...value, finalUrl: opts.url }); });
+            }));
+            const service = new HttpService({ request }, new ExternalUrlPolicy());
+            const options = (id) => ({
+                providerId: "javdb",
+                url: `https://javdb.com/v/${id}`,
+                cacheScope: "none",
+                retryCount: 0,
+                urlPolicy: { trustClass: "builtin-public", hosts: ["javdb.com"] },
+            });
+
+            const p1 = service.request(options("1"));
+            const p2 = service.request(options("2"));
+            const abortScope = new LifecycleScope("queued-cancel");
+            const p3 = service.request(options("3"), abortScope);
+            const p4 = service.request(options("4"));
+
+            await Promise.resolve();
+            expect(request).toHaveBeenCalledTimes(1);
+            abortScope.dispose();
+            await expect(p3).rejects.toMatchObject({ code: "ABORTED" });
+
+            await vi.advanceTimersByTimeAsync(499);
+            expect(request).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(request).toHaveBeenCalledTimes(2);
+            expect(peak).toBe(2);
+
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(request).toHaveBeenCalledTimes(2);
+
+            resolvers[0]({ status: 200, data: "1" });
+            await p1;
+            await vi.advanceTimersByTimeAsync(0);
+            expect(request).toHaveBeenCalledTimes(3);
+            expect(starts.map((t) => t - starts[0])).toEqual([0, 500, 1500]);
+
+            resolvers[1]({ status: 200, data: "2" });
+            resolvers[2]({ status: 200, data: "4" });
+            await Promise.all([p2, p4]);
+            expect(peak).toBe(2);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("keeps POST requests at zero retries on HTTP 403 and 429 even when settings enable retries", async () => {
+        const policy = new ExternalUrlPolicy();
+        const request = vi.fn()
+            .mockResolvedValueOnce({ status: 403, finalUrl: "https://api.example.test/write" })
+            .mockResolvedValueOnce({ status: 429, finalUrl: "https://api.example.test/write" });
+        const service = new HttpService({ request }, policy, { settings: { snapshot: () => ({ httpRetryCount: 4 }) } });
+        const options = { providerId: "example", method: "POST", url: "https://api.example.test/write", cacheScope: "none", urlPolicy: { trustClass: "builtin-public", hosts: ["api.example.test"] } };
+        await expect(service.request(options)).rejects.toMatchObject({ code: "AUTH_REQUIRED", retryable: false, details: { status: 403 } });
+        await expect(service.request(options)).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: false, details: { status: 429 } });
+        expect(request).toHaveBeenCalledTimes(2);
+    });
+
+    it("gates jdforrepam.com and www.javbus.com with default limits and releases slots after errors", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            for (const host of ["jdforrepam.com", "www.javbus.com"]) {
+                /** @type {number[]} */
+                const starts = [];
+                /** @type {Array<{ resolve: (value: any) => void, reject: (error: any) => void }>} */
+                const pending = [];
+                const request = vi.fn(() => new Promise((resolve, reject) => {
+                    starts.push(Date.now());
+                    pending.push({ resolve, reject });
+                }));
+                const service = new HttpService({ request }, new ExternalUrlPolicy());
+                const req = (id) => service.request({
+                    providerId: "test",
+                    url: `https://${host}/${id}`,
+                    cacheScope: "none",
+                    retryCount: 0,
+                    urlPolicy: { trustClass: "builtin-public", hosts: [host] },
+                });
+
+                const p1 = req("1");
+                const p2 = req("2");
+                const p3 = req("3");
+                await Promise.resolve();
+                expect(request).toHaveBeenCalledTimes(1);
+
+                await vi.advanceTimersByTimeAsync(500);
+                expect(request).toHaveBeenCalledTimes(2);
+
+                pending[0].resolve({ status: 500, finalUrl: `https://${host}/1` });
+                pending[1].reject(new TypeError("network down"));
+                await expect(p1).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+                await expect(p2).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+
+                await vi.advanceTimersByTimeAsync(500);
+                expect(request).toHaveBeenCalledTimes(3);
+                pending[2].resolve({ status: 200, data: "ok", finalUrl: `https://${host}/3` });
+                await expect(p3).resolves.toMatchObject({ status: 200 });
+                expect(starts.map((t) => t - starts[0])).toEqual([0, 500, 1000]);
+                expect(service.domainGates.get(host)?.active).toBe(0);
+                expect(vi.getTimerCount()).toBe(0);
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("blocks a queued same-domain request with CIRCUIT_OPEN when the active request hits HTTP 429", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+            /** @type {Array<(value: any) => void>} */
+            const resolvers = [];
+            const request = vi.fn((opts) => new Promise((resolve) => {
+                resolvers.push((value) => resolve({ ...value, finalUrl: opts.url }));
+            }));
+            const service = new HttpService({ request }, new ExternalUrlPolicy());
+            const options = (id) => ({
+                providerId: "javdb",
+                url: `https://javdb.com/v/${id}`,
+                cacheScope: "none",
+                retryCount: 0,
+                urlPolicy: { trustClass: "builtin-public", hosts: ["javdb.com"] },
+            });
+
+            const p1 = service.request(options("1"));
+            const p2 = service.request(options("2"));
+            const p2Result = expect(p2).rejects.toMatchObject({ code: "CIRCUIT_OPEN", details: { domain: "javdb.com", remainingSeconds: 25 } });
+            await Promise.resolve();
+            expect(request).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(400);
+            expect(request).toHaveBeenCalledTimes(1);
+            resolvers[0]({ status: 429, responseHeaders: "Retry-After: 25" });
+            await expect(p1).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: false, details: { retryAfterMs: 25_000, remainingSeconds: 25 } });
+
+            await vi.advanceTimersByTimeAsync(100);
+            await p2Result;
+            expect(request).toHaveBeenCalledTimes(1);
+            expect(service.domainGates.get("javdb.com")?.active).toBe(0);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("supports custom domainLimits without delaying unrestricted domains", async () => {
+        const request = vi.fn(async (opts) => ({ status: 200, data: "ok", finalUrl: opts.url }));
+        const service = new HttpService({ request }, new ExternalUrlPolicy(), {
+            domainLimits: { "javdb.com": null },
+        });
+        const results = await Promise.all([
+            service.request({ providerId: "javdb", url: "https://javdb.com/v/a", cacheScope: "none", urlPolicy: { trustClass: "builtin-public", hosts: ["javdb.com"] } }),
+            service.request({ providerId: "javdb", url: "https://javdb.com/v/b", cacheScope: "none", urlPolicy: { trustClass: "builtin-public", hosts: ["javdb.com"] } }),
+            service.request({ providerId: "other", url: "https://api.example.test/c", cacheScope: "none", urlPolicy: { trustClass: "builtin-public", hosts: ["api.example.test"] } }),
+        ]);
+        expect(results).toHaveLength(3);
+        expect(request).toHaveBeenCalledTimes(3);
     });
 
     it("retries transient failures and records domain health", async () => {

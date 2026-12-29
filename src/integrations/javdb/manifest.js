@@ -13,8 +13,6 @@ import { createJavDbWebReview } from "./web-review.js";
 
 const API_ORIGIN = "https://jdforrepam.com";
 const FALLBACK_APP_UNAVAILABLE_CODES = new Set([
-    "CIRCUIT_OPEN",
-    "RATE_LIMITED",
     "NOT_FOUND",
     "CF_BLOCKED",
 ]);
@@ -36,14 +34,19 @@ function isUpgradeRequiredError(error) {
 }
 
 /** @param {unknown} error */
+function isRateLimitOrCircuitOpenError(error) {
+    return error instanceof JhsError && (error.code === "RATE_LIMITED" || error.code === "CIRCUIT_OPEN" || Number(error.details?.status) === 429);
+}
+
+/** @param {unknown} error */
 function isAppUnavailableFallbackError(error) {
     if (isAbortError(error)) return false;
     if (!(error instanceof JhsError)) return false;
-    if (error.code === "AUTH_REQUIRED") return false;
+    if (error.code === "AUTH_REQUIRED" || isRateLimitOrCircuitOpenError(error)) return false;
     if (isUpgradeRequiredError(error)) return true;
     if (FALLBACK_APP_UNAVAILABLE_CODES.has(error.code)) return true;
     const status = Number(error.details?.status);
-    return Number.isFinite(status) && status >= 400 && ![401, 403].includes(status);
+    return Number.isFinite(status) && status >= 400 && ![401, 403, 429].includes(status);
 }
 
 /** @param {unknown} value */
@@ -318,7 +321,7 @@ export function createJavDbAdapter(http, sign = createJavDbSignature, hostAdapte
                     }
                 }
             } catch (error) {
-                if (isAbortError(error)) throw error;
+                if (isAbortError(error) || isRateLimitOrCircuitOpenError(error)) throw error;
                 // App API search/magnets failed; fall through to dedicated web-magnets fallback.
             }
             return webMagnets.fetchWebMagnets({ ...movieRef, ...(resolvedMovieId ? { movieId: resolvedMovieId } : {}) }, options);

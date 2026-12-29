@@ -768,7 +768,7 @@ it("preserves AUTH_REQUIRED with step upload-init on Step 1 401/403 and tags Ste
     });
     await expect(upload115Asset(http, identity, file)).rejects.toMatchObject({
         code: "RATE_LIMITED",
-        retryable: true,
+        retryable: false,
         details: { status: 429, domain: "fhnfile.oss-cn-shenzhen.aliyuncs.com", step: "upload-oss" },
     });
 });

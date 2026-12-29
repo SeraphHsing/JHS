@@ -7,6 +7,37 @@ import { sha256Hex, stableJson } from "../core/serialized-data.js";
 // Existing digests of "null" and "{}" keep persisted GET cache keys compatible.
 const EMPTY_BODY_HASH = "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b";
 const EMPTY_VARY_HASH = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+const RATE_LIMIT_COOLDOWN_STEPS_MS = Object.freeze([15_000, 30_000, 60_000]);
+const MIN_RATE_LIMIT_COOLDOWN_MS = 15_000;
+const MAX_RETRY_AFTER_MS = 300_000;
+const DEFAULT_DOMAIN_LIMITS = Object.freeze({
+    "javdb.com": Object.freeze({ maxConcurrency: 2, minIntervalMs: 500 }),
+    "jdforrepam.com": Object.freeze({ maxConcurrency: 2, minIntervalMs: 500 }),
+    "www.javbus.com": Object.freeze({ maxConcurrency: 2, minIntervalMs: 500 }),
+});
+
+/** @param {unknown} responseHeaders @param {number} [nowMs] */
+export function parseRetryAfterMs(responseHeaders, nowMs = Date.now()) {
+    let raw = "";
+    if (typeof responseHeaders === "string") {
+        raw = responseHeaders.match(/(?:^|\r?\n)retry-after:\s*([^\r\n]+)/i)?.[1] ?? "";
+    } else if (responseHeaders && typeof responseHeaders === "object") {
+        const headers = /** @type {Record<string, unknown> & {get?: (name: string) => unknown}} */ (responseHeaders);
+        if (typeof headers.get === "function") {
+            raw = String(headers.get("retry-after") ?? "");
+        } else {
+            const matchedKey = Object.keys(headers).find((key) => key.toLowerCase() === "retry-after");
+            raw = matchedKey ? String(headers[matchedKey] ?? "") : "";
+        }
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    if (/^\d+$/.test(trimmed)) return Math.min(MAX_RETRY_AFTER_MS, Number(trimmed) * 1000);
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return 0;
+    const parsedMs = Date.parse(trimmed);
+    if (!Number.isFinite(parsedMs) || parsedMs <= nowMs) return 0;
+    return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(parsedMs - nowMs));
+}
 
 /** @param {string | URL} input */
 export function canonicalizeUrl(input) {
@@ -61,17 +92,21 @@ export async function createRequestKey(options) {
 }
 
 export class HttpService {
-    /** @param {{request: (options: any) => Promise<any>}} port @param {import("./external-url-policy.js").ExternalUrlPolicy} urlPolicy @param {{diagnostics?: import("./diagnostics-service.js").DiagnosticsService, cache?: import("./cache-service.js").CacheService, settings?: {snapshot: () => Readonly<Record<string, unknown>>}}} [options] */
+    /** @param {{request: (options: any) => Promise<any>}} port @param {import("./external-url-policy.js").ExternalUrlPolicy} urlPolicy @param {{diagnostics?: import("./diagnostics-service.js").DiagnosticsService, cache?: import("./cache-service.js").CacheService, settings?: {snapshot: () => Readonly<Record<string, unknown>>}, domainLimits?: Record<string, {maxConcurrency?: number, minIntervalMs?: number} | null | undefined>}} [options] */
     constructor(port, urlPolicy, options = {}) {
         this.port = port;
         this.urlPolicy = urlPolicy;
         this.diagnostics = options.diagnostics ?? null;
         this.cache = options.cache ?? null;
         this.settings = options.settings ?? null;
+        /** @type {Record<string, {maxConcurrency?: number, minIntervalMs?: number} | null | undefined>} */
+        this.domainLimits = { ...DEFAULT_DOMAIN_LIMITS, ...(options.domainLimits ?? {}) };
         /** @type {Map<string, {promise: Promise<any>, controller: AbortController, consumers: number, refresh: boolean}>} */
         this.inflight = new Map();
-        /** @type {Map<string, {state: "closed" | "open" | "half-open", failCount: number, openTime: number, cooldownMs: number, threshold: number, probing: boolean, connectionFailuresOnly: boolean}>} */
+        /** @type {Map<string, {state: "closed" | "open" | "half-open", failCount: number, openTime: number, cooldownMs: number, activeCooldownMs: number, rateLimitStreak: number, threshold: number, probing: boolean, connectionFailuresOnly: boolean}>} */
         this.circuitBreakers = new Map();
+        /** @type {Map<string, {active: number, lastStartAt: number, queue: Array<{start: () => void}>, timer: ReturnType<typeof setTimeout> | null}>} */
+        this.domainGates = new Map();
         this.connectionGeneration = 0;
         /** @type {Map<string, {count: number, errors: number, lastUsed: number}>} */
         this.domainStats = new Map();
@@ -154,8 +189,17 @@ export class HttpService {
                 finalError = new JhsError("CIRCUIT_OPEN", `站点 ${domain} 已熔断，${blocked.remaining}秒后重试`, { source: options.providerId, details: { domain, remainingSeconds: blocked.remaining } });
                 break;
             }
-            if (state.state === "half-open") state.probing = true, ownsProbe = true;
+            let releaseSlot;
+            try { releaseSlot = await this.acquireDomainSlot(domain, options.signal); }
+            catch (abortError) { finalError = JhsError.from(abortError, options.providerId); break; }
             try {
+                if (options.signal?.aborted) { finalError = new JhsError("ABORTED", "请求已取消", { source: options.providerId }); break; }
+                const blockedAfterWait = ownsProbe ? null : this.checkCircuit(circuitKey);
+                if (blockedAfterWait) {
+                    finalError = new JhsError("CIRCUIT_OPEN", `站点 ${domain} 已熔断，${blockedAfterWait.remaining}秒后重试`, { source: options.providerId, details: { domain, remainingSeconds: blockedAfterWait.remaining } });
+                    break;
+                }
+                if (state.state === "half-open") state.probing = true, ownsProbe = true;
                 const response = await this.port.request(options);
                 this.urlPolicy.assertFinalUrl(response.finalUrl || options.url, urlPolicy);
                 if (isCloudflareChallenge(response.responseText ?? response.data, response.status)) {
@@ -171,7 +215,18 @@ export class HttpService {
                     const code = [401, 403].includes(response.status) ? "AUTH_REQUIRED" : response.status === 404 ? "NOT_FOUND" : response.status === 429 ? "RATE_LIMITED" : response.status >= 500 ? "NETWORK_ERROR" : "INVALID_RESPONSE";
                     const contentType = String(response.responseHeaders || "").match(/(?:^|\n)content-type:\s*([^;\r\n]+)/i)?.[1] || "";
                     const responseClass = /json/i.test(contentType) ? "json" : /html/i.test(contentType) ? "html" : "other";
-                    throw new JhsError(code, `HTTP ${response.status}`, { source: options.providerId, retryable: response.status === 429 || response.status >= 500, details: { status: response.status, domain, transport: options.transport === "native-fetch" && !response.nativeFallbackCode && !options.onDispatch ? "native-fetch" : "gm-xhr", responseClass } });
+                    const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response.responseHeaders) : undefined;
+                    throw new JhsError(code, `HTTP ${response.status}`, {
+                        source: options.providerId,
+                        retryable: response.status >= 500,
+                        details: {
+                            status: response.status,
+                            domain,
+                            transport: options.transport === "native-fetch" && !response.nativeFallbackCode && !options.onDispatch ? "native-fetch" : "gm-xhr",
+                            responseClass,
+                            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                        },
+                    });
                 }
                 this.recordSuccess(circuitKey);
                 return response;
@@ -180,12 +235,23 @@ export class HttpService {
                 const normalized = new JhsError(original.code, original.message, { source: original.source, retryable: original.retryable, cause: original, details: { ...original.details, transport: original.details?.transport ?? (options.transport === "native-fetch" && !options.onDispatch ? "native-fetch" : "gm-xhr"), responseClass: original.details?.responseClass ?? (original.code === "TIMEOUT" ? "timeout" : original.code === "ABORTED" ? "cancelled" : "no-response") } });
                 this.recordAttempt(domain, true);
                 finalError = normalized;
-                if (!normalized.retryable || attempt >= retryCount || normalized.code === "CF_BLOCKED") break;
-                try { await waitForRetry(Number(options.retryDelayMs ?? 250) * (attempt + 1), options.signal); }
-                catch (abortError) { finalError = JhsError.from(abortError, options.providerId); break; }
+                if (!normalized.retryable || attempt >= retryCount || normalized.code === "CF_BLOCKED" || normalized.code === "RATE_LIMITED") break;
+            } finally {
+                releaseSlot();
             }
+            try { await waitForRetry(Number(options.retryDelayMs ?? 250) * (attempt + 1), options.signal); }
+            catch (abortError) { finalError = JhsError.from(abortError, options.providerId); break; }
         }
-        if (finalError && ["NETWORK_ERROR", "TIMEOUT", "CF_BLOCKED"].includes(finalError.code)) {
+        if (finalError?.code === "RATE_LIMITED") {
+            const retryAfterMs = Math.max(0, Number(finalError.details?.retryAfterMs) || 0);
+            const appliedCooldownMs = this.recordRateLimit(circuitKey, retryAfterMs, options);
+            finalError = new JhsError(finalError.code, finalError.message, {
+                source: finalError.source,
+                retryable: false,
+                cause: finalError.cause,
+                details: { ...finalError.details, retryAfterMs, remainingSeconds: Math.ceil(appliedCooldownMs / 1000) },
+            });
+        } else if (finalError && ["NETWORK_ERROR", "TIMEOUT", "CF_BLOCKED"].includes(finalError.code)) {
             const connectionFailure = finalError.code !== "CF_BLOCKED" && !finalError.details?.status;
             if (!connectionFailure || connection === this.connectionGeneration) this.recordBreakerFailure(circuitKey, options, connectionFailure);
         }
@@ -199,11 +265,95 @@ export class HttpService {
         throw finalError;
     }
 
+    /** @param {string} domain */
+    getDomainLimit(domain) {
+        const raw = Object.prototype.hasOwnProperty.call(this.domainLimits, domain) ? this.domainLimits[domain] : null;
+        if (!raw) return null;
+        const maxConcurrency = Math.max(0, Math.trunc(Number(raw.maxConcurrency) || 0));
+        const minIntervalMs = Math.max(0, Number(raw.minIntervalMs) || 0);
+        if (maxConcurrency <= 0 && minIntervalMs <= 0) return null;
+        return { maxConcurrency: maxConcurrency > 0 ? maxConcurrency : Number.POSITIVE_INFINITY, minIntervalMs };
+    }
+    /** @param {string} domain */
+    ensureDomainGate(domain) {
+        let gate = this.domainGates.get(domain);
+        if (!gate) {
+            gate = { active: 0, lastStartAt: 0, queue: [], timer: null };
+            this.domainGates.set(domain, gate);
+        }
+        return gate;
+    }
+    /** @param {string} domain @param {{maxConcurrency: number, minIntervalMs: number}} limit */
+    drainDomainGate(domain, limit) {
+        const gate = this.domainGates.get(domain);
+        if (!gate || gate.timer !== null) return;
+        while (gate.active < limit.maxConcurrency && gate.queue.length > 0) {
+            const now = Date.now();
+            const waitMs = limit.minIntervalMs > 0 && gate.lastStartAt > 0 ? Math.max(0, gate.lastStartAt + limit.minIntervalMs - now) : 0;
+            if (waitMs > 0) {
+                gate.timer = setTimeout(() => {
+                    gate.timer = null;
+                    this.drainDomainGate(domain, limit);
+                }, waitMs);
+                return;
+            }
+            const next = gate.queue.shift();
+            if (!next) return;
+            gate.active += 1;
+            gate.lastStartAt = now;
+            next.start();
+        }
+    }
+    /** @param {string} domain @param {AbortSignal | undefined} signal @returns {Promise<() => void>} */
+    acquireDomainSlot(domain, signal) {
+        const limit = this.getDomainLimit(domain);
+        if (!limit) return Promise.resolve(() => {});
+        if (signal?.aborted) return Promise.reject(new JhsError("ABORTED", "请求已取消", { source: "HttpService" }));
+        const gate = this.ensureDomainGate(domain);
+        const makeRelease = () => {
+            let released = false;
+            return () => {
+                if (released) return;
+                released = true;
+                gate.active = Math.max(0, gate.active - 1);
+                this.drainDomainGate(domain, limit);
+            };
+        };
+        const now = Date.now();
+        const waitMs = limit.minIntervalMs > 0 && gate.lastStartAt > 0 ? Math.max(0, gate.lastStartAt + limit.minIntervalMs - now) : 0;
+        if (gate.active < limit.maxConcurrency && gate.queue.length === 0 && waitMs === 0) {
+            gate.active += 1;
+            gate.lastStartAt = now;
+            return Promise.resolve(makeRelease());
+        }
+        return new Promise((resolve, reject) => {
+            /** @type {{start: () => void}} */
+            const entry = {
+                start: () => {
+                    signal?.removeEventListener("abort", onAbort);
+                    resolve(makeRelease());
+                },
+            };
+            const onAbort = () => {
+                const index = gate.queue.indexOf(entry);
+                if (index !== -1) gate.queue.splice(index, 1);
+                signal?.removeEventListener("abort", onAbort);
+                if (gate.queue.length === 0 && gate.timer !== null) {
+                    clearTimeout(gate.timer);
+                    gate.timer = null;
+                }
+                reject(new JhsError("ABORTED", "请求已取消", { source: "HttpService" }));
+            };
+            gate.queue.push(entry);
+            signal?.addEventListener("abort", onAbort, { once: true });
+            this.drainDomainGate(domain, limit);
+        });
+    }
     /** @param {string} domain @param {Record<string, any>} options */
     ensureCircuit(domain, options = {}) {
         let state = this.circuitBreakers.get(domain);
         if (!state) {
-            state = { state: "closed", failCount: 0, openTime: 0, cooldownMs: Math.max(1000, Number(options.circuitCooldownMs ?? 60_000) || 60_000), threshold: Math.max(1, Number(options.circuitThreshold ?? 3) || 3), probing: false, connectionFailuresOnly: false };
+            state = { state: "closed", failCount: 0, openTime: 0, cooldownMs: Math.max(1000, Number(options.circuitCooldownMs ?? 60_000) || 60_000), activeCooldownMs: 0, rateLimitStreak: 0, threshold: Math.max(1, Number(options.circuitThreshold ?? 3) || 3), probing: false, connectionFailuresOnly: false };
             this.circuitBreakers.set(domain, state);
         } else {
             if (options.circuitCooldownMs != null) state.cooldownMs = Math.max(1000, Number(options.circuitCooldownMs) || 60_000);
@@ -216,17 +366,30 @@ export class HttpService {
         const state = this.circuitBreakers.get(domain);
         if (!state) return null;
         if (state.state === "open") {
+            const cooldownMs = state.activeCooldownMs > 0 ? state.activeCooldownMs : state.cooldownMs;
             const elapsed = Date.now() - state.openTime;
-            if (elapsed < state.cooldownMs) return { state: "open", remaining: Math.ceil((state.cooldownMs - elapsed) / 1000) };
-            state.state = "half-open", state.failCount = 0, state.probing = false;
+            if (elapsed < cooldownMs) return { state: "open", remaining: Math.ceil((cooldownMs - elapsed) / 1000) };
+            state.state = "half-open", state.failCount = 0, state.probing = false, state.activeCooldownMs = 0;
         }
         return state.state === "half-open" && state.probing ? { state: "half-open", remaining: 0 } : null;
     }
     /** @param {string} domain */
     recordSuccess(domain) {
         const state = this.circuitBreakers.get(domain);
-        if (state) state.state = "closed", state.failCount = 0, state.probing = false;
+        if (state) state.state = "closed", state.failCount = 0, state.probing = false, state.rateLimitStreak = 0, state.activeCooldownMs = 0;
         this.recordAttempt(domain, false);
+    }
+    /** @param {string} domain @param {number} retryAfterMs @param {Record<string, any>} [options] */
+    recordRateLimit(domain, retryAfterMs, options = {}) {
+        const state = this.ensureCircuit(domain, options);
+        const stepCooldownMs = RATE_LIMIT_COOLDOWN_STEPS_MS[Math.min(state.rateLimitStreak, RATE_LIMIT_COOLDOWN_STEPS_MS.length - 1)];
+        const appliedCooldownMs = retryAfterMs > 0 ? Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, retryAfterMs) : stepCooldownMs;
+        if (retryAfterMs <= 0) state.rateLimitStreak += 1;
+        state.state = "open";
+        state.openTime = Date.now();
+        state.probing = false;
+        state.activeCooldownMs = appliedCooldownMs;
+        return appliedCooldownMs;
     }
     /** @param {string} domain @param {boolean} error */
     recordAttempt(domain, error) {
@@ -238,7 +401,7 @@ export class HttpService {
         const state = this.ensureCircuit(domain, options);
         state.connectionFailuresOnly = connectionFailure && (state.failCount === 0 || state.connectionFailuresOnly);
         state.failCount += 1;
-        if (state.state === "half-open" || state.failCount >= state.threshold) state.state = "open", state.openTime = Date.now(), state.probing = false;
+        if (state.state === "half-open" || state.failCount >= state.threshold) state.state = "open", state.openTime = Date.now(), state.probing = false, state.activeCooldownMs = 0;
     }
     /** @param {string} domain @param {Record<string, any>} options */
     recordFailure(domain, options = {}) {
