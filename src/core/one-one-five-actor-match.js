@@ -1,13 +1,17 @@
 // @ts-check
 
+import { extractLocal115Code } from "./one-one-five-organize-rules.js";
+
 /** @typedef {"strong" | "weak" | "none"} ActorMatchLevel */
 /** @typedef {"exact" | "prefix" | "folderPrefix" | "substring" | "containedInActor" | "none"} ActorMatchType */
 /** @typedef {{ score: number, level: ActorMatchLevel, matchType: ActorMatchType, matchedVariant: string }} ActorFolderScore */
 /** @typedef {{ name?: unknown, allName?: unknown, actressProfile?: { matchedName?: unknown } | null }} FavoriteActressLike */
 /** @typedef {Readonly<{ entries: Readonly<Record<string, readonly string[]>>, size: number, get: (name: unknown) => readonly string[] }>} ActorAliasGraph */
-/** @typedef {{ folderId?: string | number, name?: string, path?: string, parentFolderId?: string, [key: string]: any }} ActorFolderEntry */
+/** @typedef {{ folderId?: string | number, name?: string, path?: string, parentFolderId?: string | number, [key: string]: any }} ActorFolderEntry */
 /** @typedef {ActorFolderEntry & ActorFolderScore} ActorFolderCandidate */
 /** @typedef {{ matchedActor: string, strong: boolean, candidates: ActorFolderCandidate[] }} ActorCandidatePickResult */
+/** @typedef {{ selfOrExcluded: number, codeFolder: number, downloadFolder: number, total: number }} ActorFolderFilterStats */
+/** @typedef {{ kept: ActorFolderEntry[], stats: ActorFolderFilterStats }} ActorFolderFilterResult */
 
 export const ACTOR_STRONG_MATCH_SCORE = 88;
 
@@ -20,6 +24,12 @@ export const ACTOR_MATCH_SCORES = Object.freeze(/** @type {const} */ ({
 }));
 
 const NON_CORE_CHARS_RE = /[^\p{L}\p{N}]+/gu;
+const TRAILING_YEAR_OR_INDEX_RE = /(?:\s+(?:[（(【\[](?:(?:19|20)\d{2}|\d{1,2})[)）】\]]|(?:19|20)\d{2}|\d{1,2})|\s*[（(【\[](?:(?:19|20)\d{2}|\d{1,2})[)）】\]])\s*$/u;
+
+/** @type {ReadonlySet<string>} */
+export const DEFAULT_DOWNLOAD_FOLDER_NAMES = Object.freeze(
+    new Set(["云下载", "雲下載", "clouddownload"].map((n) => normActorFolderName(n))),
+);
 const SHORT_ASCII_ALNUM_RE = /^[a-z0-9]{1,4}$/;
 const LEADING_NOISE_RE = /^[^\p{L}\p{N}]+/u;
 const BRACKET_CONTENT_RE = /[（(][^（）()]*[)）]|[\[【][^\]】]*[\]】]/gu;
@@ -69,6 +79,152 @@ function hasRawSubstringWordBoundary(rawText, token) {
 function normalizeFolderId(value) {
     if (value == null) return "";
     return String(value).trim();
+}
+
+/** @param {ReadonlySet<string | number> | readonly (string | number)[] | null | undefined} ids @returns {Set<string>} */
+function toNormalizedFolderIdSet(ids) {
+    /** @type {Set<string>} */
+    const out = new Set();
+    const raw = ids instanceof Set ? ids : (Array.isArray(ids) ? ids : []);
+    for (const id of raw) {
+        const normalized = normalizeFolderId(id);
+        if (normalized) out.add(normalized);
+    }
+    return out;
+}
+
+/** @param {unknown} raw @returns {string[]} */
+function normalizePathSegments(raw) {
+    if (typeof raw !== "string") return [];
+    return raw.replace(/\\/g, "/").split("/").map((s) => s.trim()).filter(Boolean).map((s) => normActorFolderName(s));
+}
+
+/**
+ * Check whether a path starts with all normalized segments of prefix on strict segment boundaries.
+ * @param {unknown} path
+ * @param {unknown} prefix
+ * @returns {boolean}
+ */
+export function isPathUnderPrefix(path, prefix) {
+    const pathSegs = normalizePathSegments(path);
+    const prefixSegs = normalizePathSegments(prefix);
+    if (!pathSegs.length || !prefixSegs.length || pathSegs.length < prefixSegs.length) return false;
+    return prefixSegs.every((seg, i) => Boolean(seg) && pathSegs[i] === seg);
+}
+
+/**
+ * Check whether the leading path segment matches any default download folder name.
+ * @param {unknown} path
+ * @param {ReadonlySet<string>} [downloadFolderNames]
+ * @returns {boolean}
+ */
+export function isUnderDefaultDownloadPath(path, downloadFolderNames = DEFAULT_DOWNLOAD_FOLDER_NAMES) {
+    const segs = normalizePathSegments(path);
+    return segs.length > 0 && Boolean(segs[0]) && downloadFolderNames.has(segs[0]);
+}
+
+/**
+ * Check whether a single folder name matches any default download folder name after normalization.
+ * @param {unknown} name
+ * @param {ReadonlySet<string>} [downloadFolderNames]
+ * @returns {boolean}
+ */
+export function isDefaultDownloadFolderName(name, downloadFolderNames = DEFAULT_DOWNLOAD_FOLDER_NAMES) {
+    const norm = normActorFolderName(name);
+    return Boolean(norm) && downloadFolderNames.has(norm);
+}
+
+/**
+ * Detect whether a folder name represents a coded media work directory.
+ * Exempts actor names followed by a whitespace- or bracket-separated trailing year (1900-2099) or 1-2 digit index.
+ * @param {unknown} name
+ * @param {readonly string[] | null | undefined} [variants]
+ * @returns {boolean}
+ */
+export function isCodeWorkFolderName(name, variants = []) {
+    const raw = typeof name === "string" ? name.trim() : "";
+    if (!raw || !extractLocal115Code(raw)) return false;
+    if (Array.isArray(variants) && variants.length > 0) {
+        const base = raw.replace(TRAILING_YEAR_OR_INDEX_RE, "").trim();
+        if (base && base !== raw && !/[-_./·・‐‑‒–—―﹘﹣－]+$/u.test(base.normalize("NFKC")) && !extractLocal115Code(base)) {
+            const normBase = normActorFolderName(base);
+            if (normBase && variants.some((variant) => typeof variant === "string" && normActorFolderName(variant) === normBase)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * Filter candidate actor folder entries while preserving input order and original object references.
+ * Each filtered entry is counted once under the priority order: selfOrExcluded > downloadFolder > codeFolder.
+ * @param {readonly ActorFolderEntry[] | null | undefined} folders
+ * @param {{
+ *   excludeFolderIds?: ReadonlySet<string | number> | readonly (string | number)[],
+ *   excludeSubtreeRootIds?: ReadonlySet<string | number> | readonly (string | number)[],
+ *   excludeCodeFolders?: boolean,
+ *   excludeDefaultDownload?: boolean,
+ *   defaultDownloadFolderId?: string | number,
+ *   downloadFolderNames?: ReadonlySet<string>,
+ *   variants?: readonly string[],
+ * }} [options]
+ * @returns {ActorFolderFilterResult}
+ */
+export function filterActorFolderEntries(folders, options = {}) {
+    /** @type {ActorFolderFilterStats} */
+    const stats = {
+        selfOrExcluded: 0,
+        codeFolder: 0,
+        downloadFolder: 0,
+        total: 0,
+    };
+    if (!Array.isArray(folders) || folders.length === 0) {
+        return { kept: [], stats };
+    }
+
+    const excludeFolderIds = toNormalizedFolderIdSet(options.excludeFolderIds);
+    const excludeSubtreeRootIds = toNormalizedFolderIdSet(options.excludeSubtreeRootIds);
+    const excludeCodeFolders = options.excludeCodeFolders !== false;
+    const excludeDefaultDownload = options.excludeDefaultDownload !== false;
+    const defaultDownloadFolderId = normalizeFolderId(options.defaultDownloadFolderId);
+    const downloadFolderNames = options.downloadFolderNames instanceof Set
+        ? options.downloadFolderNames
+        : DEFAULT_DOWNLOAD_FOLDER_NAMES;
+    const variants = Array.isArray(options.variants) ? options.variants : [];
+
+    /** @type {ActorFolderEntry[]} */
+    const kept = [];
+    for (const folder of folders) {
+        if (!folder || typeof folder !== "object") continue;
+        const folderId = normalizeFolderId(folder.folderId);
+        const parentFolderId = normalizeFolderId(folder.parentFolderId);
+        if (
+            (folderId && (excludeFolderIds.has(folderId) || excludeSubtreeRootIds.has(folderId)))
+            || (parentFolderId && excludeSubtreeRootIds.has(parentFolderId))
+        ) {
+            stats.selfOrExcluded += 1;
+            continue;
+        }
+        if (
+            excludeDefaultDownload
+            && (
+                (defaultDownloadFolderId && (folderId === defaultDownloadFolderId || parentFolderId === defaultDownloadFolderId))
+                || isDefaultDownloadFolderName(folder.name, downloadFolderNames)
+            )
+        ) {
+            stats.downloadFolder += 1;
+            continue;
+        }
+        if (excludeCodeFolders && isCodeWorkFolderName(folder.name, variants)) {
+            stats.codeFolder += 1;
+            continue;
+        }
+        kept.push(folder);
+    }
+
+    stats.total = stats.selfOrExcluded + stats.downloadFolder + stats.codeFolder;
+    return { kept, stats };
 }
 
 /**
@@ -492,7 +648,7 @@ export function extractActorsFromDetailText(text) {
  * otherwise returns the first actor with weak matches.
  * @param {readonly unknown[] | null | undefined} actors
  * @param {readonly ActorFolderEntry[] | null | undefined} folders
- * @param {{ aliasGraph?: ActorAliasGraph | Readonly<Record<string, readonly string[]>> | ReadonlyMap<string, readonly string[]> | null, maxResults?: number, excludeFolderIds?: ReadonlySet<string | number> | readonly (string | number)[] }} [options]
+ * @param {{ aliasGraph?: ActorAliasGraph | Readonly<Record<string, readonly string[]>> | ReadonlyMap<string, readonly string[]> | null, maxResults?: number, excludeFolderIds?: ReadonlySet<string | number> | readonly (string | number)[], excludeCodeFolders?: boolean }} [options]
  * @returns {ActorCandidatePickResult}
  */
 export function rankAndPickActorCandidates(actors, folders, options = {}) {
@@ -505,18 +661,11 @@ export function rankAndPickActorCandidates(actors, folders, options = {}) {
     }
 
     const aliasGraph = options.aliasGraph;
+    const excludeCodeFolders = options.excludeCodeFolders === true;
     const maxResults = Number.isInteger(options.maxResults) && /** @type {number} */ (options.maxResults) > 0
         ? /** @type {number} */ (options.maxResults)
         : 6;
-    /** @type {Set<string>} */
-    const excluded = new Set();
-    const rawExcluded = options.excludeFolderIds instanceof Set
-        ? options.excludeFolderIds
-        : (Array.isArray(options.excludeFolderIds) ? options.excludeFolderIds : []);
-    for (const id of rawExcluded) {
-        const normalized = normalizeFolderId(id);
-        if (normalized) excluded.add(normalized);
-    }
+    const excluded = toNormalizedFolderIdSet(options.excludeFolderIds);
 
     /** @type {ActorCandidatePickResult | null} */
     let firstWeak = null;
@@ -538,6 +687,7 @@ export function rankAndPickActorCandidates(actors, folders, options = {}) {
             if (folderId && excluded.has(folderId)) continue;
             const name = typeof folder.name === "string" ? folder.name : "";
             if (!name) continue;
+            if (excludeCodeFolders && isCodeWorkFolderName(name, variants)) continue;
             const scored = scoreActorFolder(name, variants);
             if (scored.score <= 0) continue;
             if (scored.score >= ACTOR_STRONG_MATCH_SCORE) hasStrong = true;

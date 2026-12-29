@@ -2,14 +2,21 @@ import { describe, expect, it } from "vitest";
 import {
     ACTOR_MATCH_SCORES,
     ACTOR_STRONG_MATCH_SCORE,
+    DEFAULT_DOWNLOAD_FOLDER_NAMES,
     buildActorSearchVariants,
     extractActorsFromDetailText,
+    filterActorFolderEntries,
     getActorAliases,
+    isCodeWorkFolderName,
+    isDefaultDownloadFolderName,
+    isPathUnderPrefix,
+    isUnderDefaultDownloadPath,
     normActorFolderName,
     parseMultilineActorAliases,
     rankAndPickActorCandidates,
     scoreActorFolder,
 } from "../src/core/one-one-five-actor-match.js";
+import { extractLocal115Code } from "../src/core/one-one-five-organize-rules.js";
 
 describe("actor match constants and normActorFolderName", () => {
     it("exports canonical score constants and strong match threshold", () => {
@@ -399,6 +406,303 @@ describe("rankAndPickActorCandidates", () => {
             matchedActor: "",
             strong: false,
             candidates: [],
+        });
+    });
+
+    it("keeps code-like folders by default and excludes them when excludeCodeFolders is true", () => {
+        const candidateFolders = [
+            { folderId: "c1", name: "星宮一花-SIVR-107-C-title" },
+            { folderId: "c2", name: "SIVR 107 星宮一花" },
+            { folderId: "c3", name: "星宮一花 (精选)" },
+            { folderId: "c4", name: "星宮一花" },
+        ];
+
+        const defaultResult = rankAndPickActorCandidates(["星宮一花"], candidateFolders);
+        expect(defaultResult.strong).toBe(true);
+        expect(defaultResult.candidates.map((item) => item.folderId)).toEqual(["c4", "c3", "c1", "c2"]);
+
+        const filteredResult = rankAndPickActorCandidates(["星宮一花"], candidateFolders, {
+            excludeCodeFolders: true,
+        });
+        expect(filteredResult.strong).toBe(true);
+        expect(filteredResult.candidates.map((item) => item.folderId)).toEqual(["c4", "c3"]);
+
+        const onlyCode = rankAndPickActorCandidates(["星宮一花"], [
+            { folderId: "c1", name: "星宮一花-SIVR-107-C-title" },
+        ]);
+        expect(onlyCode.candidates.map((item) => item.folderId)).toEqual(["c1"]);
+        expect(rankAndPickActorCandidates(["星宮一花"], [
+            { folderId: "c1", name: "星宮一花-SIVR-107-C-title" },
+        ], { excludeCodeFolders: true })).toEqual({
+            matchedActor: "",
+            strong: false,
+            candidates: [],
+        });
+
+        const mixedFolders = [
+            { folderId: "y1", name: "Yua Mikami 2024" },
+            { folderId: "y2", name: "Yua Mikami-MIKAMI-2024" },
+            { folderId: "y3", name: "Yua-2024" },
+        ];
+        const mixedDefault = rankAndPickActorCandidates(["Yua Mikami"], mixedFolders, {
+            excludeCodeFolders: false,
+        });
+        expect(mixedDefault.strong).toBe(true);
+        expect(mixedDefault.matchedActor).toBe("Yua Mikami");
+        expect(mixedDefault.candidates.map((item) => item.folderId)).toEqual(["y3", "y1", "y2"]);
+
+        const mixedYearAndCode = rankAndPickActorCandidates(["Yua Mikami"], mixedFolders, {
+            excludeCodeFolders: true,
+        });
+        expect(mixedYearAndCode.strong).toBe(true);
+        expect(mixedYearAndCode.matchedActor).toBe("Yua Mikami");
+        expect(mixedYearAndCode.candidates.map((item) => item.folderId)).toEqual(["y1"]);
+    });
+});
+
+describe("default download folder and path prefix helpers", () => {
+    it("exports frozen normalized default download folder names", () => {
+        expect(Object.isFrozen(DEFAULT_DOWNLOAD_FOLDER_NAMES)).toBe(true);
+        expect(DEFAULT_DOWNLOAD_FOLDER_NAMES.has("云下载")).toBe(true);
+        expect(DEFAULT_DOWNLOAD_FOLDER_NAMES.has("雲下載")).toBe(true);
+        expect(DEFAULT_DOWNLOAD_FOLDER_NAMES.has("clouddownload")).toBe(true);
+        expect(DEFAULT_DOWNLOAD_FOLDER_NAMES.size).toBe(3);
+    });
+
+    it("matches default download path boundaries and rejects non-root or suffix-extended names", () => {
+        const matched = [
+            ["/云下载", "/云下载"],
+            ["/云下载/sub", "/云下载"],
+            ["/CloudDownload/a", "/clouddownload"],
+            ["\\云下载\\sub\\", "/云下载"],
+        ];
+        for (const [path, prefix] of matched) {
+            expect(isUnderDefaultDownloadPath(path), path).toBe(true);
+            expect(isPathUnderPrefix(path, prefix), `${path} vs ${prefix}`).toBe(true);
+        }
+
+        const unmatched = [
+            "/云下载2/a",
+            "/收藏/云下载",
+            "",
+            "/",
+        ];
+        for (const path of unmatched) {
+            expect(isUnderDefaultDownloadPath(path), path).toBe(false);
+            expect(isPathUnderPrefix(path, "/云下载"), path).toBe(false);
+        }
+
+        expect(isPathUnderPrefix("/收藏/演员/三上悠亚", "/收藏/演员")).toBe(true);
+        expect(isPathUnderPrefix("/收藏/演员2", "/收藏/演员")).toBe(false);
+        expect(isPathUnderPrefix("/收藏", "/收藏/演员")).toBe(false);
+        expect(isPathUnderPrefix(null, "/云下载")).toBe(false);
+        expect(isPathUnderPrefix("/云下载", "")).toBe(false);
+    });
+
+    it("rejects punctuation-only segments that normalize to empty strings", () => {
+        expect(isPathUnderPrefix("/---/云下载", "/!!!")).toBe(false);
+        expect(isPathUnderPrefix("/---", "/!!!")).toBe(false);
+        expect(isPathUnderPrefix("/---/sub", "!!!")).toBe(false);
+        expect(isUnderDefaultDownloadPath("/---/sub", new Set([""]))).toBe(false);
+        expect(isUnderDefaultDownloadPath("/---/云下载")).toBe(false);
+        expect(isPathUnderPrefix("/---/云下载", "/云下载")).toBe(false);
+    });
+
+    it("matches default download folder names via normalized comparison", () => {
+        expect(isDefaultDownloadFolderName("云下载")).toBe(true);
+        expect(isDefaultDownloadFolderName("  雲下載  ")).toBe(true);
+        expect(isDefaultDownloadFolderName("Cloud-Download")).toBe(true);
+        expect(isDefaultDownloadFolderName("云下载2")).toBe(false);
+        expect(isDefaultDownloadFolderName("")).toBe(false);
+        expect(isDefaultDownloadFolderName(null)).toBe(false);
+    });
+});
+
+describe("isCodeWorkFolderName", () => {
+    const cases = [
+        ["SIVR-107 (S1 VR) 【VR】美脚キャビンアテン下品に痴女られる出張相部屋VR 星宮一花", ["星宮一花"], "SIVR-107", true],
+        ["星宮一花-SIVR-107-C-title", ["星宮一花"], "SIVR-107", true],
+        ["SIVR 107 星宮一花", ["星宮一花"], "SIVR-107", true],
+        ["MIKAMI-2024", ["Yua Mikami", "Mikami"], "MIKAMI-2024", true],
+        ["Eimi-02", ["Eimi"], "EIMI-02", true],
+        ["三上悠亜-SSIS-2024-title", ["三上悠亜"], "SSIS-2024", true],
+        ["SIVR 107", ["SIVR"], "SIVR-107", true],
+        ["Yua Mikami 2024", ["Yua Mikami"], "MIKAMI-2024", false],
+        ["Yua-Mikami 2024", ["Yua Mikami"], "MIKAMI-2024", false],
+        ["Eimi 02", ["Eimi"], "EIMI-02", false],
+        ["Eimi (02)", ["Eimi"], "", false],
+        ["Mika (2024)", ["Mika"], "", false],
+        ["三上悠亚 2026", ["三上悠亚"], "", false],
+        ["星宮一花 (精选)", ["星宮一花"], "", false],
+    ];
+
+    it.each(cases)(
+        "evaluates %s with variants %j (extractLocal115Code=%s) -> %s",
+        (folderName, variants, expectedCode, expected) => {
+            expect(extractLocal115Code(folderName)).toBe(expectedCode);
+            expect(isCodeWorkFolderName(folderName, variants)).toBe(expected);
+        },
+    );
+
+    it("does not exempt trailing year or index when variants are absent or mismatched", () => {
+        expect(isCodeWorkFolderName("Yua Mikami 2024")).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami 2024", [])).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami 2024", ["Other Actor"])).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami 2024", ["Mikami"])).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami 2024", ["Yua"])).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami 2024", ["Yua Mikami Extra"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi 02", [null, "---"])).toBe(true);
+        expect(isCodeWorkFolderName("")).toBe(false);
+        expect(isCodeWorkFolderName(null)).toBe(false);
+    });
+
+    it("does not exempt names with trailing separators or double suffixes", () => {
+        expect(isCodeWorkFolderName("MIKAMI - 2024", ["Mikami"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi- 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi - 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami - 2024", ["Yua Mikami"])).toBe(true);
+        expect(isCodeWorkFolderName("Yua Mikami- 2024", ["Yua Mikami"])).toBe(true);
+        expect(isCodeWorkFolderName("MIKAMI － 2024", ["Mikami"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi－ 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi＿ 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi． 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi— 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi– 02", ["Eimi"])).toBe(true);
+        expect(isCodeWorkFolderName("Yua-Mikami 2024", ["Yua Mikami"])).toBe(false);
+        expect(isCodeWorkFolderName("Yua Mikami 2024 02", ["Yua Mikami"])).toBe(true);
+        expect(isCodeWorkFolderName("Eimi 02 (03)", ["Eimi"])).toBe(true);
+    });
+});
+
+describe("filterActorFolderEntries", () => {
+    it("handles null, undefined, and empty inputs safely", () => {
+        const empty = {
+            kept: [],
+            stats: { selfOrExcluded: 0, codeFolder: 0, downloadFolder: 0, total: 0 },
+        };
+        expect(filterActorFolderEntries(null)).toEqual(empty);
+        expect(filterActorFolderEntries(undefined)).toEqual(empty);
+        expect(filterActorFolderEntries([])).toEqual(empty);
+    });
+
+    it("preserves input order and original object references for kept entries", () => {
+        const first = { folderId: "10", name: "Yua Mikami 2024" };
+        const second = { folderId: "11", name: "星宮一花 (精选)" };
+        const third = { folderId: "12", name: "SIVR-107 星宮一花" };
+
+        const result = filterActorFolderEntries([first, second, third], {
+            variants: ["Yua Mikami", "星宮一花"],
+        });
+
+        expect(result.kept).toHaveLength(2);
+        expect(result.kept[0]).toBe(first);
+        expect(result.kept[1]).toBe(second);
+        expect(result.stats).toEqual({
+            selfOrExcluded: 0,
+            codeFolder: 1,
+            downloadFolder: 0,
+            total: 1,
+        });
+    });
+
+    it("applies mutually exclusive stats priority and distinguishes excludeFolderIds from excludeSubtreeRootIds", () => {
+        const folders = [
+            // Matches selfOrExcluded, downloadFolder, and codeFolder simultaneously -> counted once in selfOrExcluded
+            { folderId: "1", parentFolderId: "90", name: "云下载" },
+            // Only parentFolderId matches excludeFolderIds -> NOT excluded by excludeFolderIds
+            { folderId: "2", parentFolderId: "1", name: "星宮一花" },
+            // Both folderId and parentFolderId matching excludeSubtreeRootIds are excluded
+            { folderId: "3", parentFolderId: "0", name: "云下载" },
+            { folderId: "4", parentFolderId: "3", name: "SSIS-123" },
+            // Matches downloadFolder (by id, parentId, or name) and codeFolder -> counted once in downloadFolder
+            { folderId: "5", parentFolderId: "0", name: "SSIS-456" },
+            { folderId: "6", parentFolderId: "5", name: "MIKAMI-2024" },
+            { folderId: "7", parentFolderId: "0", name: "CloudDownload" },
+            // Matches only codeFolder
+            { folderId: "8", parentFolderId: "0", name: "Eimi-02" },
+            // Kept
+            { folderId: "9", parentFolderId: "0", name: "Eimi 02" },
+        ];
+
+        const result = filterActorFolderEntries(folders, {
+            excludeFolderIds: new Set(["1"]),
+            excludeSubtreeRootIds: ["3"],
+            defaultDownloadFolderId: 5,
+            variants: ["Eimi"],
+        });
+
+        expect(result.kept.map((item) => item.folderId)).toEqual(["2", "9"]);
+        expect(result.kept[0]).toBe(folders[1]);
+        expect(result.kept[1]).toBe(folders[8]);
+        expect(result.stats).toEqual({
+            selfOrExcluded: 3,
+            downloadFolder: 3,
+            codeFolder: 1,
+            total: 7,
+        });
+        expect(result.stats.total).toBe(
+            result.stats.selfOrExcluded + result.stats.downloadFolder + result.stats.codeFolder,
+        );
+    });
+
+    it("applies default filtering when options are omitted", () => {
+        const download = { folderId: "1", parentFolderId: "0", name: "云下载" };
+        const code = { folderId: "2", parentFolderId: "0", name: "SIVR-107" };
+        const actor = { folderId: "3", parentFolderId: "0", name: "星宮一花" };
+
+        const result = filterActorFolderEntries([download, code, actor]);
+
+        expect(result.kept).toHaveLength(1);
+        expect(result.kept[0]).toBe(actor);
+        expect(result.stats).toEqual({
+            selfOrExcluded: 0,
+            codeFolder: 1,
+            downloadFolder: 1,
+            total: 2,
+        });
+    });
+
+    it("supports Set and numeric 0 entries in excludeSubtreeRootIds", () => {
+        const rootZero = { folderId: 0, parentFolderId: "", name: "Root" };
+        const childOfZero = { folderId: "10", parentFolderId: 0, name: "Child" };
+        const unrelated = { folderId: "11", parentFolderId: "99", name: "星宮一花" };
+
+        const result = filterActorFolderEntries([rootZero, childOfZero, unrelated], {
+            excludeSubtreeRootIds: new Set([0]),
+        });
+
+        expect(result.kept).toHaveLength(1);
+        expect(result.kept[0]).toBe(unrelated);
+        expect(result.stats).toEqual({
+            selfOrExcluded: 2,
+            codeFolder: 0,
+            downloadFolder: 0,
+            total: 2,
+        });
+    });
+
+    it("honors excludeDefaultDownload=false and excludeCodeFolders=false flags", () => {
+        const folders = [
+            { folderId: "1", parentFolderId: "0", name: "云下载" },
+            { folderId: "2", parentFolderId: "0", name: "SIVR-107" },
+            { folderId: "3", parentFolderId: "1", name: "星宮一花" },
+        ];
+
+        const result = filterActorFolderEntries(folders, {
+            excludeDefaultDownload: false,
+            excludeCodeFolders: false,
+            defaultDownloadFolderId: "1",
+        });
+
+        expect(result.kept).toHaveLength(3);
+        expect(result.kept[0]).toBe(folders[0]);
+        expect(result.kept[1]).toBe(folders[1]);
+        expect(result.kept[2]).toBe(folders[2]);
+        expect(result.stats).toEqual({
+            selfOrExcluded: 0,
+            codeFolder: 0,
+            downloadFolder: 0,
+            total: 0,
         });
     });
 });
