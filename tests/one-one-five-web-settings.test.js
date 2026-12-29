@@ -445,6 +445,101 @@ describe("cloud panel 4-column grid, localized 780px width, and 115 web subdialo
             dom.window.close();
         }
     });
+
+    it("renders two-step save footer hint without altering footer buttons and displays readonly translateTitle status across off, compact, standard, and full modes", async () => {
+        const dom = new JSDOM('<!doctype html><html><head></head><body><main><div id="cloud-settings-catalog"></div></main></body></html>', { url: "https://javdb.com/" });
+        const $ = jquery(dom.window);
+        const root = $("main");
+        vi.stubGlobal("$", $);
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+        vi.stubGlobal("HTMLElement", dom.window.HTMLElement);
+
+        try {
+            const storage = createFullMemoryStorage({ setting: { translateTitle: "no", oneOneFiveWebInfoMode: "off" } });
+            const registry = new SettingsRegistry();
+            registerDefaultSettings(registry);
+            const settings = new SettingsService(storage, { normalizers: registry.normalizers() });
+            await settings.load();
+            const resources = new ResourceSettingsService(settings);
+            const defaults = Object.fromEntries(registry.list().filter((d) => d.defaultValue !== undefined).map((d) => [d.key, d.defaultValue]));
+            const session = new FullSettingsSession(settings, defaults);
+            const { dialog } = createFakeDialog(dom.window.document);
+            const owner = {
+                jquery: $,
+                document: dom.window.document,
+                utils: { setupEscClose: vi.fn(), releaseEscClose: vi.fn(), getDialogArea: () => ["720px", "700px"] },
+                fullSettings: session,
+                fullResources: resources,
+                _settingsDialog: { session, scope: null },
+                getRuntimeService: (name) => (name === "settingsRegistry" ? registry : name === "dialog" ? dialog : null),
+                notifications: { error: vi.fn() },
+                checkOneOneFiveLogin: vi.fn(),
+            };
+
+            ensureOne15WebSubdialogRegistered();
+            renderCloudSettings(owner, root, resources.getCloudSettings());
+            root.find(`[data-jhs-115-subdialog="${ONE115_WEB_SUBDIALOG_ID}"]`)[0].click();
+
+            const shell = dom.window.document.querySelector("[data-jhs-115-subdialog-shell]");
+            const footerButtons = [...shell.querySelectorAll(".jhs-115-subdialog__footer button")];
+            expect(footerButtons.map((btn) => btn.textContent)).toEqual(["取消", "应用到草稿"]);
+            const footerHint = shell.querySelector("[data-jhs-115-subdialog-footer-hint]");
+            expect(footerHint).toBeTruthy();
+            expect(footerHint.tagName).not.toBe("BUTTON");
+            expect(footerHint.textContent).toBe("点击「应用到草稿」后，还需点击外层「保存」才会同步到 115");
+
+            expect(ONE115_WEB_SETTING_KEYS).toHaveLength(16);
+            expect(shell.querySelector('[data-jhs-web-field="enable115WebTranslateTitle"]')).toBeNull();
+
+            const translateRow = shell.querySelector('[data-jhs-web-row="translateTitleReadonly"]');
+            expect(translateRow).toBeTruthy();
+            expect(translateRow.querySelector("input, select")).toBeNull();
+            expect(translateRow.querySelector(".jhs-115-web-row__label").textContent).toBe("115 站内信息卡标题翻译（只读跟随主站「标题翻译」）");
+            const desc = translateRow.querySelector(".jhs-115-web-row__desc");
+            expect(translateRow.classList.contains("is-disabled")).toBe(true);
+            expect(desc.textContent).toBe("需先将「信息卡展示模式」设为精简/标准/完整后生效，且需在主站开启「标题翻译」");
+
+            const infoMode = /** @type {HTMLSelectElement} */ (shell.querySelector('[data-jhs-web-field="oneOneFiveWebInfoMode"]'));
+            for (const mode of ["compact", "standard", "full"]) {
+                infoMode.value = mode;
+                infoMode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+                expect(translateRow.getAttribute("data-jhs-web-translate-state")).toBe("main-off");
+                expect(desc.textContent).toBe("当前跟随主站「标题翻译」：未开启，前往主站开启后生效");
+                expect(desc.textContent).not.toContain("不支持");
+            }
+
+            shell.querySelector("[data-jhs-115-subdialog-cancel]").click();
+            await vi.waitFor(() => expect(dom.window.document.querySelectorAll("[data-jhs-115-subdialog-shell]")).toHaveLength(0));
+
+            await session.patch({ translateTitle: "yes", oneOneFiveWebInfoMode: "off" });
+            root.find(`[data-jhs-115-subdialog="${ONE115_WEB_SUBDIALOG_ID}"]`)[0].click();
+            const activeShell = dom.window.document.querySelector("[data-jhs-115-subdialog-shell]");
+            const activeRow = activeShell.querySelector('[data-jhs-web-row="translateTitleReadonly"]');
+            const activeDesc = activeRow.querySelector(".jhs-115-web-row__desc");
+            const activeBadge = activeRow.querySelector("[data-jhs-web-translate-badge]");
+            expect(activeRow.classList.contains("is-disabled")).toBe(true);
+            expect(activeRow.getAttribute("data-jhs-web-translate-state")).toBe("mode-off");
+            expect(activeDesc.textContent).toBe("需先将「信息卡展示模式」设为精简/标准/完整后生效，且需在主站开启「标题翻译」");
+            expect(activeBadge.textContent).toBe("未生效");
+
+            const activeInfoMode = /** @type {HTMLSelectElement} */ (activeShell.querySelector('[data-jhs-web-field="oneOneFiveWebInfoMode"]'));
+            for (const mode of ["compact", "standard", "full"]) {
+                activeInfoMode.value = mode;
+                activeInfoMode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+                expect(activeRow.classList.contains("is-disabled")).toBe(false);
+                expect(activeRow.getAttribute("data-jhs-web-translate-state")).toBe("active");
+                expect(activeDesc.textContent).toBe("已启用（仅显示中文译文，悬停查看原文）");
+                expect(activeBadge.textContent).toBe("已启用");
+            }
+
+            activeShell.querySelector("[data-jhs-115-subdialog-cancel]").click();
+            await vi.waitFor(() => expect(dom.window.document.querySelectorAll("[data-jhs-115-subdialog-shell]")).toHaveLength(0));
+            session.dispose();
+        } finally {
+            dom.window.close();
+        }
+    });
 });
 
 describe("createAppContext bidirectional GM bridge and one115 origin isolation", () => {

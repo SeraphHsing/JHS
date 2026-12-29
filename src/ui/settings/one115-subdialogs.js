@@ -150,12 +150,24 @@ export const ONE115_SUBDIALOG_STYLES = `
 .jhs-115-subdialog__footer {
     display: flex;
     flex: 0 0 auto;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--jhs-space-2);
     padding: var(--jhs-space-3) var(--jhs-space-4);
     border-top: 1px solid var(--jhs-border);
     background: var(--jhs-surface);
+}
+.jhs-115-subdialog__footer-hint {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-right: var(--jhs-space-2);
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
+.jhs-115-subdialog__footer > .jhs-btn {
+    flex: 0 0 auto;
 }
 @media (min-width:1024px) {
     .jhs-cloud-115-grid {
@@ -208,6 +220,10 @@ export const ONE115_SUBDIALOG_STYLES = `
         width: 100%;
         min-height: var(--jhs-touch-target);
     }
+    .jhs-115-subdialog__footer-hint {
+        flex: 1 0 100%;
+        margin-right: 0;
+    }
     .jhs-115-subdialog__footer > .jhs-btn {
         flex: 1 1 0;
     }
@@ -219,6 +235,7 @@ export const ONE115_SUBDIALOG_STYLES = `
  *   title: string,
  *   dialogTitle?: string,
  *   keys?: string[],
+ *   footerHint?: string,
  *   summary?: (snapshot: Record<string, any>) => string,
  *   renderBody: (context: One115SubdialogRenderContext) => ({ validate?: (draft: Record<string, any>) => unknown } | void),
  *   validate?: (draft: Record<string, any>) => unknown,
@@ -376,6 +393,7 @@ function normalizeValidationResult(outcome) {
  *   title: string,
  *   trigger?: HTMLElement | null,
  *   keys?: string[],
+ *   footerHint?: string,
  *   renderBody: (context: One115SubdialogRenderContext) => ({ validate?: (draft: Record<string, any>) => unknown } | void),
  *   validate?: (draft: Record<string, any>) => unknown,
  *   onApplied?: (patch: Record<string, any>) => unknown,
@@ -440,6 +458,17 @@ export function openOne115Subdialog(options) {
     applyBtn.className = "jhs-btn jhs-btn--primary";
     applyBtn.setAttribute("data-jhs-115-subdialog-apply", "");
     applyBtn.textContent = "应用到草稿";
+    const rawFooterHint = typeof options.footerHint === "string"
+        ? options.footerHint
+        : [...registeredEntries.values()].find((entry) => entry.renderBody === renderBody)?.footerHint;
+    const footerHint = typeof rawFooterHint === "string" ? rawFooterHint.trim() : "";
+    if (footerHint) {
+        const hintEl = document.createElement("span");
+        hintEl.className = "jhs-115-subdialog__footer-hint";
+        hintEl.setAttribute("data-jhs-115-subdialog-footer-hint", "");
+        hintEl.textContent = footerHint;
+        footer.append(hintEl);
+    }
     footer.append(cancelBtn, applyBtn);
     shell.append(body, errorBanner, dirtyBanner, footer);
 

@@ -479,6 +479,213 @@ describe("quick-settings-popover", () => {
         expect(document.querySelectorAll(".jhs-115-topbar-btn")).toHaveLength(0);
         expect(document.querySelector("[data-jhs-115-quick-popover]")).toBeNull();
     });
+
+    it("aligns control labels with the main subdialog and renders readonly translateTitle guidance for off, compact, standard, and full modes", () => {
+        buildModernToolbarDom();
+        const { storage, bridge } = createBridge(
+            { oneOneFiveWebInfoMode: "off" },
+            { projection: { translateTitle: false } },
+        );
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const popover = createOne115QuickSettingsPopover({
+            hostAdapter,
+            settingsBridge: bridge,
+            doc: document,
+            win: window,
+        });
+        popover.start();
+        try {
+            document.querySelector("[data-jhs-115-quick-trigger]").click();
+
+            const panel = document.querySelector("[data-jhs-115-quick-popover]");
+            const labelFor = (key) => {
+                const control = panel.querySelector(`[data-setting-key="${key}"]`);
+                return control?.closest(".jhs-115-popover__row, .jhs-115-popover__check")?.querySelector(".jhs-115-popover__label")?.textContent;
+            };
+            expect(labelFor("oneOneFiveWebInfoMode")).toBe("信息卡展示模式");
+            expect(labelFor("oneOneFiveWebInfoTarget")).toBe("作用范围");
+            expect(labelFor("oneOneFiveWebCoverWidth")).toBe("封面宽度");
+            expect(labelFor("oneOneFiveWebStillsWidth")).toBe("剧照宽度");
+            expect(labelFor("enable115WebActressAvatar")).toBe("演员文件夹圆形头像");
+            expect(labelFor("enable115WebCoverHover")).toBe("悬浮封面大图预览");
+            expect(labelFor("enable115WebContextMenu")).toBe("启用右键增强菜单");
+            expect(labelFor("enable115WebMenuRename")).toBe("规范改名");
+            expect(labelFor("enable115WebMenuActions")).toBe("预告与预览图");
+            expect(labelFor("enable115WebMoveTouchFolder")).toBe("触碰目标文件夹更新时间");
+
+            const translateRow = panel.querySelector("[data-jhs-translate-readonly-row]");
+            expect(translateRow).toBeTruthy();
+            expect(translateRow.querySelector("input, select")).toBeNull();
+            expect(translateRow.querySelector(".jhs-115-popover__label").textContent).toBe("115 站内信息卡标题翻译（只读跟随主站「标题翻译」）");
+            const translateHint = translateRow.querySelector("[data-jhs-translate-readonly-hint]");
+            expect(translateRow.classList.contains("is-disabled")).toBe(true);
+            expect(translateHint.textContent).toBe("需先将「信息卡展示模式」设为精简/标准/完整后生效，且需在主站开启「标题翻译」");
+
+            const modeSelect = panel.querySelector('[data-setting-key="oneOneFiveWebInfoMode"]');
+            for (const mode of ["compact", "standard", "full"]) {
+                modeSelect.value = mode;
+                modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+                expect(translateRow.getAttribute("data-translate-state")).toBe("main-off");
+                expect(translateHint.textContent).toBe("当前跟随主站「标题翻译」：未开启，前往主站开启后生效");
+                expect(translateHint.textContent).not.toContain("不支持");
+            }
+
+            const nextRecord = structuredClone(storage.store.get(ONE115_WEB_SETTINGS_KEY));
+            nextRecord.seq += 1;
+            nextRecord.writerId = "main-origin";
+            nextRecord.writable.oneOneFiveWebInfoMode = "off";
+            nextRecord.projection.translateTitle = true;
+            storage.emitRemote(ONE115_WEB_SETTINGS_KEY, nextRecord);
+
+            expect(translateRow.classList.contains("is-disabled")).toBe(true);
+            expect(translateRow.getAttribute("data-translate-state")).toBe("mode-off");
+            expect(translateHint.textContent).toBe("需先将「信息卡展示模式」设为精简/标准/完整后生效，且需在主站开启「标题翻译」");
+            expect(translateRow.querySelector("[data-jhs-translate-readonly-badge]").textContent).toBe("未生效");
+
+            for (const mode of ["compact", "standard", "full"]) {
+                modeSelect.value = mode;
+                modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+                expect(translateRow.classList.contains("is-disabled")).toBe(false);
+                expect(translateRow.getAttribute("data-translate-state")).toBe("active");
+                expect(translateHint.textContent).toBe("已启用（仅显示中文译文，悬停查看原文）");
+                expect(translateRow.querySelector("[data-jhs-translate-readonly-badge]").textContent).toBe("已启用");
+            }
+
+            // Missing projection falls back safely without throwing.
+            const origRead = bridge.read.bind(bridge);
+            vi.spyOn(bridge, "read").mockImplementationOnce(() => ({
+                ...origRead(),
+                projection: undefined,
+            }));
+            popover.refresh();
+            expect(translateRow.classList.contains("is-disabled")).toBe(true);
+            expect(translateRow.getAttribute("data-translate-state")).toBe("main-off");
+            expect(translateRow.querySelector("[data-jhs-translate-readonly-badge]").textContent).toBe("未开启");
+        } finally {
+            popover.destroy();
+        }
+    });
+
+    it("keeps actionable error guidance visible on conflict, readonly-locked, stale-epoch, STALE_EPOCH, and thrown write errors", () => {
+        buildModernToolbarDom();
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "standard" });
+        const onNotify = vi.fn();
+        const logger = { warn: vi.fn() };
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const popover = createOne115QuickSettingsPopover({
+            hostAdapter,
+            settingsBridge: bridge,
+            onNotify,
+            logger,
+            doc: document,
+            win: window,
+        });
+        popover.start();
+        try {
+            document.querySelector("[data-jhs-115-quick-trigger]").click();
+
+            const panel = document.querySelector("[data-jhs-115-quick-popover]");
+            const readonlyNoticeEl = panel.querySelector("[data-jhs-readonly-notice]");
+            const statusEl = panel.querySelector('[role="status"]');
+            const modeSelect = panel.querySelector('[data-setting-key="oneOneFiveWebInfoMode"]');
+
+            const patchSpy = vi.spyOn(bridge, "patchWritable");
+            patchSpy.mockReturnValueOnce({ ok: false, reason: "conflict" });
+            modeSelect.value = "full";
+            modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            expect(statusEl.hidden).toBe(false);
+            expect(statusEl.textContent).toBe("设置保存冲突，已保留最新远端配置；如仍不同步，请刷新页面或前往主站保存");
+            expect(onNotify).toHaveBeenLastCalledWith(statusEl.textContent, "warning");
+
+            // When patchWritable reports readonly-locked while read() is still unlocked, statusEl surfaces the error.
+            patchSpy.mockReturnValueOnce({ ok: false, reason: "readonly-locked" });
+            modeSelect.value = "compact";
+            modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            expect(readonlyNoticeEl.hidden).toBe(true);
+            expect(statusEl.hidden).toBe(false);
+            expect(statusEl.textContent).toBe("设置桥数据异常已只读保护，请前往主站检查并重新保存配置");
+
+            // Refresh clears stale READONLY_LOCKED_NOTICE from statusEl once unlocked.
+            popover.refresh();
+            expect(statusEl.hidden).toBe(true);
+            expect(statusEl.textContent).toBe("");
+
+            patchSpy.mockReturnValueOnce({ ok: false, reason: "stale-epoch" });
+            modeSelect.value = "full";
+            modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            expect(statusEl.hidden).toBe(false);
+            expect(statusEl.textContent).toContain("刷新页面或前往主站保存");
+            expect(onNotify).toHaveBeenLastCalledWith(statusEl.textContent, "warning");
+
+            patchSpy.mockImplementationOnce(() => {
+                throw Object.assign(new Error("stale"), { code: "STALE_EPOCH" });
+            });
+            modeSelect.value = "full";
+            modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            expect(statusEl.hidden).toBe(false);
+            expect(statusEl.textContent).toContain("刷新页面或前往主站保存");
+
+            patchSpy.mockImplementationOnce(() => {
+                throw new Error("storage denied");
+            });
+            modeSelect.value = "full";
+            modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            expect(statusEl.hidden).toBe(false);
+            expect(statusEl.textContent).toBe("写入设置桥失败，请检查油猴管理器存储权限后重试");
+            expect(logger.warn).toHaveBeenCalled();
+        } finally {
+            popover.destroy();
+        }
+    });
+
+    it("shows only one readonly notice banner when locked and clears it cleanly after bridge recovery", () => {
+        buildModernToolbarDom();
+        const { storage, bridge } = createBridge({ oneOneFiveWebInfoMode: "standard" });
+        const validRecord = structuredClone(storage.store.get(ONE115_WEB_SETTINGS_KEY));
+        const onNotify = vi.fn();
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const popover = createOne115QuickSettingsPopover({
+            hostAdapter,
+            settingsBridge: bridge,
+            onNotify,
+            doc: document,
+            win: window,
+        });
+        popover.start();
+        try {
+            document.querySelector("[data-jhs-115-quick-trigger]").click();
+
+            const panel = document.querySelector("[data-jhs-115-quick-popover]");
+            const readonlyNoticeEl = panel.querySelector("[data-jhs-readonly-notice]");
+            const statusEl = panel.querySelector('[role="status"]');
+            const modeSelect = panel.querySelector('[data-setting-key="oneOneFiveWebInfoMode"]');
+
+            // Race: read() sees unlocked snapshot, then patchWritable locks bridge and returns readonly-locked.
+            vi.spyOn(bridge, "patchWritable").mockImplementationOnce(() => {
+                storage.emitRemote(ONE115_WEB_SETTINGS_KEY, { version: 99, epoch: 1, seq: 9, writable: {}, projection: {} });
+                return { ok: false, reason: "readonly-locked" };
+            });
+            modeSelect.value = "full";
+            modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+
+            expect(readonlyNoticeEl.hidden).toBe(false);
+            expect(statusEl.hidden).toBe(true);
+            expect(statusEl.textContent).toBe("");
+            expect(onNotify).toHaveBeenLastCalledWith(readonlyNoticeEl.textContent, "error");
+
+            // Bridge recovers to a valid record -> both banners are hidden with no stale notice.
+            const recovered = structuredClone(validRecord);
+            recovered.epoch = 2;
+            recovered.seq = 0;
+            storage.emitRemote(ONE115_WEB_SETTINGS_KEY, recovered);
+
+            expect(readonlyNoticeEl.hidden).toBe(true);
+            expect(statusEl.hidden).toBe(true);
+            expect(statusEl.textContent).toBe("");
+        } finally {
+            popover.destroy();
+        }
+    });
 });
 
 describe("context-menu-controller (1+8)", () => {
@@ -652,7 +859,7 @@ describe("context-menu-controller (1+8)", () => {
 });
 
 describe("one115-web manifest & dynamic frame role lifecycle", () => {
-    function createDeps(bridge) {
+    function createDeps(bridge, overrides = {}) {
         const registeredStyles = new Map();
         const styles = {
             register: vi.fn((id, css) => {
@@ -677,6 +884,10 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
                 },
                 [SERVICE.storage]: { getValue: vi.fn(() => null), setValue: vi.fn(), removeValue: vi.fn() },
                 [SERVICE.http]: { request: vi.fn(async () => ({ data: null })) },
+                [SERVICE.translation]: overrides.translation ?? {
+                    translate: vi.fn(async () => ""),
+                    peekCached: vi.fn(async () => null),
+                },
                 [SERVICE.domUi]: { openImageViewer: vi.fn(() => null), isMobileMode: () => false },
                 [SERVICE.dialog]: { open: vi.fn(() => 1), close: vi.fn(), confirm: vi.fn() },
                 [SERVICE.notifications]: { info: vi.fn(), ok: vi.fn(), error: vi.fn() },

@@ -19,6 +19,37 @@ export const DEFAULT_MAIN_SETTINGS_URL = "https://javdb.com/";
 export const SLIDER_THROTTLE_MS = 200;
 
 const ALLOWED_MAIN_HOSTS = new Set(["javdb.com", "www.javdb.com", "javbus.com", "www.javbus.com"]);
+const TRANSLATE_TITLE_READONLY_LABEL = "115 站内信息卡标题翻译（只读跟随主站「标题翻译」）";
+const READONLY_LOCKED_NOTICE = "设置桥数据异常已只读保护，请前往主站检查并重新保存配置";
+const CONFLICT_NOTICE = "设置保存冲突，已保留最新远端配置；如仍不同步，请刷新页面或前往主站保存";
+const STALE_EPOCH_NOTICE = "主站已导入或恢复配置，已丢弃未提交草稿；如仍不同步，请刷新页面或前往主站保存";
+const WRITE_ERROR_NOTICE = "写入设置桥失败，请检查油猴管理器存储权限后重试";
+
+/** @param {string} infoMode @param {boolean} translateTitleEnabled */
+function resolveTranslateTitleState(infoMode, translateTitleEnabled) {
+    if (infoMode === "off") {
+        return {
+            state: "mode-off",
+            badge: "未生效",
+            disabled: true,
+            desc: "需先将「信息卡展示模式」设为精简/标准/完整后生效，且需在主站开启「标题翻译」",
+        };
+    }
+    if (!translateTitleEnabled) {
+        return {
+            state: "main-off",
+            badge: "未开启",
+            disabled: true,
+            desc: "当前跟随主站「标题翻译」：未开启，前往主站开启后生效",
+        };
+    }
+    return {
+        state: "active",
+        badge: "已启用",
+        disabled: false,
+        desc: "已启用（仅显示中文译文，悬停查看原文）",
+    };
+}
 
 /** @type {Readonly<Record<string, string>>} */
 const INFO_MODE_LABELS = Object.freeze({
@@ -40,11 +71,11 @@ const MENU_CHILD_DEFS = Object.freeze([
     ["enable115WebMenuMove", "移动并合并"],
     ["enable115WebMenuOrganize", "按模板整理"],
     ["enable115WebMenuSmartActor", "智能演员归档"],
-    ["enable115WebMenuRename", "规范改名对比"],
+    ["enable115WebMenuRename", "规范改名"],
     ["enable115WebMenuSubtitle", "传字幕"],
     ["enable115WebMenuCover", "传伴生封面"],
     ["enable115WebMenuJump", "外站跳转"],
-    ["enable115WebMenuActions", "操作（预告/预览）"],
+    ["enable115WebMenuActions", "预告与预览图"],
 ]);
 
 const MENU_CHILD_KEYS = Object.freeze(MENU_CHILD_DEFS.map(([key]) => key));
@@ -133,6 +164,46 @@ export const ONE115_WEB_POPOVER_STYLES = `
 }
 .jhs-115-popover__row.is-disabled .jhs-115-popover__label,
 .jhs-115-popover__row.is-disabled .jhs-115-popover__output {
+    color: var(--jhs-text-disabled);
+}
+.jhs-115-popover__readonly-row {
+    display: grid;
+    gap: var(--jhs-space-half);
+    padding: var(--jhs-space-1) var(--jhs-space-2);
+    border: 1px solid var(--jhs-border);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface-2);
+}
+.jhs-115-popover__readonly-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--jhs-space-2);
+}
+.jhs-115-popover__readonly-badge {
+    flex: 0 0 auto;
+    padding: 0 var(--jhs-space-1);
+    border: 1px solid var(--jhs-border-strong);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface);
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-tight);
+    white-space: nowrap;
+}
+.jhs-115-popover__readonly-row[data-translate-state="active"] .jhs-115-popover__readonly-badge {
+    border-color: var(--jhs-accent);
+    background: var(--jhs-accent-tint);
+    color: var(--jhs-accent);
+}
+.jhs-115-popover__hint {
+    margin: 0;
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
+}
+.jhs-115-popover__readonly-row.is-disabled .jhs-115-popover__label,
+.jhs-115-popover__readonly-row.is-disabled .jhs-115-popover__hint {
     color: var(--jhs-text-disabled);
 }
 .jhs-115-popover__label {
@@ -294,7 +365,7 @@ function clampSlider(value, fallback, min, max) {
  * @param {{
  *   hostAdapter: { mountTopBarEntry: (el: Element, scope?: LifecycleScope) => () => void },
  *   settingsBridge: {
- *     read: () => { epoch: number, seq: number, writable: Record<string, any>, readonlyLocked?: boolean },
+ *     read: () => { epoch: number, seq: number, writable: Record<string, any>, projection?: Record<string, any>, readonlyLocked?: boolean },
  *     patchWritable: (patch: Record<string, any>, options?: { expectedEpoch?: number, expectedSeq?: number }) => any,
  *     subscribe: (handler: (event: any) => void, scope?: LifecycleScope) => () => void,
  *   },
@@ -340,6 +411,12 @@ export function createOne115QuickSettingsPopover(deps) {
     let readonlyNoticeEl = null;
     /** @type {HTMLParagraphElement | null} */
     let statusEl = null;
+    /** @type {HTMLDivElement | null} */
+    let translateRowEl = null;
+    /** @type {HTMLSpanElement | null} */
+    let translateBadgeEl = null;
+    /** @type {HTMLParagraphElement | null} */
+    let translateHintEl = null;
     /** @type {Map<string, HTMLInputElement | HTMLSelectElement>} */
     const controls = new Map();
     /** @type {Map<string, HTMLElement>} */
@@ -351,6 +428,7 @@ export function createOne115QuickSettingsPopover(deps) {
     /** @type {Map<string, ReturnType<typeof setTimeout>>} */
     const throttleTimers = new Map();
     let lastEpoch = 0;
+    let lastLocked = false;
 
     const clearPendingDrafts = () => {
         for (const timer of throttleTimers.values()) clearTimeout(timer);
@@ -369,16 +447,28 @@ export function createOne115QuickSettingsPopover(deps) {
     const syncControlsFromBridge = () => {
         const snap = settingsBridge.read();
         const writable = snap?.writable ?? {};
+        const projection = snap?.projection ?? {};
         const locked = Boolean(snap?.readonlyLocked);
         lastEpoch = Number.isSafeInteger(snap?.epoch) ? snap.epoch : 0;
+        lastLocked = locked;
 
         if (readonlyNoticeEl) readonlyNoticeEl.hidden = !locked;
+        if (statusEl?.textContent === READONLY_LOCKED_NOTICE) {
+            showNotice("");
+        }
 
         const infoMode = ONE115_WEB_INFO_MODES.includes(String(writable.oneOneFiveWebInfoMode))
             ? String(writable.oneOneFiveWebInfoMode)
             : "off";
         const infoOff = infoMode === "off";
         const ctxOn = Boolean(writable.enable115WebContextMenu);
+        const translateState = resolveTranslateTitleState(infoMode, projection.translateTitle === true);
+        if (translateRowEl) {
+            translateRowEl.setAttribute("data-translate-state", translateState.state);
+            translateRowEl.classList.toggle("is-disabled", locked || translateState.disabled);
+        }
+        if (translateBadgeEl) translateBadgeEl.textContent = translateState.badge;
+        if (translateHintEl) translateHintEl.textContent = translateState.desc;
 
         const setSelect = (/** @type {string} */ key, /** @type {string} */ value, /** @type {boolean} */ disabled) => {
             const el = /** @type {HTMLSelectElement | undefined} */ (controls.get(key));
@@ -435,6 +525,7 @@ export function createOne115QuickSettingsPopover(deps) {
         const snap = settingsBridge.read();
         if (snap?.readonlyLocked) {
             clearPendingDrafts();
+            onNotify?.(READONLY_LOCKED_NOTICE, "error");
             syncControlsFromBridge();
             return;
         }
@@ -445,26 +536,32 @@ export function createOne115QuickSettingsPopover(deps) {
             });
             if (result && result.ok === false && result.reason === "readonly-locked") {
                 clearPendingDrafts();
-                showNotice("设置桥处于只读锁定态，无法保存更改", true);
+                onNotify?.(READONLY_LOCKED_NOTICE, "error");
+                syncControlsFromBridge();
+                if (!lastLocked) showNotice(READONLY_LOCKED_NOTICE, true);
+                return;
             } else if (result && result.ok === false && result.reason === "conflict") {
                 clearPendingDrafts();
-                const msg = "设置保存冲突，已保留最新远端配置";
-                showNotice(msg, true);
-                onNotify?.(msg, "warning");
+                showNotice(CONFLICT_NOTICE, true);
+                onNotify?.(CONFLICT_NOTICE, "warning");
+            } else if (result && result.ok === false && result.reason === "stale-epoch") {
+                clearPendingDrafts();
+                showNotice(STALE_EPOCH_NOTICE, true);
+                onNotify?.(STALE_EPOCH_NOTICE, "warning");
             } else {
                 showNotice("");
             }
         } catch (error) {
             if (/** @type {any} */ (error)?.code === "STALE_EPOCH") {
                 clearPendingDrafts();
-                const msg = "主站已导入或恢复配置，已丢弃未提交草稿";
-                showNotice(msg, true);
-                onNotify?.(msg, "warning");
+                showNotice(STALE_EPOCH_NOTICE, true);
+                onNotify?.(STALE_EPOCH_NOTICE, "warning");
                 syncControlsFromBridge();
                 return;
             }
             logger?.warn?.("[one115-web] quick popover write failed", error);
-            showNotice("保存设置失败", true);
+            showNotice(WRITE_ERROR_NOTICE, true);
+            onNotify?.(WRITE_ERROR_NOTICE, "error");
         }
         syncControlsFromBridge();
     };
@@ -524,7 +621,7 @@ export function createOne115QuickSettingsPopover(deps) {
         const readonlyNotice = doc.createElement("p");
         readonlyNotice.className = "jhs-115-popover__notice";
         readonlyNotice.setAttribute("data-jhs-readonly-notice", "true");
-        readonlyNotice.textContent = "检测到更高版本或损坏的配置记录，已进入只读保护态。";
+        readonlyNotice.textContent = READONLY_LOCKED_NOTICE;
         readonlyNotice.hidden = true;
         body.append(readonlyNotice);
         readonlyNoticeEl = readonlyNotice;
@@ -619,21 +716,42 @@ export function createOne115QuickSettingsPopover(deps) {
             return label;
         };
 
+        const translateRow = doc.createElement("div");
+        translateRow.className = "jhs-115-popover__readonly-row";
+        translateRow.setAttribute("data-jhs-translate-readonly-row", "true");
+        const translateHead = doc.createElement("div");
+        translateHead.className = "jhs-115-popover__readonly-head";
+        const translateLabel = doc.createElement("span");
+        translateLabel.className = "jhs-115-popover__label";
+        translateLabel.textContent = TRANSLATE_TITLE_READONLY_LABEL;
+        const translateBadge = doc.createElement("span");
+        translateBadge.className = "jhs-115-popover__readonly-badge";
+        translateBadge.setAttribute("data-jhs-translate-readonly-badge", "true");
+        translateHead.append(translateLabel, translateBadge);
+        const translateHint = doc.createElement("p");
+        translateHint.className = "jhs-115-popover__hint";
+        translateHint.setAttribute("data-jhs-translate-readonly-hint", "true");
+        translateRow.append(translateHead, translateHint);
+        translateRowEl = translateRow;
+        translateBadgeEl = translateBadge;
+        translateHintEl = translateHint;
+
         const infoSection = doc.createElement("div");
         infoSection.className = "jhs-115-popover__section";
         infoSection.append(
-            makeSelectRow("oneOneFiveWebInfoMode", "信息卡模式", ONE115_WEB_INFO_MODES, INFO_MODE_LABELS),
+            makeSelectRow("oneOneFiveWebInfoMode", "信息卡展示模式", ONE115_WEB_INFO_MODES, INFO_MODE_LABELS),
             makeSelectRow("oneOneFiveWebInfoTarget", "作用范围", ONE115_WEB_INFO_TARGETS, INFO_TARGET_LABELS),
-            makeSliderRow("oneOneFiveWebCoverWidth", "封面宽", ONE115_WEB_COVER_WIDTH_MIN, ONE115_WEB_COVER_WIDTH_MAX, ONE115_WEB_COVER_WIDTH_DEFAULT),
-            makeSliderRow("oneOneFiveWebStillsWidth", "剧照宽", ONE115_WEB_STILLS_WIDTH_MIN, ONE115_WEB_STILLS_WIDTH_MAX, ONE115_WEB_STILLS_WIDTH_DEFAULT),
-            makeCheckRow("enable115WebActressAvatar", "演员文件夹头像"),
-            makeCheckRow("enable115WebCoverHover", "悬浮封面预览"),
+            makeSliderRow("oneOneFiveWebCoverWidth", "封面宽度", ONE115_WEB_COVER_WIDTH_MIN, ONE115_WEB_COVER_WIDTH_MAX, ONE115_WEB_COVER_WIDTH_DEFAULT),
+            makeSliderRow("oneOneFiveWebStillsWidth", "剧照宽度", ONE115_WEB_STILLS_WIDTH_MIN, ONE115_WEB_STILLS_WIDTH_MAX, ONE115_WEB_STILLS_WIDTH_DEFAULT),
+            translateRow,
+            makeCheckRow("enable115WebActressAvatar", "演员文件夹圆形头像"),
+            makeCheckRow("enable115WebCoverHover", "悬浮封面大图预览"),
         );
         body.append(infoSection);
 
         const menuSection = doc.createElement("div");
         menuSection.className = "jhs-115-popover__section";
-        menuSection.append(makeCheckRow("enable115WebContextMenu", "右键菜单总开关"));
+        menuSection.append(makeCheckRow("enable115WebContextMenu", "启用右键增强菜单"));
         const menuGrid = doc.createElement("div");
         menuGrid.className = "jhs-115-popover__menu-grid";
         for (const [key, label] of MENU_CHILD_DEFS) {
@@ -644,7 +762,7 @@ export function createOne115QuickSettingsPopover(deps) {
 
         const moveSection = doc.createElement("div");
         moveSection.className = "jhs-115-popover__section";
-        moveSection.append(makeCheckRow("enable115WebMoveTouchFolder", "移动后触碰目标目录"));
+        moveSection.append(makeCheckRow("enable115WebMoveTouchFolder", "触碰目标文件夹更新时间"));
         body.append(moveSection);
 
         const footer = doc.createElement("div");
@@ -724,9 +842,13 @@ export function createOne115QuickSettingsPopover(deps) {
         triggerBtn = null;
         readonlyNoticeEl = null;
         statusEl = null;
+        translateRowEl = null;
+        translateBadgeEl = null;
+        translateHintEl = null;
         controls.clear();
         rows.clear();
         outputs.clear();
+        lastLocked = false;
         rootScope?.dispose();
         rootScope = null;
         releaseStyles();

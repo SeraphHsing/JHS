@@ -381,6 +381,27 @@ describe("115 cloud layout, sync validation and subdialog draft shell", () => {
             shell4.querySelector('[data-jhs-115-subdialog-apply]').click();
             await vi.waitFor(() => expect(dom.window.document.querySelectorAll('[data-jhs-115-subdialog-shell]')).toHaveLength(0));
             expect(session.snapshot().oneOneFivePlayerMode).toBe("potplayer");
+            expect(shell4.querySelector("[data-jhs-115-subdialog-footer-hint]")).toBeNull();
+
+            const hintedHandle = openOne115Subdialog({
+                document: dom.window.document,
+                dialog,
+                ui: owner.utils,
+                jquery: $,
+                session,
+                title: "带底栏提示弹窗",
+                trigger,
+                footerHint: "点击「应用到草稿」后，还需点击外层「保存」才会同步到 115",
+                renderBody: () => {},
+            });
+            expect(hintedHandle?.getDialogId()).toBeGreaterThan(0);
+            const shell5 = dom.window.document.querySelector('[data-jhs-115-subdialog-shell]');
+            const hintNode = shell5.querySelector("[data-jhs-115-subdialog-footer-hint]");
+            expect(hintNode).toBeTruthy();
+            expect(hintNode.tagName).not.toBe("BUTTON");
+            expect(hintNode.textContent).toBe("点击「应用到草稿」后，还需点击外层「保存」才会同步到 115");
+            expect([...shell5.querySelectorAll(".jhs-115-subdialog__footer button")].map((b) => b.textContent)).toEqual(["取消", "应用到草稿"]);
+            shell5.querySelector('[data-jhs-115-subdialog-cancel]').click();
             session.dispose();
         } finally {
             vi.unstubAllGlobals();

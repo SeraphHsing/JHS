@@ -67,6 +67,35 @@ const INFO_MODE_LABELS = Object.freeze({
     full: "完整",
 });
 
+const TRANSLATE_TITLE_READONLY_LABEL = "115 站内信息卡标题翻译（只读跟随主站「标题翻译」）";
+const TWO_STEP_SAVE_FOOTER_HINT = "点击「应用到草稿」后，还需点击外层「保存」才会同步到 115";
+
+/** @param {string} infoMode @param {boolean} translateTitleEnabled */
+function resolveTranslateTitleState(infoMode, translateTitleEnabled) {
+    if (infoMode === "off") {
+        return {
+            state: "mode-off",
+            badge: "未生效",
+            disabled: true,
+            desc: "需先将「信息卡展示模式」设为精简/标准/完整后生效，且需在主站开启「标题翻译」",
+        };
+    }
+    if (!translateTitleEnabled) {
+        return {
+            state: "main-off",
+            badge: "未开启",
+            disabled: true,
+            desc: "当前跟随主站「标题翻译」：未开启，前往主站开启后生效",
+        };
+    }
+    return {
+        state: "active",
+        badge: "已启用",
+        disabled: false,
+        desc: "已启用（仅显示中文译文，悬停查看原文）",
+    };
+}
+
 /** @type {Readonly<Record<string, string>>} */
 const INFO_TARGET_LABELS = Object.freeze({
     all: "全部",
@@ -131,6 +160,22 @@ export const ONE115_WEB_SUBDIALOG_STYLES = `
 .jhs-115-web-row.is-disabled .jhs-115-web-row__desc,
 .jhs-115-web-row.is-disabled .jhs-115-web-range__output {
     color: var(--jhs-text-disabled);
+}
+.jhs-115-web-readonly-badge {
+    flex: 0 0 auto;
+    padding: var(--jhs-space-half) var(--jhs-space-2);
+    border: 1px solid var(--jhs-border-strong);
+    border-radius: var(--jhs-radius-xs);
+    background: var(--jhs-surface);
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-tight);
+    white-space: nowrap;
+}
+.jhs-115-web-row--readonly[data-jhs-web-translate-state="active"] .jhs-115-web-readonly-badge {
+    border-color: var(--jhs-accent);
+    background: var(--jhs-accent-tint);
+    color: var(--jhs-accent);
 }
 .jhs-115-web-row__select {
     min-width: 140px;
@@ -355,11 +400,22 @@ function renderWebSubdialogBody({ document: doc, body, draft, scope }) {
     const coverRange = createRangeControl(doc, idPrefix, "oneOneFiveWebCoverWidth", draft.oneOneFiveWebCoverWidth, ONE115_WEB_COVER_WIDTH_MIN, ONE115_WEB_COVER_WIDTH_MAX);
     const stillsRange = createRangeControl(doc, idPrefix, "oneOneFiveWebStillsWidth", draft.oneOneFiveWebStillsWidth, ONE115_WEB_STILLS_WIDTH_MIN, ONE115_WEB_STILLS_WIDTH_MAX);
 
-    const infoModeRow = buildRow(doc, "oneOneFiveWebInfoMode", "展示模式", "默认关闭，按需在 115.com 列表展示作品信息卡", infoModeSelect, { labelFor: infoModeSelect.id });
+    const infoModeRow = buildRow(doc, "oneOneFiveWebInfoMode", "信息卡展示模式", "默认关闭，按需在 115.com 列表展示作品信息卡", infoModeSelect, { labelFor: infoModeSelect.id });
     const infoTargetRow = buildRow(doc, "oneOneFiveWebInfoTarget", "作用范围", "选择显示信息卡的条目类型", infoTargetSelect, { labelFor: infoTargetSelect.id });
     const coverWidthRow = buildRow(doc, "oneOneFiveWebCoverWidth", "封面宽度", `${ONE115_WEB_COVER_WIDTH_MIN}–${ONE115_WEB_COVER_WIDTH_MAX} px`, coverRange.wrap, { labelFor: coverRange.input.id, extraClass: "jhs-115-web-row--range" });
     const stillsWidthRow = buildRow(doc, "oneOneFiveWebStillsWidth", "剧照宽度", `${ONE115_WEB_STILLS_WIDTH_MIN}–${ONE115_WEB_STILLS_WIDTH_MAX} px`, stillsRange.wrap, { labelFor: stillsRange.input.id, extraClass: "jhs-115-web-row--range" });
-    infoSection.append(infoModeRow, infoTargetRow, coverWidthRow, stillsWidthRow);
+    const translateBadge = doc.createElement("span");
+    translateBadge.className = "jhs-115-web-readonly-badge";
+    translateBadge.setAttribute("data-jhs-web-translate-badge", "");
+    const translateTitleRow = buildRow(doc, "translateTitleReadonly", TRANSLATE_TITLE_READONLY_LABEL, "", translateBadge, { labelFor: "", extraClass: "jhs-115-web-row--readonly" });
+    // Keep the readonly row as a non-interactive container without an implicit <label for> binding.
+    const translateRowDiv = doc.createElement("div");
+    translateRowDiv.className = "jhs-115-web-row jhs-115-web-row--readonly";
+    translateRowDiv.setAttribute("data-jhs-web-row", "translateTitleReadonly");
+    while (translateTitleRow.firstChild) translateRowDiv.append(translateTitleRow.firstChild);
+    const translateDesc = /** @type {HTMLElement} */ (translateRowDiv.querySelector(".jhs-115-web-row__desc"));
+    const mainTranslateTitleEnabled = parseBooleanSetting(draft.translateTitle, false);
+    infoSection.append(infoModeRow, infoTargetRow, coverWidthRow, stillsWidthRow, translateRowDiv);
 
     // Section 2: List helpers
     const helperSection = buildSection(doc, "列表辅助");
@@ -403,6 +459,11 @@ function renderWebSubdialogBody({ document: doc, body, draft, scope }) {
         setControlDisabled(infoTargetRow, infoTargetSelect, disabled);
         setControlDisabled(coverWidthRow, coverRange.input, disabled);
         setControlDisabled(stillsWidthRow, stillsRange.input, disabled);
+        const translateState = resolveTranslateTitleState(draft.oneOneFiveWebInfoMode, mainTranslateTitleEnabled);
+        translateRowDiv.setAttribute("data-jhs-web-translate-state", translateState.state);
+        translateRowDiv.classList.toggle("is-disabled", translateState.disabled);
+        translateBadge.textContent = translateState.badge;
+        translateDesc.textContent = translateState.desc;
     };
     const syncMenuDisabled = () => {
         const disabled = !draft.enable115WebContextMenu;
@@ -471,6 +532,7 @@ export function ensureOne15WebSubdialogRegistered() {
         title: "115 站内增强",
         dialogTitle: "115 站内增强配置",
         keys: [...ONE115_WEB_SETTING_KEYS],
+        footerHint: TWO_STEP_SAVE_FOOTER_HINT,
         summary: formatOne15WebSummary,
         renderBody: renderWebSubdialogBody,
     };
