@@ -54,12 +54,12 @@ function createGmBus(initial = {}) {
 }
 
 describe("One115WebSettingsBridge", () => {
-    it("exports exact key names and physically separates 20 writable and 9 projection keys", () => {
+    it("exports exact key names and physically separates 20 writable and 11 projection keys", () => {
         expect(ONE115_WEB_SETTINGS_KEY).toBe("jhs_one115_web_settings_v1");
         expect(ONE115_SMART_ACTOR_PREFS_KEY).toBe("jhs_one115_smart_actor_prefs_v1");
         expect(ONE115_WEB_SETTINGS_VERSION).toBe(1);
         expect(ONE115_WEB_WRITABLE_KEYS).toHaveLength(20);
-        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toHaveLength(9);
+        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toHaveLength(11);
 
         const writableSet = new Set(ONE115_WEB_WRITABLE_KEYS);
         for (const key of ONE115_WEB_READONLY_PROJECTION_KEYS) {
@@ -67,6 +67,8 @@ describe("One115WebSettingsBridge", () => {
         }
         expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("enableSubtitle115Upload");
         expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("themeMode");
+        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("enable115ActorFolderMatch");
+        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("oneOneFiveOfflineFolderId");
         expect(ONE115_WEB_WRITABLE_KEYS).toContain("oneOneFiveOrgOrder");
     });
 
@@ -78,10 +80,14 @@ describe("One115WebSettingsBridge", () => {
                 themeMode: "dark",
                 oneOneFiveRenameTemplate: "HACKED",
                 enableSubtitle115Upload: false,
+                enable115ActorFolderMatch: true,
+                oneOneFiveOfflineFolderId: "123456",
             },
             projection: {
                 themeMode: "dark",
                 oneOneFivePlayerMode: "potplayer",
+                enable115ActorFolderMatch: true,
+                oneOneFiveOfflineFolderId: "123456",
             },
         });
         expect(patch).toEqual({ enable115WebContextMenu: true });
@@ -189,6 +195,54 @@ describe("One115WebSettingsBridge", () => {
         expect(merged.enable115WebContextMenu).toBe(true);
         expect(merged.themeMode).toBe("dark");
         expect(merged.enable115WebMenuMove).toBe(false);
+        expect(storage.setValue).not.toHaveBeenCalled();
+    });
+
+    it("returns strict default values for actor match and offline folder projection keys on empty cold start", () => {
+        const storage = createGmBus();
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "w1" });
+
+        const snap = bridge.read();
+        const merged = bridge.getMergedSnapshot();
+        expect(snap.projection.enable115ActorFolderMatch).toBe(false);
+        expect(snap.projection.oneOneFiveOfflineFolderId).toBe("");
+        expect(merged.enable115ActorFolderMatch).toBe(false);
+        expect(merged.oneOneFiveOfflineFolderId).toBe("");
+        expect(storage.setValue).not.toHaveBeenCalled();
+    });
+
+    it("fills new projection defaults losslessly when reading legacy v1 records with 9 projection keys", () => {
+        const raw = {
+            version: 1,
+            epoch: 0,
+            seq: 1,
+            writerId: "legacy",
+            updatedAt: 100,
+            writable: { enable115WebContextMenu: true },
+            projection: {
+                themeMode: "dark",
+                oneOneFiveRenameTemplate: "{carNum}",
+                oneOneFiveOfflineMinSizeMb: 200,
+                oneOneFiveSubtitleLangSuffix: ".zh",
+                oneOneFivePlayerMode: "potplayer",
+                enable115ActorMergeFolder: true,
+                oneOneFiveActorFolderRoot: "/actors",
+                oneOneFiveActorAliases: "A=B",
+                enableSubtitle115Upload: true,
+            },
+        };
+        const storage = createGmBus({ [ONE115_WEB_SETTINGS_KEY]: raw });
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "w1" });
+
+        const snap = bridge.read();
+        const merged = bridge.getMergedSnapshot();
+        expect(snap.readonlyLocked).toBeFalsy();
+        expect(snap.projection.enableSubtitle115Upload).toBe(true);
+        expect(snap.projection.oneOneFiveActorFolderRoot).toBe("/actors");
+        expect(snap.projection.enable115ActorFolderMatch).toBe(false);
+        expect(snap.projection.oneOneFiveOfflineFolderId).toBe("");
+        expect(merged.enable115ActorFolderMatch).toBe(false);
+        expect(merged.oneOneFiveOfflineFolderId).toBe("");
         expect(storage.setValue).not.toHaveBeenCalled();
     });
 
