@@ -422,20 +422,44 @@ export function createOne115PublicMetaLoader(deps = {}) {
     };
 
     /**
+     * Read-only metadata lookup across summary -> local public cache without network or GM writes.
+     * @param {string} rawCode
+     * @returns {{ source: "summary" | "cache" | "none", meta: PublicMetaRecord | null, status: "ok" | "miss" | "expired" | "readonly-locked" | "none" }}
+     */
+    const peekMetadata = (rawCode) => {
+        const code = normalizeCodeKey(rawCode);
+        if (!code) return { source: "none", meta: null, status: "none" };
+        if (typeof summaryService?.getMovie === "function") {
+            const summary = summaryService.getMovie(code);
+            if (summary && isPlainObject(summary) && !hasForbiddenField(summary)) {
+                return { source: "summary", meta: sanitizeMetaRecord(code, summary), status: "ok" };
+            }
+        }
+        const cacheState = readState();
+        if (cacheState.readonlyLocked) return { source: "none", meta: null, status: "readonly-locked" };
+        const cached = cacheState.entries[code];
+        if (!cached) return { source: "none", meta: null, status: "none" };
+        const ttl = cached.miss ? ONE115_PUBLIC_META_MISS_TTL_MS : ONE115_PUBLIC_META_HIT_TTL_MS;
+        if (now() - cached.updatedAt >= ttl) return { source: "none", meta: null, status: "expired" };
+        if (cached.miss) return { source: "cache", meta: null, status: "miss" };
+        return { source: "cache", meta: cached.meta, status: "ok" };
+    };
+
+    /**
      * Resolve metadata through summary -> local public cache (30d hit / 5m miss) -> javbus/javdb/fc2.
      * @param {string} rawCode
      * @param {{ scope?: any, force?: boolean }} [options]
-     * @returns {Promise<{ source: "summary" | "cache" | PublicMetaSourceId | "none", meta: PublicMetaRecord | null }>}
+     * @returns {Promise<{ source: "summary" | "cache" | PublicMetaSourceId | "none", meta: PublicMetaRecord | null, status: "ok" | "not_found" | "rate_limited" | "error", reason?: string }>}
      */
     const loadMetadata = async (rawCode, options = {}) => {
         const code = normalizeCodeKey(rawCode);
-        if (!code) return { source: "none", meta: null };
+        if (!code) return { source: "none", meta: null, status: "not_found" };
         const scope = options.scope;
 
         if (!options.force && typeof summaryService?.getMovie === "function") {
             const summary = summaryService.getMovie(code);
             if (summary && isPlainObject(summary) && !hasForbiddenField(summary)) {
-                return { source: "summary", meta: sanitizeMetaRecord(code, summary) };
+                return { source: "summary", meta: sanitizeMetaRecord(code, summary), status: "ok" };
             }
         }
 
@@ -448,13 +472,20 @@ export function createOne115PublicMetaLoader(deps = {}) {
                 if (ts - cached.updatedAt < ttl) {
                     cached.lastAccessAt = ts;
                     persistEntries(cacheState.entries);
-                    return { source: "cache", meta: cached.miss ? null : cached.meta };
+                    return {
+                        source: "cache",
+                        meta: cached.miss ? null : cached.meta,
+                        status: cached.miss ? "not_found" : "ok",
+                    };
                 }
             }
         }
 
         /** @type {PublicMetaSourceId | null} */
         let lastQueriedSource = null;
+        /** @type {"" | "rate_limited" | "error"} */
+        let failureStatus = "";
+        let failureReason = "";
         for (const sourceId of ALLOWED_PUBLIC_META_SOURCES) {
             const queryFn = sources[sourceId];
             if (typeof queryFn !== "function") continue;
@@ -471,18 +502,37 @@ export function createOne115PublicMetaLoader(deps = {}) {
                     }
                     const sanitized = sanitizeMetaRecord(code, result);
                     writePublicCache(code, { source: effectiveSource, meta: sanitized, miss: false });
-                    return { source: /** @type {PublicMetaSourceId} */ (effectiveSource), meta: sanitized };
+                    return { source: /** @type {PublicMetaSourceId} */ (effectiveSource), meta: sanitized, status: "ok" };
                 }
             } catch (error) {
                 if (isAbortError(error)) throw error;
+                const errCode = typeof /** @type {{ code?: unknown }} */ (error)?.code === "string"
+                    ? /** @type {{ code: string }} */ (error).code.trim()
+                    : "";
+                if (errCode === "RATE_LIMITED" || errCode === "CIRCUIT_OPEN") {
+                    failureStatus = "rate_limited";
+                    failureReason = errCode;
+                    logger?.debug?.(`[one115-web] public source ${sourceId} ${errCode} for ${code}`);
+                    break;
+                }
+                if (errCode !== "NOT_FOUND") {
+                    failureStatus = "error";
+                    failureReason = errCode || "FETCH_FAILED";
+                }
                 logger?.debug?.(`[one115-web] public source ${sourceId} failed for ${code}`);
             }
         }
 
+        if (failureStatus === "rate_limited") {
+            return { source: "none", meta: null, status: "rate_limited", reason: failureReason };
+        }
+        if (failureStatus === "error") {
+            return { source: "none", meta: null, status: "error", reason: failureReason || "FETCH_FAILED" };
+        }
         if (lastQueriedSource) {
             writePublicCache(code, { source: lastQueriedSource, meta: null, miss: true });
         }
-        return { source: "none", meta: null };
+        return { source: "none", meta: null, status: "not_found" };
     };
 
     /**
@@ -524,6 +574,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
 
     return Object.freeze({
         loadMetadata,
+        peekMetadata,
         writePublicCache,
         resolveImageUrl,
         readPublicCacheSnapshot: () => readState(),
