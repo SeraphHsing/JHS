@@ -130,6 +130,15 @@ export function normalize115SearchResults(payload) {
     return normalize115SearchEntries(payload).videos;
 }
 
+/** @param {unknown} raw */
+function canonicalizeDecimalId(raw) {
+    if (typeof raw !== "string" && typeof raw !== "number") return "";
+    if (typeof raw === "number" && !Number.isSafeInteger(raw)) return "";
+    const text = String(raw).trim();
+    if (!/^\d+$/.test(text)) return "";
+    return text.replace(/^0+/, "") || "0";
+}
+
 /** @param {unknown} fileIds @param {string} errorMessage */
 function normalizePositiveIds(fileIds, errorMessage) {
     if (!Array.isArray(fileIds)) throw new JhsError("UNSUPPORTED", errorMessage, { source: "one115" });
@@ -137,8 +146,9 @@ function normalizePositiveIds(fileIds, errorMessage) {
     /** @type {string[]} */
     const normalized = [];
     for (const raw of fileIds) {
-        const id = String(raw ?? "").trim();
-        if (!/^\d+$/.test(id) || id === "0") throw new JhsError("UNSUPPORTED", errorMessage, { source: "one115" });
+        const canonicalId = canonicalizeDecimalId(raw);
+        if (!canonicalId || canonicalId === "0") throw new JhsError("UNSUPPORTED", errorMessage, { source: "one115" });
+        const id = String(raw).trim();
         if (!normalized.includes(id)) normalized.push(id);
     }
     return normalized;
@@ -538,12 +548,37 @@ export function createOne115Adapter(http, adapterOptions = {}) {
             return Object.freeze({ success: true, deleted: ids.length, batches });
         },
         /** Move 115 files/folders to a target folder with optional conflict policies.
-         * @param {string[]} fileIds @param {string} targetFolderId @param {{scope?: any, expectedAccountId?: string, conflictPolicy?: Record<string, string> | string, onMutationDispatch?: () => void}} [options]
+         * @param {string[]} fileIds @param {string} targetFolderId @param {{scope?: any, expectedAccountId?: string, folderIds?: readonly string[], conflictPolicy?: Record<string, string> | string, onMutationDispatch?: () => void}} [options]
          */
         async moveItems(fileIds, targetFolderId, options = {}) {
-            const ids = normalizePositiveIds(fileIds, "115 移动条目 ID 无效");
             const pid = String(targetFolderId ?? "").trim();
             if (!/^\d+$/.test(pid)) throw new JhsError("UNSUPPORTED", "115 目标目录 ID 无效", { source: "one115" });
+            if (options.folderIds !== undefined) {
+                if (!Array.isArray(options.folderIds)) {
+                    throw new JhsError("UNSUPPORTED", "115 移动条目 ID 无效", { source: "one115" });
+                }
+                const canonicalPid = canonicalizeDecimalId(pid);
+                let hasInvalidFolderId = false;
+                for (const raw of options.folderIds) {
+                    const canonicalId = canonicalizeDecimalId(raw);
+                    if (!canonicalId) {
+                        hasInvalidFolderId = true;
+                        continue;
+                    }
+                    if (canonicalId === canonicalPid) {
+                        throw new JhsError("UNSUPPORTED", "不能将文件夹移入自身", { source: "one115" });
+                    }
+                    if (canonicalId === "0") {
+                        hasInvalidFolderId = true;
+                        continue;
+                    }
+                }
+                if (hasInvalidFolderId) {
+                    throw new JhsError("UNSUPPORTED", "115 移动条目 ID 无效", { source: "one115" });
+                }
+                normalizePositiveIds(options.folderIds, "115 移动条目 ID 无效");
+            }
+            const ids = normalizePositiveIds(fileIds, "115 移动条目 ID 无效");
             await assertExpectedAccount(options.expectedAccountId, options);
             if (!ids.length) return Object.freeze({ success: true, moved: 0 });
             const params = new URLSearchParams();
