@@ -176,7 +176,7 @@ export async function bootstrapJhs(options = {}) {
             },
             gmRequest: globals.GM_xmlhttpRequest, gmSetClipboard: globals.GM_setClipboard, storage, dialogEsc, eventBus: jhsEventBus,
             storageMutationCoordinator, localStorage: globalThis.localStorage, layer: vendors.layer, hostAdapter, hostAdapters: { javdb: javdbHostAdapter, javbus: javbusHostAdapter }, site: siteContext.site, route, disabled, localOrigins: localOriginSettings.origins,
-            platform: options.platform,
+            platform: isOne15 ? { ...options.platform, googleTranslationOnly: true } : options.platform,
         });
         mobileMode = context.services.domUi.isMobileMode;
         if (diagnostics && Object.is(globals.unsafeWindow, globalThis)) {

@@ -496,12 +496,14 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
             expect(ctx.services.one115WebSettingsBridge).toBeInstanceOf(One115WebSettingsBridge);
             expect(ctx.services.offline).toBeTruthy();
 
-            // Cold start projection updates projection without wiping remote writable key
+            // Cold start pulls existing remote writable into main IDB before projecting main projection keys
             await ctx.services.settings.load();
             const afterLoad = storage.gm.get(ONE115_WEB_SETTINGS_KEY);
             expect(afterLoad.epoch).toBe(0);
             expect(afterLoad.projection.themeMode).toBe("dark");
+            expect(afterLoad.projection.translateTitle).toBe(true);
             expect(afterLoad.writable.enable115WebActressAvatar).toBe(true);
+            expect(ctx.services.settings.snapshot().enable115WebActressAvatar).toBe(true);
 
             // Regular save projects forward without bumping epoch
             const seqBeforeSave = afterLoad.seq;
@@ -1062,7 +1064,7 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
         }
     });
 
-    it("syncs remote===true writable changes even after an identical remote===false event primed #cached, ignoring unregistered organize keys and projection", async () => {
+    it("syncs cross-writer writable changes regardless of event.remote flag while ignoring self-echo, unregistered organize keys, and projection", async () => {
         const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
         dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
         vi.stubGlobal("window", dom.window);
@@ -1098,7 +1100,18 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
             await ctx.services.settings.load();
             const writesBefore = storage.setValue.mock.calls.length;
 
-            // Step 1: remote===false with another writerId primes bridge #cached without writing main settings
+            // Step 1: self-echo matching the bridge writerId must be ignored
+            const selfEcho = {
+                ...storage.gm.get(ONE115_WEB_SETTINGS_KEY),
+                seq: 2,
+                writerId: ctx.services.one115WebSettingsBridge.writerId,
+                writable: { ...storage.gm.get(ONE115_WEB_SETTINGS_KEY).writable, enable115WebCoverHover: true },
+            };
+            storage.emitGm(ONE115_WEB_SETTINGS_KEY, initialGm, selfEcho, true);
+            await Promise.resolve();
+            expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(false);
+
+            // Step 2: remote===false from a different writerId still applies without ping-pong
             const incoming = {
                 version: 1,
                 epoch: 0,
@@ -1116,26 +1129,263 @@ describe("createAppContext bidirectional GM bridge and one115 origin isolation",
             };
             storage.gm.set(ONE115_WEB_SETTINGS_KEY, incoming);
             storage.emitGm(ONE115_WEB_SETTINGS_KEY, initialGm, incoming, false);
-            await Promise.resolve();
-            expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(false);
 
-            // Step 2: remote===true arrives with same coverHover=true plus another changed key so the bridge emits
-            // (changedNames no longer contains enable115WebCoverHover)
-            const followUp = {
-                ...incoming,
-                seq: 3,
-                writable: { ...incoming.writable, enable115WebMenuJump: true },
-            };
-            storage.gm.set(ONE115_WEB_SETTINGS_KEY, followUp);
-            storage.emitGm(ONE115_WEB_SETTINGS_KEY, incoming, followUp, true);
-
-            await vi.waitFor(() => expect(ctx.services.settings.snapshot().enable115WebMenuJump).toBe(true));
-            expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(true);
+            await vi.waitFor(() => expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(true));
             expect(ctx.services.settings.snapshot().enable115WebContextMenu).toBe(true);
             expect(ctx.services.settings.snapshot().themeMode).toBe("dark");
             expect(Object.hasOwn(ctx.services.settings.snapshot(), "oneOneFiveOrgTargetDir")).toBe(false);
             expect(Object.hasOwn(ctx.services.settings.snapshot(), "oneOneFiveOrgOrder")).toBe(false);
             expect(storage.setValue.mock.calls.length).toBe(writesBefore);
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it("pulls remote writable changes on pageshow and visibilitychange, preserves main IDB when bridge is empty or locked, and projects translateTitle changes", async () => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        // Empty GM bridge on first install must not overwrite main IDB
+        const emptyStorage = createFullMemoryStorage({
+            data_version: 1,
+            setting: { themeMode: "dark", enable115WebContextMenu: true, translateTitle: "no" },
+        });
+        const ctx = createAppContext({
+            gmRequest: vi.fn(),
+            storage: emptyStorage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+        });
+
+        try {
+            await ctx.services.settings.load();
+            expect(ctx.services.settings.snapshot().enable115WebContextMenu).toBe(true);
+            expect(emptyStorage.gm.get(ONE115_WEB_SETTINGS_KEY).writable.enable115WebContextMenu).toBe(true);
+            expect(emptyStorage.gm.get(ONE115_WEB_SETTINGS_KEY).projection.translateTitle).toBe(false);
+
+            // Turning translateTitle back on projects boolean true
+            await ctx.services.settings.set("translateTitle", "yes");
+            expect(emptyStorage.gm.get(ONE115_WEB_SETTINGS_KEY).projection.translateTitle).toBe(true);
+
+            // Simulate remote 115 write missed by event listener; visibilitychange pulls it without ping-pong
+            const prevGm = emptyStorage.gm.get(ONE115_WEB_SETTINGS_KEY);
+            emptyStorage.gm.set(ONE115_WEB_SETTINGS_KEY, {
+                ...prevGm,
+                seq: prevGm.seq + 1,
+                writerId: "one15-tab",
+                writable: { ...prevGm.writable, enable115WebCoverHover: true },
+            });
+            const gmWritesBeforeVis = emptyStorage.setValue.mock.calls.length;
+            Object.defineProperty(dom.window.document, "visibilityState", { value: "visible", configurable: true });
+            dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+            await vi.waitFor(() => expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(true));
+            expect(emptyStorage.setValue.mock.calls.length).toBe(gmWritesBeforeVis);
+
+            // Simulate BFCache pageshow restore pulling another missed write
+            const prevGm2 = emptyStorage.gm.get(ONE115_WEB_SETTINGS_KEY);
+            emptyStorage.gm.set(ONE115_WEB_SETTINGS_KEY, {
+                ...prevGm2,
+                seq: prevGm2.seq + 1,
+                writerId: "one15-tab",
+                writable: { ...prevGm2.writable, enable115WebMenuMove: true },
+            });
+            const pageshowEvent = new dom.window.Event("pageshow");
+            Object.defineProperty(pageshowEvent, "persisted", { value: true });
+            dom.window.dispatchEvent(pageshowEvent);
+            await vi.waitFor(() => expect(ctx.services.settings.snapshot().enable115WebMenuMove).toBe(true));
+            expect(emptyStorage.setValue.mock.calls.length).toBe(gmWritesBeforeVis);
+
+            // Locked payload during visibilitychange must not overwrite main IDB
+            emptyStorage.gm.set(ONE115_WEB_SETTINGS_KEY, "{corrupt");
+            dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(ctx.services.settings.snapshot().enable115WebContextMenu).toBe(true);
+            expect(emptyStorage.setValue.mock.calls.length).toBe(gmWritesBeforeVis);
+
+            // After dispose, listeners stop pulling
+            emptyStorage.gm.set(ONE115_WEB_SETTINGS_KEY, {
+                ...prevGm2,
+                seq: prevGm2.seq + 2,
+                writerId: "one15-tab",
+                writable: { ...prevGm2.writable, enable115WebMenuJump: true },
+            });
+            ctx.rootScope.dispose();
+            dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(ctx.services.settings.snapshot().enable115WebMenuJump).toBeUndefined();
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it("records diagnostic and clog error when pulling from GM bridge throws", async () => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        const clog = { log: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+        const storage = createFullMemoryStorage(
+            { data_version: 1, setting: { themeMode: "dark" } },
+            {
+                [ONE115_WEB_SETTINGS_KEY]: {
+                    version: 1,
+                    epoch: 0,
+                    seq: 1,
+                    writerId: "one15-tab",
+                    updatedAt: 10,
+                    writable: { enable115WebActressAvatar: true },
+                    projection: { themeMode: "dark" },
+                },
+            },
+        );
+        const ctx = createAppContext({
+            createFeedback: () => ({ clog, show: { error: vi.fn(), info: vi.fn(), ok: vi.fn() } }),
+            gmRequest: vi.fn(),
+            storage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+        });
+
+        try {
+            vi.spyOn(ctx.services.one115WebSettingsBridge, "readWithStatus").mockImplementationOnce(() => {
+                throw Object.assign(new Error("pull boom"), { code: "PULL_FAILED" });
+            });
+            await ctx.services.settings.load();
+            expect(ctx.services.diagnostics.errors).toEqual(expect.arrayContaining([
+                expect.objectContaining({
+                    source: "one115-web-bridge",
+                    errorName: "Error",
+                    errorCode: "PULL_FAILED",
+                }),
+            ]));
+            expect(clog.error).toHaveBeenCalledWith("[one115-web-bridge]", {
+                action: "pull",
+                errorName: "Error",
+                errorCode: "PULL_FAILED",
+            });
+        } finally {
+            ctx.rootScope.dispose();
+            dom.window.close();
+        }
+    });
+
+    it("preserves main IDB when bridge is invalid or unsupported at cold start, keeps unregistered organize keys in GM without polluting main IDB, and detaches pageshow on dispose", async () => {
+        const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://javdb.com/" });
+        dom.window.matchMedia = () => /** @type {any} */ ({ matches: false, addEventListener() {}, removeEventListener() {}, onchange: null, addListener() {}, removeListener() {}, dispatchEvent: () => false, media: "" });
+        vi.stubGlobal("window", dom.window);
+        vi.stubGlobal("document", dom.window.document);
+
+        for (const badPayload of [
+            "{broken-json",
+            { version: 2, epoch: 0, seq: 1, writerId: "future", updatedAt: 1, writable: { enable115WebContextMenu: false }, projection: {} },
+        ]) {
+            const lockedStorage = createFullMemoryStorage(
+                { data_version: 1, setting: { themeMode: "dark", enable115WebContextMenu: true } },
+                { [ONE115_WEB_SETTINGS_KEY]: badPayload },
+            );
+            const lockedCtx = createAppContext({
+                gmRequest: vi.fn(),
+                storage: lockedStorage,
+                storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+                localStorage: dom.window.localStorage,
+                layer: {},
+                site: "javdb",
+                route: "list",
+            });
+            try {
+                await lockedCtx.services.settings.load();
+                expect(lockedCtx.services.settings.snapshot().enable115WebContextMenu).toBe(true);
+                expect(lockedStorage.setValue).not.toHaveBeenCalled();
+            } finally {
+                lockedCtx.rootScope.dispose();
+            }
+        }
+
+        const storage = createFullMemoryStorage(
+            {
+                data_version: 1,
+                setting: {
+                    themeMode: "dark",
+                    enable115WebContextMenu: false,
+                    enable115WebCoverHover: false,
+                },
+            },
+            {
+                [ONE115_WEB_SETTINGS_KEY]: {
+                    version: 1,
+                    epoch: 0,
+                    seq: 5,
+                    writerId: "one15-tab",
+                    updatedAt: 100,
+                    writable: {
+                        enable115WebContextMenu: true,
+                        oneOneFiveOrgTargetDir: "/整理目录",
+                        enable115OrgActorDetect: true,
+                        enable115OrgKeepCode: true,
+                        oneOneFiveOrgOrder: ["code", "actor"],
+                    },
+                    projection: { themeMode: "light" },
+                },
+            },
+        );
+        const ctx = createAppContext({
+            gmRequest: vi.fn(),
+            storage,
+            storageMutationCoordinator: new StorageMutationCoordinator({ lockManager: null }),
+            localStorage: dom.window.localStorage,
+            layer: {},
+            site: "javdb",
+            route: "list",
+        });
+
+        try {
+            await ctx.services.settings.load();
+            const afterLoad = storage.gm.get(ONE115_WEB_SETTINGS_KEY);
+            // Registered remote writable wins over stale main value; unregistered organize keys stay intact in GM only
+            expect(ctx.services.settings.snapshot().enable115WebContextMenu).toBe(true);
+            expect(afterLoad.writable.enable115WebContextMenu).toBe(true);
+            expect(afterLoad.writable.oneOneFiveOrgTargetDir).toBe("/整理目录");
+            expect(afterLoad.writable.enable115OrgActorDetect).toBe(true);
+            expect(afterLoad.writable.enable115OrgKeepCode).toBe(true);
+            expect(afterLoad.writable.oneOneFiveOrgOrder).toEqual(["code", "actor"]);
+            expect(afterLoad.projection.translateTitle).toBe(true);
+            for (const key of ["oneOneFiveOrgTargetDir", "enable115OrgActorDetect", "enable115OrgKeepCode", "oneOneFiveOrgOrder"]) {
+                expect(Object.hasOwn(ctx.services.settings.snapshot(), key)).toBe(false);
+            }
+
+            // Hidden visibilitychange and non-persisted pageshow must not pull
+            storage.gm.set(ONE115_WEB_SETTINGS_KEY, {
+                ...afterLoad,
+                seq: afterLoad.seq + 1,
+                writerId: "one15-tab",
+                writable: { ...afterLoad.writable, enable115WebCoverHover: true },
+            });
+            Object.defineProperty(dom.window.document, "visibilityState", { value: "hidden", configurable: true });
+            dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+            const nonPersisted = new dom.window.Event("pageshow");
+            Object.defineProperty(nonPersisted, "persisted", { value: false });
+            dom.window.dispatchEvent(nonPersisted);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(false);
+
+            // Disposing detaches pageshow listener so persisted restore stops pulling
+            ctx.rootScope.dispose();
+            const persisted = new dom.window.Event("pageshow");
+            Object.defineProperty(persisted, "persisted", { value: true });
+            dom.window.dispatchEvent(persisted);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(ctx.services.settings.snapshot().enable115WebCoverHover).toBe(false);
         } finally {
             ctx.rootScope.dispose();
             dom.window.close();

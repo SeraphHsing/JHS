@@ -122,6 +122,7 @@ export class TranslationService extends EventTarget {
         scope.assertActive();
         const assertDispatch = () => { scope.assertActive(); if (options.canDispatch && !options.canDispatch()) throw new JhsError("ABORTED","标题已离开可见区域或被遮罩"); };
         const requestOptions = {sourceLanguage:options.sourceLanguage,targetLanguage:options.targetLanguage,scope,
+            ...(this.googleOnly ? { transport: "gm-xhr" } : {}),
             ...(options.canDispatch ? {beforeSend:async () => {
                 assertDispatch();
                 return () => {

@@ -9,7 +9,7 @@ const ENDPOINT = "https://translate-pa.googleapis.com/v1/translate";
 export function createGoogleTranslateAdapter(http) {
     return Object.freeze({
         contracts: ["Translation"],
-        /** @param {string} text @param {{sourceLanguage?: string, targetLanguage?: string, scope?: any, beforeSend?: () => Promise<any>}} [options] */
+        /** @param {string} text @param {{sourceLanguage?: string, targetLanguage?: string, scope?: any, beforeSend?: () => Promise<any>, transport?: string}} [options] */
         async translate(text, options = {}) {
             if (!String(text || "").trim()) throw new TypeError("Translation text cannot be empty");
             const url = new URL(ENDPOINT);
@@ -21,9 +21,10 @@ export function createGoogleTranslateAdapter(http) {
                 "query.targetLanguage": options.targetLanguage ?? "zh-CN",
                 "query.text": text,
             }).toString();
+            const transport = options?.transport === "gm-xhr" ? "gm-xhr" : "native-fetch";
             const response = await http.request({
                 providerId: "google-translate", capability: "text.translate", method: "GET", url: url.href, responseType: "json",
-                transport: "native-fetch", nativeTimeout: 1_500, timeout: 5_000,
+                transport, ...(transport === "native-fetch" ? { nativeTimeout: 1_500 } : {}), timeout: 5_000,
                 ...(options.beforeSend ? {beforeSend:options.beforeSend} : {}),
                 urlPolicy: { trustClass: "builtin-public", hosts: ["translate-pa.googleapis.com"] },
             }, options.scope);

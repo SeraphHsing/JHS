@@ -25,7 +25,7 @@ import { OneOneFiveFolderPinsService } from "../services/one-one-five-folder-pin
 import { OneOneFiveOrganizeService } from "../services/one-one-five-organize-service.js";
 import { OneOneFiveScrapeService } from "../services/one-one-five-scrape-service.js";
 import { One115WebSummaryService } from "../services/one-one-five-web-summary-service.js";
-import { ONE115_WEB_READONLY_PROJECTION_KEYS, ONE115_WEB_WRITABLE_KEY_SET, One115WebSettingsBridge, extractRemoteWritablePatch } from "../services/one-one-five-web-settings-bridge.js";
+import { ONE115_WEB_READONLY_PROJECTION_KEYS, One115WebSettingsBridge, diffWritablePatch, extractRemoteWritablePatch } from "../services/one-one-five-web-settings-bridge.js";
 import { applyThemeMode } from "../core/theme.js";
 import { OfflineService } from "../services/offline-service.js";
 import { OfflineSubmissionReceiptService } from "../services/offline-submission-receipt-service.js";
@@ -258,15 +258,60 @@ export function createAppContext(runtime) {
         const trusted = settings.snapshot().trustedLocalOrigins;
         urlPolicy.replaceLocalOrigins(Array.isArray(trusted) ? trusted : []);
     });
+    const computeRegisteredWritablePatch = (/** @type {unknown} */ remoteWritable) => {
+        const rawPatch = extractRemoteWritablePatch(remoteWritable);
+        const diff = diffWritablePatch(
+            settings.snapshot(),
+            rawPatch,
+            (key) => settingsRegistry.get(key)?.defaultValue,
+        );
+        /** @type {Record<string, any>} */
+        const patch = {};
+        for (const [key, value] of Object.entries(diff)) {
+            if (!settingsRegistry.get(key)) continue;
+            patch[key] = value;
+        }
+        return patch;
+    };
+    const pullRemoteWritableIntoMain = async () => {
+        if (typeof one115WebSettingsBridge.readWithStatus !== "function") return false;
+        try {
+            const bridgeState = one115WebSettingsBridge.readWithStatus();
+            if (!bridgeState || bridgeState.status !== "ok" || bridgeState.readonlyLocked) return false;
+            const patch = computeRegisteredWritablePatch(bridgeState.writable);
+            if (!Object.keys(patch).length) return false;
+            await one115WebSettingsBridge.withRemoteApplySuppressed(() => settings.patch(patch));
+            return true;
+        } catch (error) {
+            const errorName = error instanceof Error ? error.name : null;
+            const errorCode = error && typeof error === "object" && typeof (/** @type {any} */ (error).code) === "string"
+                ? /** @type {any} */ (error).code
+                : null;
+            diagnostics.recordError({
+                source: "one115-web-bridge",
+                message: "从 115 设置桥回拉设置失败",
+                errorName,
+                errorCode,
+            });
+            feedback.clog?.error?.("[one115-web-bridge]", {
+                action: "pull",
+                errorName,
+                errorCode,
+            });
+            return false;
+        }
+    };
     if (!isOne15Site && canSyncOne15Bridge) {
         let coldStartProjected = false;
         if (typeof settings.load === "function") {
             const rawLoad = settings.load.bind(settings);
             settings.load = async (/** @type {string} */ key = "setting") => {
-                const loaded = await rawLoad(key);
+                await rawLoad(key);
                 coldStartProjected = true;
-                projectMainSettings(loaded);
-                return loaded;
+                await pullRemoteWritableIntoMain();
+                const merged = settings.snapshot();
+                projectMainSettings(merged);
+                return merged;
             };
         }
         if (typeof settings.runExclusive === "function") {
@@ -275,6 +320,7 @@ export function createAppContext(runtime) {
                 const result = await rawRunExclusive(operation, key);
                 if (!coldStartProjected) {
                     coldStartProjected = true;
+                    await pullRemoteWritableIntoMain();
                     projectMainSettings(settings.snapshot());
                 }
                 return result;
@@ -286,23 +332,21 @@ export function createAppContext(runtime) {
             projectMainSettings(snapshot, { changedNames: names });
         });
         one115WebSettingsBridge.subscribe((/** @type {any} */ event) => {
-            if (!event.remote || event.cleared || event.readonlyLocked) return;
-            const rawPatch = extractRemoteWritablePatch(event.writable);
-            const current = settings.snapshot();
-            /** @type {Record<string, any>} */
-            const patch = {};
-            for (const [key, value] of Object.entries(rawPatch)) {
-                if (!ONE115_WEB_WRITABLE_KEY_SET.has(key)) continue;
-                const descriptor = settingsRegistry.get(key);
-                if (!descriptor) continue;
-                const currentValue = Object.hasOwn(current, key) ? current[key] : descriptor.defaultValue;
-                if (Object.is(currentValue, value) || (Array.isArray(currentValue) && Array.isArray(value) && currentValue.length === value.length && currentValue.every((item, idx) => Object.is(item, value[idx])))) continue;
-                patch[key] = value;
-            }
+            if (event.cleared || event.readonlyLocked) return;
+            const patch = computeRegisteredWritablePatch(event.writable);
             if (!Object.keys(patch).length) return;
             void one115WebSettingsBridge.withRemoteApplySuppressed(() => settings.patch(patch))
                 .catch((/** @type {unknown} */ error) => diagnostics.recordError({ source: "one115-web-bridge", message: "同步 115 站内设置回主站失败", error }));
         }, rootScope);
+        const targetDocument = runtime.hostAdapter?.document ?? (typeof document !== "undefined" ? document : null);
+        if (targetDocument) {
+            rootScope.listen(targetDocument, "visibilitychange", () => {
+                if (targetDocument.visibilityState !== "visible") return;
+                void settings.refresh()
+                    .then(() => pullRemoteWritableIntoMain())
+                    .catch((/** @type {unknown} */ error) => diagnostics.recordError({ source: "settings", message: "切回页面时刷新设置失败", error }));
+            });
+        }
     } else if (isOne15Site && canSyncOne15Bridge) {
         one115WebSettingsBridge.subscribe((/** @type {any} */ event) => {
             if (event.cleared) {
@@ -328,7 +372,9 @@ export function createAppContext(runtime) {
             if (!(/** @type {PageTransitionEvent} */ (event)).persisted) return;
             // BFCache restores the page without re-running bootstrap; re-read
             // settings so any change made in another tab/surface is reflected.
-            void settings.refresh().catch((/** @type {unknown} */ error) => diagnostics.recordError({ source: "settings", message: "恢复页面时刷新设置失败", error }));
+            void settings.refresh()
+                .then(() => (!isOne15Site && canSyncOne15Bridge ? pullRemoteWritableIntoMain() : false))
+                .catch((/** @type {unknown} */ error) => diagnostics.recordError({ source: "settings", message: "恢复页面时刷新设置失败", error }));
         });
     }
     const profile = new ProfileService({ scope: rootScope, settings });

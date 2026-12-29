@@ -1,5 +1,6 @@
 // @ts-check
 
+import { parseBooleanSetting } from "../core/feature-helpers.js";
 import { isPlainObject } from "../core/serialized-data.js";
 
 export const ONE115_WEB_SETTINGS_KEY = "jhs_one115_web_settings_v1";
@@ -40,6 +41,7 @@ export const ONE115_WEB_READONLY_PROJECTION_KEYS = Object.freeze([
     "oneOneFiveActorFolderRoot",
     "oneOneFiveActorAliases",
     "enableSubtitle115Upload",
+    "translateTitle",
 ]);
 
 const WRITABLE_KEY_SET = new Set(ONE115_WEB_WRITABLE_KEYS);
@@ -78,6 +80,7 @@ const DEFAULT_PROJECTION = Object.freeze({
     oneOneFiveActorFolderRoot: "",
     oneOneFiveActorAliases: "",
     enableSubtitle115Upload: false,
+    translateTitle: false,
 });
 
 /** @typedef {Record<string, any>} SettingsMap */
@@ -127,6 +130,17 @@ function fillDefaults(defaults, source, allowlist) {
     for (const key of allowlist) {
         out[key] = cloneValue(Object.hasOwn(source, key) ? source[key] : defaults[key]);
     }
+    return out;
+}
+
+/** @param {SettingsMap} defaults @param {SettingsMap} projection @returns {SettingsMap} */
+function fillProjectionDefaults(defaults, projection) {
+    const out = fillDefaults(defaults, projection, ONE115_WEB_READONLY_PROJECTION_KEYS);
+    const fallback = parseBooleanSetting(defaults.translateTitle, false);
+    out.translateTitle = parseBooleanSetting(
+        Object.hasOwn(projection, "translateTitle") ? projection.translateTitle : undefined,
+        fallback,
+    );
     return out;
 }
 
@@ -277,6 +291,31 @@ export function extractRemoteWritablePatch(record) {
 }
 
 /**
+ * Compute the minimal writable diff between current main settings and a remote writable map.
+ * Missing keys in `currentSnapshot` fall back to `getDefaultValue(key)`.
+ * @param {unknown} currentSnapshot
+ * @param {unknown} remoteWritable
+ * @param {(key: string) => unknown} [getDefaultValue]
+ * @returns {SettingsMap}
+ */
+export function diffWritablePatch(currentSnapshot, remoteWritable, getDefaultValue) {
+    if (!isPlainObject(remoteWritable)) return {};
+    const current = isPlainObject(currentSnapshot) ? currentSnapshot : {};
+    /** @type {SettingsMap} */
+    const diff = {};
+    for (const key of ONE115_WEB_WRITABLE_KEYS) {
+        if (!Object.hasOwn(remoteWritable, key)) continue;
+        const currentValue = Object.hasOwn(current, key) && current[key] !== undefined
+            ? current[key]
+            : getDefaultValue?.(key);
+        const nextValue = remoteWritable[key];
+        if (sameValue(currentValue, nextValue)) continue;
+        diff[key] = cloneValue(nextValue);
+    }
+    return diff;
+}
+
+/**
  * Parse raw GM settings payload with strict fail-closed validation.
  * @param {unknown} raw
  * @param {{ writable: SettingsMap, projection: SettingsMap }} defaults
@@ -304,7 +343,7 @@ function parseSettingsRecord(raw, defaults) {
     const writerId = typeof parsed.writerId === "string" ? parsed.writerId : "";
     const updatedAt = Number.isFinite(parsed.updatedAt) && parsed.updatedAt >= 0 ? parsed.updatedAt : 0;
     const writable = fillDefaults(defaults.writable, isPlainObject(parsed.writable) ? parsed.writable : {}, ONE115_WEB_WRITABLE_KEYS);
-    const projection = fillDefaults(defaults.projection, isPlainObject(parsed.projection) ? parsed.projection : {}, ONE115_WEB_READONLY_PROJECTION_KEYS);
+    const projection = fillProjectionDefaults(defaults.projection, isPlainObject(parsed.projection) ? parsed.projection : {});
     return {
         status: /** @type {const} */ ("ok"),
         readonlyLocked: false,
@@ -322,7 +361,7 @@ function parseSettingsRecord(raw, defaults) {
 
 /**
  * Bidirectional cross-origin GM settings bridge with physically separated
- * `writable` (20 keys) and `projection` (9 keys), fail-closed version checks,
+ * `writable` (20 keys) and `projection` (10 keys), fail-closed version checks,
  * and `(epoch, seq)` CAS field-level merge retries.
  */
 export class One115WebSettingsBridge {
@@ -342,7 +381,7 @@ export class One115WebSettingsBridge {
         this.logger = logger;
         this.defaults = {
             writable: fillDefaults(DEFAULT_WRITABLE, defaults.writable ?? {}, ONE115_WEB_WRITABLE_KEYS),
-            projection: fillDefaults(DEFAULT_PROJECTION, defaults.projection ?? {}, ONE115_WEB_READONLY_PROJECTION_KEYS),
+            projection: fillProjectionDefaults(DEFAULT_PROJECTION, defaults.projection ?? {}),
         };
         this.readonlyLocked = false;
         /** @type {{ epoch: number, seq: number, writable: SettingsMap, projection: SettingsMap } | null} */
@@ -432,8 +471,8 @@ export class One115WebSettingsBridge {
         };
     }
 
-    /** @returns {One115WebSettingsSnapshot} */
-    read() {
+    /** @returns {One115WebSettingsSnapshot & { status: "empty" | "ok" | "invalid" | "unsupported" }} */
+    readWithStatus() {
         const state = this.#loadState();
         if (state.readonlyLocked) {
             return {
@@ -445,6 +484,7 @@ export class One115WebSettingsBridge {
                 writable: cloneValue(this.defaults.writable),
                 projection: cloneValue(this.defaults.projection),
                 readonlyLocked: true,
+                status: state.status,
             };
         }
         return {
@@ -455,7 +495,14 @@ export class One115WebSettingsBridge {
             updatedAt: state.updatedAt,
             writable: cloneValue(state.writable),
             projection: cloneValue(state.projection),
+            status: state.status,
         };
+    }
+
+    /** @returns {One115WebSettingsSnapshot} */
+    read() {
+        const { status: _status, ...snapshot } = this.readWithStatus();
+        return snapshot;
     }
 
     /** @returns {SettingsMap} */
@@ -620,7 +667,7 @@ export class One115WebSettingsBridge {
 
     /**
      * Project main-origin settings into GM bridge.
-     * - `bumpEpoch: true` (import/restore): increments `epoch`, resets `seq = 0`, syncs all 20 writable + 9 projection keys.
+     * - `bumpEpoch: true` (import/restore): increments `epoch`, resets `seq = 0`, syncs all 20 writable + 10 projection keys.
      * - `bumpEpoch: false` (cold start / regular save): keeps `epoch`, updates projection keys, and merges only `changedNames` within writable keys.
      * @param {unknown} snapshot
      * @param {{ changedNames?: Iterable<string>, bumpEpoch?: boolean }} [options]
@@ -658,7 +705,7 @@ export class One115WebSettingsBridge {
             const source = isPlainObject(snapshot) ? snapshot : {};
             const bumpEpoch = options.bumpEpoch === true;
             const changedSet = options.changedNames ? new Set(options.changedNames) : null;
-            const nextProjection = fillDefaults(this.defaults.projection, source, ONE115_WEB_READONLY_PROJECTION_KEYS);
+            const nextProjection = fillProjectionDefaults(this.defaults.projection, source);
 
             for (let attempt = 1; attempt <= MAX_CAS_RETRIES; attempt += 1) {
                 attempts = attempt;

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { TranslationService } from "../src/services/translation-service.js";
 import { LifecycleScope } from "../src/core/lifecycle-scope.js";
+import { createGoogleTranslateAdapter } from "../src/integrations/google-translate/manifest.js";
 
 describe("translation service", () => {
     it("resolves the declared translation capability", async () => {
@@ -261,5 +262,52 @@ describe("translation service peekCached", () => {
         await expect(service.peekCached("原題")).resolves.toBeNull();
         expect(translateDetailed).toHaveBeenCalledTimes(1);
         expect(translate).not.toHaveBeenCalled();
+    });
+});
+
+describe("translation service googleOnly transport isolation", () => {
+    it("uses gm-xhr without nativeTimeout when googleOnly is enabled", async () => {
+        const request = vi.fn(async () => ({ data: { translation: "译文" } }));
+        const adapter = createGoogleTranslateAdapter({ request });
+        const translateSpy = vi.fn((...args) => adapter.translate(...args));
+        const integrations = { list: vi.fn(() => [{ id: "google-translate" }]), getAdapter: vi.fn(() => ({ translate: translateSpy })) };
+        const storage = { listenValue: vi.fn(() => "handle"), unlistenValue: vi.fn(), get: vi.fn(async () => null), keys: vi.fn(async () => []), set: vi.fn(async () => {}) };
+        const credential = {
+            readVersioned: vi.fn(async () => ({ value: '{"schema":1,"profiles":[{"apiKey":"secret"}]}', revision: "r1" })),
+            readEntry: vi.fn(async () => ({ value: '{"schema":1,"profiles":[{"apiKey":"secret"}]}', revision: "r1" })),
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+        };
+        const service = new TranslationService(integrations, storage, { credential, googleOnly: true });
+
+        await expect(service.translate("原題")).resolves.toBe("译文");
+        expect(translateSpy).toHaveBeenCalledWith("原題", expect.objectContaining({
+            sourceLanguage: "ja",
+            targetLanguage: "zh-CN",
+            transport: "gm-xhr",
+        }));
+        const httpPayload = request.mock.calls[0][0];
+        expect(httpPayload.transport).toBe("gm-xhr");
+        expect(Object.hasOwn(httpPayload, "nativeTimeout")).toBe(false);
+        expect(storage.listenValue).not.toHaveBeenCalled();
+        expect(credential.readVersioned).not.toHaveBeenCalled();
+        expect(credential.readEntry).not.toHaveBeenCalled();
+        expect(credential.addEventListener).not.toHaveBeenCalled();
+        service.dispose();
+    });
+
+    it("keeps native-fetch with nativeTimeout 1500 for default non-googleOnly path", async () => {
+        const request = vi.fn(async () => ({ data: { translation: "译文" } }));
+        const adapter = createGoogleTranslateAdapter({ request });
+        const translateSpy = vi.fn((...args) => adapter.translate(...args));
+        const integrations = { list: vi.fn(() => [{ id: "google-translate" }]), getAdapter: vi.fn(() => ({ translate: translateSpy })) };
+        const service = new TranslationService(integrations);
+
+        await expect(service.translate("原題")).resolves.toBe("译文");
+        expect(Object.hasOwn(translateSpy.mock.calls[0][1], "transport")).toBe(false);
+        const httpPayload = request.mock.calls[0][0];
+        expect(httpPayload.transport).toBe("native-fetch");
+        expect(httpPayload.nativeTimeout).toBe(1_500);
+        service.dispose();
     });
 });

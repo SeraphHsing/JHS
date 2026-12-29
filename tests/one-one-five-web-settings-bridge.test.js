@@ -14,6 +14,7 @@ import {
     One115WebSettingsBridge,
     createReadonlySettingsProxy,
     describePayloadShape,
+    diffWritablePatch,
     extractRemoteWritablePatch,
 } from "../src/services/one-one-five-web-settings-bridge.js";
 
@@ -54,12 +55,12 @@ function createGmBus(initial = {}) {
 }
 
 describe("One115WebSettingsBridge", () => {
-    it("exports exact key names and physically separates 20 writable and 9 projection keys", () => {
+    it("exports exact key names and physically separates 20 writable and 10 projection keys", () => {
         expect(ONE115_WEB_SETTINGS_KEY).toBe("jhs_one115_web_settings_v1");
         expect(ONE115_SMART_ACTOR_PREFS_KEY).toBe("jhs_one115_smart_actor_prefs_v1");
         expect(ONE115_WEB_SETTINGS_VERSION).toBe(1);
         expect(ONE115_WEB_WRITABLE_KEYS).toHaveLength(20);
-        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toHaveLength(9);
+        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toHaveLength(10);
 
         const writableSet = new Set(ONE115_WEB_WRITABLE_KEYS);
         for (const key of ONE115_WEB_READONLY_PROJECTION_KEYS) {
@@ -67,6 +68,7 @@ describe("One115WebSettingsBridge", () => {
         }
         expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("enableSubtitle115Upload");
         expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("themeMode");
+        expect(ONE115_WEB_READONLY_PROJECTION_KEYS).toContain("translateTitle");
         expect(ONE115_WEB_WRITABLE_KEYS).toContain("oneOneFiveOrgOrder");
     });
 
@@ -1028,5 +1030,146 @@ describe("One115WebSettingsBridge", () => {
             errorName: "RangeError",
             errorCode: null,
         });
+    });
+
+    it("returns explicit status from readWithStatus while keeping read() shape unchanged", () => {
+        const emptyStorage = createGmBus();
+        const emptyBridge = new One115WebSettingsBridge({ storage: emptyStorage, writerId: "w1" });
+        expect(emptyBridge.readWithStatus()).toMatchObject({ status: "empty", epoch: 0, seq: 0 });
+        expect(Object.hasOwn(emptyBridge.read(), "status")).toBe(false);
+
+        const okStorage = createGmBus({
+            [ONE115_WEB_SETTINGS_KEY]: {
+                version: 1,
+                epoch: 1,
+                seq: 3,
+                writerId: "peer",
+                updatedAt: 50,
+                writable: { enable115WebContextMenu: true },
+                projection: { themeMode: "dark", translateTitle: "yes" },
+            },
+        });
+        const okBridge = new One115WebSettingsBridge({ storage: okStorage, writerId: "w1" });
+        const okState = okBridge.readWithStatus();
+        expect(okState).toMatchObject({
+            status: "ok",
+            epoch: 1,
+            seq: 3,
+            writerId: "peer",
+            writable: expect.objectContaining({ enable115WebContextMenu: true }),
+            projection: expect.objectContaining({ themeMode: "dark", translateTitle: true }),
+        });
+        expect(Object.hasOwn(okBridge.read(), "status")).toBe(false);
+
+        const invalidBridge = new One115WebSettingsBridge({ storage: createGmBus({ [ONE115_WEB_SETTINGS_KEY]: "{bad" }), writerId: "w1" });
+        expect(invalidBridge.readWithStatus()).toMatchObject({ status: "invalid", readonlyLocked: true });
+
+        const unsupportedBridge = new One115WebSettingsBridge({
+            storage: createGmBus({ [ONE115_WEB_SETTINGS_KEY]: { version: 2, epoch: 0, seq: 0, writable: {}, projection: {} } }),
+            writerId: "w1",
+        });
+        expect(unsupportedBridge.readWithStatus()).toMatchObject({ status: "unsupported", readonlyLocked: true });
+    });
+
+    it("computes minimal writable diffs via diffWritablePatch with default fallback and cloning", () => {
+        const remoteOrder = ["code", "actor"];
+        const defaults = {
+            oneOneFiveWebInfoMode: "off",
+            enable115WebContextMenu: false,
+            oneOneFiveWebCoverWidth: 180,
+            oneOneFiveOrgOrder: [],
+        };
+        const current = {
+            oneOneFiveWebCoverWidth: 220,
+            oneOneFiveOrgOrder: ["code", "actor"],
+        };
+        const remote = {
+            oneOneFiveWebInfoMode: "off",
+            enable115WebContextMenu: true,
+            oneOneFiveWebCoverWidth: 220,
+            oneOneFiveOrgOrder: remoteOrder,
+            themeMode: "dark",
+            translateTitle: true,
+            unknownKey: "ignored",
+        };
+        const diff = diffWritablePatch(current, remote, (key) => defaults[key]);
+        expect(diff).toEqual({ enable115WebContextMenu: true });
+
+        const arrayDiff = diffWritablePatch(
+            { oneOneFiveOrgOrder: ["actor"] },
+            { oneOneFiveOrgOrder: remoteOrder },
+            (key) => defaults[key],
+        );
+        expect(arrayDiff).toEqual({ oneOneFiveOrgOrder: ["code", "actor"] });
+        expect(arrayDiff.oneOneFiveOrgOrder).not.toBe(remoteOrder);
+
+        expect(diffWritablePatch(null, null, () => undefined)).toEqual({});
+        expect(diffWritablePatch({}, { themeMode: "dark" }, () => false)).toEqual({});
+        expect(diffWritablePatch({ enable115WebContextMenu: undefined }, { enable115WebContextMenu: false }, () => false)).toEqual({});
+
+        const nestedCurrent = { oneOneFiveOrgOrder: [{ id: "a", meta: { x: 1, y: 2 } }] };
+        const nestedSameOrder = { oneOneFiveOrgOrder: [{ meta: { y: 2, x: 1 }, id: "a" }] };
+        expect(diffWritablePatch(nestedCurrent, nestedSameOrder, () => [])).toEqual({});
+
+        const nestedNext = [{ meta: { y: 3, x: 1 }, id: "a" }];
+        const nestedDiff = diffWritablePatch(nestedCurrent, { oneOneFiveOrgOrder: nestedNext }, () => []);
+        expect(nestedDiff).toEqual({ oneOneFiveOrgOrder: [{ meta: { y: 3, x: 1 }, id: "a" }] });
+        expect(nestedDiff.oneOneFiveOrgOrder).not.toBe(nestedNext);
+        expect(nestedDiff.oneOneFiveOrgOrder[0].meta).not.toBe(nestedNext[0].meta);
+    });
+
+    it("normalizes projected translateTitle as a boolean defaulting to false", () => {
+        const storage = createGmBus();
+        const bridge = new One115WebSettingsBridge({ storage, writerId: "main", now: () => 10 });
+        expect(bridge.read().projection.translateTitle).toBe(false);
+
+        bridge.projectFromMain({ translateTitle: "yes" });
+        expect(bridge.read().projection.translateTitle).toBe(true);
+
+        const web = new One115WebSettingsBridge({ storage, writerId: "web", now: () => 20 });
+        const events = [];
+        web.subscribe((event) => events.push(event));
+        expect(web.read().projection.translateTitle).toBe(true);
+
+        bridge.projectFromMain({ translateTitle: "no" }, { changedNames: ["translateTitle"] });
+        storage.emit(ONE115_WEB_SETTINGS_KEY, undefined, storage.store.get(ONE115_WEB_SETTINGS_KEY), true);
+        expect(web.read().projection.translateTitle).toBe(false);
+        expect(events).toHaveLength(1);
+        expect(events[0].changedNames).toContain("translateTitle");
+
+        const invalidBridge = new One115WebSettingsBridge({
+            storage: createGmBus({
+                [ONE115_WEB_SETTINGS_KEY]: {
+                    version: 1,
+                    epoch: 0,
+                    seq: 0,
+                    writerId: "main",
+                    updatedAt: 1,
+                    writable: {},
+                    projection: { translateTitle: "unexpected" },
+                },
+            }),
+            writerId: "web",
+        });
+        expect(invalidBridge.read().projection.translateTitle).toBe(false);
+
+        bridge.projectFromMain({
+            translateTitle: true,
+            jhs_translation_connections_v1: '{"profiles":[{"apiKey":"secret"}]}',
+            apiKey: "secret",
+        });
+        expect(bridge.read().projection.translateTitle).toBe(true);
+        const storedPayload = storage.store.get(ONE115_WEB_SETTINGS_KEY);
+        expect(Object.hasOwn(storedPayload.projection, "jhs_translation_connections_v1")).toBe(false);
+        expect(Object.hasOwn(storedPayload.projection, "apiKey")).toBe(false);
+        expect(Object.hasOwn(storedPayload.writable, "jhs_translation_connections_v1")).toBe(false);
+        expect(Object.hasOwn(storedPayload.writable, "apiKey")).toBe(false);
+        expect(JSON.stringify(storedPayload)).not.toContain("secret");
+
+        bridge.projectFromMain({ translateTitle: false });
+        expect(bridge.read().projection.translateTitle).toBe(false);
+
+        bridge.projectFromMain({ translateTitle: null });
+        expect(bridge.read().projection.translateTitle).toBe(false);
     });
 });
