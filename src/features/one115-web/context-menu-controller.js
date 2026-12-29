@@ -1,6 +1,57 @@
 // @ts-check
 
+import { getIcon } from "../../core/icons.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
+
+/** @type {Readonly<Record<string, string>>} */
+const MENU_ICON_NAMES = Object.freeze({
+    move: "list",
+    organize: "inbox",
+    smartActor: "user-round",
+    rename: "pencil",
+    subtitle: "captions",
+    cover: "image",
+    jump: "arrow-up-right",
+    trailer: "play",
+    screenshots: "scan-search",
+});
+
+/** @param {Node} node */
+function stripWhitespaceTextNodes(node) {
+    for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+        const child = node.childNodes[i];
+        if (child.nodeType === 3 && !child.nodeValue?.trim()) {
+            child.remove();
+        } else if (child.nodeType === 1) {
+            stripWhitespaceTextNodes(child);
+        }
+    }
+}
+
+/** Build a fixed 16x16 icon slot for context menu items using pure DOM parsing.
+ * @param {Document} doc
+ * @param {string | undefined} iconKey
+ * @returns {HTMLSpanElement}
+ */
+export function createMenuIconSlot(doc, iconKey) {
+    const slot = doc.createElement("span");
+    slot.className = "jhs-115-menu-item__icon";
+    slot.setAttribute("aria-hidden", "true");
+    const iconName = iconKey ? MENU_ICON_NAMES[iconKey] : undefined;
+    const Parser = doc.defaultView?.DOMParser ?? globalThis.DOMParser;
+    if (!iconName || typeof Parser !== "function") return slot;
+    try {
+        const markup = getIcon(iconName).replace(/>\s+</g, "><");
+        const parsed = new Parser().parseFromString(markup, "image/svg+xml");
+        const svgEl = parsed?.documentElement;
+        if (!svgEl || svgEl.tagName.toLowerCase() !== "svg") return slot;
+        stripWhitespaceTextNodes(svgEl);
+        slot.append(doc.importNode(svgEl, true));
+    } catch {
+        return slot;
+    }
+    return slot;
+}
 
 export const ONE115_MENU_ITEMS = Object.freeze([
     Object.freeze({ id: "move", settingKey: "enable115WebMenuMove", label: "移动并合并", group: "direct" }),
@@ -64,13 +115,16 @@ export function createOne115ContextMenuController(deps) {
         return Array.isArray(contextRows) ? contextRows : [];
     };
 
-    /** @param {string} actionId @param {string} label @param {EventListener} handler */
-    const makeItemButton = (actionId, label, handler) => {
+    /** @param {string} actionId @param {string} label @param {EventListener} handler @param {string} [iconKey] */
+    const makeItemButton = (actionId, label, handler, iconKey = actionId) => {
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.className = "jhs-115-menu-item";
         btn.setAttribute("data-jhs-menu-id", actionId);
-        btn.textContent = label;
+        const textSpan = doc.createElement("span");
+        textSpan.className = "jhs-115-menu-item__label";
+        textSpan.textContent = label;
+        btn.append(createMenuIconSlot(doc, iconKey), textSpan);
         btn.addEventListener("click", handler);
         return btn;
     };
@@ -97,7 +151,7 @@ export function createOne115ContextMenuController(deps) {
             wrapper.append(makeItemButton(item.id, item.label, (event) => {
                 event.stopPropagation();
                 onAction(item.id, resolveTargetRows(), { event });
-            }));
+            }, item.id));
         }
 
         // Dynamic parent group: hide entirely when both subtitle and cover are disabled.
@@ -106,14 +160,14 @@ export function createOne115ContextMenuController(deps) {
             assetsGroup.className = "jhs-115-menu-group";
             assetsGroup.setAttribute("data-jhs-menu-group", "assets");
             const header = doc.createElement("div");
-            header.className = "jhs-115-menu-item";
+            header.className = "jhs-115-menu-item jhs-115-menu-item--header";
             header.textContent = "字幕与封面";
             assetsGroup.append(header);
             for (const item of assetItems) {
                 assetsGroup.append(makeItemButton(item.id, item.label, (event) => {
                     event.stopPropagation();
                     onAction(item.id, resolveTargetRows(), { event });
-                }));
+                }, item.id));
             }
             wrapper.append(assetsGroup);
         }
@@ -125,7 +179,7 @@ export function createOne115ContextMenuController(deps) {
             const primaryRow = resolveTargetRows()[0] ?? null;
             const jumpTargets = typeof buildJumpItems === "function" ? buildJumpItems(primaryRow) : [];
             const header = doc.createElement("div");
-            header.className = "jhs-115-menu-item";
+            header.className = "jhs-115-menu-item jhs-115-menu-item--header";
             header.textContent = "外站跳转";
             jumpGroup.append(header);
             if (jumpTargets.length > 0) {
@@ -133,13 +187,13 @@ export function createOne115ContextMenuController(deps) {
                     jumpGroup.append(makeItemButton(`jump:${target.id}`, target.label, (event) => {
                         event.stopPropagation();
                         onAction("jump", resolveTargetRows(), { event, extra: target });
-                    }));
+                    }, "jump"));
                 }
             } else {
                 jumpGroup.append(makeItemButton("jump", "打开外站搜索", (event) => {
                     event.stopPropagation();
                     onAction("jump", resolveTargetRows(), { event });
-                }));
+                }, "jump"));
             }
             wrapper.append(jumpGroup);
         }
@@ -149,18 +203,18 @@ export function createOne115ContextMenuController(deps) {
             actionsGroup.className = "jhs-115-menu-group";
             actionsGroup.setAttribute("data-jhs-menu-group", "actions");
             const header = doc.createElement("div");
-            header.className = "jhs-115-menu-item";
+            header.className = "jhs-115-menu-item jhs-115-menu-item--header";
             header.textContent = "操作";
             actionsGroup.append(header);
             actionsGroup.append(
                 makeItemButton("trailer", "预告片", (event) => {
                     event.stopPropagation();
                     onAction("trailer", resolveTargetRows(), { event });
-                }),
+                }, "trailer"),
                 makeItemButton("screenshots", "预览图", (event) => {
                     event.stopPropagation();
                     onAction("screenshots", resolveTargetRows(), { event });
-                }),
+                }, "screenshots"),
             );
             wrapper.append(actionsGroup);
         }

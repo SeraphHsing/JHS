@@ -31,6 +31,9 @@ export const JHS_Z_INDEX = Object.freeze({
     tooltip: 1_060_000_000
 });
 
+/** Zero-import (3,0,0) guard that outranks host button reset rules using :not(#...). */
+export const HOST_BUTTON_RESET_GUARD = ":not(#jhs-g1):not(#jhs-g2):not(#jhs-g3)";
+
 export function buildThemeCss() {
   return `\n<style>\n    :root {\n        /* 字体 */
         --jhs-font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;

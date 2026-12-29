@@ -2,6 +2,7 @@
 
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { OwnedPopover } from "../../core/owned-popover.js";
+import { HOST_BUTTON_RESET_GUARD } from "../../core/theme.js";
 import {
     ONE115_WEB_COVER_WIDTH_DEFAULT,
     ONE115_WEB_COVER_WIDTH_MAX,
@@ -49,17 +50,19 @@ const MENU_CHILD_DEFS = Object.freeze([
 const MENU_CHILD_KEYS = Object.freeze(MENU_CHILD_DEFS.map(([key]) => key));
 
 export const ONE115_WEB_POPOVER_STYLES = `
-.jhs-115-topbar-btn {
+.jhs-115-topbar-btn${HOST_BUTTON_RESET_GUARD} {
     box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: var(--jhs-space-1);
-    min-height: 28px;
-    padding: 0 var(--jhs-space-2);
-    border: 1px solid var(--jhs-border);
+    height: 32px;
+    min-height: 32px;
+    flex-shrink: 0;
+    padding: 0 var(--jhs-space-3);
+    border: 1px solid var(--jhs-border-strong);
     border-radius: var(--jhs-radius-xs);
-    background: var(--jhs-surface);
+    background: var(--jhs-surface-2);
     color: var(--jhs-text);
     font-family: var(--jhs-font);
     font-size: var(--jhs-font-size-xs);
@@ -68,8 +71,8 @@ export const ONE115_WEB_POPOVER_STYLES = `
     cursor: pointer;
     white-space: nowrap;
 }
-.jhs-115-topbar-btn:hover,
-.jhs-115-topbar-btn:focus-visible {
+.jhs-115-topbar-btn:hover${HOST_BUTTON_RESET_GUARD},
+.jhs-115-topbar-btn:focus-visible${HOST_BUTTON_RESET_GUARD} {
     border-color: var(--jhs-accent);
     background: var(--jhs-accent-tint);
     color: var(--jhs-accent);
@@ -79,7 +82,6 @@ export const ONE115_WEB_POPOVER_STYLES = `
     box-sizing: border-box;
     width: 320px;
     max-width: calc(100vw - 16px);
-    max-height: 75vh;
     overflow-y: auto;
     padding: var(--jhs-space-3);
     border: 1px solid var(--jhs-border-strong);
@@ -125,6 +127,9 @@ export const ONE115_WEB_POPOVER_STYLES = `
     align-items: center;
     gap: var(--jhs-space-2);
     min-height: 28px;
+}
+.jhs-owned-popover.jhs-115-popover label:is(.jhs-115-popover__row, .jhs-115-popover__check):has(> :is(.jhs-switch, .mini-switch, .jhs-checkbox)) {
+    min-height: 26px;
 }
 .jhs-115-popover__row.is-disabled .jhs-115-popover__label,
 .jhs-115-popover__row.is-disabled .jhs-115-popover__output {
@@ -180,22 +185,26 @@ export const ONE115_WEB_POPOVER_STYLES = `
     padding-top: var(--jhs-space-2);
     border-top: 1px solid var(--jhs-border);
 }
-.jhs-115-popover__link-btn {
+.jhs-owned-popover .jhs-115-popover__link-btn${HOST_BUTTON_RESET_GUARD} {
     box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 100%;
-    min-height: 30px;
-    padding: 0 var(--jhs-space-2);
-    border: 1px solid var(--jhs-border);
+    min-height: 32px;
+    padding: 0 var(--jhs-space-3);
+    border: 1px solid var(--jhs-border-strong);
     border-radius: var(--jhs-radius-xs);
     background: var(--jhs-surface-2);
     color: var(--jhs-accent);
     font-family: var(--jhs-font);
     font-size: var(--jhs-font-size-xs);
     font-weight: var(--jhs-font-weight-semibold);
+    text-align: center;
     cursor: pointer;
 }
-.jhs-115-popover__link-btn:hover,
-.jhs-115-popover__link-btn:focus-visible {
+.jhs-owned-popover .jhs-115-popover__link-btn:hover${HOST_BUTTON_RESET_GUARD},
+.jhs-owned-popover .jhs-115-popover__link-btn:focus-visible${HOST_BUTTON_RESET_GUARD} {
     border-color: var(--jhs-accent);
     background: var(--jhs-accent-tint);
     outline: none;
@@ -592,6 +601,12 @@ export function createOne115QuickSettingsPopover(deps) {
             label.className = compact ? "jhs-115-popover__check" : "jhs-115-popover__row";
             const input = doc.createElement("input");
             input.type = "checkbox";
+            if (compact) {
+                input.className = "jhs-checkbox";
+            } else {
+                input.className = "jhs-switch mini-switch";
+                input.setAttribute("role", "switch");
+            }
             input.setAttribute("data-setting-key", key);
             input.addEventListener("change", () => commitPatch({ [key]: input.checked }));
             const text = doc.createElement("span");
@@ -668,6 +683,8 @@ export function createOne115QuickSettingsPopover(deps) {
         doc.body.append(panelEl);
         ownedPopover = new OwnedPopover(triggerBtn, panelEl, {
             minWidth: 320,
+            maxWidth: 320,
+            maxHeight: 640,
             manageKeyboard: false,
         });
 

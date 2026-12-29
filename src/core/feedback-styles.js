@@ -1,5 +1,7 @@
 // @ts-check
 
+import { HOST_BUTTON_RESET_GUARD } from "./theme.js";
+
 /** Shared feedback and diagnostics CSS, injected once with UI primitives. */
 export function buildFeedbackCss() {
     return `
@@ -19,8 +21,9 @@ export function buildFeedbackCss() {
     .jhs-toast__content { display:flex; align-items:center; gap:var(--jhs-space-2); min-width:0; }
     .jhs-toast__content > .jhs-icon { flex:none; width:var(--jhs-icon-md); height:var(--jhs-icon-md); }
     .jhs-toast__message { overflow-wrap:anywhere; }
-    .jhs-toast .toast-close { display:inline-flex; align-items:center; justify-content:center; flex:none; width:var(--jhs-control-height-sm); height:var(--jhs-control-height-sm); margin:0; padding:0; border:0; border-radius:var(--jhs-radius-sm); background:transparent; color:inherit; opacity:1; cursor:pointer; }
-    .jhs-toast .toast-close:hover { background:color-mix(in srgb,currentColor 12%,transparent); }
+    :where(.jhs-toast) .toast-close${HOST_BUTTON_RESET_GUARD} { display:inline-flex; align-items:center; justify-content:center; flex:none; width:var(--jhs-control-height-sm); height:var(--jhs-control-height-sm); margin:0; padding:0; border:0; border-radius:var(--jhs-radius-sm); background:transparent; color:inherit; opacity:1; cursor:pointer; }
+    :where(.jhs-toast) .toast-close:hover${HOST_BUTTON_RESET_GUARD} { background:color-mix(in srgb,currentColor 12%,transparent); }
+    :where(.jhs-toast) .toast-close:active${HOST_BUTTON_RESET_GUARD} { box-shadow:inset 0 0 0 1px currentColor; border-color:currentColor; background:var(--jhs-surface-hover); }
     .jhs-feedback { display:flex; align-items:flex-start; gap:var(--jhs-space-2); padding:var(--jhs-space-3); border-radius:var(--jhs-radius-md); color:var(--jhs-danger-text); background:var(--jhs-danger-tint); font-size:var(--jhs-font-size-sm); line-height:var(--jhs-line-height-ui); }
     .jhs-feedback .jhs-icon { flex:none; }
     .jhs-field-error { display:flex; align-items:center; gap:var(--jhs-space-2); margin-top:var(--jhs-space-1); color:var(--jhs-danger-text); font-size:var(--jhs-font-size-sm); line-height:var(--jhs-line-height-ui); }
@@ -33,14 +36,16 @@ export function buildFeedbackCss() {
     .jhs-image-viewer-meta__details { max-width:100%; overflow:hidden; color:var(--jhs-text-muted); font-size:var(--jhs-font-size-xs); line-height:var(--jhs-line-height-tight); text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
     .jhs-image-viewer-toolbar { display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:var(--jhs-space-2); }
     .jhs-image-viewer .jhs-btn { min-width:var(--jhs-touch-target); min-height:var(--jhs-touch-target); }
-    .jhs-image-viewer-nav,.jhs-image-viewer-close { position:absolute; z-index:var(--jhs-z-local-popover); padding:0; width:var(--jhs-touch-target); height:var(--jhs-touch-target); }
+    .jhs-image-viewer-nav,.jhs-image-viewer-close { position:absolute; z-index:var(--jhs-z-local-popover); width:var(--jhs-touch-target); height:var(--jhs-touch-target); }
+    :where(.jhs-image-viewer) :is(.jhs-image-viewer-close,.jhs-image-viewer-nav)${HOST_BUTTON_RESET_GUARD} { padding:0; cursor:pointer; }
     .jhs-image-viewer-nav { top:calc(50% - var(--jhs-touch-target) / 2); }
     .jhs-image-viewer-prev { left:var(--jhs-space-2); }
     .jhs-image-viewer-next { right:var(--jhs-space-2); }
     .jhs-image-viewer-close { right:var(--jhs-space-2); top:var(--jhs-space-2); }
     .jhs-image-viewer .viewer-close,.jhs-image-viewer-close,.jhs-image-viewer-nav:not(:disabled) { background:var(--jhs-overlay)!important; color:var(--jhs-overlay-text)!important; border-color:transparent!important; }
     .jhs-image-viewer .viewer-close:hover,.jhs-image-viewer-close:hover,.jhs-image-viewer-nav:not(:disabled):hover { background:var(--jhs-overlay-hover)!important; }
-    .jhs-image-viewer .jhs-image-viewer-nav:disabled { background:var(--jhs-overlay); color:var(--jhs-overlay-text); border-color:transparent; opacity:.45; cursor:default; }
+    :where(.jhs-image-viewer) :is(.jhs-image-viewer-close,.jhs-image-viewer-nav):not(:disabled):active${HOST_BUTTON_RESET_GUARD} { box-shadow:inset 0 0 0 1px currentColor; border-color:currentColor; }
+    :where(.jhs-image-viewer) :is(.jhs-image-viewer-close,.jhs-image-viewer-nav):disabled${HOST_BUTTON_RESET_GUARD} { background:var(--jhs-overlay); color:var(--jhs-overlay-text); border-color:transparent; opacity:.45; cursor:default; }
     .jhs-image-viewer-count { min-width:48px; color:var(--jhs-text-muted); font-size:var(--jhs-font-size-sm); font-variant-numeric:tabular-nums; }
 
     .js-tooltip { position:fixed; display:none; max-width:min(var(--jhs-tooltip-max-width),calc(100vw - var(--jhs-space-4))); padding:var(--jhs-space-2) var(--jhs-space-3); border:1px solid var(--jhs-border); border-radius:var(--jhs-radius-md); background:var(--jhs-surface-2); color:var(--jhs-text); box-shadow:var(--jhs-shadow-md); font-family:var(--jhs-font); font-size:var(--jhs-font-size-sm); line-height:var(--jhs-line-height-ui); white-space:normal; overflow-wrap:anywhere; pointer-events:auto; z-index:var(--jhs-z-tooltip); }
@@ -51,8 +56,9 @@ export function buildFeedbackCss() {
     .console-logger-container { pointer-events:none; position:fixed; bottom:0; right:0; display:flex; flex-direction:column; align-items:flex-end; width:fit-content; font-family:var(--jhs-font); color:var(--jhs-text); z-index:var(--jhs-z-debug-low); }
     .jhs-logger-dialog { height:100%; }
     .jhs-logger-dialog .console-logger-window { width:100%; height:100%; border:0; border-radius:0; box-shadow:none; }
-    .console-logger-toggle { pointer-events:auto; display:flex; align-items:center; justify-content:center; width:var(--jhs-touch-target); height:var(--jhs-control-height-sm); padding:0; border:1px solid var(--jhs-border); border-radius:var(--jhs-radius-md) var(--jhs-radius-md) 0 0; background:var(--jhs-accent); color:var(--jhs-accent-text-on); box-shadow:var(--jhs-shadow-sm); cursor:pointer; transition:background-color var(--jhs-motion-fast) var(--jhs-ease); }
-    .console-logger-toggle:hover { background:var(--jhs-accent-hover); color:var(--jhs-accent-text-on); }
+    :where(.console-logger-container) .console-logger-toggle${HOST_BUTTON_RESET_GUARD} { pointer-events:auto; display:flex; align-items:center; justify-content:center; width:var(--jhs-touch-target); height:var(--jhs-control-height-sm); padding:0; border:1px solid var(--jhs-border); border-radius:var(--jhs-radius-md) var(--jhs-radius-md) 0 0; background:var(--jhs-accent); color:var(--jhs-accent-text-on); box-shadow:var(--jhs-shadow-sm); cursor:pointer; transition:background-color var(--jhs-motion-fast) var(--jhs-ease); }
+    :where(.console-logger-container) .console-logger-toggle:hover${HOST_BUTTON_RESET_GUARD} { border-color:var(--jhs-accent); background:var(--jhs-accent-hover); color:var(--jhs-accent-text-on); }
+    :where(.console-logger-container) .console-logger-toggle:active${HOST_BUTTON_RESET_GUARD} { box-shadow:inset 0 0 0 1px currentColor; border-color:currentColor; background:var(--jhs-accent-hover); }
     .console-logger-toggle .jhs-icon { transition:transform var(--jhs-motion-base) var(--jhs-ease); }
     .console-logger-toggle.collapsed .jhs-icon { transform:rotate(180deg); }
     .console-logger-window { pointer-events:auto; display:flex; flex-direction:column; box-sizing:border-box; width:min(400px,100vw); height:400px; border:1px solid var(--jhs-border); border-radius:var(--jhs-radius-lg) 0 var(--jhs-radius-lg) var(--jhs-radius-lg); background:var(--jhs-surface); box-shadow:var(--jhs-shadow-lg); overflow:hidden; transform:translateY(0); opacity:1; transition:width var(--jhs-motion-base) var(--jhs-ease),height var(--jhs-motion-base) var(--jhs-ease),opacity var(--jhs-motion-base) var(--jhs-ease),transform var(--jhs-motion-base) var(--jhs-ease); }
@@ -64,8 +70,10 @@ export function buildFeedbackCss() {
     .console-logger-maximize-toggle { min-width:var(--jhs-control-height-sm); }
     .console-logger-filters { display:flex; flex-wrap:wrap; align-items:center; flex:none; gap:var(--jhs-space-2); padding:var(--jhs-space-2); background:var(--jhs-surface-2); border-bottom:1px solid var(--jhs-border); }
     .console-logger-filter-group { display:flex; flex-wrap:wrap; flex:1 1 auto; min-width:0; gap:var(--jhs-space-1); }
-    .console-logger-filter { flex:none; min-height:var(--jhs-control-height-sm); padding:var(--jhs-space-1) var(--jhs-space-2); border:1px solid var(--jhs-border-strong); border-radius:var(--jhs-radius-pill); background:var(--jhs-input-bg); color:var(--jhs-text-muted); font-size:var(--jhs-font-size-xs); line-height:var(--jhs-line-height-tight); white-space:nowrap; cursor:pointer; transition:background-color var(--jhs-motion-fast) var(--jhs-ease),border-color var(--jhs-motion-fast) var(--jhs-ease); }
-    .console-logger-filter.active { background:var(--jhs-accent-tint); color:var(--jhs-accent); border-color:var(--jhs-accent); }
+    :where(.console-logger-container) .console-logger-filter${HOST_BUTTON_RESET_GUARD} { flex:none; min-height:var(--jhs-control-height-sm); padding:var(--jhs-space-1) var(--jhs-space-2); border:1px solid var(--jhs-border-strong); border-radius:var(--jhs-radius-pill); background:var(--jhs-input-bg); color:var(--jhs-text-muted); font-size:var(--jhs-font-size-xs); line-height:var(--jhs-line-height-tight); white-space:nowrap; cursor:pointer; transition:background-color var(--jhs-motion-fast) var(--jhs-ease),border-color var(--jhs-motion-fast) var(--jhs-ease); }
+    :where(.console-logger-container) .console-logger-filter:hover${HOST_BUTTON_RESET_GUARD} { border-color:var(--jhs-accent); background:var(--jhs-surface-2); color:var(--jhs-accent); }
+    :where(.console-logger-container) .console-logger-filter.active${HOST_BUTTON_RESET_GUARD} { border-color:var(--jhs-accent); background:var(--jhs-accent-tint); color:var(--jhs-accent); }
+    :where(.console-logger-container) .console-logger-filter:active${HOST_BUTTON_RESET_GUARD} { box-shadow:inset 0 0 0 1px currentColor; border-color:currentColor; background:var(--jhs-surface-hover); }
     .console-logger-scroll-to-bottom { flex:none; margin-left:auto; white-space:nowrap; }
     .console-logger-content { flex:1; min-height:0; padding:var(--jhs-space-2); overflow-y:auto; background:var(--jhs-surface); overflow-wrap:anywhere; text-align:left; }
     .console-logger-entry { padding:var(--jhs-space-2) var(--jhs-space-3); margin-bottom:var(--jhs-space-1); border-left:3px solid transparent; border-radius:var(--jhs-radius-sm); font-size:var(--jhs-font-size-sm); line-height:var(--jhs-line-height-ui); }

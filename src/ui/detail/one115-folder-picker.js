@@ -3,6 +3,7 @@
 import { openOwnedDialog } from "../../core/dialog-shell.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { offlineErrorLabel } from "../../core/offline-error-label.js";
+import { HOST_BUTTON_RESET_GUARD } from "../../core/theme.js";
 
 export const ONE115_FOLDER_PICKER_STYLE_ID = "jhs-115-folder-picker-style";
 
@@ -58,7 +59,7 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     font-size: var(--jhs-font-size-xs);
     user-select: none;
 }
-.jhs-115-fp__crumb {
+:where(.jhs-115-folder-picker) .jhs-115-fp__crumb${HOST_BUTTON_RESET_GUARD} {
     display: inline-flex;
     align-items: center;
     min-height: var(--jhs-control-height-sm);
@@ -73,11 +74,11 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     cursor: pointer;
     overflow-wrap: anywhere;
 }
-.jhs-115-fp__crumb:hover {
+:where(.jhs-115-folder-picker) .jhs-115-fp__crumb:hover${HOST_BUTTON_RESET_GUARD} {
     background: var(--jhs-surface-hover);
     border-color: var(--jhs-border);
 }
-.jhs-115-fp__crumb[aria-current="page"] {
+:where(.jhs-115-folder-picker) .jhs-115-fp__crumb[aria-current="page"]${HOST_BUTTON_RESET_GUARD} {
     color: var(--jhs-text);
     font-weight: var(--jhs-font-weight-semibold);
 }
@@ -113,7 +114,7 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     background: var(--jhs-surface-2);
     overflow: hidden;
 }
-.jhs-115-fp__pin-jump {
+:where(.jhs-115-folder-picker) .jhs-115-fp__pin-jump${HOST_BUTTON_RESET_GUARD} {
     display: inline-flex;
     align-items: center;
     min-height: var(--jhs-control-height-sm);
@@ -129,11 +130,11 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-.jhs-115-fp__pin-jump:hover {
+:where(.jhs-115-folder-picker) .jhs-115-fp__pin-jump:hover${HOST_BUTTON_RESET_GUARD} {
     background: var(--jhs-surface-hover);
     color: var(--jhs-accent);
 }
-.jhs-115-fp__pin-remove {
+:where(.jhs-115-folder-picker) .jhs-115-fp__pin-remove${HOST_BUTTON_RESET_GUARD} {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -148,7 +149,7 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     line-height: 1;
     cursor: pointer;
 }
-.jhs-115-fp__pin-remove:hover {
+:where(.jhs-115-folder-picker) .jhs-115-fp__pin-remove:hover${HOST_BUTTON_RESET_GUARD} {
     background: var(--jhs-danger-tint);
     color: var(--jhs-danger-text);
 }
@@ -220,7 +221,7 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     border-color: var(--jhs-border-strong);
     background: var(--jhs-surface-2);
 }
-.jhs-115-fp__row-enter {
+:where(.jhs-115-folder-picker) .jhs-115-fp__row-enter${HOST_BUTTON_RESET_GUARD} {
     flex: 1 1 auto;
     min-width: 0;
     min-height: var(--jhs-control-height);
@@ -235,7 +236,7 @@ export const ONE115_FOLDER_PICKER_STYLES = `
     cursor: pointer;
     overflow-wrap: anywhere;
 }
-.jhs-115-fp__row-enter:hover {
+:where(.jhs-115-folder-picker) .jhs-115-fp__row-enter:hover${HOST_BUTTON_RESET_GUARD} {
     color: var(--jhs-accent);
 }
 .jhs-115-fp__row-rename {

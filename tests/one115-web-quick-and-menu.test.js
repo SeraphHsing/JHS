@@ -9,11 +9,18 @@ import {
     ONE115_WEB_WRITABLE_KEYS,
     One115WebSettingsBridge,
 } from "../src/services/one-one-five-web-settings-bridge.js";
+import { HOST_BUTTON_RESET_GUARD } from "../src/core/theme.js";
+import { buildFeedbackCss } from "../src/core/feedback-styles.js";
+import { ONE115_FOLDER_PICKER_STYLES } from "../src/ui/detail/one115-folder-picker.js";
 import {
+    ONE115_WEB_POPOVER_STYLES,
     ONE115_WEB_POPOVER_STYLE_ID,
     createOne115QuickSettingsPopover,
 } from "../src/features/one115-web/quick-settings-popover.js";
-import { createOne115ContextMenuController } from "../src/features/one115-web/context-menu-controller.js";
+import {
+    createMenuIconSlot,
+    createOne115ContextMenuController,
+} from "../src/features/one115-web/context-menu-controller.js";
 import { ONE115_WEB_STYLES } from "../src/features/one115-web/styles.js";
 import one115WebManifest from "../src/features/one115-web/manifest.js";
 import { PORT, REGISTRY, SERVICE } from "../src/contracts/tokens.js";
@@ -1410,5 +1417,557 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
             result?.dispose?.();
             scope.dispose();
         }
+    });
+});
+
+function splitTopLevel(input, separator) {
+    const parts = [];
+    let current = "";
+    let depth = 0;
+    let quote = null;
+    for (let i = 0; i < input.length; i += 1) {
+        const ch = input[i];
+        if (quote) {
+            current += ch;
+            if (ch === "\\" && i + 1 < input.length) {
+                current += input[i + 1];
+                i += 1;
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            current += ch;
+            continue;
+        }
+        if (ch === "(" || ch === "[") depth += 1;
+        else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+        if (ch === separator && depth === 0) {
+            parts.push(current.trim());
+            current = "";
+            continue;
+        }
+        current += ch;
+    }
+    if (current.trim()) parts.push(current.trim());
+    return parts;
+}
+
+function parseCssRules(css) {
+    const cleaned = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    const rules = [];
+    const walk = (text) => {
+        let i = 0;
+        while (i < text.length) {
+            const openIdx = text.indexOf("{", i);
+            if (openIdx === -1) break;
+            const prelude = text.slice(i, openIdx).trim();
+            let depth = 1;
+            let cursor = openIdx + 1;
+            while (cursor < text.length && depth > 0) {
+                if (text[cursor] === "{") depth += 1;
+                else if (text[cursor] === "}") depth -= 1;
+                cursor += 1;
+            }
+            const body = text.slice(openIdx + 1, cursor - 1).trim();
+            i = cursor;
+            if (!prelude) continue;
+            if (prelude.startsWith("@media") || prelude.startsWith("@supports")) {
+                walk(body);
+                continue;
+            }
+            if (prelude.startsWith("@")) continue;
+            const declarations = splitTopLevel(body, ";").filter(Boolean);
+            for (const selector of splitTopLevel(prelude, ",")) {
+                if (selector) rules.push({ selector, declarations });
+            }
+        }
+    };
+    walk(cleaned);
+    return rules;
+}
+
+const RESET_SENSITIVE_PROP = /^(?:border(?:-[\w-]+)?|background(?:-[\w-]+)?|padding(?:-[\w-]+)?|cursor)$/i;
+
+function hasNonImportantResetDeclaration(declarations) {
+    if (declarations.length === 0) return false;
+    const allImportant = declarations.every((decl) => /!important\s*$/i.test(decl));
+    if (allImportant) return false;
+    return declarations.some((decl) => {
+        const colonIdx = decl.indexOf(":");
+        if (colonIdx === -1) return false;
+        const prop = decl.slice(0, colonIdx).trim();
+        const value = decl.slice(colonIdx + 1).trim();
+        return RESET_SENSITIVE_PROP.test(prop) && !/!important\s*$/i.test(value);
+    });
+}
+
+function stripDynamicPseudoClasses(selector) {
+    return selector
+        .replace(/:(?:hover|focus-visible|active)(?![\w-])/g, "")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+}
+
+function hasDuplicateContainerClass(selector) {
+    const containers = [
+        ".jhs-toast",
+        ".jhs-image-viewer",
+        ".console-logger-container",
+        ".jhs-115-folder-picker",
+    ];
+    return containers.some((cls) => {
+        const escaped = cls.replace(/\./g, "\\.");
+        const matches = selector.match(new RegExp(`${escaped}(?![\\w-])`, "g"));
+        return (matches?.length ?? 0) > 1;
+    });
+}
+
+function buildResetProbeFixtures(doc) {
+    const root = doc.createElement("div");
+    const buttonProbes = [];
+    const nonButtonProbes = [];
+
+    const addNestedButton = (containerClass, buttonClass, key) => {
+        const container = doc.createElement("div");
+        container.className = containerClass;
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = buttonClass;
+        container.append(btn);
+        root.append(container);
+        buttonProbes.push({ el: btn, key });
+    };
+
+    const addStandaloneButton = (buttonClass, key) => {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = buttonClass;
+        root.append(btn);
+        buttonProbes.push({ el: btn, key });
+    };
+
+    const scopeAContainers = [
+        "jhs-115-carnum-prompt",
+        "jhs-115-rename-compare",
+        "jhs-115-sarch",
+        "jhs-115-torg",
+        "jhs-115-trailer-dialog",
+        "jhs-115-move-retry",
+        "jhs-115-folder-picker",
+        "jhs-subtitles",
+        "jhs-image-viewer",
+        "console-logger-container",
+    ];
+    for (const container of scopeAContainers) {
+        addNestedButton(container, "jhs-btn", ".jhs-btn");
+        addNestedButton(container, "jhs-btn jhs-btn--primary", ".jhs-btn");
+        addNestedButton(container, "jhs-btn jhs-btn--secondary", ".jhs-btn");
+        addNestedButton(container, "jhs-btn jhs-btn--ghost", ".jhs-btn");
+        addNestedButton(container, "jhs-btn jhs-btn--sm", ".jhs-btn");
+    }
+
+    addNestedButton("jhs-toast", "toast-close", ".toast-close");
+    addNestedButton("jhs-image-viewer", "jhs-btn jhs-image-viewer-close", ".jhs-image-viewer-close");
+    addNestedButton("jhs-image-viewer", "jhs-btn jhs-image-viewer-nav", ".jhs-image-viewer-nav");
+    addNestedButton("console-logger-container", "jhs-btn console-logger-toggle", ".console-logger-toggle");
+    addNestedButton("console-logger-container", "jhs-btn console-logger-filter", ".console-logger-filter");
+    addNestedButton("jhs-115-folder-picker", "jhs-115-fp__crumb", ".jhs-115-fp__crumb");
+    addNestedButton("jhs-115-folder-picker", "jhs-115-fp__pin-jump", ".jhs-115-fp__pin-jump");
+    addNestedButton("jhs-115-folder-picker", "jhs-115-fp__pin-remove", ".jhs-115-fp__pin-remove");
+    addNestedButton("jhs-115-folder-picker", "jhs-115-fp__row-enter", ".jhs-115-fp__row-enter");
+    addStandaloneButton("jhs-115-info-card__code", ".jhs-115-info-card__code");
+    addStandaloneButton("jhs-115-potplayer-btn", ".jhs-115-potplayer-btn");
+    addStandaloneButton("jhs-115-menu-item", "button.jhs-115-menu-item");
+    addStandaloneButton("jhs-115-topbar-btn", ".jhs-115-topbar-btn");
+    addNestedButton("jhs-owned-popover", "jhs-115-popover__link-btn", ".jhs-115-popover__link-btn");
+
+    const variantMutators = [
+        (el) => { el.disabled = true; },
+        (el) => { el.setAttribute("aria-disabled", "true"); },
+        (el) => { el.classList.add("active"); },
+        (el) => { el.setAttribute("aria-pressed", "true"); },
+        (el) => { el.setAttribute("aria-current", "page"); },
+        (el) => { el.setAttribute("data-copied", "true"); },
+        (el) => { el.setAttribute("aria-busy", "true"); },
+        (el) => { el.disabled = true; el.setAttribute("aria-busy", "true"); },
+        (el) => { el.disabled = true; el.setAttribute("aria-pressed", "true"); },
+    ];
+    const expandedButtonProbes = [];
+    for (const probe of buttonProbes) {
+        expandedButtonProbes.push(probe);
+        const parent = probe.el.parentElement;
+        for (const mutate of variantMutators) {
+            if (parent && parent !== root) {
+                const parentClone = parent.cloneNode(false);
+                const btnClone = probe.el.cloneNode(false);
+                mutate(btnClone);
+                parentClone.append(btnClone);
+                root.append(parentClone);
+                expandedButtonProbes.push({ el: btnClone, key: probe.key });
+            } else {
+                const btnClone = probe.el.cloneNode(false);
+                mutate(btnClone);
+                root.append(btnClone);
+                expandedButtonProbes.push({ el: btnClone, key: probe.key });
+            }
+        }
+    }
+
+    for (const cls of [
+        "toastify jhs-toast",
+        "jhs-feedback",
+        "jhs-115-info-card",
+        "jhs-115-menu-group",
+        "jhs-115-popover",
+        "jhs-115-popover__notice",
+        "jhs-115-fp__row",
+        "jhs-115-menu-item jhs-115-menu-item--header",
+    ]) {
+        const div = doc.createElement("div");
+        div.className = cls;
+        root.append(div);
+        nonButtonProbes.push(div);
+    }
+
+    return { buttonProbes: expandedButtonProbes, nonButtonProbes };
+}
+
+function validateHostResetGuards(styleEntries, doc) {
+    const { buttonProbes, nonButtonProbes } = buildResetProbeFixtures(doc);
+    const violations = [];
+    const hitSelectors = [];
+    const unmatchedGuardedSelectors = [];
+    /** @type {Map<string, number>} */
+    const hitCounts = new Map();
+
+    for (const { name, css } of styleEntries) {
+        if (css.includes("data-jhs-host")) {
+            violations.push(`${name}: must not depend on data-jhs-host`);
+        }
+        for (const rule of parseCssRules(css)) {
+            if (hasDuplicateContainerClass(rule.selector)) {
+                violations.push(`${name}: duplicate container class in selector "${rule.selector}"`);
+            }
+            if (!hasNonImportantResetDeclaration(rule.declarations)) continue;
+            const matchable = stripDynamicPseudoClasses(rule.selector);
+            if (!matchable) continue;
+            const matchedKeys = new Set();
+            for (const probe of buttonProbes) {
+                try {
+                    if (probe.el.matches(matchable)) {
+                        matchedKeys.add(probe.key);
+                    }
+                } catch {
+                    // Ignore pseudo-elements or selectors jsdom cannot match directly.
+                }
+            }
+            if (matchedKeys.size === 0) {
+                if (rule.selector.includes(HOST_BUTTON_RESET_GUARD)) {
+                    unmatchedGuardedSelectors.push(`${name}: "${rule.selector}"`);
+                }
+                continue;
+            }
+            hitSelectors.push(rule.selector);
+            for (const key of matchedKeys) {
+                hitCounts.set(key, (hitCounts.get(key) ?? 0) + 1);
+            }
+            if (!rule.selector.includes(HOST_BUTTON_RESET_GUARD)) {
+                violations.push(`${name}: unguarded button rule "${rule.selector}"`);
+            }
+        }
+    }
+    return { violations, hitSelectors, hitCounts, nonButtonProbes, unmatchedGuardedSelectors };
+}
+
+describe("host button reset guards and styling contracts", () => {
+    it("exports HOST_BUTTON_RESET_GUARD with (3,0,0) specificity shape", () => {
+        expect(HOST_BUTTON_RESET_GUARD).toBe(":not(#jhs-g1):not(#jhs-g2):not(#jhs-g3)");
+    });
+
+    it("guards every non-!important button reset-sensitive rule across all four style exports and catches synthetic regressions", () => {
+        const exportsToCheck = [
+            { name: "buildFeedbackCss", css: buildFeedbackCss() },
+            { name: "ONE115_FOLDER_PICKER_STYLES", css: ONE115_FOLDER_PICKER_STYLES },
+            { name: "ONE115_WEB_STYLES", css: ONE115_WEB_STYLES },
+            { name: "ONE115_WEB_POPOVER_STYLES", css: ONE115_WEB_POPOVER_STYLES },
+        ];
+
+        const { violations, hitCounts, nonButtonProbes, unmatchedGuardedSelectors } = validateHostResetGuards(exportsToCheck, document);
+        expect(violations).toEqual([]);
+        expect(unmatchedGuardedSelectors).toEqual([]);
+
+        const requiredTargets = [
+            ".jhs-btn",
+            ".toast-close",
+            ".console-logger-toggle",
+            ".console-logger-filter",
+            ".jhs-image-viewer-close",
+            ".jhs-115-fp__crumb",
+            ".jhs-115-info-card__code",
+            ".jhs-115-potplayer-btn",
+            "button.jhs-115-menu-item",
+            ".jhs-115-topbar-btn",
+            ".jhs-115-popover__link-btn",
+        ];
+        for (const target of requiredTargets) {
+            expect(hitCounts.get(target) ?? 0, `expected at least one guarded rule matching ${target}`).toBeGreaterThanOrEqual(1);
+        }
+
+        // Removing feedback-styles rules for an excluded button must drop its real probe hit count to 0.
+        const rawFeedbackCss = buildFeedbackCss();
+        for (const targetClass of [".console-logger-toggle", ".console-logger-filter", ".jhs-image-viewer-close"]) {
+            const strippedFeedbackCss = parseCssRules(rawFeedbackCss)
+                .filter((rule) => !rule.selector.includes(targetClass))
+                .map((rule) => `${rule.selector} { ${rule.declarations.join("; ")}; }`)
+                .join("\n");
+            const strippedExports = exportsToCheck.map((entry) => (
+                entry.name === "buildFeedbackCss" ? { ...entry, css: strippedFeedbackCss } : entry
+            ));
+            const strippedResult = validateHostResetGuards(strippedExports, document);
+            expect(strippedResult.hitCounts.get(targetClass) ?? 0, `removing ${targetClass} rules must drop probe hits to 0`).toBe(0);
+        }
+
+        // Non-button probes must be exempted even when unguarded.
+        const nonButtonRules = nonButtonProbes
+            .map((el) => `div.${[...el.classList].join(".")} { border: 1px solid var(--jhs-border); background: var(--jhs-surface); cursor: default; }`)
+            .join("\n");
+        const nonButtonResult = validateHostResetGuards([{ name: "non-buttons", css: nonButtonRules }], document);
+        expect(nonButtonResult.violations).toEqual([]);
+        expect(nonButtonResult.hitSelectors).toEqual([]);
+
+        // Three mandatory reverse self-checks plus stripping the guard from the combo busy:disabled rule.
+        const reverseCases = [
+            '.jhs-115-potplayer-btn[aria-busy="true"] { cursor: progress; }',
+            ":where(.console-logger-container) .console-logger-filter.active { cursor: pointer; }",
+            ":where(.jhs-115-folder-picker) .jhs-btn { border: 1px solid red; }",
+        ];
+        for (const badCss of reverseCases) {
+            const result = validateHostResetGuards([{ name: "synthetic", css: badCss }], document);
+            expect(result.violations.length, `expected validator to reject: ${badCss}`).toBeGreaterThanOrEqual(1);
+        }
+
+        const busyDisabledUnguarded = ONE115_WEB_STYLES.replace(
+            `[aria-busy="true"]:disabled${HOST_BUTTON_RESET_GUARD}`,
+            '[aria-busy="true"]:disabled',
+        );
+        expect(busyDisabledUnguarded).not.toBe(ONE115_WEB_STYLES);
+        const busyMutationResult = validateHostResetGuards(
+            exportsToCheck.map((entry) => (entry.name === "ONE115_WEB_STYLES" ? { ...entry, css: busyDisabledUnguarded } : entry)),
+            document,
+        );
+        expect(busyMutationResult.violations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it("preserves variant hover, selected, pressed, and busy-disabled cursor states for .jhs-btn and .toast-close", () => {
+        const webRules = parseCssRules(ONE115_WEB_STYLES);
+        const feedbackRules = parseCssRules(buildFeedbackCss());
+        const findDecl = (rules, predicate) => rules.filter(predicate).map((r) => r.declarations.join("; ")).join(" | ");
+
+        const secondaryHover = findDecl(webRules, (r) => r.selector.includes(".jhs-btn--secondary") && r.selector.includes(":hover"));
+        expect(secondaryHover).toContain("var(--jhs-accent)");
+        expect(secondaryHover).toContain("var(--jhs-surface-2)");
+
+        const ghostHover = findDecl(webRules, (r) => r.selector.includes(".jhs-btn--ghost") && r.selector.includes(":hover"));
+        expect(ghostHover).toContain("transparent");
+        expect(ghostHover).toContain("var(--jhs-surface-2)");
+        expect(ghostHover).toContain("var(--jhs-text)");
+
+        const selectedRule = webRules.find((r) => r.selector.includes('[aria-pressed="true"]') && r.selector.includes(".active"));
+        expect(selectedRule).toBeDefined();
+        expect(selectedRule.selector).not.toContain(":not(:disabled");
+        expect(selectedRule.declarations.join("; ")).toContain("var(--jhs-accent-tint)");
+        expect(selectedRule.declarations.join("; ")).toContain("var(--jhs-accent)");
+
+        const pickerWrap = document.createElement("div");
+        pickerWrap.className = "jhs-115-folder-picker";
+        const pinnedDisabled = document.createElement("button");
+        pinnedDisabled.type = "button";
+        pinnedDisabled.className = "jhs-btn jhs-btn--secondary jhs-btn--sm";
+        pinnedDisabled.setAttribute("aria-pressed", "true");
+        pinnedDisabled.disabled = true;
+        pickerWrap.append(pinnedDisabled);
+        expect(pinnedDisabled.matches(selectedRule.selector)).toBe(true);
+
+        const loggerWrap = document.createElement("div");
+        loggerWrap.className = "console-logger-container";
+        const loggerFilter = document.createElement("button");
+        loggerFilter.type = "button";
+        loggerFilter.className = "jhs-btn console-logger-filter active";
+        loggerWrap.append(loggerFilter);
+        expect(loggerFilter.matches(selectedRule.selector)).toBe(false);
+
+        const btnActive = findDecl(webRules, (r) => r.selector.includes(".jhs-btn") && r.selector.includes(":active"));
+        expect(btnActive).toContain("box-shadow: inset 0 0 0 1px currentColor");
+        expect(btnActive).toContain("border-color: currentColor");
+
+        const disabledIdx = webRules.findIndex((r) => r.selector.includes('.jhs-btn') && r.selector.includes(':is(:disabled,[aria-disabled="true"])'));
+        const busyIdx = webRules.findIndex((r) => r.selector.includes('.jhs-btn') && r.selector.includes('[aria-busy="true"]') && !r.selector.includes(":disabled"));
+        const busyDisabledIdx = webRules.findIndex((r) => r.selector.includes('.jhs-btn') && r.selector.includes('[aria-busy="true"]:disabled'));
+        expect(disabledIdx).toBeGreaterThanOrEqual(0);
+        expect(pinnedDisabled.matches(webRules[disabledIdx].selector)).toBe(true);
+        expect(webRules[disabledIdx].declarations.join("; ")).toContain("cursor: not-allowed");
+        expect(busyIdx).toBeGreaterThan(disabledIdx);
+        expect(busyDisabledIdx).toBeGreaterThan(disabledIdx);
+        expect(webRules[busyIdx].selector).toContain(HOST_BUTTON_RESET_GUARD);
+        expect(webRules[busyDisabledIdx].selector).toContain(HOST_BUTTON_RESET_GUARD);
+        expect(webRules[busyIdx].declarations.join("; ")).toContain("cursor: progress");
+        expect(webRules[busyDisabledIdx].declarations.join("; ")).toContain("cursor: progress");
+
+        const toastActive = findDecl(feedbackRules, (r) => r.selector.includes(".toast-close:active"));
+        expect(toastActive).toContain("box-shadow:inset 0 0 0 1px currentColor");
+        expect(toastActive).toContain("background:var(--jhs-surface-hover)");
+    });
+
+    it("uses div headers with --header styling, no hover rule, and clean SVG icon slots in context menus", async () => {
+        buildModernToolbarDom();
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const ctrl = createOne115ContextMenuController({
+            hostAdapter,
+            getSettings: () => ({
+                enable115WebContextMenu: true,
+                enable115WebMenuMove: true,
+                enable115WebMenuOrganize: true,
+                enable115WebMenuSmartActor: true,
+                enable115WebMenuRename: true,
+                enable115WebMenuSubtitle: true,
+                enable115WebMenuCover: true,
+                enable115WebMenuJump: true,
+                enable115WebMenuActions: true,
+            }),
+            onAction: vi.fn(),
+            buildJumpItems: () => [{ id: "javdb", label: "JavDB", url: "https://javdb.com/search?q=ABC-123" }],
+            doc: document,
+            win: window,
+        });
+        ctrl.start();
+
+        const menu = appendModernContextMenu();
+        await Promise.resolve();
+
+        // Group headers are <div> with --header class and no button hover rule matches them.
+        const headers = [...menu.querySelectorAll(".jhs-115-menu-item--header")];
+        expect(headers.length).toBe(3);
+        for (const header of headers) {
+            expect(header.tagName).toBe("DIV");
+            expect(header.classList.contains("jhs-115-menu-item")).toBe(true);
+        }
+
+        const webRules = parseCssRules(ONE115_WEB_STYLES);
+        const headerRule = webRules.find((r) => r.selector === ".jhs-115-menu-item.jhs-115-menu-item--header");
+        expect(headerRule).toBeDefined();
+        const headerDecl = headerRule.declarations.join("; ");
+        for (const expected of [
+            "box-sizing: border-box",
+            "display: flex",
+            "align-items: center",
+            "width: 100%",
+            "padding: var(--jhs-space-1) var(--jhs-space-3)",
+            "color: var(--jhs-text-muted)",
+            "font-family: var(--jhs-font)",
+            "font-size: var(--jhs-font-size-sm)",
+            "text-align: left",
+            "cursor: default",
+        ]) {
+            expect(headerDecl).toContain(expected);
+        }
+        const hoverMatchingHeader = webRules.filter((r) => r.selector.includes(":hover") && headers[0].matches(stripDynamicPseudoClasses(r.selector)));
+        expect(hoverMatchingHeader).toEqual([]);
+
+        // Menu buttons keep exact textContent and clean SVG icon slots.
+        const expectedIcons = [
+            ["move", "list", "移动并合并"],
+            ["organize", "inbox", "按模板整理"],
+            ["smartActor", "user-round", "智能演员归档"],
+            ["rename", "pencil", "规范改名对比"],
+            ["subtitle", "captions", "传字幕"],
+            ["cover", "image", "传伴生封面"],
+            ["jump:javdb", "arrow-up-right", "JavDB"],
+            ["trailer", "play", "预告片"],
+            ["screenshots", "scan-search", "预览图"],
+        ];
+        for (const [menuId, iconName, label] of expectedIcons) {
+            const btn = menu.querySelector(`[data-jhs-menu-id="${menuId}"]`);
+            expect(btn).not.toBeNull();
+            const iconSlot = btn.querySelector(".jhs-115-menu-item__icon");
+            expect(iconSlot).not.toBeNull();
+            expect(iconSlot.textContent).toBe("");
+            const svg = iconSlot.querySelector("svg");
+            expect(svg).not.toBeNull();
+            expect(svg.getAttribute("data-jhs-icon")).toBe(iconName);
+            expect(svg.textContent).toBe("");
+            expect(btn.textContent).toBe(label);
+        }
+
+        // Unknown icon key falls back to an empty icon slot without throwing.
+        expect(() => {
+            const fallback = createMenuIconSlot(document, "nonexistent-icon-key");
+            expect(fallback.className).toBe("jhs-115-menu-item__icon");
+            expect(fallback.textContent).toBe("");
+            expect(fallback.children.length).toBe(0);
+        }).not.toThrow();
+
+        ctrl.destroy();
+    });
+
+    it("wires switch/checkbox input classes, row heights, and 320x640 OwnedPopover limits", () => {
+        buildModernToolbarDom();
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "standard", enable115WebContextMenu: true });
+        const hostAdapter = createOne115HostAdapter(document, window);
+        const popover = createOne115QuickSettingsPopover({
+            hostAdapter,
+            settingsBridge: bridge,
+            openInTab: vi.fn(),
+            mainSiteUrl: "https://javdb.com/",
+            doc: document,
+            win: window,
+        });
+        popover.start();
+
+        const trigger = document.querySelector("[data-jhs-115-quick-trigger]");
+        trigger.click();
+        const panel = document.querySelector("[data-jhs-115-quick-popover]");
+        expect(panel.style.minWidth).toBe("320px");
+        expect(panel.style.maxWidth).toBe("320px");
+        expect(panel.style.maxHeight).toBe("640px");
+        expect(ONE115_WEB_POPOVER_STYLES).not.toContain("max-height: 75vh");
+
+        const topSwitch = panel.querySelector('label.jhs-115-popover__row > input[data-setting-key="enable115WebContextMenu"]');
+        expect(topSwitch).not.toBeNull();
+        expect(topSwitch.className).toBe("jhs-switch mini-switch");
+        expect(topSwitch.getAttribute("role")).toBe("switch");
+
+        const compactCheck = panel.querySelector('label.jhs-115-popover__check > input[data-setting-key="enable115WebMenuMove"]');
+        expect(compactCheck).not.toBeNull();
+        expect(compactCheck.className).toBe("jhs-checkbox");
+
+        const popoverRules = parseCssRules(ONE115_WEB_POPOVER_STYLES);
+        const topbarBase = popoverRules.find((r) => r.selector === `.jhs-115-topbar-btn${HOST_BUTTON_RESET_GUARD}`);
+        expect(topbarBase).toBeDefined();
+        const topbarDecl = topbarBase.declarations.join("; ");
+        expect(topbarDecl).toContain("height: 32px");
+        expect(topbarDecl).toContain("min-height: 32px");
+        expect(popoverRules.some((r) => r.selector === `.jhs-115-topbar-btn:hover${HOST_BUTTON_RESET_GUARD}`)).toBe(true);
+        expect(popoverRules.some((r) => r.selector === `.jhs-115-topbar-btn:focus-visible${HOST_BUTTON_RESET_GUARD}`)).toBe(true);
+
+        const linkBtnBase = popoverRules.find((r) => r.selector === `.jhs-owned-popover .jhs-115-popover__link-btn${HOST_BUTTON_RESET_GUARD}`);
+        expect(linkBtnBase).toBeDefined();
+        const linkBtnDecl = linkBtnBase.declarations.join("; ");
+        expect(linkBtnDecl).toContain("display: inline-flex");
+        expect(linkBtnDecl).toContain("justify-content: center");
+        expect(linkBtnDecl).toContain("min-height: 32px");
+        expect(linkBtnDecl).toContain("text-align: center");
+        expect(popoverRules.some((r) => r.selector === `.jhs-owned-popover .jhs-115-popover__link-btn:hover${HOST_BUTTON_RESET_GUARD}`)).toBe(true);
+        expect(popoverRules.some((r) => r.selector === `.jhs-owned-popover .jhs-115-popover__link-btn:focus-visible${HOST_BUTTON_RESET_GUARD}`)).toBe(true);
+
+        expect(ONE115_WEB_POPOVER_STYLES).toContain(
+            ".jhs-owned-popover.jhs-115-popover label:is(.jhs-115-popover__row, .jhs-115-popover__check):has(> :is(.jhs-switch, .mini-switch, .jhs-checkbox))",
+        );
+        expect(ONE115_WEB_POPOVER_STYLES).toContain("min-height: 26px;");
+        expect(ONE115_WEB_POPOVER_STYLES).toContain("min-height: 28px;");
+
+        popover.destroy();
     });
 });
