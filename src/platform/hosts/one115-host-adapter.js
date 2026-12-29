@@ -62,9 +62,19 @@ function findTopBarTarget(doc) {
     const toolbar = doc.querySelector(MODERN_TOOLBAR_SELECTOR);
     if (toolbar) {
         const uploadTrigger = toolbar.querySelector('button[data-netdisk-upload-trigger="true"]');
-        const leftGroup = uploadTrigger?.parentElement && toolbar.contains(uploadTrigger.parentElement)
-            ? uploadTrigger.parentElement
-            : toolbar.querySelector(":scope > div");
+        if (uploadTrigger) {
+            if (uploadTrigger.parentElement === toolbar) {
+                return { container: toolbar, before: null };
+            }
+            let candidate = uploadTrigger.parentElement;
+            while (candidate && candidate.parentElement && candidate.parentElement !== toolbar) {
+                candidate = candidate.parentElement;
+            }
+            if (candidate && candidate.parentElement === toolbar) {
+                return { container: candidate, before: null };
+            }
+        }
+        const leftGroup = toolbar.querySelector(":scope > div");
         if (leftGroup) return { container: leftGroup, before: null };
         const viewToggle = toolbar.querySelector('button[data-netdisk-view="list"], button[data-netdisk-view="grid"]');
         if (viewToggle?.parentElement) return { container: viewToggle.parentElement, before: viewToggle };

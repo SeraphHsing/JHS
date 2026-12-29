@@ -248,6 +248,59 @@ describe("One115HostAdapter", () => {
         expect(document.getElementById("jhs-entry")).toBeNull();
     });
 
+    it("mounts top bar entry in the horizontal button group when upload trigger is wrapped in a relative container", () => {
+        document.body.innerHTML = `
+            <div data-netdisk-toolbar="true" class="flex items-center justify-between w-full pl-6 pr-5">
+                <div class="flex items-center space-x-2.5" data-test-toolbar-left="true">
+                    <div class="relative" data-test-upload-wrapper="true">
+                        <input type="file" class="hidden" multiple>
+                        <button data-netdisk-upload-trigger="true" type="button">上传</button>
+                        <input type="file" class="hidden" accept=".torrent">
+                    </div>
+                    <div class="relative" data-test-create-wrapper="true">
+                        <button type="button">+ 新建</button>
+                    </div>
+                </div>
+                <div class="flex items-center space-x-2.5" data-test-toolbar-right="true">
+                    <button data-netdisk-view="list" type="button"></button>
+                </div>
+            </div>
+        `;
+        const adapter = new One115HostAdapter(document, createWindowStub());
+        const btn = document.createElement("button");
+        btn.id = "jhs-nested-entry";
+        const cleanup = adapter.mountTopBarEntry(btn);
+
+        const leftGroup = document.querySelector("[data-test-toolbar-left]");
+        const uploadWrapper = document.querySelector("[data-test-upload-wrapper]");
+        expect(btn.parentElement).toBe(leftGroup);
+        expect(leftGroup?.contains(btn)).toBe(true);
+        expect(uploadWrapper?.contains(btn)).toBe(false);
+        expect(btn.closest(".relative")).toBeNull();
+        cleanup();
+        expect(document.getElementById("jhs-nested-entry")).toBeNull();
+    });
+
+    it("mounts top bar entry directly on toolbar when upload trigger is a direct child alongside other divs", () => {
+        document.body.innerHTML = `
+            <div data-netdisk-toolbar="true">
+                <button data-netdisk-upload-trigger="true" type="button">上传</button>
+                <div data-test-sibling-div="true"><span>其他控件</span></div>
+            </div>
+        `;
+        const adapter = new One115HostAdapter(document, createWindowStub());
+        const btn = document.createElement("button");
+        btn.id = "jhs-direct-entry";
+        const cleanup = adapter.mountTopBarEntry(btn);
+
+        const toolbar = document.querySelector('[data-netdisk-toolbar="true"]');
+        const siblingDiv = document.querySelector("[data-test-sibling-div]");
+        expect(btn.parentElement).toBe(toolbar);
+        expect(siblingDiv?.contains(btn)).toBe(false);
+        cleanup();
+        expect(document.getElementById("jhs-direct-entry")).toBeNull();
+    });
+
     it("distinguishes context menu button[data-menu-action] from hover bar div[data-menu-action]", () => {
         document.body.innerHTML = buildModernSpaHtml({
             rows: [{ fileId: "200002", name: "SSIS-001.mp4", isFolder: false }],
