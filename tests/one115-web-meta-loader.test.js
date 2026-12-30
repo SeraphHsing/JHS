@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JhsError } from "../src/core/jhs-error.js";
+import { LifecycleScope } from "../src/core/lifecycle-scope.js";
 import { createObjectUrlPool } from "../src/core/object-url-pool.js";
+import { CacheService } from "../src/services/cache-service.js";
+import { DiagnosticsService } from "../src/services/diagnostics-service.js";
+import { ExternalUrlPolicy } from "../src/services/external-url-policy.js";
+import { HttpService } from "../src/services/http-service.js";
 import {
     ONE115_PUBLIC_META_CACHE_KEY,
     ONE115_PUBLIC_META_MISS_TTL_MS,
@@ -745,5 +750,208 @@ describe("one115-web public-meta-loader pool, rate limit and cover fallback", ()
         expect(loggedText).not.toContain("secret123");
         expect(loggedText).not.toContain("secret-query");
         expect(loggedText).not.toContain("?");
+    });
+
+    it("works with real HttpService cacheScope=public for loadMetadata and resolveCoverFallback without leaking consumers", async () => {
+        const diagnostics = new DiagnosticsService();
+        const cache = new CacheService({ diagnostics });
+        const portRequest = vi.fn(async (opts) => {
+            if (opts.url.includes("javbus.com")) {
+                return {
+                    status: 200,
+                    finalUrl: opts.url,
+                    responseHeaders: "Content-Type: application/json",
+                    data: { title: "Public Bus Title" },
+                };
+            }
+            return {
+                status: 200,
+                finalUrl: opts.url,
+                responseHeaders: "Content-Type: application/json",
+                data: { coverUrl: "https://c0.jdbstatic.com/covers/real-fb.jpg" },
+            };
+        });
+        const http = new HttpService({ request: portRequest }, new ExternalUrlPolicy(), { diagnostics, cache });
+        const requestPublic = (providerId, url, scope) => http.request({
+            method: "GET",
+            providerId,
+            url,
+            cacheScope: "public",
+            ttlMs: 60_000,
+            retryCount: 0,
+            urlPolicy: { trustClass: "builtin-public", hosts: ["www.javbus.com", "javdb.com"] },
+        }, scope);
+
+        const storage = createMemoryStorage();
+        const consumerScope = new LifecycleScope("test:public-meta");
+        const loader = createOne115PublicMetaLoader({
+            storage,
+            minIntervalMs: 0,
+            sources: {
+                javbus: async (code, opts) => {
+                    const res = await requestPublic("javbus", `https://www.javbus.com/${code}`, opts?.scope);
+                    return { source: "javbus", code, title: res.data.title };
+                },
+                javdb: async (code, opts) => {
+                    const res = await requestPublic("javdb", `https://javdb.com/v/${code}`, opts?.scope);
+                    return { source: "javdb", code, coverUrl: res.data.coverUrl };
+                },
+            },
+        });
+
+        const metaResult = await loader.loadMetadata("REAL-001", { scope: consumerScope });
+        expect(metaResult).toEqual({
+            source: "javbus",
+            meta: { code: "REAL-001", title: "Public Bus Title" },
+            status: "ok",
+        });
+
+        const fallbackResult = await loader.resolveCoverFallback("REAL-001", { currentSource: "javbus", scope: consumerScope });
+        expect(fallbackResult).toEqual({
+            ok: true,
+            coverUrl: "https://c0.jdbstatic.com/covers/real-fb.jpg",
+        });
+        expect(portRequest).toHaveBeenCalledTimes(2);
+        expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0, underlyingRequests: 0 });
+        consumerScope.dispose();
+    });
+
+    it("isolates single-consumer cancel and aborts real HttpService consumer when all consumers cancel", async () => {
+        const diagnostics = new DiagnosticsService();
+        const cache = new CacheService({ diagnostics });
+        const pendingRequests = [];
+        const portRequest = vi.fn((opts) => {
+            const d = createDeferred();
+            pendingRequests.push({ opts, deferred: d });
+            return d.promise;
+        });
+        const http = new HttpService({ request: portRequest }, new ExternalUrlPolicy(), { diagnostics, cache });
+        const requestPublic = (code, scope) => http.request({
+            method: "GET",
+            providerId: "javbus",
+            url: `https://www.javbus.com/${code}`,
+            cacheScope: "public",
+            ttlMs: 60_000,
+            retryCount: 0,
+            urlPolicy: { trustClass: "builtin-public", hosts: ["www.javbus.com"] },
+        }, scope);
+
+        const observedScopes = [];
+        const loader = createOne115PublicMetaLoader({
+            storage: createMemoryStorage(),
+            minIntervalMs: 0,
+            sources: {
+                javbus: async (code, opts) => {
+                    observedScopes.push(opts?.scope);
+                    const res = await requestPublic(code, opts?.scope);
+                    return { source: "javbus", code, title: res.data.title };
+                },
+            },
+        });
+
+        // Partial abort keeps shared LifecycleScope and underlying HttpService request alive
+        const scopeA = new LifecycleScope("test:consumer-a");
+        const scopeB = new LifecycleScope("test:consumer-b");
+        const pA = loader.loadMetadata("REAL-DUP-1", { scope: scopeA });
+        const pB = loader.loadMetadata("REAL-DUP-1", { scope: scopeB });
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(1));
+        expect(observedScopes[0]).toBeInstanceOf(LifecycleScope);
+
+        scopeA.dispose();
+        await expect(pA).rejects.toMatchObject({ name: "AbortError" });
+        expect(pendingRequests[0].opts.signal.aborted).toBe(false);
+        expect(observedScopes[0].disposed).toBe(false);
+
+        pendingRequests[0].deferred.resolve({
+            status: 200,
+            finalUrl: pendingRequests[0].opts.url,
+            responseHeaders: "Content-Type: application/json",
+            data: { title: "Survived Title" },
+        });
+        expect(await pB).toEqual({
+            source: "javbus",
+            meta: { code: "REAL-DUP-1", title: "Survived Title" },
+            status: "ok",
+        });
+        expect(observedScopes[0].disposed).toBe(true);
+        expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0, underlyingRequests: 0 });
+        scopeB.dispose();
+
+        // Cancelling all consumers immediately aborts underlying HttpService request via ownRequestConsumer
+        const scopeC = new LifecycleScope("test:consumer-c");
+        const scopeD = new LifecycleScope("test:consumer-d");
+        const pC = loader.loadMetadata("REAL-DUP-2", { scope: scopeC });
+        const pD = loader.loadMetadata("REAL-DUP-2", { scope: scopeD });
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+
+        scopeC.dispose();
+        await expect(pC).rejects.toMatchObject({ name: "AbortError" });
+        expect(pendingRequests[1].opts.signal.aborted).toBe(false);
+
+        scopeD.dispose();
+        await expect(pD).rejects.toMatchObject({ name: "AbortError" });
+        expect(pendingRequests[1].opts.signal.aborted).toBe(true);
+        expect(observedScopes[1].disposed).toBe(true);
+        expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0 });
+
+        pendingRequests[1].deferred.reject(createAbortError());
+        await vi.waitFor(() => expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0, underlyingRequests: 0 }));
+
+        // Subsequent retry runs cleanly without stale inFlight entry
+        const pRetry = loader.loadMetadata("REAL-DUP-2");
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(3));
+        pendingRequests[2].deferred.resolve({
+            status: 200,
+            finalUrl: pendingRequests[2].opts.url,
+            responseHeaders: "Content-Type: application/json",
+            data: { title: "Fresh Retry Title" },
+        });
+        expect(await pRetry).toEqual({
+            source: "javbus",
+            meta: { code: "REAL-DUP-2", title: "Fresh Retry Title" },
+            status: "ok",
+        });
+        expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0, underlyingRequests: 0 });
+    });
+
+    it("triggers onRateLimited and skips 5m negative cache on real HttpService 429 response", async () => {
+        const diagnostics = new DiagnosticsService();
+        const cache = new CacheService({ diagnostics });
+        const onRateLimited = vi.fn();
+        const portRequest = vi.fn(async (opts) => ({
+            status: 429,
+            finalUrl: opts.url,
+            responseHeaders: "Content-Type: text/plain\r\nRetry-After: 15",
+            data: "Too Many Requests",
+        }));
+        const http = new HttpService({ request: portRequest }, new ExternalUrlPolicy(), { diagnostics, cache });
+        const storage = createMemoryStorage();
+        const loader = createOne115PublicMetaLoader({
+            storage,
+            onRateLimited,
+            minIntervalMs: 0,
+            sources: {
+                javbus: async (code, opts) => {
+                    await http.request({
+                        method: "GET",
+                        providerId: "javbus",
+                        url: `https://www.javbus.com/${code}`,
+                        cacheScope: "public",
+                        ttlMs: 60_000,
+                        retryCount: 0,
+                        urlPolicy: { trustClass: "builtin-public", hosts: ["www.javbus.com"] },
+                    }, opts?.scope);
+                    return null;
+                },
+                javdb: vi.fn(async () => null),
+            },
+        });
+
+        const res = await loader.loadMetadata("REAL-429");
+        expect(res).toEqual({ source: "none", meta: null, status: "rate_limited" });
+        expect(onRateLimited).toHaveBeenCalledTimes(1);
+        expect(onRateLimited).toHaveBeenCalledWith({ domain: "www.javbus.com", remainingSeconds: 15 });
+        expect(storage.setValue).not.toHaveBeenCalled();
+        expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0, underlyingRequests: 0 });
     });
 });

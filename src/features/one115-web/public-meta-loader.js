@@ -1,7 +1,8 @@
 // @ts-check
 
 import { createObjectUrlPool } from "../../core/object-url-pool.js";
-import { isAbortError, throwIfAborted } from "../../core/jhs-error.js";
+import { isAbortError } from "../../core/jhs-error.js";
+import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { buildPublicImageHeaders, isJavBusImageHost } from "../../core/public-image-request.js";
 import { isPlainObject } from "../../core/serialized-data.js";
 
@@ -503,7 +504,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
     const now = deps.now ?? (() => Date.now());
     const logger = deps.logger ?? null;
     const pool = createRequestPool(maxConcurrency, minIntervalMs);
-    /** @type {Map<string, { promise: Promise<any>, controller: AbortController, activeConsumers: number, settled: boolean }>} */
+    /** @type {Map<string, { promise: Promise<any>, scope: LifecycleScope, activeConsumers: number, settled: boolean }>} */
     const inFlight = new Map();
     /** @type {Map<string, number>} */
     const rateLimitNotifiedUntil = new Map();
@@ -600,7 +601,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
      * Share one pooled task across concurrent callers while isolating per-consumer AbortSignal cancellation.
      * @template T
      * @param {string | null} key
-     * @param {(sharedScope: { signal: AbortSignal, assertActive: () => void }) => Promise<T>} task
+     * @param {(sharedScope: LifecycleScope) => Promise<T>} task
      * @param {any} consumerScope
      * @returns {Promise<T>}
      */
@@ -616,27 +617,24 @@ export function createOne115PublicMetaLoader(deps = {}) {
         }
 
         const existing = key ? inFlight.get(key) : undefined;
-        /** @type {{ promise: Promise<T>, controller: AbortController, activeConsumers: number, settled: boolean }} */
+        /** @type {{ promise: Promise<T>, scope: LifecycleScope, activeConsumers: number, settled: boolean }} */
         let entry;
         if (existing && !existing.settled) {
             entry = existing;
             entry.activeConsumers += 1;
         } else {
-            const controller = new AbortController();
-            const sharedScope = {
-                signal: controller.signal,
-                assertActive: () => throwIfAborted(controller.signal),
-            };
+            const sharedScope = new LifecycleScope("one115-web:meta-dedupe");
             entry = {
                 promise: /** @type {Promise<T>} */ (/** @type {unknown} */ (null)),
-                controller,
+                scope: sharedScope,
                 activeConsumers: 1,
                 settled: false,
             };
             if (key) inFlight.set(key, entry);
-            entry.promise = pool.enqueue(() => task(sharedScope), controller.signal).finally(() => {
+            entry.promise = pool.enqueue(() => task(sharedScope), sharedScope.signal).finally(() => {
                 entry.settled = true;
                 if (key && inFlight.get(key) === entry) inFlight.delete(key);
+                sharedScope.dispose();
             });
         }
 
@@ -658,7 +656,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
                     // Only abort the shared request once no active consumer remains.
                     if (entry.activeConsumers <= 0 && !entry.settled) {
                         if (key && inFlight.get(key) === entry) inFlight.delete(key);
-                        entry.controller.abort(toAbortError(consumerSignal));
+                        entry.scope.dispose();
                     }
                     reject(toAbortError(consumerSignal));
                 };
