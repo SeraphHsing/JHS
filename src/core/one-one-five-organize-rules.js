@@ -1553,3 +1553,201 @@ export function plan115OrganizeTree(tree, options = {}) {
         renames,
     });
 }
+
+const AUTO_LOOKUP_VIDEO_EXT_SET = new Set(ONE115_VIDEO_EXTENSIONS);
+const AUTO_LOOKUP_EXCLUDED_PREFIXES = new Set([...NON_CODE_PREFIXES, "HDR", "HDR10"]);
+const AUTO_LOOKUP_FC2_PATTERNS = Object.freeze([
+    /FC2[-_\s.]*PPV[-_\s.]*(\d{4,9})(?=$|[^0-9])/i,
+    /FC2PPV[-_\s.]*(\d{4,9})(?=$|[^0-9])/i,
+    /FC2[-_\s.]*(\d{4,9})(?=$|[^0-9])/i,
+    /(?<![A-Z0-9])PPV[-_\s.]*(\d{5,9})(?=$|[^0-9])/i,
+]);
+const AUTO_LOOKUP_PREFIXED_FC2_PATTERN = /[A-Za-z0-9]-FC2[-_\s.]*(?:PPV[-_\s.]*)?\d{4,9}(?=$|[^0-9])/i;
+const AUTO_LOOKUP_HYPHEN_SEMVER_PATTERN = /(?<![A-Za-z0-9])[A-Za-z0-9]{1,32}-\d{1,6}(?:\.\d{1,3}(?=$|[^A-Za-z0-9])|\.\d{1,3}\.\d{1,3}(?=$|[^A-Za-z0-9]))/;
+const AUTO_LOOKUP_CHAINED_DIGITS_PATTERN = /(?<![A-Za-z0-9])[A-Za-z0-9]{1,32}-\d{1,6}-\d{1,6}-\d{1,6}(?=$|[^A-Za-z0-9])/g;
+const AUTO_LOOKUP_BRANDED_SIX_DIGIT_CHAIN_PATTERN = /^(?:1PON(?:DO)?|CARIB(?:BEANCOM)?|PACO(?:PACOMAMA)?|10MU(?:SUME)?|HEYDOUGA)-(?:\d{6}-\d{2,4}-(?:19\d{2}|20\d{2})|(?:19\d{2}|20\d{2})-\d{6}-\d{2,4})$/i;
+const AUTO_LOOKUP_YEAR_TOKEN_PATTERN = /(?:^|[^0-9])(?:19\d{2}|20\d{2})(?=$|[^0-9])/;
+const AUTO_LOOKUP_MULTI_WORD_TITLE_YEAR_PATTERN = /(?<![A-Za-z0-9])[A-Za-z]{2,}(?:[._\s]+[A-Za-z]{2,}){1,24}[._\s]+(?:19\d{2}|20\d{2})(?:\(\d+\))?(?=$|[-_.\s\[(\u3010\uff08])/;
+const AUTO_LOOKUP_MEDIA_TECH_PATTERN_SOURCE = [
+    "2160P|1440P|1080[PI]|720[PI]|480[PI]|[48]K|UHD|FHD|HD|SD|60FPS|120FPS",
+    "HDR10(?:\\+?PLUS|\\+)?|HDRIP|HDR|DV|DOLBY|HLG|10-?BIT",
+    "BLURAY|BDREMUX|BDRIP|BRRIP|REMUX|HDTV|WEB-?DL|WEBRIP|WEB|DVDRIP|DVD|BD|ISO|HDCAM|HDTC|CAM|TS|M2TS",
+    "MP4|MKV|AVI|MOV|FLV|WMV|M4V|RMVB|WEBM|MPE?G",
+    "HEVC|AVC|AV1|VP9|XVID|DIVX|H\\.?26[45]|X26[45]",
+    "TRUEHD|ATMOS|DTS(?:-?HD|X|:X)?|DD\\+(?:\\d(?:\\.\\d)?)?|DDP?\\d?(?:\\.\\d)?|EAC3|AC3|AAC\\d?(?:\\.\\d)?|FLAC|LPCM",
+    "S\\d{1,2}E\\d{1,3}",
+].join("|");
+const AUTO_LOOKUP_WORD_YEAR_TECH_PATTERN = new RegExp(
+    `(?<![A-Za-z0-9])[A-Za-z]{2,}[._\\s]+(?:19\\d{2}|20\\d{2})(?:[._\\s]*[\\[(\\u3010\\uff08]|[._\\s]+)(?:${AUTO_LOOKUP_MEDIA_TECH_PATTERN_SOURCE})(?=$|[^A-Za-z0-9])`,
+    "i",
+);
+const AUTO_LOOKUP_SINGLE_DOT_TITLE_YEAR_PATTERN = /(?<![A-Za-z0-9])[A-Za-z]{2,}\.(?:19\d{2}|20\d{2})(?:\(\d+\))?(?=$|[-_.\s\[(\u3010\uff08])/;
+const AUTO_LOOKUP_LEADING_HYPHEN_CODE_PATTERN = /^(?:(\d{1,4})([A-Z]{2,10})|([A-Z]{2,12}))-(\d{2,7})(?=$|[-_.\s\[(\u3010\uff08])/;
+const AUTO_LOOKUP_SIX_DIGIT_TAIL_PATTERN = /^[-_\s.]\d{2,4}(?=$|[^A-Za-z0-9])/;
+const AUTO_LOOKUP_YEAR_SIX_DIGIT_TAIL_PATTERN = /^[-_\s.]\d{6}[-_\s.]\d{2,4}(?=$|[^A-Za-z0-9])/;
+const AUTO_LOOKUP_CHAINED_NUMERIC_TAIL_PATTERN = /^-\d+(?:-\d+)+(?=$|[^A-Za-z0-9])/;
+const AUTO_LOOKUP_RESOLUTION_TAIL_PATTERN = /^(?:P|I|FPS)/i;
+
+/** @param {string} numPrefix @param {string} prefix @param {string} digits @param {string} text @param {number} matchIndex @param {number} matchLength @returns {boolean} */
+function isAutoLookupPseudoCode(numPrefix, prefix, digits, text, matchIndex, matchLength) {
+    if (!prefix || AUTO_LOOKUP_EXCLUDED_PREFIXES.has(prefix)) return true;
+    if (numPrefix && numPrefix.length === 1 && SINGLE_DIGIT_PSEUDO_PREFIX.test(prefix)) return true;
+    if (numPrefix && numPrefix.length === 1 && /^[KD][XH]$/.test(prefix) && (digits === "264" || digits === "265")) return true;
+    const tail = text.slice(matchIndex + matchLength, matchIndex + matchLength + 3);
+    if (RESOLUTION_NUMBERS.has(String(Number(digits))) && AUTO_LOOKUP_RESOLUTION_TAIL_PATTERN.test(tail)) return true;
+    const before = text.slice(0, matchIndex);
+    const after = text.slice(matchIndex + matchLength);
+    if (/[A-Z0-9]-\s*$/.test(before) && AUTO_LOOKUP_CHAINED_NUMERIC_TAIL_PATTERN.test(after)) return true;
+    return false;
+}
+
+/** @param {string} cleaned @returns {boolean} */
+function hasDisallowedChainedDigits(cleaned) {
+    for (const match of cleaned.matchAll(AUTO_LOOKUP_CHAINED_DIGITS_PATTERN)) {
+        if (!AUTO_LOOKUP_BRANDED_SIX_DIGIT_CHAIN_PATTERN.test(match[0])) return true;
+    }
+    return false;
+}
+
+/** @param {unknown} fileName @param {boolean} isFolder @returns {string} */
+function splitAutoLookupStem(fileName, isFolder) {
+    const raw = normalizeTextForParse(String(fileName ?? "")).trim();
+    if (!raw) return "";
+    if (isFolder) return raw;
+    const dotIndex = raw.lastIndexOf(".");
+    if (dotIndex <= 0 || dotIndex === raw.length - 1) return "";
+    const extLower = raw.slice(dotIndex + 1).toLowerCase();
+    if (!AUTO_LOOKUP_VIDEO_EXT_SET.has(extLower)) return "";
+    return raw.slice(0, dotIndex);
+}
+
+/** @param {string} prefix @returns {string} */
+function mapAutoLookupMgsPrefix(prefix) {
+    return Object.prototype.hasOwnProperty.call(ONE115_MGSTAGE_PREFIX_MAP, prefix)
+        ? ONE115_MGSTAGE_PREFIX_MAP[prefix]
+        : prefix;
+}
+
+/**
+ * Extract a high-precision normalized movie code for unattended automatic lookups
+ * (for example, 115.com list info cards). Normalizes full-width punctuation/extensions
+ * via `normalizeTextForParse`, requires a video extension for non-folder items, and
+ * rejects hyphenated software version chains, chained numeric ids, and title+year
+ * releases (dot, space, or underscore separated) without movie/release-group wordlists.
+ *
+ * Keeps `extractLocal115Code` untouched for rename, organize, matching, and manual flows.
+ *
+ * @param {unknown} fileName
+ * @param {{ isFolder?: boolean }} [options]
+ * @returns {string}
+ */
+export function extractAutoLookup115Code(fileName, options = {}) {
+    const isFolder = Boolean(options?.isFolder);
+    const stem = splitAutoLookupStem(fileName, isFolder);
+    if (!stem) return "";
+    const cleaned = strip115WatermarkNoise(normalizeTextForParse(stem));
+    if (!cleaned) return "";
+
+    // 1. 链式版本号与三段以上纯数字链整串拒收（置于所有早返回之前；仅豁免五大 6 位无码品牌带年份链）
+    if (AUTO_LOOKUP_HYPHEN_SEMVER_PATTERN.test(cleaned)) return "";
+    if (hasDisallowedChainedDigits(cleaned)) return "";
+
+    const upper = cleaned.toUpperCase();
+    const hasYearToken = AUTO_LOOKUP_YEAR_TOKEN_PATTERN.test(cleaned);
+
+    // 2. 行首明确连字符真番号豁免（先于标题+年份守卫；不截胡 6 位无码日期链及年份前置无码链；同步归一化裸 MGS 前缀）
+    const baseUpper = upper.replace(/^.*[/\\]/, "").trim();
+    const baseOffset = upper.length - baseUpper.length;
+    const leadingMatch = baseUpper.match(AUTO_LOOKUP_LEADING_HYPHEN_CODE_PATTERN);
+    if (leadingMatch) {
+        const numPrefix = leadingMatch[1] ?? "";
+        const prefix = leadingMatch[2] ?? leadingMatch[3] ?? "";
+        const digits = leadingMatch[4];
+        const afterLeading = baseUpper.slice((leadingMatch.index ?? 0) + leadingMatch[0].length);
+        const isPrefixedSixDigit = (digits.length === 6 && AUTO_LOOKUP_SIX_DIGIT_TAIL_PATTERN.test(afterLeading))
+            || (/^(?:19\d{2}|20\d{2})$/.test(digits) && AUTO_LOOKUP_YEAR_SIX_DIGIT_TAIL_PATTERN.test(afterLeading));
+        if (!isPrefixedSixDigit && !isAutoLookupPseudoCode(numPrefix, prefix, digits, upper, baseOffset + (leadingMatch.index ?? 0), leadingMatch[0].length)) {
+            const resolvedPrefix = numPrefix ? `${numPrefix}${prefix}` : mapAutoLookupMgsPrefix(prefix);
+            return `${resolvedPrefix}-${digits}`;
+        }
+    }
+
+    // 3. 多词标题+年份与单词+年份+媒体技术尾缀整串拒收（点/空格/下划线，先于 Western 及全部早返回）
+    if (hasYearToken && AUTO_LOOKUP_MULTI_WORD_TITLE_YEAR_PATTERN.test(cleaned)) return "";
+    if (hasYearToken && AUTO_LOOKUP_WORD_YEAR_TECH_PATTERN.test(cleaned)) return "";
+
+    // 4. 高可信欧美日期发行码（多词标题已在步骤 3 拦截，单词日期如 Brazzers.2024.05.09.mp4 正常放行）
+    const western = extractWesternReleaseCode(cleaned);
+    if (western) return western;
+
+    // 5. 单词点分隔 Title.Year 整串拒收（置于 Tokyo-Hot / FC2 / 6 位无码 / 带编号 MGS 之前）
+    if (hasYearToken && AUTO_LOOKUP_SINGLE_DOT_TITLE_YEAR_PATTERN.test(cleaned)) return "";
+
+    // 6. 其余高可信特例直通（阻断 ASCII 连字符前接伪 FC2 与无品牌 6 位日期链）
+    const tokyoHot = cleaned.match(/Tokyo[-_\s.]*Hot[-_\s.]*n?(\d{3,5})(?=$|[^0-9])/i);
+    if (tokyoHot) return `Tokyo-Hot-n${tokyoHot[1].padStart(4, "0")}`;
+
+    if (AUTO_LOOKUP_PREFIXED_FC2_PATTERN.test(cleaned)) return "";
+    for (const pattern of AUTO_LOOKUP_FC2_PATTERNS) {
+        const match = cleaned.match(pattern);
+        if (match) return `FC2-PPV-${match[1]}`;
+    }
+
+    const sixDigit = cleaned.match(/(?:^|[^0-9])(\d{6})[-_\s.](\d{2,4})(?=$|[^A-Za-z0-9])/);
+    if (sixDigit) {
+        const digitsStart = (sixDigit.index ?? 0) + sixDigit[0].indexOf(sixDigit[1]);
+        const beforeSixDigit = cleaned.slice(0, digitsStart);
+        if (/\b(?:1PON|1PONDO)\b|1PONDO|1PON/i.test(upper)) return `${sixDigit[1]}_${sixDigit[2]}-1Pondo`;
+        if (/\b(?:CARIB|CARIBBEANCOM)\b|CARIBBEANCOM|CARIB/i.test(upper)) return `${sixDigit[1]}-${sixDigit[2]}-Carib`;
+        if (/\b(?:PACO|PACOPACOMAMA)\b|PACOPACOMAMA|PACO/i.test(upper)) return `${sixDigit[1]}_${sixDigit[2]}-Paco`;
+        if (/\b(?:10MU|10MUSUME)\b|10MUSUME|10MU/i.test(upper)) return `${sixDigit[1]}_${sixDigit[2]}-10mu`;
+        if (/HEYDOUGA/i.test(upper)) return `${sixDigit[1]}-${sixDigit[2]}-Heydouga`;
+        if (/[A-Za-z][A-Za-z0-9]*-$/.test(beforeSixDigit)) return "";
+        return `${sixDigit[1]}-${sixDigit[2]}`;
+    }
+
+    // 7. 带数字前缀的 20 组 MGS 映射（禁 "."，统一经过伪代码守卫）
+    for (const [barePrefix, mappedPrefix] of Object.entries(ONE115_MGSTAGE_PREFIX_MAP)) {
+        if (mappedPrefix === barePrefix) continue;
+        const numberedMatch = upper.match(new RegExp(`(?<![A-Z0-9])${escapeRegex(mappedPrefix)}[-_\\s]*(\\d{2,6})(?=$|[^0-9])`));
+        if (numberedMatch) {
+            const digits = numberedMatch[1];
+            const numPart = mappedPrefix.match(/^(\d+)/)?.[1] ?? "";
+            if (!isAutoLookupPseudoCode(numPart, barePrefix, digits, upper, numberedMatch.index ?? 0, numberedMatch[0].length)) {
+                return `${mappedPrefix}-${digits}`;
+            }
+        }
+    }
+
+    // 8. 通用带数字前缀正则（严格禁用 "."）
+    const numericPrefixedPattern = /(?<![A-Z0-9])(\d{1,4})([A-Z]{2,10})[-_\s]*(\d{2,6})(?=$|[^0-9])/g;
+    for (const match of upper.matchAll(numericPrefixedPattern)) {
+        const numPrefix = match[1];
+        const prefix = match[2];
+        const digits = match[3];
+        if (isAutoLookupPseudoCode(numPrefix, prefix, digits, upper, match.index ?? 0, match[0].length)) continue;
+        return `${numPrefix}${prefix}-${digits}`;
+    }
+
+    // 9. 裸 MGS 别名（严格禁用 "."，统一经过伪代码守卫）
+    for (const [barePrefix, mappedPrefix] of Object.entries(ONE115_MGSTAGE_PREFIX_MAP)) {
+        const bareMatch = upper.match(new RegExp(`(?<![A-Z0-9])${escapeRegex(barePrefix)}[-_\\s]*(\\d{2,6})(?=$|[^0-9])`));
+        if (bareMatch) {
+            const digits = bareMatch[1];
+            if (!isAutoLookupPseudoCode("", barePrefix, digits, upper, bareMatch.index ?? 0, bareMatch[0].length)) {
+                return `${mappedPrefix}-${digits}`;
+            }
+        }
+    }
+
+    // 10. 通用番号正则（严格禁用 "."）
+    const genericPattern = /(?<![A-Z0-9])([A-Z]{2,12})[-_\s]*(\d{2,7})(?=$|[^0-9])/g;
+    for (const match of upper.matchAll(genericPattern)) {
+        const prefix = match[1];
+        const digits = match[2];
+        if (isAutoLookupPseudoCode("", prefix, digits, upper, match.index ?? 0, match[0].length)) continue;
+        return `${prefix}-${digits}`;
+    }
+
+    return "";
+}
