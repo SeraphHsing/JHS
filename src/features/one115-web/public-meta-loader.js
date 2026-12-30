@@ -1,17 +1,27 @@
 // @ts-check
 
 import { createObjectUrlPool } from "../../core/object-url-pool.js";
-import { isAbortError } from "../../core/jhs-error.js";
+import { isAbortError, throwIfAborted } from "../../core/jhs-error.js";
+import { buildPublicImageHeaders, isJavBusImageHost } from "../../core/public-image-request.js";
 import { isPlainObject } from "../../core/serialized-data.js";
 
 export const ONE115_PUBLIC_META_CACHE_KEY = "jhs_one15_public_meta_cache_v1";
 export const ONE115_PUBLIC_META_CACHE_VERSION = 1;
 export const ONE115_PUBLIC_META_HIT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ONE115_PUBLIC_META_MISS_TTL_MS = 5 * 60 * 1000;
+export const ONE115_PUBLIC_META_ACCESS_PERSIST_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_ONE115_PUBLIC_META_ENTRIES = 1500;
 export const MAX_PUBLIC_IMAGE_BYTES = 5 * 1024 * 1024;
 /** @type {readonly PublicMetaSourceId[]} */
 export const ALLOWED_PUBLIC_META_SOURCES = Object.freeze(["javbus", "javdb", "fc2"]);
+
+const DEFAULT_MAX_CONCURRENCY = 2;
+const DEFAULT_MIN_INTERVAL_MS = 400;
+const DEFAULT_RATE_LIMIT_NOTIFY_WINDOW_MS = 15 * 1000;
+const COVER_FALLBACK_HIT_TTL_MS = 30 * 60 * 1000;
+const COVER_FALLBACK_MISS_TTL_MS = 5 * 60 * 1000;
+const MAX_COVER_FALLBACK_ENTRIES = 500;
+const RATE_LIMITED_CODES = new Set(["RATE_LIMITED", "CIRCUIT_OPEN"]);
 
 const ALLOWED_SOURCE_SET = new Set(ALLOWED_PUBLIC_META_SOURCES);
 const PRIVATE_IPV4_PATTERNS = [
@@ -58,6 +68,140 @@ const FORBIDDEN_CACHE_FIELDS = new Set([
 /** @typedef {"javbus" | "javdb" | "fc2"} PublicMetaSourceId */
 /** @typedef {{ code: string, title?: string, titleZh?: string, coverUrl?: string, actors?: string[], date?: string, director?: string, duration?: string | number, maker?: string, publisher?: string, series?: string, tags?: string[], sampleImages?: Array<{url: string, thumbnail: string | null}>, stills?: string[] }} PublicMetaRecord */
 /** @typedef {{ version: number, entries: Record<string, { miss: boolean, source: PublicMetaSourceId, meta: PublicMetaRecord | null, updatedAt: number, lastAccessAt: number }> }} PublicMetaCachePayload */
+/** @typedef {"ok" | "not_found" | "rate_limited" | "error"} PublicMetaStatus */
+/** @typedef {{ ok: true, coverUrl: string } | { ok: false, reason: "skipped" | "rate-limited" | "not-found" | "error" }} CoverFallbackResult */
+
+/** @param {AbortSignal | undefined} signal @returns {Error} */
+function toAbortError(signal) {
+    if (signal?.reason instanceof Error) return signal.reason;
+    return new DOMException("The operation was aborted.", "AbortError");
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isRateLimitError(error) {
+    return Boolean(error && typeof error === "object" && RATE_LIMITED_CODES.has(/** @type {any} */ (error).code));
+}
+
+/** @param {unknown} error @param {string} fallbackDomain @returns {{ domain: string, remainingSeconds: number }} */
+function extractRateLimitPayload(error, fallbackDomain) {
+    const errObj = /** @type {any} */ (error);
+    const domain = String(errObj?.details?.domain || fallbackDomain || "").trim().toLowerCase() || "unknown";
+    const rawRemaining = Number(errObj?.details?.remainingSeconds);
+    const remainingSeconds = Number.isFinite(rawRemaining) && rawRemaining > 0 ? Math.ceil(rawRemaining) : 0;
+    return { domain, remainingSeconds };
+}
+
+/** @param {string} httpsUrl @returns {string} */
+function resolveImageProviderId(httpsUrl) {
+    try {
+        return isJavBusImageHost(new URL(httpsUrl).hostname) ? "javbus-image" : "public-image";
+    } catch {
+        return "public-image";
+    }
+}
+
+/** @param {unknown} error @returns {{ status: number, responseClass: string }} */
+function extractRedactedErrorMeta(error) {
+    const errObj = /** @type {any} */ (error);
+    const status = Number(errObj?.details?.status ?? errObj?.status) || 0;
+    const responseClass = String(
+        errObj?.details?.responseClass
+        || (errObj?.code ? String(errObj.code).toLowerCase() : "unknown"),
+    );
+    return { status, responseClass };
+}
+
+/** Create a bounded concurrency and minimum-start-interval queue honoring AbortSignal.
+ * @param {number} maxConcurrency
+ * @param {number} minIntervalMs
+ */
+function createRequestPool(maxConcurrency, minIntervalMs) {
+    let active = 0;
+    let lastStartAt = -Infinity;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timerId = null;
+    /** @type {Array<{ run: () => Promise<any>, signal?: AbortSignal, resolve: (value: any) => void, reject: (reason?: any) => void, onAbort?: () => void }>} */
+    const queue = [];
+
+    const clearTimer = () => {
+        if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+        }
+    };
+
+    const drain = () => {
+        while (active < maxConcurrency && queue.length > 0) {
+            const next = queue[0];
+            if (next.signal?.aborted) {
+                queue.shift();
+                if (next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
+                next.reject(toAbortError(next.signal));
+                continue;
+            }
+            const elapsed = Date.now() - lastStartAt;
+            const waitMs = lastStartAt === -Infinity ? 0 : Math.max(0, minIntervalMs - elapsed);
+            if (waitMs > 0) {
+                if (timerId === null) {
+                    timerId = setTimeout(() => {
+                        timerId = null;
+                        drain();
+                    }, waitMs);
+                }
+                break;
+            }
+            clearTimer();
+            queue.shift();
+            if (next.signal && next.onAbort) {
+                next.signal.removeEventListener("abort", next.onAbort);
+            }
+            active += 1;
+            lastStartAt = Date.now();
+            let resultPromise;
+            try {
+                resultPromise = Promise.resolve(next.run());
+            } catch (error) {
+                resultPromise = Promise.reject(error);
+            }
+            resultPromise.then(next.resolve, next.reject).finally(() => {
+                active -= 1;
+                drain();
+            });
+        }
+        if (queue.length === 0) clearTimer();
+    };
+
+    /**
+     * @template T
+     * @param {() => Promise<T>} run
+     * @param {AbortSignal | undefined} signal
+     * @returns {Promise<T>}
+     */
+    const enqueue = (run, signal) => {
+        if (signal?.aborted) {
+            return Promise.reject(toAbortError(signal));
+        }
+        return new Promise((resolve, reject) => {
+            /** @type {{ run: () => Promise<any>, signal?: AbortSignal, resolve: (value: any) => void, reject: (reason?: any) => void, onAbort?: () => void }} */
+            const item = { run, signal, resolve, reject };
+            if (signal) {
+                const onAbort = () => {
+                    const index = queue.indexOf(item);
+                    if (index !== -1) queue.splice(index, 1);
+                    signal.removeEventListener("abort", onAbort);
+                    reject(toAbortError(signal));
+                    drain();
+                };
+                item.onAbort = onAbort;
+                signal.addEventListener("abort", onAbort, { once: true });
+            }
+            queue.push(item);
+            drain();
+        });
+    };
+
+    return { enqueue };
+}
 
 /** @param {string} hostname @returns {boolean} */
 function isPrivateHost(hostname) {
@@ -334,6 +478,9 @@ function parseCachePayload(raw) {
  *   http?: { request: (options: Record<string, any>, scope?: any) => Promise<any> } | null,
  *   sources?: Partial<Record<PublicMetaSourceId, (code: string, options?: { scope?: any }) => Promise<Record<string, any> | null>>>,
  *   urlPool?: ReturnType<typeof createObjectUrlPool> | null,
+ *   maxConcurrency?: number,
+ *   minIntervalMs?: number,
+ *   onRateLimited?: ((payload: { domain: string, remainingSeconds: number }) => void) | null,
  *   now?: () => number,
  *   logger?: { warn?: (...args: unknown[]) => void, debug?: (...args: unknown[]) => void } | null,
  * }} [deps]
@@ -346,8 +493,22 @@ export function createOne115PublicMetaLoader(deps = {}) {
     const urlPool = deps.urlPool ?? createObjectUrlPool({
         onError: () => { /* Never let pool revoke errors crash rendering */ },
     });
+    const maxConcurrency = Number.isInteger(deps.maxConcurrency) && /** @type {number} */ (deps.maxConcurrency) >= 1
+        ? /** @type {number} */ (deps.maxConcurrency)
+        : DEFAULT_MAX_CONCURRENCY;
+    const minIntervalMs = Number.isFinite(deps.minIntervalMs) && /** @type {number} */ (deps.minIntervalMs) >= 0
+        ? /** @type {number} */ (deps.minIntervalMs)
+        : DEFAULT_MIN_INTERVAL_MS;
+    const onRateLimited = typeof deps.onRateLimited === "function" ? deps.onRateLimited : null;
     const now = deps.now ?? (() => Date.now());
     const logger = deps.logger ?? null;
+    const pool = createRequestPool(maxConcurrency, minIntervalMs);
+    /** @type {Map<string, { promise: Promise<any>, controller: AbortController, activeConsumers: number, settled: boolean }>} */
+    const inFlight = new Map();
+    /** @type {Map<string, number>} */
+    const rateLimitNotifiedUntil = new Map();
+    /** @type {Map<string, { ok: true, coverUrl: string, expiresAt: number } | { ok: false, reason: "not-found", expiresAt: number }>} */
+    const coverFallbackCache = new Map();
     let readonlyLocked = false;
     /** @type {boolean} */
     let hasMemoryState = false;
@@ -421,21 +582,120 @@ export function createOne115PublicMetaLoader(deps = {}) {
         return { ok: true };
     };
 
+    /** @param {string} domain @param {number} remainingSeconds */
+    const notifyRateLimited = (domain, remainingSeconds) => {
+        if (!onRateLimited) return;
+        const ts = now();
+        if ((rateLimitNotifiedUntil.get(domain) ?? 0) > ts) return;
+        const windowMs = remainingSeconds > 0 ? remainingSeconds * 1000 : DEFAULT_RATE_LIMIT_NOTIFY_WINDOW_MS;
+        rateLimitNotifiedUntil.set(domain, ts + windowMs);
+        try {
+            onRateLimited({ domain, remainingSeconds });
+        } catch {
+            /* Keep loader state intact if consumer callback throws */
+        }
+    };
+
+    /**
+     * Share one pooled task across concurrent callers while isolating per-consumer AbortSignal cancellation.
+     * @template T
+     * @param {string | null} key
+     * @param {(sharedScope: { signal: AbortSignal, assertActive: () => void }) => Promise<T>} task
+     * @param {any} consumerScope
+     * @returns {Promise<T>}
+     */
+    const runWithDedupe = (key, task, consumerScope) => {
+        const consumerSignal = consumerScope?.signal;
+        try {
+            consumerScope?.assertActive?.();
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        if (consumerSignal?.aborted) {
+            return Promise.reject(toAbortError(consumerSignal));
+        }
+
+        const existing = key ? inFlight.get(key) : undefined;
+        /** @type {{ promise: Promise<T>, controller: AbortController, activeConsumers: number, settled: boolean }} */
+        let entry;
+        if (existing && !existing.settled) {
+            entry = existing;
+            entry.activeConsumers += 1;
+        } else {
+            const controller = new AbortController();
+            const sharedScope = {
+                signal: controller.signal,
+                assertActive: () => throwIfAborted(controller.signal),
+            };
+            entry = {
+                promise: /** @type {Promise<T>} */ (/** @type {unknown} */ (null)),
+                controller,
+                activeConsumers: 1,
+                settled: false,
+            };
+            if (key) inFlight.set(key, entry);
+            entry.promise = pool.enqueue(() => task(sharedScope), controller.signal).finally(() => {
+                entry.settled = true;
+                if (key && inFlight.get(key) === entry) inFlight.delete(key);
+            });
+        }
+
+        return new Promise((resolve, reject) => {
+            let done = false;
+            /** @type {(() => void) | null} */
+            let onAbort = null;
+            const detach = () => {
+                if (consumerSignal && onAbort) {
+                    consumerSignal.removeEventListener("abort", onAbort);
+                }
+            };
+            if (consumerSignal) {
+                onAbort = () => {
+                    if (done) return;
+                    done = true;
+                    detach();
+                    entry.activeConsumers -= 1;
+                    // Only abort the shared request once no active consumer remains.
+                    if (entry.activeConsumers <= 0 && !entry.settled) {
+                        if (key && inFlight.get(key) === entry) inFlight.delete(key);
+                        entry.controller.abort(toAbortError(consumerSignal));
+                    }
+                    reject(toAbortError(consumerSignal));
+                };
+                consumerSignal.addEventListener("abort", onAbort, { once: true });
+            }
+            entry.promise.then(
+                (value) => {
+                    if (done) return;
+                    done = true;
+                    detach();
+                    resolve(value);
+                },
+                (error) => {
+                    if (done) return;
+                    done = true;
+                    detach();
+                    reject(error);
+                },
+            );
+        });
+    };
+
     /**
      * Resolve metadata through summary -> local public cache (30d hit / 5m miss) -> javbus/javdb/fc2.
      * @param {string} rawCode
      * @param {{ scope?: any, force?: boolean }} [options]
-     * @returns {Promise<{ source: "summary" | "cache" | PublicMetaSourceId | "none", meta: PublicMetaRecord | null }>}
+     * @returns {Promise<{ source: "summary" | "cache" | PublicMetaSourceId | "none", meta: PublicMetaRecord | null, status: PublicMetaStatus }>}
      */
     const loadMetadata = async (rawCode, options = {}) => {
         const code = normalizeCodeKey(rawCode);
-        if (!code) return { source: "none", meta: null };
+        if (!code) return { source: "none", meta: null, status: "not_found" };
         const scope = options.scope;
 
         if (!options.force && typeof summaryService?.getMovie === "function") {
             const summary = summaryService.getMovie(code);
             if (summary && isPlainObject(summary) && !hasForbiddenField(summary)) {
-                return { source: "summary", meta: sanitizeMetaRecord(code, summary) };
+                return { source: "summary", meta: sanitizeMetaRecord(code, summary), status: "ok" };
             }
         }
 
@@ -446,43 +706,136 @@ export function createOne115PublicMetaLoader(deps = {}) {
             if (cached) {
                 const ttl = cached.miss ? ONE115_PUBLIC_META_MISS_TTL_MS : ONE115_PUBLIC_META_HIT_TTL_MS;
                 if (ts - cached.updatedAt < ttl) {
-                    cached.lastAccessAt = ts;
-                    persistEntries(cacheState.entries);
-                    return { source: "cache", meta: cached.miss ? null : cached.meta };
+                    if (ts - cached.lastAccessAt >= ONE115_PUBLIC_META_ACCESS_PERSIST_INTERVAL_MS) {
+                        cached.lastAccessAt = ts;
+                        persistEntries(cacheState.entries);
+                    }
+                    return {
+                        source: "cache",
+                        meta: cached.miss ? null : cached.meta,
+                        status: cached.miss ? "not_found" : "ok",
+                    };
                 }
             }
         }
 
-        /** @type {PublicMetaSourceId | null} */
-        let lastQueriedSource = null;
-        for (const sourceId of ALLOWED_PUBLIC_META_SOURCES) {
-            const queryFn = sources[sourceId];
-            if (typeof queryFn !== "function") continue;
-            lastQueriedSource = sourceId;
-            scope?.assertActive?.();
-            try {
-                const result = await queryFn(code, { scope });
-                if (result && isPlainObject(result)) {
-                    const effectiveSource = String(result.source ?? sourceId).trim().toLowerCase();
-                    if (!ALLOWED_SOURCE_SET.has(/** @type {PublicMetaSourceId} */ (effectiveSource))) continue;
-                    if (hasForbiddenField(result)) {
-                        logger?.warn?.(`[one115-web] dropped metadata from ${effectiveSource} due to forbidden field`);
-                        continue;
+        const inFlightKey = options.force ? null : `meta:${code}`;
+        return runWithDedupe(inFlightKey, async (sharedScope) => {
+            /** @type {PublicMetaSourceId | null} */
+            let lastQueriedSource = null;
+            let hasError = false;
+            for (const sourceId of ALLOWED_PUBLIC_META_SOURCES) {
+                const queryFn = sources[sourceId];
+                if (typeof queryFn !== "function") continue;
+                lastQueriedSource = sourceId;
+                sharedScope.assertActive();
+                try {
+                    const result = await queryFn(code, { scope: sharedScope });
+                    if (result && isPlainObject(result)) {
+                        const effectiveSource = String(result.source ?? sourceId).trim().toLowerCase();
+                        if (!ALLOWED_SOURCE_SET.has(/** @type {PublicMetaSourceId} */ (effectiveSource))) continue;
+                        if (hasForbiddenField(result)) {
+                            logger?.warn?.(`[one115-web] dropped metadata from ${effectiveSource} due to forbidden field`);
+                            hasError = true;
+                            continue;
+                        }
+                        const sanitized = sanitizeMetaRecord(code, result);
+                        writePublicCache(code, { source: effectiveSource, meta: sanitized, miss: false });
+                        return {
+                            source: /** @type {PublicMetaSourceId} */ (effectiveSource),
+                            meta: sanitized,
+                            status: /** @type {PublicMetaStatus} */ ("ok"),
+                        };
                     }
-                    const sanitized = sanitizeMetaRecord(code, result);
-                    writePublicCache(code, { source: effectiveSource, meta: sanitized, miss: false });
-                    return { source: /** @type {PublicMetaSourceId} */ (effectiveSource), meta: sanitized };
+                } catch (error) {
+                    if (isAbortError(error)) throw error;
+                    if (isRateLimitError(error)) {
+                        const { domain, remainingSeconds } = extractRateLimitPayload(error, sourceId);
+                        notifyRateLimited(domain, remainingSeconds);
+                        return { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("rate_limited") };
+                    }
+                    // Never write negative cache when any source fails with a non-abort error.
+                    hasError = true;
+                    logger?.debug?.(`[one115-web] public source ${sourceId} failed for ${code}`);
                 }
+            }
+
+            if (hasError) {
+                return { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("error") };
+            }
+            if (lastQueriedSource) {
+                writePublicCache(code, { source: lastQueriedSource, meta: null, miss: true });
+            }
+            return { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("not_found") };
+        }, scope);
+    };
+
+    /**
+     * Write a bounded in-memory cover fallback entry without touching primary metadata cache.
+     * @param {string} code
+     * @param {{ ok: true, coverUrl: string, expiresAt: number } | { ok: false, reason: "not-found", expiresAt: number }} entry
+     */
+    const writeCoverFallbackCache = (code, entry) => {
+        coverFallbackCache.delete(code);
+        coverFallbackCache.set(code, entry);
+        while (coverFallbackCache.size > MAX_COVER_FALLBACK_ENTRIES) {
+            const oldestKey = coverFallbackCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            coverFallbackCache.delete(oldestKey);
+        }
+    };
+
+    /**
+     * Single-shot JavDB cover URL fallback that never overwrites primary source metadata.
+     * @param {string} rawCode
+     * @param {{ scope?: any, currentSource?: string }} [options]
+     * @returns {Promise<CoverFallbackResult>}
+     */
+    const resolveCoverFallback = async (rawCode, options = {}) => {
+        const code = normalizeCodeKey(rawCode);
+        const currentSource = String(options.currentSource ?? "").trim().toLowerCase();
+        const javdbQuery = sources.javdb;
+        if (!code || currentSource === "javdb" || typeof javdbQuery !== "function") {
+            return { ok: false, reason: "skipped" };
+        }
+        const ts = now();
+        const cached = coverFallbackCache.get(code);
+        if (cached && cached.expiresAt > ts) {
+            return cached.ok
+                ? { ok: true, coverUrl: cached.coverUrl }
+                : { ok: false, reason: cached.reason };
+        }
+        if (cached) coverFallbackCache.delete(code);
+
+        return runWithDedupe(`cover-fallback:${code}`, async (sharedScope) => {
+            sharedScope.assertActive();
+            try {
+                const result = await javdbQuery(code, { scope: sharedScope });
+                if (result && isPlainObject(result) && hasForbiddenField(result)) {
+                    logger?.warn?.("[one115-web] dropped cover fallback metadata from javdb due to forbidden field");
+                    return /** @type {CoverFallbackResult} */ ({ ok: false, reason: "error" });
+                }
+                const coverUrl = result && isPlainObject(result)
+                    ? normalizePublicImageHttpsUrl(result.coverUrl)
+                    : "";
+                if (coverUrl) {
+                    writeCoverFallbackCache(code, { ok: true, coverUrl, expiresAt: now() + COVER_FALLBACK_HIT_TTL_MS });
+                    return /** @type {CoverFallbackResult} */ ({ ok: true, coverUrl });
+                }
+                writeCoverFallbackCache(code, { ok: false, reason: "not-found", expiresAt: now() + COVER_FALLBACK_MISS_TTL_MS });
+                return /** @type {CoverFallbackResult} */ ({ ok: false, reason: "not-found" });
             } catch (error) {
                 if (isAbortError(error)) throw error;
-                logger?.debug?.(`[one115-web] public source ${sourceId} failed for ${code}`);
+                if (isRateLimitError(error)) {
+                    const { domain, remainingSeconds } = extractRateLimitPayload(error, "javdb");
+                    notifyRateLimited(domain, remainingSeconds);
+                    return /** @type {CoverFallbackResult} */ ({ ok: false, reason: "rate-limited" });
+                }
+                const redacted = extractRedactedErrorMeta(error);
+                logger?.debug?.("[one115-web] cover fallback failed", { providerId: "javdb", ...redacted });
+                return /** @type {CoverFallbackResult} */ ({ ok: false, reason: "error" });
             }
-        }
-
-        if (lastQueriedSource) {
-            writePublicCache(code, { source: lastQueriedSource, meta: null, miss: true });
-        }
-        return { source: "none", meta: null };
+        }, options.scope);
     };
 
     /**
@@ -495,10 +848,14 @@ export function createOne115PublicMetaLoader(deps = {}) {
         const httpsUrl = normalizePublicImageHttpsUrl(rawUrl);
         if (!httpsUrl) return "";
         if (!http || typeof http.request !== "function") return httpsUrl;
+        const headers = buildPublicImageHeaders(httpsUrl);
+        const providerId = resolveImageProviderId(httpsUrl);
         try {
             const response = await http.request({
                 method: "GET",
                 url: httpsUrl,
+                providerId,
+                ...(headers ? { headers } : {}),
                 responseType: "arraybuffer",
                 cacheScope: "none",
                 maxResponseBytes: MAX_PUBLIC_IMAGE_BYTES,
@@ -517,7 +874,8 @@ export function createOne115PublicMetaLoader(deps = {}) {
             return urlPool.register(blob, options.key || finalUrl) || "";
         } catch (error) {
             if (isAbortError(error)) throw error;
-            logger?.debug?.("[one115-web] anti-hotlink image fetch skipped", error);
+            const redacted = extractRedactedErrorMeta(error);
+            logger?.debug?.("[one115-web] anti-hotlink image fetch skipped", { providerId, ...redacted });
             return "";
         }
     };
@@ -526,6 +884,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
         loadMetadata,
         writePublicCache,
         resolveImageUrl,
+        resolveCoverFallback,
         readPublicCacheSnapshot: () => readState(),
         isCacheReadonlyLocked: () => readonlyLocked,
         urlPool,

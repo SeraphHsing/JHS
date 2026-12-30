@@ -338,8 +338,14 @@ describe("one115-web public-meta-loader", () => {
         const okUrl = await loader.resolveImageUrl("https://cdn.example.test/cover.png", { key: "cover:1" });
         expect(okUrl).toBe("blob:https://115.com/img-1");
 
+        const busUrl = await loader.resolveImageUrl("https://www.javbus.com/pics/cover/abc.jpg", { key: "cover:bus" });
+        expect(busUrl).toBe("blob:https://115.com/img-2");
+        const busCall = http.request.mock.calls.find(([opts]) => opts.url.includes("www.javbus.com"))?.[0];
+        expect(busCall?.headers?.Referer).toBe("https://www.javbus.com/");
+        expect(busCall?.requestOptions).toEqual({ anonymous: true });
+
         const gifUrl = await loader.resolveImageUrl("https://cdn.example.test/anim.gif", { key: "gif:1" });
-        expect(gifUrl).toBe("blob:https://115.com/img-2");
+        expect(gifUrl).toBe("blob:https://115.com/img-3");
 
         expect(await loader.resolveImageUrl("https://cdn.example.test/fake.html", { key: "bad:1" })).toBe("");
         expect(await loader.resolveImageUrl("https://10.0.0.1/private.png", { key: "priv:1" })).toBe("");
