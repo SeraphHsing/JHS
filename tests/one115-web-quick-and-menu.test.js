@@ -10,7 +10,9 @@ import {
     One115WebSettingsBridge,
 } from "../src/services/one-one-five-web-settings-bridge.js";
 import { HOST_BUTTON_RESET_GUARD } from "../src/core/theme.js";
+import { buildControlStatesCss } from "../src/core/control-states.js";
 import { buildFeedbackCss } from "../src/core/feedback-styles.js";
+import { buildUiPrimitivesCss } from "../src/core/ui-primitives-styles.js";
 import { ONE115_FOLDER_PICKER_STYLES } from "../src/ui/detail/one115-folder-picker.js";
 import {
     ONE115_WEB_POPOVER_STYLES,
@@ -2676,5 +2678,122 @@ describe("host button reset guards and styling contracts", () => {
         expect(outerDecl).toContain("height: 28px");
         expect(outerDecl).toContain("border: 1px solid var(--jhs-accent)");
         expect(outerDecl).toContain("border-radius: var(--jhs-radius-xs)");
+    });
+
+    it("right-aligns popover switches and guards all switch and forced-colors rules against host resets", () => {
+        const popoverRules = parseCssRules(ONE115_WEB_POPOVER_STYLES);
+        const gridSelector = ".jhs-owned-popover.jhs-115-popover label.jhs-115-popover__row:has(> :is(.jhs-switch, .mini-switch))";
+        const switchAlignSelector = ".jhs-owned-popover.jhs-115-popover label.jhs-115-popover__row > :is(.jhs-switch, .mini-switch)";
+
+        const gridRule = popoverRules.find((r) => r.selector === gridSelector);
+        expect(gridRule).toBeDefined();
+        const gridDecl = gridRule.declarations.join("; ");
+        expect(gridDecl).toContain("display: grid");
+        expect(gridDecl).toContain("grid-template-columns: minmax(0, 1fr) auto");
+        expect(gridDecl).toContain("align-items: center");
+        expect(gridDecl).toContain("gap: var(--jhs-space-2)");
+        expect(gridDecl).toContain("width: 100%");
+        expect(gridDecl).toContain("box-sizing: border-box");
+
+        const alignRule = popoverRules.find((r) => r.selector === switchAlignSelector);
+        expect(alignRule).toBeDefined();
+        const alignDecl = alignRule.declarations.join("; ");
+        expect(alignDecl).toContain("margin: 0");
+        expect(alignDecl).toContain("justify-self: end");
+        expect(alignDecl).toContain("flex: none");
+
+        // Ensure bare label.jhs-115-popover__row is not emitted and checkbox labels are not matched as switch grids.
+        expect(popoverRules.some((r) => r.selector === "label.jhs-115-popover__row")).toBe(false);
+        expect(popoverRules.some((r) => r.selector.startsWith("label.jhs-115-popover__row:"))).toBe(false);
+        const checkGridRules = popoverRules.filter(
+            (r) => r.selector.includes(".jhs-115-popover__check") && r.declarations.some((d) => /display\s*:\s*grid\b/.test(d)),
+        );
+        expect(checkGridRules).toHaveLength(0);
+        const checkBase = popoverRules.find((r) => r.selector === ".jhs-115-popover__check");
+        expect(checkBase).toBeDefined();
+        expect(checkBase.declarations.join("; ")).toContain("display: inline-flex");
+
+        const rawPrimitives = buildUiPrimitivesCss().replace(/^[\s\S]*?<style[^>]*>/i, "").replace(/<\/style>[\s\S]*$/i, "");
+        const primitiveRules = parseCssRules(rawPrimitives);
+        const g = HOST_BUTTON_RESET_GUARD;
+        const expectedPrimitiveSelectors = [
+            `:is(.jhs-switch, .mini-switch)${g}`,
+            `:is(.jhs-switch, .mini-switch)${g}::before`,
+            `:is(.jhs-switch, .mini-switch)${g}:checked`,
+            `:is(.jhs-switch, .mini-switch)${g}:checked::before`,
+            `:is(.jhs-switch, .mini-switch)${g}:hover:not(:checked):not(:disabled):not([aria-disabled="true"]):not(:focus-visible)`,
+            `:is(.jhs-switch, .mini-switch)${g}:hover:checked:not(:disabled):not([aria-disabled="true"])`,
+            `:is(.jhs-switch, .mini-switch)${g}:focus-visible:not(:disabled):not([aria-disabled="true"])`,
+            `:is(.jhs-switch, .mini-switch)${g}:is(:disabled, [aria-disabled="true"])`,
+            `:is(.jhs-switch, .mini-switch)${g}:is(:disabled, [aria-disabled="true"])::before`,
+        ];
+        for (const selector of expectedPrimitiveSelectors) {
+            expect(primitiveRules.some((r) => r.selector === selector), `missing primitive rule: ${selector}`).toBe(true);
+        }
+        const switchBase = primitiveRules.find((r) => r.selector === `:is(.jhs-switch, .mini-switch)${g}`);
+        const switchBaseDecl = switchBase.declarations.join("; ");
+        for (const decl of [
+            "appearance: none",
+            "display: inline-flex",
+            "align-items: center",
+            "justify-content: flex-start",
+            "flex: none",
+            "box-sizing: border-box",
+            "width: 40px",
+            "min-width: 40px",
+            "height: 22px",
+            "min-height: 22px",
+            "margin: 0",
+            "padding: 2px",
+        ]) {
+            expect(switchBaseDecl).toContain(decl);
+        }
+        const unguardedSwitchRules = primitiveRules.filter(
+            (r) =>
+                r.selector.startsWith(":is(.jhs-switch") &&
+                !r.selector.includes(g) &&
+                r.declarations.some((d) => !/!important\s*$/i.test(d)),
+        );
+        expect(unguardedSwitchRules).toEqual([]);
+        const switchKnob = primitiveRules.find((r) => r.selector === `:is(.jhs-switch, .mini-switch)${g}::before`);
+        const switchKnobDecl = switchKnob.declarations.join("; ");
+        expect(switchKnobDecl).toContain("width: 16px");
+        expect(switchKnobDecl).toContain("height: 16px");
+        expect(switchKnobDecl).toContain("border-radius: 50%");
+
+        const statesCss = buildControlStatesCss(".jhs-field");
+        const mediaStart = statesCss.indexOf("@media (forced-colors:active)");
+        expect(mediaStart).toBeGreaterThanOrEqual(0);
+        const braceStart = statesCss.indexOf("{", mediaStart);
+        let depth = 1;
+        let cursor = braceStart + 1;
+        while (cursor < statesCss.length && depth > 0) {
+            if (statesCss[cursor] === "{") depth += 1;
+            else if (statesCss[cursor] === "}") depth -= 1;
+            cursor += 1;
+        }
+        const forcedRules = parseCssRules(statesCss.slice(braceStart + 1, cursor - 1));
+        const expectedForcedRules = [
+            [`:is(.jhs-switch,.mini-switch)${g}`, ["border-color:ButtonText", "background:Canvas"]],
+            [`:is(.jhs-switch,.mini-switch)${g}::before`, ["background:ButtonText", "border:1px solid ButtonText", "box-sizing:border-box"]],
+            [`:is(.jhs-switch,.mini-switch)${g}:checked`, ["border-color:Highlight", "background:Canvas"]],
+            [`:is(.jhs-switch,.mini-switch)${g}:checked::before`, ["background:Highlight", "border-color:Highlight"]],
+            [`:is(.jhs-switch,.mini-switch)${g}:hover:not(:checked):not(:disabled):not([aria-disabled="true"]):not(:focus-visible)`, ["border-color:Highlight"]],
+            [`:is(.jhs-switch,.mini-switch)${g}:hover:checked:not(:disabled):not([aria-disabled="true"])`, ["border-color:Highlight", "background:Canvas"]],
+            [`:is(.jhs-switch,.mini-switch)${g}:is(:disabled,[aria-disabled="true"])`, ["border-color:GrayText", "background:Canvas"]],
+            [`:is(.jhs-switch,.mini-switch)${g}:is(:disabled,[aria-disabled="true"])::before`, ["background:GrayText", "border-color:GrayText"]],
+        ];
+        for (const [selector, decls] of expectedForcedRules) {
+            const matched = forcedRules.find((r) => r.selector === selector);
+            expect(matched, `missing forced-colors rule: ${selector}`).toBeDefined();
+            const joined = matched.declarations.join("; ");
+            for (const decl of decls) {
+                expect(joined).toContain(decl);
+            }
+        }
+        const unguardedForcedSwitchRules = forcedRules.filter(
+            (r) => r.selector.includes("switch") && !r.selector.includes(g),
+        );
+        expect(unguardedForcedSwitchRules).toEqual([]);
     });
 });
