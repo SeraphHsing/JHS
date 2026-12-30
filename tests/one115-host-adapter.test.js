@@ -362,13 +362,73 @@ describe("One115HostAdapter", () => {
         const playBtn = document.createElement("button");
         playBtn.textContent = "PotPlayer";
         const cleanPlay = adapter.insertInlinePotPlayer(row, playBtn);
-        expect(row.hoverOpsEl.firstElementChild).toBe(playBtn);
+        const innerOpsBar = row.hoverOpsEl.querySelector("div.flex.items-center.bg-white");
+        expect(innerOpsBar).not.toBeNull();
+        expect(innerOpsBar.firstElementChild).toBe(playBtn);
+        expect(playBtn.getAttribute("data-jhs-potplayer-host")).toBe("inner");
         cleanPlay();
         expect(row.rowEl.querySelector("[data-jhs-115-potplayer]")).toBeNull();
 
         adapter.updateRowDisplayName(row, "新名称.mp4");
         expect(row.nameEl.getAttribute("title")).toBe("新名称.mp4");
         expect(row.nameEl.querySelector("span")?.textContent).toBe("新名称.mp4");
+    });
+
+    it("falls back to exact 文件夹 text on [data-netdisk-type] when [data-netdisk-folder-cid] is absent", () => {
+        document.body.innerHTML = buildModernSpaHtml({
+            rows: [
+                { fileId: "200001", name: "目录A", isFolder: false },
+                { fileId: "200002", name: "目录备份", isFolder: false },
+                { fileId: "200003", name: "video.mp4", isFolder: false },
+                { fileId: "200004", name: "真实带属性目录", folderCid: "900004", isFolder: true },
+            ],
+        });
+        const typeNodes = document.querySelectorAll("[data-netdisk-type]");
+        typeNodes[0].textContent = "  文件夹  ";
+        typeNodes[1].textContent = "文件夹备份";
+        typeNodes[2].textContent = "MP4";
+
+        const adapter = new One115HostAdapter(document, createWindowStub());
+        const rows = adapter.listVisibleRows();
+        expect(rows[0].isFolder).toBe(true);
+        expect(rows[0].ext).toBe("");
+        expect(rows[1].isFolder).toBe(false);
+        expect(rows[2].isFolder).toBe(false);
+        expect(rows[2].ext).toBe("mp4");
+        expect(rows[3].isFolder).toBe(true);
+        expect(rows[3].folderCid).toBe("900004");
+    });
+
+    it("falls back to outer hoverOpsEl or nameLineEl with data-jhs-potplayer-host=outer when inner bar is missing", () => {
+        document.body.innerHTML = buildModernSpaHtml({
+            rows: [
+                { fileId: "300001", name: "无内层操作条.mp4", isFolder: false },
+                { fileId: "300002", name: "无悬浮操作条.mp4", isFolder: false },
+            ],
+        });
+        const adapter = new One115HostAdapter(document, createWindowStub());
+        const [rowWithoutInner, rowWithoutHover] = adapter.listVisibleRows();
+
+        const innerBar = rowWithoutInner.hoverOpsEl.querySelector("div.flex.items-center.bg-white");
+        innerBar.remove();
+        const btnOuterHover = document.createElement("button");
+        btnOuterHover.textContent = "PotPlayer";
+        const cleanOuterHover = adapter.insertInlinePotPlayer(rowWithoutInner, btnOuterHover);
+        expect(rowWithoutInner.hoverOpsEl.firstElementChild).toBe(btnOuterHover);
+        expect(btnOuterHover.getAttribute("data-jhs-potplayer-host")).toBe("outer");
+        cleanOuterHover();
+        expect(rowWithoutInner.rowEl.querySelector("[data-jhs-115-potplayer]")).toBeNull();
+
+        rowWithoutHover.hoverOpsEl.remove();
+        const [reloadedRowWithoutHover] = adapter.listVisibleRows().slice(1);
+        expect(reloadedRowWithoutHover.hoverOpsEl).toBeNull();
+        const btnOuterName = document.createElement("button");
+        btnOuterName.textContent = "PotPlayer";
+        const cleanOuterName = adapter.insertInlinePotPlayer(reloadedRowWithoutHover, btnOuterName);
+        expect(reloadedRowWithoutHover.nameLineEl.lastElementChild).toBe(btnOuterName);
+        expect(btnOuterName.getAttribute("data-jhs-potplayer-host")).toBe("outer");
+        cleanOuterName();
+        expect(reloadedRowWithoutHover.rowEl.querySelector("[data-jhs-115-potplayer]")).toBeNull();
     });
 
     it("resolves pickCode across pages, maps folderId when fileId is empty, supports abort and scan-limit fallback", async () => {

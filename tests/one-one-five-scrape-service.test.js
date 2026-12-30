@@ -377,6 +377,27 @@ describe("OneOneFiveScrapeService", () => {
             expect((await service.fetchPublicImageBytes("https://cdn.example.com/too-big.jpg")).ok).toBe(false);
         });
 
+        it("attaches trailing-slash Referer header only for javbus hosts while keeping anonymous transport", async () => {
+            const jpeg = makeJpegBytes();
+            const http = {
+                request: vi.fn(async () => ({ data: new Uint8Array(jpeg), responseHeaders: "content-type: image/jpeg" })),
+            };
+            const service = new OneOneFiveScrapeService({ http, offline: {}, movie: {} });
+
+            const javbusRes = await service.fetchPublicImageBytes("https://www.javbus.com/pics/cover/abc_b.jpg");
+            expect(javbusRes.ok).toBe(true);
+            const javbusReq = http.request.mock.calls[0][0];
+            expect(javbusReq.requestOptions).toEqual({ anonymous: true });
+            expect(javbusReq.headers?.Referer).toBe("https://www.javbus.com/");
+
+            const otherRes = await service.fetchPublicImageBytes("https://cdn.example.com/cover/xyz.jpg");
+            expect(otherRes.ok).toBe(true);
+            const otherReq = http.request.mock.calls[1][0];
+            expect(otherReq.requestOptions).toEqual({ anonymous: true });
+            expect("headers" in otherReq).toBe(false);
+            expect(otherReq.headers?.Referer).toBeUndefined();
+        });
+
         it("uses Canvas 3:4.26 right-aligned for regular, centered for FC2, passthrough for portrait, and revokes objectURL", async () => {
             const origCreate = globalThis.URL.createObjectURL;
             const origRevoke = globalThis.URL.revokeObjectURL;
@@ -2227,6 +2248,265 @@ describe("OneOneFiveScrapeService", () => {
             expect(prepWarning).not.toContain("AKID-SECRET");
             expect(prepWarning).not.toContain("token-SECRET");
             expect(prepWarning).not.toContain("STS-SECRET");
+        });
+
+        it("recovers extrafanart folder via a single read-only lookup on conflict and rejects ambiguous or non-conflict errors", async () => {
+            const jpeg = makeJpegBytes([2, 4, 6]);
+            const croppedPoster = makeJpegBytes([8, 8, 8]);
+            const baseInput = {
+                accountId: "1001",
+                targetFolderId: "200",
+                videoNames: ["SSIS-001.mp4"],
+                verified: true,
+                movieRef: { carNum: "SSIS-001" },
+                meta: {
+                    title: "Title",
+                    coverUrl: "https://img.example.com/cover.jpg",
+                    stills: ["https://img.example.com/s1.jpg"],
+                },
+                settings: { enableThumb: true, enableExtrafanart: true, extrafanartCount: 3 },
+            };
+            const makeService = ({ createFolder, searchFolders, listDirectoryExtra }) => {
+                const folderFiles = new Map([["200", []], ["201", []]]);
+                let seq = 1;
+                const offline = {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "1001" })),
+                    ...(searchFolders ? { searchFolders } : {}),
+                    listDirectory: vi.fn(async (_id, folderId, ctx) => {
+                        if (listDirectoryExtra) {
+                            const override = listDirectoryExtra(folderId, ctx);
+                            if (override) return override;
+                        }
+                        return { items: folderFiles.get(folderId) ?? [], hasMore: false };
+                    }),
+                    createFolder,
+                    uploadAsset: vi.fn(async (_id, file) => {
+                        const fileId = `u-${seq++}`;
+                        const list = folderFiles.get(file.folderId) ?? [];
+                        list.push({
+                            fileId,
+                            name: file.filename,
+                            size: file.bytes.byteLength,
+                            sha1: await computeSha1(file.bytes),
+                            isFolder: false,
+                        });
+                        folderFiles.set(file.folderId, list);
+                        return { success: true, fileId };
+                    }),
+                    deleteFiles: vi.fn(),
+                };
+                const http = {
+                    request: vi.fn(async () => ({ data: jpeg, responseHeaders: "content-type: image/jpeg" })),
+                };
+                const cropStub = vi.fn(async () => ({ bytes: croppedPoster, mimeType: "image/jpeg", cropped: true }));
+                const service = new OneOneFiveScrapeService({ http, offline, movie: {}, cropPortraitPoster: cropStub, assetUploadIntervalMs: 0 });
+                return { service, offline, folderFiles };
+            };
+
+            // 1. TASK_EXISTS conflict -> single searchFolders lookup filters by parentFolderId & name and reuses unique match
+            const searchUnique = vi.fn(async () => ({
+                items: [
+                    { folderId: "999", parentFolderId: "888", name: "extrafanart" },
+                    { folderId: "201", parentFolderId: "200", name: "extrafanart" },
+                ],
+                hasMore: false,
+            }));
+            const caseSearch = makeService({
+                createFolder: vi.fn(async () => {
+                    throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                }),
+                searchFolders: searchUnique,
+            });
+            const resSearch = await caseSearch.service.scrapeTarget(baseInput);
+            expect(searchUnique).toHaveBeenCalledTimes(1);
+            expect(searchUnique).toHaveBeenCalledWith("one115", "extrafanart", expect.objectContaining({ cid: "200", offset: 0, limit: 100 }));
+            expect(resSearch.status).toBe("done");
+            expect(caseSearch.folderFiles.get("201").map((i) => i.name)).toEqual(["fanart1.jpg"]);
+
+            // 2. Message-only conflict without searchFolders -> falls back to single listDirectory lookup checking isFolder === true
+            let conflictThrown = false;
+            let list200AfterConflict = 0;
+            const caseListFallback = makeService({
+                createFolder: vi.fn(async () => {
+                    conflictThrown = true;
+                    throw new Error("该目录名称已存在。");
+                }),
+                listDirectoryExtra: (folderId) => {
+                    if (folderId === "200" && conflictThrown) {
+                        list200AfterConflict += 1;
+                        return {
+                            items: [
+                                { fileId: "700", folderId: "700", name: "extrafanart", isFolder: false },
+                                { fileId: "", folderId: "201", name: "extrafanart", isFolder: true },
+                            ],
+                            hasMore: false,
+                        };
+                    }
+                    return null;
+                },
+            });
+            const resList = await caseListFallback.service.scrapeTarget(baseInput);
+            expect(list200AfterConflict).toBe(1);
+            expect(resList.status).toBe("done");
+            expect(caseListFallback.folderFiles.get("201").map((i) => i.name)).toEqual(["fanart1.jpg"]);
+
+            // 3. Multiple matching folders -> refuses reuse and keeps conflict warning
+            const searchAmbiguous = vi.fn(async () => ({
+                items: [
+                    { folderId: "201", parentFolderId: "200", name: "extrafanart" },
+                    { folderId: "202", parentFolderId: "200", name: "extrafanart" },
+                ],
+                hasMore: false,
+            }));
+            const caseAmbiguous = makeService({
+                createFolder: vi.fn(async () => {
+                    throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                }),
+                searchFolders: searchAmbiguous,
+            });
+            const resAmbiguous = await caseAmbiguous.service.scrapeTarget(baseInput);
+            expect(searchAmbiguous).toHaveBeenCalledTimes(1);
+            expect(resAmbiguous.status).toBe("partial");
+            expect(resAmbiguous.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("已存在"))).toBe(true);
+            expect(caseAmbiguous.folderFiles.get("201")).toEqual([]);
+
+            // 4. Non-conflict error -> zero lookup
+            const searchNever = vi.fn();
+            const caseNonConflict = makeService({
+                createFolder: vi.fn(async () => {
+                    throw new Error("boom");
+                }),
+                searchFolders: searchNever,
+            });
+            const resNonConflict = await caseNonConflict.service.scrapeTarget(baseInput);
+            expect(searchNever).not.toHaveBeenCalled();
+            expect(resNonConflict.status).toBe("partial");
+            expect(resNonConflict.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("boom"))).toBe(true);
+
+            // 5. Propagatable AUTH_REQUIRED even with conflict wording -> zero lookup and rethrows
+            const searchAuthNever = vi.fn();
+            const caseAuth = makeService({
+                createFolder: vi.fn(async () => {
+                    throw new JhsError("AUTH_REQUIRED", "该目录名称已存在。");
+                }),
+                searchFolders: searchAuthNever,
+            });
+            await expect(caseAuth.service.scrapeTarget(baseInput)).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+            expect(searchAuthNever).not.toHaveBeenCalled();
+
+            // 6. Other propagatable errors (CIRCUIT_OPEN, SUBMISSION_ACCOUNT_CHANGED, RATE_LIMITED, ABORTED) with conflict wording -> zero lookup and rethrows
+            for (const code of ["CIRCUIT_OPEN", "SUBMISSION_ACCOUNT_CHANGED", "RATE_LIMITED", "ABORTED"]) {
+                const searchPropNever = vi.fn();
+                const caseProp = makeService({
+                    createFolder: vi.fn(async () => {
+                        if (code === "SUBMISSION_ACCOUNT_CHANGED") {
+                            throw Object.assign(new TypeError("该目录名称已存在。"), { code });
+                        }
+                        throw new JhsError(code, "该目录名称已存在。");
+                    }),
+                    searchFolders: searchPropNever,
+                });
+                await expect(caseProp.service.scrapeTarget(baseInput)).rejects.toMatchObject({ code });
+                expect(searchPropNever).not.toHaveBeenCalled();
+            }
+
+            // 7. Lookup throwing CIRCUIT_OPEN or RATE_LIMITED propagates without swallowing into warnings
+            for (const code of ["CIRCUIT_OPEN", "RATE_LIMITED"]) {
+                const searchPropOnLookup = vi.fn(async () => {
+                    throw new JhsError(code, `lookup ${code}`);
+                });
+                const caseLookupProp = makeService({
+                    createFolder: vi.fn(async () => {
+                        throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                    }),
+                    searchFolders: searchPropOnLookup,
+                });
+                await expect(caseLookupProp.service.scrapeTarget(baseInput)).rejects.toMatchObject({ code });
+                expect(searchPropOnLookup).toHaveBeenCalledTimes(1);
+            }
+
+            // 8. Lookup throwing NETWORK_ERROR records warning honestly without faking reuse or looping
+            const searchNetErr = vi.fn(async () => {
+                throw new JhsError("NETWORK_ERROR", "lookup network failure");
+            });
+            const caseLookupNet = makeService({
+                createFolder: vi.fn(async () => {
+                    throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                }),
+                searchFolders: searchNetErr,
+            });
+            const resLookupNet = await caseLookupNet.service.scrapeTarget(baseInput);
+            expect(searchNetErr).toHaveBeenCalledTimes(1);
+            expect(resLookupNet.status).toBe("partial");
+            expect(resLookupNet.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("lookup network failure"))).toBe(true);
+            expect(caseLookupNet.folderFiles.get("201")).toEqual([]);
+
+            // 9. searchFolders throwing unsupported TypeError falls back to single listDirectory lookup
+            let unsupportedConflictThrown = false;
+            let list200AfterUnsupported = 0;
+            const searchUnsupported = vi.fn(async () => {
+                throw new TypeError("Integration one115 does not support folder search");
+            });
+            const caseUnsupported = makeService({
+                createFolder: vi.fn(async () => {
+                    unsupportedConflictThrown = true;
+                    throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                }),
+                searchFolders: searchUnsupported,
+                listDirectoryExtra: (folderId) => {
+                    if (folderId === "200" && unsupportedConflictThrown) {
+                        list200AfterUnsupported += 1;
+                        return {
+                            items: [{ fileId: "", folderId: "201", name: "extrafanart", isFolder: true }],
+                            hasMore: false,
+                        };
+                    }
+                    return null;
+                },
+            });
+            const resUnsupported = await caseUnsupported.service.scrapeTarget(baseInput);
+            expect(searchUnsupported).toHaveBeenCalledTimes(1);
+            expect(list200AfterUnsupported).toBe(1);
+            expect(resUnsupported.status).toBe("done");
+            expect(caseUnsupported.folderFiles.get("201").map((i) => i.name)).toEqual(["fanart1.jpg"]);
+
+            // 10. All-zero and leading-zero folderIds are strictly rejected
+            for (const badId of ["00", "000", "0201"]) {
+                const searchBadId = vi.fn(async () => ({
+                    items: [{ folderId: badId, parentFolderId: "200", name: "extrafanart" }],
+                    hasMore: false,
+                }));
+                const caseBadId = makeService({
+                    createFolder: vi.fn(async () => {
+                        throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                    }),
+                    searchFolders: searchBadId,
+                });
+                const resBadId = await caseBadId.service.scrapeTarget(baseInput);
+                expect(searchBadId).toHaveBeenCalledTimes(1);
+                expect(resBadId.status).toBe("partial");
+                expect(resBadId.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("已存在"))).toBe(true);
+                expect(caseBadId.folderFiles.get(badId)).toBeUndefined();
+                expect(caseBadId.offline.uploadAsset.mock.calls.some(([, file]) => file.folderId === badId)).toBe(false);
+            }
+
+            // 11. hasMore: true with miss on first page fails honestly after 1 lookup without looping
+            const searchHasMoreMiss = vi.fn(async () => ({
+                items: [{ folderId: "305", parentFolderId: "200", name: "other-dir" }],
+                hasMore: true,
+                nextOffset: 100,
+            }));
+            const caseHasMore = makeService({
+                createFolder: vi.fn(async () => {
+                    throw new JhsError("TASK_EXISTS", "该目录名称已存在。");
+                }),
+                searchFolders: searchHasMoreMiss,
+            });
+            const resHasMore = await caseHasMore.service.scrapeTarget(baseInput);
+            expect(searchHasMoreMiss).toHaveBeenCalledTimes(1);
+            expect(resHasMore.status).toBe("partial");
+            expect(resHasMore.warnings.some((w) => w.includes("准备 extrafanart 目录失败") && w.includes("已存在"))).toBe(true);
+            expect(caseHasMore.offline.uploadAsset.mock.calls.some(([, file]) => file.folderId === "305")).toBe(false);
         });
     });
 });

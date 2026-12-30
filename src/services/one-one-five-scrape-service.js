@@ -4,6 +4,7 @@ import { isAbortError, JhsError } from "../core/jhs-error.js";
 import { normalizeMovieCarNum } from "../core/movie-identity.js";
 import { redactSensitiveXmlTags } from "../core/one-one-five-diagnostic-redact.js";
 import { is115Fc2Code } from "../core/one-one-five-organize-rules.js";
+import { buildPublicImageHeaders } from "../core/public-image-request.js";
 import {
     build115MovieNfoXml,
     buildCompanionCoverFilename,
@@ -37,6 +38,7 @@ const PRIVATE_IPV4_PATTERNS = [
 const PROPAGATE_ERROR_CODES = new Set([
     "ABORTED",
     "AUTH_REQUIRED",
+    "CIRCUIT_OPEN",
     "RATE_LIMITED",
     "SUBMISSION_ACCOUNT_CHANGED",
     "PAN115_ACCOUNT_MISMATCH",
@@ -50,6 +52,76 @@ function shouldPropagate115Error(error) {
     const code = String(record?.code ?? "").trim().toUpperCase();
     if (PROPAGATE_ERROR_CODES.has(code)) return true;
     return /115\s*账号已切换/.test(String(record?.message ?? ""));
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isFolderExistsConflictError(error) {
+    const record = /** @type {Record<string, any> | null} */ (error && typeof error === "object" ? error : null);
+    if (String(record?.code ?? "").trim().toUpperCase() === "TASK_EXISTS") return true;
+    const text = error instanceof Error ? error.message : String(error ?? "");
+    return /该目录名称已存在|目录已存在|名称已存在|文件夹已存在/.test(text);
+}
+
+/**
+ * Single read-only lookup for a unique existing subfolder under `parentFolderId`.
+ * Prefers `offline.searchFolders` (verifies `parentFolderId`); falls back to
+ * `offline.listDirectory` (verifies `isFolder === true`) when folder search is unavailable.
+ * @param {any} offline
+ * @param {string} parentFolderId
+ * @param {string} folderName
+ * @param {any} scope
+ * @returns {Promise<string>}
+ */
+async function lookupSingleExistingSubfolder(offline, parentFolderId, folderName, scope) {
+    const normalizedParentId = String(parentFolderId ?? "").trim();
+    const targetLower = String(folderName ?? "").trim().toLowerCase();
+    if (!normalizedParentId || !targetLower) return "";
+
+    let usedSearch = typeof offline?.searchFolders === "function";
+    /** @type {any} */
+    let res = null;
+    if (usedSearch) {
+        try {
+            res = await offline.searchFolders("one115", folderName, {
+                cid: normalizedParentId,
+                offset: 0,
+                limit: 100,
+                scope,
+            });
+        } catch (error) {
+            if (error instanceof TypeError && /does not support folder search/i.test(error.message)) {
+                usedSearch = false;
+            } else {
+                throw error;
+            }
+        }
+    }
+    if (!usedSearch) {
+        if (typeof offline?.listDirectory !== "function") return "";
+        res = await offline.listDirectory("one115", normalizedParentId, {
+            offset: 0,
+            limit: 100,
+            scope,
+        });
+    }
+
+    const items = Array.isArray(res?.items) ? res.items : [];
+    /** @type {Set<string>} */
+    const matchedIds = new Set();
+    for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        if (String(item.name ?? "").trim().toLowerCase() !== targetLower) continue;
+        if (usedSearch) {
+            if (String(item.parentFolderId ?? "").trim() !== normalizedParentId) continue;
+        } else if (item.isFolder !== true) {
+            continue;
+        }
+        const candidateId = String(item.folderId ?? item.cid ?? "").trim();
+        if (/^[1-9]\d*$/.test(candidateId)) {
+            matchedIds.add(candidateId);
+        }
+    }
+    return matchedIds.size === 1 ? [...matchedIds][0] : "";
 }
 
 /** @param {string} message @returns {JhsError} */
@@ -768,6 +840,7 @@ export class OneOneFiveScrapeService {
         if (!httpsUrl) {
             return { ok: false, warning: "图片地址无效或受限于公网安全策略，已跳过" };
         }
+        const imageHeaders = buildPublicImageHeaders(httpsUrl);
         try {
             const response = await this.http.request({
                 method: "GET",
@@ -775,6 +848,7 @@ export class OneOneFiveScrapeService {
                 responseType: "arraybuffer",
                 cacheScope: "none",
                 maxResponseBytes: MAX_ASSET_BYTES,
+                ...(imageHeaders ? { headers: imageHeaders } : {}),
                 requestOptions: { anonymous: true },
                 urlPolicy: { trustClass: "custom-public" },
             }, scope);
@@ -1320,11 +1394,27 @@ export class OneOneFiveScrapeService {
                         extrafanartFolderId = String(existingFolder.folderId);
                     } else {
                         await this.verifyAccount(activeAccountId, scope);
-                        const created = await this.offline.createFolder("one115", "extrafanart", targetFolderId, {
-                            scope,
-                            expectedAccountId: activeAccountId,
-                        });
-                        extrafanartFolderId = String(created?.folderId ?? "").trim();
+                        try {
+                            const created = await this.offline.createFolder("one115", "extrafanart", targetFolderId, {
+                                scope,
+                                expectedAccountId: activeAccountId,
+                            });
+                            extrafanartFolderId = String(created?.folderId ?? "").trim();
+                        } catch (createError) {
+                            if (shouldPropagate115Error(createError) || !isFolderExistsConflictError(createError)) {
+                                throw createError;
+                            }
+                            const recoveredFolderId = await lookupSingleExistingSubfolder(
+                                this.offline,
+                                String(targetFolderId ?? "").trim(),
+                                "extrafanart",
+                                scope,
+                            );
+                            if (!recoveredFolderId) {
+                                throw createError;
+                            }
+                            extrafanartFolderId = recoveredFolderId;
+                        }
                     }
 
                     if (/^\d+$/.test(extrafanartFolderId)) {

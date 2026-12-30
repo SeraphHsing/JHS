@@ -175,14 +175,14 @@ export class One115HostAdapter {
                 const fileId = rowEl.getAttribute("data-file-id") || "";
                 const folderWrapper = rowEl.querySelector("[data-netdisk-folder-cid]");
                 const folderCid = folderWrapper?.getAttribute("data-netdisk-folder-cid") || "";
-                const isFolder = Boolean(folderWrapper);
+                const typeEl = rowEl.querySelector("[data-netdisk-type]");
+                const isFolder = Boolean(folderWrapper) || typeEl?.textContent?.trim() === "文件夹";
                 const mainRowEl = rowEl.querySelector('[data-netdisk-list-row="true"]');
                 const checkboxEl = /** @type {HTMLInputElement | null} */ (rowEl.querySelector('.checkbox-area.sel-label input[type="checkbox"]'));
                 const iconSlotEl = rowEl.querySelector("div.flex-shrink-0.w-10");
                 const nameLineEl = rowEl.querySelector('[data-netdisk-name-line="true"]');
                 const nameEl = nameLineEl?.querySelector(".file-name-responsive") || rowEl.querySelector(".file-name-responsive");
                 const sizeEl = rowEl.querySelector("[data-netdisk-size]");
-                const typeEl = rowEl.querySelector("[data-netdisk-type]");
                 const timeEl = rowEl.querySelector("[data-netdisk-time]");
                 const hoverOpsEl = findModernHoverOpsBar(rowEl);
                 const name = (nameEl?.getAttribute("title") || nameEl?.querySelector("span")?.textContent || nameEl?.textContent || "").trim();
@@ -509,7 +509,7 @@ export class One115HostAdapter {
         return () => {};
     }
 
-    /** Insert an inline PotPlayer button into the row hover bar or name line.
+    /** Insert an inline PotPlayer button into the native hover ops bar or fallback container.
      * @param {One15RowDescriptor} row
      * @param {Element} btnEl
      */
@@ -518,10 +518,18 @@ export class One115HostAdapter {
         for (const existing of row.rowEl.querySelectorAll("[data-jhs-115-potplayer]")) existing.remove();
         btnEl.setAttribute("data-jhs-115-potplayer", "true");
         if (row.hoverOpsEl) {
+            const innerBar = row.hoverOpsEl.querySelector("div.flex.items-center.bg-white");
+            if (innerBar) {
+                btnEl.setAttribute("data-jhs-potplayer-host", "inner");
+                innerBar.prepend(btnEl);
+                return () => { btnEl.remove(); };
+            }
+            btnEl.setAttribute("data-jhs-potplayer-host", "outer");
             row.hoverOpsEl.prepend(btnEl);
             return () => { btnEl.remove(); };
         }
         if (row.nameLineEl) {
+            btnEl.setAttribute("data-jhs-potplayer-host", "outer");
             row.nameLineEl.append(btnEl);
             return () => { btnEl.remove(); };
         }
