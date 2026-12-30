@@ -14,11 +14,16 @@ import {
     SUFFIX_ORDER,
     aggregate115KeptVideoTags,
     build115TemplateFields,
+    buildAlphaDiscContext,
     classify115Item,
     dedupe115TargetNames,
     detect115SuffixTags,
+    extractAllLocal115Codes,
     extractLocal115Code,
+    extractUniqueParentFolderCode,
+    formatDiscToken,
     get115OrganizeReasonLabel,
+    isPureNumericDiscPart,
     plan115OrganizeTree,
     render115DirPath,
     render115Template,
@@ -232,23 +237,23 @@ describe("preview115Rename backward-compatible extension", () => {
             actor: "",
             maker: "S1",
             date: "2024-03-01",
-        })).toBe("SSIS-402-S1-2024-4K-C.mp4");
+        })).toBe("SSIS-402-S1-2024-C-4K.mp4");
 
         expect(preview115Rename("SSIS-402-4K-LTX.mp4", "SSIS-402", {
             template: "${code}-${prefix}-${res}-${ltx}-${year}",
             date: "2024-08-15",
         })).toBe("SSIS-402-SSIS-4K-LTX-2024.mp4");
 
-        // Legacy 4-var contract remains unchanged
+        // All templates share canonical suffix order, code stripping, and separator absorption
         expect(preview115Rename("start00657-3-4K-C.mp4", "START-657", {
             template: "${code}/${title}${suffix}",
             title: "START-657 Browser Fixture",
-        })).toBe("START-657START-657 Browser Fixture-3-4K-C.mp4");
+        })).toBe("START-657 Browser Fixture-C-4K-cd3.mp4");
         expect(preview115Rename("SSIS-402-4K.mp4", "SSIS-402", {
             template: "${code}-${title}[${actors}]${suffix}",
             title: "",
             actors: "ActorA",
-        })).toBe("SSIS-402-[ActorA]-4K.mp4");
+        })).toBe("SSIS-402[ActorA]-4K.mp4");
     });
 });
 
@@ -416,7 +421,7 @@ describe("dedupe, path rendering, code extraction, and suffix regressions", () =
         expect(detect115SuffixTags("SSIS-402 60 FPS.mp4", "SSIS-402")).toEqual(["60FPS"]);
         expect(detect115SuffixTags("SSIS-402 A Love Story.mp4", "SSIS-402")).toEqual([]);
         expect(detect115SuffixTags("SSIS-402-720PC.mp4", "SSIS-402")).toEqual(["C", "720P"]);
-        expect(preview115Rename("SSIS-402-4K-C.mp4", "SSIS-402")).toBe("SSIS-402-4K-C.mp4");
+        expect(preview115Rename("SSIS-402-4K-C.mp4", "SSIS-402")).toBe("SSIS-402-C-4K.mp4");
         expect(build115TemplateFields("heydouga-4017-123.mp4").prefix).toBe("HEYDOUGA");
         expect(build115TemplateFields("010123-001-heydouga.mp4").prefix).toBe("Heydouga");
     });
@@ -441,8 +446,8 @@ describe("bare disc boundary hardening regressions", () => {
         expect(detect115SuffixTags("SSIS-402-1.mp4", "SSIS-402")).toEqual(["cd1"]);
         expect(detect115SuffixTags("SSIS-402_2.mp4", "SSIS-402")).toEqual(["cd2"]);
         expect(detect115SuffixTags("SSIS-402.1.mp4", "SSIS-402")).toEqual(["cd1"]);
-        expect(detect115SuffixTags("SSIS-402-A.mp4", "SSIS-402")).toEqual(["cda"]);
-        expect(detect115SuffixTags("SSIS-402-B-C.mp4", "SSIS-402")).toEqual(["C", "cdb"]);
+        expect(detect115SuffixTags("SSIS-402-A.mp4", "SSIS-402")).toEqual(["cd1"]);
+        expect(detect115SuffixTags("SSIS-402-B-C.mp4", "SSIS-402")).toEqual(["C", "cd2"]);
         expect(detect115SuffixTags("SSIS-402-CD2.mp4", "SSIS-402")).toEqual(["cd2"]);
         expect(detect115SuffixTags("SSIS-402 disc 2.mp4", "SSIS-402")).toEqual(["cd2"]);
         expect(detect115SuffixTags("SSIS-402 part 1.mp4", "SSIS-402")).toEqual(["cd1"]);
@@ -1427,5 +1432,287 @@ describe("FC2 outer folder template/suffix rules and tag aggregation", () => {
             meta: { title: "标题" },
             verified: false,
         })).toBe("");
+    });
+});
+
+describe("unified alpha disc disambiguation, numeric disc part borrowing, and natural dedupe", () => {
+    it("formats numeric and alpha disc tokens into uniform lowercase cd1..cd8", () => {
+        expect(formatDiscToken("1")).toBe("cd1");
+        expect(formatDiscToken("02")).toBe("cd2");
+        expect(formatDiscToken("a")).toBe("cd1");
+        expect(formatDiscToken("B")).toBe("cd2");
+        expect(formatDiscToken("c")).toBe("cd3");
+        expect(formatDiscToken("H")).toBe("cd8");
+        expect(formatDiscToken("0")).toBe("");
+    });
+
+    it("matches all single-file and multi-sibling alpha/numeric disc disambiguation vectors", () => {
+        expect(detect115SuffixTags("SSIS-001-C.mp4", "SSIS-001")).toEqual(["C"]);
+        expect(detect115SuffixTags("SSIS-402-C-1080P.mp4", "SSIS-402")).toEqual(["C", "1080P"]);
+        expect(detect115SuffixTags("SSIS-402-C-4K.mp4", "SSIS-402")).toEqual(["C", "4K"]);
+        expect(detect115SuffixTags("SSIS-402-C-60FPS.mp4", "SSIS-402")).toEqual(["C", "60FPS"]);
+        expect(detect115SuffixTags("SSIS-402-C-1.mp4", "SSIS-402")).toEqual(["cd1"]);
+        expect(detect115SuffixTags("SSIS-402-C1.mp4", "SSIS-402")).toEqual([]);
+        expect(detect115SuffixTags("PPPD510c_1.mp4", "PPPD-510")).toEqual(["cd1"]);
+        expect(preview115Rename("PPPD510c_1.mp4", "PPPD-510")).toBe("PPPD-510-cd1.mp4");
+        expect(detect115SuffixTags("SSIS-402-B-C.mp4", "SSIS-402")).toEqual(["C", "cd2"]);
+        expect(detect115SuffixTags("SSIS-001-D.mp4", "SSIS-001")).toEqual(["cd4"]);
+        expect(detect115SuffixTags("SSIS-001-H.mp4", "SSIS-001")).toEqual(["cd8"]);
+        expect(detect115SuffixTags("SSIS-001-C-D.mp4", "SSIS-001")).toEqual(["C", "cd4"]);
+        expect(detect115SuffixTags("SSIS-001-UC-A.mp4", "SSIS-001")).toEqual(["C", "破解", "cd1"]);
+
+        const bcSiblings = ["EBVR-016-B.mp4", "EBVR-016-C.mp4"];
+        expect(detect115SuffixTags("EBVR-016-B.mp4", "EBVR-016", { siblingNames: bcSiblings })).toEqual(["cd2"]);
+        expect(detect115SuffixTags("EBVR-016-C.mp4", "EBVR-016", { siblingNames: bcSiblings })).toEqual(["cd3"]);
+
+        const abcdSiblings = ["EBVR-016-A.mp4", "EBVR-016-B.mp4", "EBVR-016-C.mp4", "EBVR-016-D.mp4"];
+        expect(abcdSiblings.map((name) => detect115SuffixTags(name, "EBVR-016", { siblingNames: abcdSiblings }))).toEqual([
+            ["cd1"], ["cd2"], ["cd3"], ["cd4"],
+        ]);
+
+        const acSiblings = ["EBVR-016-A.mp4", "EBVR-016-C.mp4"];
+        expect(detect115SuffixTags("EBVR-016-A.mp4", "EBVR-016", { siblingNames: acSiblings })).toEqual(["cd1"]);
+        expect(detect115SuffixTags("EBVR-016-C.mp4", "EBVR-016", { siblingNames: acSiblings })).toEqual(["cd3"]);
+
+        const doubleCSiblings = ["EBVR-016-A.mp4", "EBVR-016-B.mp4", "EBVR-016-C-C.mp4"];
+        expect(detect115SuffixTags("EBVR-016-C-C.mp4", "EBVR-016", { siblingNames: doubleCSiblings })).toEqual(["C", "cd3"]);
+
+        const compactSiblings = ["EBVR-016-A.mp4", "EBVR-016-B.mp4", "4k2.com@EBVR-016-C-1080PUC.mp4"];
+        expect(detect115SuffixTags("4k2.com@EBVR-016-C-1080PUC.mp4", "EBVR-016", { siblingNames: compactSiblings })).toEqual([
+            "C", "1080P", "破解", "cd3",
+        ]);
+
+        const hqSiblings = ["4k2.com@savr00624_1_hq.mp4", "4k2.com@savr00624_2_hq.mp4"];
+        expect(detect115SuffixTags("4k2.com@savr00624_1_hq.mp4", "SAVR-00624", { siblingNames: hqSiblings })).toEqual(["cd1"]);
+        expect(detect115SuffixTags("4k2.com@savr00624_2_hq.mp4", "SAVR-00624", { siblingNames: hqSiblings })).toEqual(["cd2"]);
+
+        // Uppercase/mixed-case suffix & negative context vectors
+        expect(detect115SuffixTags("SSIS-001-C.MP4", "SSIS-001")).toEqual(["C"]);
+        expect(detect115SuffixTags("PPPD510C_1.MP4", "PPPD-510")).toEqual(["cd1"]);
+        const mixedCompactSiblings = ["EBVR-016-a.mp4", "EBVR-016-b.mp4", "EBVR-016-c-1080pUC.mp4"];
+        expect(detect115SuffixTags("EBVR-016-c-1080pUC.mp4", "EBVR-016", { siblingNames: mixedCompactSiblings })).toEqual([
+            "C", "1080P", "破解", "cd3",
+        ]);
+        const cdSiblings = ["EBVR-016-C.mp4", "EBVR-016-D.mp4"];
+        expect(buildAlphaDiscContext(cdSiblings, "EBVR-016").active).toBe(false);
+        expect(detect115SuffixTags("EBVR-016-C.mp4", "EBVR-016", { siblingNames: cdSiblings })).toEqual(["C"]);
+        expect(buildAlphaDiscContext(["SSIS-402-B-C.mp4"], "SSIS-402").active).toBe(false);
+        expect(buildAlphaDiscContext(bcSiblings, "EBVR-016").active).toBe(true);
+        // Non-video siblings must never activate bare `c` -> cd3 disambiguation
+        expect(buildAlphaDiscContext(["SSIS-001-A.srt", "SSIS-001-C.mp4"], "SSIS-001").active).toBe(false);
+        expect(detect115SuffixTags("SSIS-001-C.mp4", "SSIS-001", {
+            siblingNames: ["SSIS-001-A.srt", "SSIS-001-C.mp4"],
+        })).toEqual(["C"]);
+        expect(detect115SuffixTags("EBVR-016-A.srt", "EBVR-016", {
+            siblingNames: ["EBVR-016-A.srt", "EBVR-016-C.mp4"],
+        })).toEqual([]);
+        expect(detect115SuffixTags("EBVR-016-A.jpg", "EBVR-016", {
+            siblingNames: ["EBVR-016-A.jpg", "EBVR-016-C.mp4"],
+        })).toEqual([]);
+        expect(buildAlphaDiscContext(["EBVR-016-A.jpg", "EBVR-016-C.mp4"], "EBVR-016").active).toBe(false);
+    });
+
+    it("propagates full sibling context across outer folder naming, small-video classification, and organize rename previews", () => {
+        expect(resolve115OuterFolderName({
+            code: "EBVR-016",
+            folderTemplate: "${actor}-${code}-${title}${suffix}",
+            meta: { actor: "示例演员", title: "示例标题" },
+            keptVideos: [
+                { name: "EBVR-016-A.mp4", size: 2_000_000_000 },
+                { name: "EBVR-016-B.mp4", size: 1_900_000_000 },
+                { name: "EBVR-016-C.mp4", size: 1_800_000_000 },
+            ],
+        })).toBe("示例演员-EBVR-016-示例标题");
+        expect(resolve115OuterFolderName({
+            code: "EBVR-016",
+            folderTemplate: "${code}${suffix}",
+            keptVideos: [
+                { name: "EBVR-016-A.mp4", size: 2_000_000_000 },
+                { name: "EBVR-016-B.mp4", size: 1_900_000_000 },
+                { name: "EBVR-016-C.mp4", size: 1_800_000_000 },
+            ],
+        })).toBe("EBVR-016");
+
+        const smallCPlan = plan115OrganizeTree({
+            folderId: "root",
+            name: "EBVR-016",
+            entries: [
+                { fileId: "fa", name: "EBVR-016-A.mp4", size: 2_000_000_000, isFolder: false },
+                { fileId: "fb", name: "EBVR-016-B.mp4", size: 2_000_000_000, isFolder: false },
+                { fileId: "fc", name: "EBVR-016-C.mp4", size: 50 * 1024 * 1024, isFolder: false },
+            ],
+        }, { minSizeMb: 150 });
+        expect(smallCPlan.junk.map((item) => [item.name, item.reason])).toEqual([
+            ["EBVR-016-C.mp4", "too-small"],
+        ]);
+
+        const droppedAPlan = plan115OrganizeTree({
+            folderId: "root",
+            name: "EBVR-016",
+            entries: [
+                { fileId: "fa", name: "EBVR-016-A.mp4", size: 50 * 1024 * 1024, isFolder: false },
+                { fileId: "fb", name: "EBVR-016-B.mp4", size: 2_000_000_000, isFolder: false },
+                { fileId: "fc", name: "EBVR-016-C.mp4", size: 2_000_000_000, isFolder: false },
+            ],
+        }, {
+            minSizeMb: 150,
+            renameTemplate: "${code}${suffix}",
+            meta: { code: "EBVR-016" },
+        });
+        expect(droppedAPlan.junk.map((item) => [item.name, item.reason])).toEqual([
+            ["EBVR-016-A.mp4", "too-small"],
+        ]);
+        expect(droppedAPlan.renames.map((item) => [item.originalName, item.targetName])).toEqual([
+            ["EBVR-016-B.mp4", "EBVR-016-cd2.mp4"],
+            ["EBVR-016-C.mp4", "EBVR-016-cd3.mp4"],
+        ]);
+
+        const imageASmallCPlan = plan115OrganizeTree({
+            folderId: "root",
+            name: "EBVR-016",
+            entries: [
+                { fileId: "fa", name: "EBVR-016-A.jpg", size: 500 * 1024, isFolder: false },
+                { fileId: "fc", name: "EBVR-016-C.mp4", size: 50 * 1024 * 1024, isFolder: false },
+            ],
+        }, { minSizeMb: 150 });
+        expect(imageASmallCPlan.junk).toEqual([]);
+        expect(imageASmallCPlan.keeps.map((item) => [item.name, item.reason])).toEqual([
+            ["EBVR-016-A.jpg", "image-code"],
+            ["EBVR-016-C.mp4", "keep-subtitled-small-video"],
+        ]);
+
+        const srtACPlan = plan115OrganizeTree({
+            folderId: "root",
+            name: "EBVR-016",
+            entries: [
+                { fileId: "fa", name: "EBVR-016-A.srt", size: 1024, isFolder: false },
+                { fileId: "fc", name: "EBVR-016-C.mp4", size: 2_000_000_000, isFolder: false },
+            ],
+        }, {
+            minSizeMb: 150,
+            renameTemplate: "${code}${suffix}",
+            meta: { code: "EBVR-016" },
+        });
+        expect(srtACPlan.renames.map((item) => [item.originalName, item.targetName])).toEqual([
+            ["EBVR-016-A.srt", "EBVR-016.srt"],
+            ["EBVR-016-C.mp4", "EBVR-016-C.mp4"],
+        ]);
+    });
+
+    it("detects pure numeric disc parts and extracts unique parent folder codes with blacklist and multi-code rejection", () => {
+        expect(isPureNumericDiscPart("1.mp4")).toEqual({ isPart: true, discNumber: 1 });
+        expect(isPureNumericDiscPart("01.mp4")).toEqual({ isPart: true, discNumber: 1 });
+        expect(isPureNumericDiscPart("2.mkv")).toEqual({ isPart: true, discNumber: 2 });
+        expect(isPureNumericDiscPart("15.mp4")).toEqual({ isPart: true, discNumber: 15 });
+
+        for (const rejected of ["0.mp4", "16.mp4", "1080.mp4", "2025.mp4", "123456.mp4", "1.jpg", "1.srt", "1-中文.mp4"]) {
+            expect(isPureNumericDiscPart(rejected), rejected).toBeNull();
+        }
+
+        expect(extractAllLocal115Codes("SSIS-001 ABP-123")).toEqual(["SSIS-001", "ABP-123"]);
+        expect(extractUniqueParentFolderCode("SSIS-001 ABP-123")).toBe("");
+        expect(extractAllLocal115Codes("FC2-PPV-1234567 ABP-123")).toEqual(["FC2-PPV-1234567", "ABP-123"]);
+        expect(extractUniqueParentFolderCode("FC2-PPV-1234567 ABP-123")).toBe("");
+        expect(extractAllLocal115Codes("ABP-123 FC2-PPV-1234567")).toEqual(["FC2-PPV-1234567", "ABP-123"]);
+        expect(extractUniqueParentFolderCode("FC2-PPV-1234567")).toBe("FC2-PPV-1234567");
+        expect(extractAllLocal115Codes("FC2-PPV-1234567-PPV-7654321")).toEqual(["FC2-PPV-1234567", "FC2-PPV-7654321"]);
+        expect(extractUniqueParentFolderCode("FC2-PPV-1234567-PPV-7654321")).toBe("");
+        expect(extractAllLocal115Codes("FC2-PPV-1234567-PPV-1234567")).toEqual(["FC2-PPV-1234567"]);
+        expect(extractAllLocal115Codes("123456-789-Carib")).toEqual(["123456-789-Carib"]);
+        expect(extractAllLocal115Codes("123456-789 Carib")).toEqual(["123456-789-Carib"]);
+        expect(extractAllLocal115Codes("1Pondo-123456-789")).toEqual(["123456_789-1Pondo"]);
+        expect(extractAllLocal115Codes("123456-789 Heydouga")).toEqual(["123456-789-Heydouga"]);
+        expect(extractAllLocal115Codes("123456-789-Carib 234567-890-1Pondo")).toEqual(["123456-789-Carib", "234567_890-1Pondo"]);
+        expect(extractAllLocal115Codes("123456-789-1Pondo 234567-890-Carib")).toEqual(["123456_789-1Pondo", "234567-890-Carib"]);
+        expect(extractAllLocal115Codes("caribbeancom-030324-005 1Pondo-123456-789")).toEqual(["030324-005-Carib", "123456_789-1Pondo"]);
+        expect(extractAllLocal115Codes("1Pondo 123456-789 Carib 234567-890")).toEqual(["123456_789-1Pondo", "234567-890-Carib"]);
+        expect(extractAllLocal115Codes("123456-789-Carib paco 234567-890")).toEqual(["123456-789-Carib", "234567_890-Paco"]);
+        expect(extractAllLocal115Codes("123456-789-Carib heydouga 234567-890")).toEqual(["123456-789-Carib", "234567-890-Heydouga"]);
+        expect(extractAllLocal115Codes("123456-789 10mu 234567-890")).toEqual(["123456-789", "234567_890-10mu"]);
+        expect(extractAllLocal115Codes("123456-789 Carib 234567-890")).toEqual(["123456-789", "234567-890-Carib"]);
+        expect(extractAllLocal115Codes("123456-789-Carib 01")).toEqual(["123456-789-Carib"]);
+        expect(extractUniqueParentFolderCode("123456-789-Carib 01")).toBe("123456-789-Carib");
+        expect(extractAllLocal115Codes("123456-789-Carib-10mu")).toEqual(["123456-789-Carib"]);
+        expect(extractAllLocal115Codes("123456-789-Carib 10mu 234567-890")).toEqual(["123456-789-Carib", "234567_890-10mu"]);
+        expect(extractAllLocal115Codes("123456-789-Carib-10mu-234567-890")).toEqual(["123456-789-Carib", "234567_890-10mu"]);
+        expect(extractAllLocal115Codes("123456-789-Carib_10mu_234567-890")).toEqual(["123456-789-Carib", "234567_890-10mu"]);
+        expect(extractAllLocal115Codes("123456-789-Heydouga 4017")).toEqual(["123456-789-Heydouga"]);
+        expect(extractAllLocal115Codes("123456-789-Carib-123")).toEqual(["123456-789-Carib"]);
+        expect(extractAllLocal115Codes("123456-789-Carib SSIS-001")).toEqual(["123456-789-Carib", "SSIS-001"]);
+        expect(extractUniqueParentFolderCode("123456-789-Carib 234567-890-1Pondo")).toBe("");
+        expect(extractAllLocal115Codes("caribbeancom-030324-005")).toEqual(["030324-005-Carib"]);
+        expect(extractAllLocal115Codes("caribbeancom-030324-005 ABP-123")).toEqual(["030324-005-Carib", "ABP-123"]);
+        expect(extractUniqueParentFolderCode("123456-789 SSIS-001")).toBe("");
+        expect(extractUniqueParentFolderCode("SSIS-001 123456-789")).toBe("");
+        expect(extractAllLocal115Codes("259LUXU-1234")).toEqual(["259LUXU-1234"]);
+        expect(extractAllLocal115Codes("LUXU-1234")).toEqual(["259LUXU-1234"]);
+        expect(extractAllLocal115Codes("259LUXU-1234 ABP-123")).toEqual(["259LUXU-1234", "ABP-123"]);
+        expect(extractUniqueParentFolderCode("259LUXU-1234 ABP-123")).toBe("");
+        expect(extractAllLocal115Codes("Brazzers.2024.05.09")).toEqual(["BRAZZERS.2024.05.09"]);
+        expect(extractAllLocal115Codes("Brazzers.2024.05.09 RealityKings.2024.05.10")).toEqual(["BRAZZERS.2024.05.09", "REALITYKINGS.2024.05.10"]);
+        expect(extractUniqueParentFolderCode("Brazzers.2024.05.09 RealityKings.2024.05.10")).toBe("");
+        expect(extractAllLocal115Codes("Brazzers.2024.05.09 SSIS-001")).toEqual(["BRAZZERS.2024.05.09", "SSIS-001"]);
+        expect(extractUniqueParentFolderCode("Brazzers.2024.05.09 SSIS-001")).toBe("");
+        expect(extractAllLocal115Codes("Tokyo-Hot-n1234 ABP-123")).toEqual(["Tokyo-Hot-n1234", "ABP-123"]);
+        expect(extractUniqueParentFolderCode("云下载")).toBe("");
+        expect(extractUniqueParentFolderCode("Downloads")).toBe("");
+        expect(extractUniqueParentFolderCode("SSIS-001")).toBe("SSIS-001");
+        expect(extractUniqueParentFolderCode("[4K] FC2-PPV-5019077")).toBe("FC2-PPV-5019077");
+    });
+
+    it("deduplicates target names naturally by source name while strictly preserving input array order", () => {
+        expect(dedupe115TargetNames(["SSIS-402.mp4", "ssis-402.mp4"])).toEqual([
+            "SSIS-402.01.mp4", "ssis-402.02.mp4",
+        ]);
+        expect(dedupe115TargetNames(["SSIS-402.mp4", "SSIS-402.mp4", "SSIS-402.01.mp4"])).toEqual([
+            "SSIS-402.01.mp4", "SSIS-402.02.mp4", "SSIS-402.01.01.mp4",
+        ]);
+        expect(dedupe115TargetNames(["A.mp4", "A.mp4", "A.01.mp4", "A.02.mp4"])).toEqual([
+            "A.01.mp4", "A.02.mp4", "A.01.01.mp4", "A.02.01.mp4",
+        ]);
+        expect(dedupe115TargetNames(["SSIS-402.01.mp4", "ssis-402.mp4", "SSIS-402.mp4"], ["SSIS-402.02.MP4"])).toEqual([
+            "SSIS-402.01.mp4", "ssis-402.03.mp4", "SSIS-402.04.mp4",
+        ]);
+        expect(dedupe115TargetNames([
+            { id: "1", originalName: "4k2.com@savr00624_2_hq.mp4", targetName: "SAVR-00624.mp4" },
+            { id: "2", originalName: "4k2.com@savr00624_1_hq.mp4", targetName: "SAVR-00624.mp4" },
+        ])).toEqual([
+            { id: "1", originalName: "4k2.com@savr00624_2_hq.mp4", targetName: "SAVR-00624.02.mp4" },
+            { id: "2", originalName: "4k2.com@savr00624_1_hq.mp4", targetName: "SAVR-00624.01.mp4" },
+        ]);
+
+        // Cross-group case-insensitive collision vectors
+        expect(dedupe115TargetNames(["a.mp4", "a.mp4", "A.01.mp4"])).toEqual([
+            "a.01.mp4", "a.02.mp4", "A.01.01.mp4",
+        ]);
+        expect(dedupe115TargetNames(["A.01.mp4", "a.mp4", "a.mp4"])).toEqual([
+            "A.01.mp4", "a.02.mp4", "a.03.mp4",
+        ]);
+        expect(dedupe115TargetNames(["a.mp4", "A.mp4", "a.01.mp4", "A.01.mp4"])).toEqual([
+            "a.01.mp4", "A.02.mp4", "a.01.01.mp4", "A.01.02.mp4",
+        ]);
+
+        // Linear-time large batch uniqueness & latency guard
+        const uniqueInput = Array.from({ length: 8606 }, (_, i) => `TARGET-${i}.mp4`);
+        const uniqueStart = performance.now();
+        const uniqueOut = dedupe115TargetNames(uniqueInput);
+        const uniqueMs = performance.now() - uniqueStart;
+        expect(uniqueOut).toHaveLength(8606);
+        expect(new Set(uniqueOut.map((n) => n.toLowerCase())).size).toBe(8606);
+        expect(uniqueMs).toBeLessThan(500);
+
+        const collideInput = Array.from({ length: 3000 }, (_, i) => ({
+            id: String(i),
+            originalName: `source-${String(i + 1).padStart(4, "0")}.mp4`,
+            targetName: "SAME.mp4",
+        }));
+        const collideStart = performance.now();
+        const collideOut = dedupe115TargetNames(collideInput);
+        const collideMs = performance.now() - collideStart;
+        expect(collideOut).toHaveLength(3000);
+        expect(new Set(collideOut.map((x) => x.targetName.toLowerCase())).size).toBe(3000);
+        expect(collideOut[0].targetName).toBe("SAME.01.mp4");
+        expect(collideOut[2999].targetName).toBe("SAME.3000.mp4");
+        expect(collideMs).toBeLessThan(500);
     });
 });

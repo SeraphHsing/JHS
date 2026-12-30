@@ -334,8 +334,8 @@ for (const theme of ["light", "dark"]) test(`115 batch rename preselects eligibl
     const trigger = chooser.getByRole("button", { name: "批量重命名" });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "START-657 115 重命名预览" });
-    await expect(dialog).toContainText("→ START-657-3-4K-C.mp4");
-    await expect(dialog).toContainText("→ START-657-CD2.mkv");
+    await expect(dialog).toContainText("→ START-657-C-4K-cd3.mp4");
+    await expect(dialog).toContainText("→ START-657-cd2.mkv");
     const checkboxes = dialog.getByRole("checkbox");
     await expect(checkboxes.first()).toBeChecked();
     await expect(checkboxes.last()).toBeChecked();
@@ -346,7 +346,7 @@ for (const theme of ["light", "dark"]) test(`115 batch rename preselects eligibl
     await checkboxes.first().check();
     await dialog.getByRole("button", { name: "确认重命名所选文件" }).click();
     await expect(dialog).toContainText("成功 1 · 失败 0 · 未开始 0");
-    expect(await page.evaluate(() => window.renameCalls)).toEqual([{ provider: "one115", fileId: "rename-one", name: "START-657-3-4K-C.mp4", accountId: "fixture-account" }]);
+    expect(await page.evaluate(() => window.renameCalls)).toEqual([{ provider: "one115", fileId: "rename-one", name: "START-657-C-4K-cd3.mp4", accountId: "fixture-account" }]);
     await dialog.screenshot({ path: info.outputPath("rename-preview.png") });
     await page.keyboard.press("Escape");
     await expect(trigger).toBeFocused();
@@ -392,7 +392,7 @@ test("115 saves cloud settings as a draft and previews the custom filename", asy
     await page.locator(".jhs-115-manage-all").click();
     await page.getByRole("button", { name: "批量重命名" }).click();
     const preview = page.getByRole("dialog", { name: "START-657 115 重命名预览" });
-    await expect(preview).toContainText("→ START-657START-657 Browser Fixture-3-4K-C.mp4");
+    await expect(preview).toContainText("→ START-657 Browser Fixture-C-4K-cd3.mp4");
     await preview.screenshot({ path: info.outputPath("rename-template.png") });
 });
 
