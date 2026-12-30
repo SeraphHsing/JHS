@@ -258,7 +258,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
         beforeUserscriptInjection: async (targetPage) => {
             await injectRealLayer(targetPage);
             await targetPage.evaluate(
-                ({ settingsKey, settingsSeed, cacheKey, cacheSeed, pngBase64, translateText, rateLimitMeta, failCoverUrls }) => {
+                ({ settingsKey, settingsSeed, cacheKey, cacheSeed, pngBase64, translateText, rateLimitMeta, failCoverUrls, mock115Api }) => {
                     const listeners = new Map();
                     let nextListenerId = 1;
 
