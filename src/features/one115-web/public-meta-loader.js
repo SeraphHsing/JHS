@@ -78,9 +78,16 @@ function toAbortError(signal) {
     return new DOMException("The operation was aborted.", "AbortError");
 }
 
+/** @param {unknown} error @returns {string} */
+function extractErrorCode(error) {
+    return typeof /** @type {{ code?: unknown }} */ (error)?.code === "string"
+        ? /** @type {{ code: string }} */ (error).code.trim().toUpperCase()
+        : "";
+}
+
 /** @param {unknown} error @returns {boolean} */
 function isRateLimitError(error) {
-    return Boolean(error && typeof error === "object" && RATE_LIMITED_CODES.has(/** @type {any} */ (error).code));
+    return RATE_LIMITED_CODES.has(extractErrorCode(error));
 }
 
 /** @param {unknown} error @param {string} fallbackDomain @returns {{ domain: string, remainingSeconds: number }} */
@@ -680,10 +687,34 @@ export function createOne115PublicMetaLoader(deps = {}) {
     };
 
     /**
+     * Read-only metadata lookup across summary -> local public cache without network or GM writes.
+     * @param {string} rawCode
+     * @returns {{ source: "summary" | "cache" | "none", meta: PublicMetaRecord | null, status: "ok" | "miss" | "expired" | "readonly-locked" | "none" }}
+     */
+    const peekMetadata = (rawCode) => {
+        const code = normalizeCodeKey(rawCode);
+        if (!code) return { source: "none", meta: null, status: "none" };
+        if (typeof summaryService?.getMovie === "function") {
+            const summary = summaryService.getMovie(code);
+            if (summary && isPlainObject(summary) && !hasForbiddenField(summary)) {
+                return { source: "summary", meta: sanitizeMetaRecord(code, summary), status: "ok" };
+            }
+        }
+        const cacheState = readState();
+        if (cacheState.readonlyLocked) return { source: "none", meta: null, status: "readonly-locked" };
+        const cached = cacheState.entries[code];
+        if (!cached) return { source: "none", meta: null, status: "none" };
+        const ttl = cached.miss ? ONE115_PUBLIC_META_MISS_TTL_MS : ONE115_PUBLIC_META_HIT_TTL_MS;
+        if (now() - cached.updatedAt >= ttl) return { source: "none", meta: null, status: "expired" };
+        if (cached.miss) return { source: "cache", meta: null, status: "miss" };
+        return { source: "cache", meta: cached.meta, status: "ok" };
+    };
+
+    /**
      * Resolve metadata through summary -> local public cache (30d hit / 5m miss) -> javbus/javdb/fc2.
      * @param {string} rawCode
      * @param {{ scope?: any, force?: boolean }} [options]
-     * @returns {Promise<{ source: "summary" | "cache" | PublicMetaSourceId | "none", meta: PublicMetaRecord | null, status: PublicMetaStatus }>}
+     * @returns {Promise<{ source: "summary" | "cache" | PublicMetaSourceId | "none", meta: PublicMetaRecord | null, status: PublicMetaStatus, reason?: string }>}
      */
     const loadMetadata = async (rawCode, options = {}) => {
         const code = normalizeCodeKey(rawCode);
@@ -722,6 +753,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
             /** @type {PublicMetaSourceId | null} */
             let lastQueriedSource = null;
             let hasError = false;
+            let failureReason = "";
             for (const sourceId of ALLOWED_PUBLIC_META_SOURCES) {
                 const queryFn = sources[sourceId];
                 if (typeof queryFn !== "function") continue;
@@ -747,19 +779,30 @@ export function createOne115PublicMetaLoader(deps = {}) {
                     }
                 } catch (error) {
                     if (isAbortError(error)) throw error;
+                    const errCode = extractErrorCode(error);
                     if (isRateLimitError(error)) {
                         const { domain, remainingSeconds } = extractRateLimitPayload(error, sourceId);
                         notifyRateLimited(domain, remainingSeconds);
-                        return { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("rate_limited") };
+                        return {
+                            source: /** @type {const} */ ("none"),
+                            meta: null,
+                            status: /** @type {PublicMetaStatus} */ ("rate_limited"),
+                            reason: errCode || "RATE_LIMITED",
+                        };
                     }
-                    // Never write negative cache when any source fails with a non-abort error.
-                    hasError = true;
+                    // Never write negative cache when any source fails with a non-abort, non-NOT_FOUND error.
+                    if (errCode !== "NOT_FOUND") {
+                        hasError = true;
+                        failureReason = errCode || "FETCH_FAILED";
+                    }
                     logger?.debug?.(`[one115-web] public source ${sourceId} failed for ${code}`);
                 }
             }
 
             if (hasError) {
-                return { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("error") };
+                return failureReason
+                    ? { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("error"), reason: failureReason }
+                    : { source: /** @type {const} */ ("none"), meta: null, status: /** @type {PublicMetaStatus} */ ("error") };
             }
             if (lastQueriedSource) {
                 writePublicCache(code, { source: lastQueriedSource, meta: null, miss: true });
@@ -880,6 +923,7 @@ export function createOne115PublicMetaLoader(deps = {}) {
 
     return Object.freeze({
         loadMetadata,
+        peekMetadata,
         writePublicCache,
         resolveImageUrl,
         resolveCoverFallback,

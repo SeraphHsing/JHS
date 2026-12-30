@@ -948,10 +948,80 @@ describe("one115-web public-meta-loader pool, rate limit and cover fallback", ()
         });
 
         const res = await loader.loadMetadata("REAL-429");
-        expect(res).toEqual({ source: "none", meta: null, status: "rate_limited" });
+        expect(res).toEqual({ source: "none", meta: null, status: "rate_limited", reason: "RATE_LIMITED" });
         expect(onRateLimited).toHaveBeenCalledTimes(1);
         expect(onRateLimited).toHaveBeenCalledWith({ domain: "www.javbus.com", remainingSeconds: 15 });
         expect(storage.setValue).not.toHaveBeenCalled();
         expect(diagnostics.exportSnapshot()).toMatchObject({ requestConsumers: 0, underlyingRequests: 0 });
+    });
+
+    it("treats whitespace-padded CIRCUIT_OPEN and RATE_LIMITED codes as rate-limited in resolveCoverFallback", async () => {
+        for (const [key, rawCode] of [
+            ["PAD-CIRCUIT", "  CIRCUIT_OPEN  "],
+            ["PAD-LIMIT", "  RATE_LIMITED  "],
+            ["PAD-LIMIT-LOWER", "  rate_limited  "],
+        ]) {
+            const onRateLimited = vi.fn();
+            const loader = createOne115PublicMetaLoader({
+                storage: createMemoryStorage(),
+                onRateLimited,
+                minIntervalMs: 0,
+                sources: {
+                    javdb: vi.fn(async () => {
+                        throw { code: rawCode };
+                    }),
+                },
+            });
+
+            const res = await loader.resolveCoverFallback(key, { currentSource: "javbus" });
+            expect(res, key).toEqual({ ok: false, reason: "rate-limited" });
+            expect(onRateLimited, key).toHaveBeenCalledTimes(1);
+            expect(onRateLimited, key).toHaveBeenCalledWith({ domain: "javdb", remainingSeconds: 0 });
+        }
+    });
+
+    it("normalizes whitespace-padded lowercase not_found and rate_limited codes in loadMetadata", async () => {
+        const nfStorage = createMemoryStorage();
+        const nfLoader = createOne115PublicMetaLoader({
+            storage: nfStorage,
+            minIntervalMs: 0,
+            sources: {
+                javbus: vi.fn(async () => {
+                    throw { code: "  not_found  " };
+                }),
+            },
+        });
+        expect(await nfLoader.loadMetadata("NF-LOWER")).toEqual({
+            source: "none",
+            meta: null,
+            status: "not_found",
+        });
+        expect(nfStorage.setValue).toHaveBeenCalledTimes(1);
+        expect(nfStorage.store.get(ONE115_PUBLIC_META_CACHE_KEY).entries["NF-LOWER"]).toMatchObject({
+            miss: true,
+            source: "javbus",
+            meta: null,
+        });
+
+        const rlStorage = createMemoryStorage();
+        const onRateLimited = vi.fn();
+        const rlLoader = createOne115PublicMetaLoader({
+            storage: rlStorage,
+            onRateLimited,
+            minIntervalMs: 0,
+            sources: {
+                javbus: vi.fn(async () => {
+                    throw { code: "  rate_limited  " };
+                }),
+            },
+        });
+        expect(await rlLoader.loadMetadata("RL-LOWER")).toEqual({
+            source: "none",
+            meta: null,
+            status: "rate_limited",
+            reason: "RATE_LIMITED",
+        });
+        expect(onRateLimited).toHaveBeenCalledTimes(1);
+        expect(rlStorage.setValue).not.toHaveBeenCalled();
     });
 });
