@@ -3,8 +3,12 @@
 import { isAbortError } from "../core/jhs-error.js";
 import { LifecycleScope } from "../core/lifecycle-scope.js";
 import {
+    ACTOR_STRONG_MATCH_SCORE,
     buildActorSearchVariants,
     extractActorsFromDetailText,
+    filterActorFolderEntries,
+    isPathUnderPrefix,
+    isUnderDefaultDownloadPath,
     normActorFolderName,
     parseMultilineActorAliases,
     rankAndPickActorCandidates,
@@ -14,9 +18,9 @@ export const ACTOR_FOLDER_CACHE_TTL_MS = 60_000;
 export const ACTOR_FOLDER_CIRCUIT_BREAKER_MS = 120_000;
 export const ACTOR_SEARCH_PAGE_LIMIT = 50;
 export const ACTOR_SEARCH_MAX_PAGES = 2;
+export const MAX_PATH_VERIFY_IDS_PER_CALL = 24;
 
 const POSITIVE_OR_ZERO_CID_RE = /^\d+$/;
-const DEFAULT_DOWNLOAD_FOLDER_NAMES = new Set(["云下载", "雲下載", "clouddownload"]);
 const ACCOUNT_CHANGED_CODE = "SUBMISSION_ACCOUNT_CHANGED";
 const AUTH_ERROR_CODES = new Set(["AUTH_REQUIRED", "LOGIN_REQUIRED"]);
 
@@ -24,16 +28,20 @@ const AUTH_ERROR_CODES = new Set(["AUTH_REQUIRED", "LOGIN_REQUIRED"]);
 /** @typedef {import("../core/one-one-five-actor-match.js").ActorFolderEntry} ActorFolderEntry */
 /** @typedef {import("../core/one-one-five-actor-match.js").ActorFolderCandidate} ActorFolderCandidate */
 /** @typedef {"root" | "global"} ActorFolderSearchMode */
-/** @typedef {"matched" | "empty" | "root-missing" | "truncated" | "circuit-open" | "error"} ActorFolderMatchStatus */
-/** @typedef {{ status: ActorFolderMatchStatus, candidates: ActorFolderCandidate[], matchedActor: string, strong: boolean, mode: ActorFolderSearchMode, truncated?: boolean, error?: string }} ActorFolderMatchResult */
+/** @typedef {"matched" | "empty" | "root-missing" | "root-invalid" | "truncated" | "circuit-open" | "error"} ActorFolderMatchStatus */
+/** @typedef {{ selfOrExcluded: number, codeFolder: number, downloadFolder: number, unverified: number, total: number }} ActorFolderFilteredOut */
+/** @typedef {{ path: string, ancestorIds: string[], hasValidBreadcrumbs: boolean }} ActorFolderMeta */
+/** @typedef {{ status: ActorFolderMatchStatus, candidates: ActorFolderCandidate[], matchedActor: string, strong: boolean, mode: ActorFolderSearchMode, truncated?: boolean, error?: string, filteredOut?: ActorFolderFilteredOut, pathUnverified?: boolean }} ActorFolderMatchResult */
 /** @typedef {{ folderId: string, parentFolderId: string, name: string, createTime?: string }} CachedFolderItem */
 /** @typedef {{ items: readonly CachedFolderItem[], hasMore: boolean }} CachedSearchPage */
 /** @typedef {{ exists: boolean, folderId: string | null, path: string }} CachedRootResolution */
+/** @typedef {{ uncachedCount: number, limit: number, pathUnverified: boolean, sawTruncated: boolean }} PathVerifyBudget */
 
 /**
  * @typedef {{
  *   searchFolders: (integrationId: string, keyword: string, context?: Record<string, any>) => Promise<{ items?: readonly any[], hasMore?: boolean }>,
  *   ensureFolderPath: (integrationId: string, path: string, context?: Record<string, any>) => Promise<{ exists?: boolean, folderId?: string | null, path?: string }>,
+ *   listDirectory?: (integrationId: string, folderId: string, context?: Record<string, any>) => Promise<{ path?: string, breadcrumbs?: readonly { folderId?: string | number, cid?: string | number, name?: string }[] }>,
  *   getAccountIdentity?: (integrationId: string, context?: Record<string, any>) => Promise<{ accountId?: string }>,
  *   checkAccount?: (integrationId: string, context?: Record<string, any>) => Promise<{ authenticated?: boolean, accountId?: string }>,
  * }} ActorFolderOfflinePort
@@ -53,6 +61,10 @@ const AUTH_ERROR_CODES = new Set(["AUTH_REQUIRED", "LOGIN_REQUIRED"]);
  *   useWikiAliases?: boolean,
  *   accountId?: string,
  *   defaultDownloadFolderId?: string | number,
+ *   excludeFolderIds?: ReadonlySet<string | number> | readonly (string | number)[],
+ *   excludeSubtreeRootIds?: ReadonlySet<string | number> | readonly (string | number)[],
+ *   excludeCodeFolders?: boolean,
+ *   strictExclude?: boolean,
  *   scope?: any,
  *   signal?: AbortSignal,
  * }} MatchActorsOptions
@@ -66,7 +78,9 @@ function normalizeAccountId(value) {
 /** @param {unknown} value @returns {string} */
 function normalizeFolderId(value) {
     if (value == null) return "";
-    return String(value).trim();
+    const trimmed = String(value).trim();
+    if (!trimmed) return "";
+    return POSITIVE_OR_ZERO_CID_RE.test(trimmed) ? (trimmed.replace(/^0+/, "") || "0") : trimmed;
 }
 
 /** @param {unknown} raw @returns {string} */
@@ -85,9 +99,142 @@ function joinDirectChildPath(rootPath, name) {
     return rootPath === "/" ? `/${cleanName}` : `${rootPath}/${cleanName}`;
 }
 
-/** @param {unknown} name @returns {boolean} */
-function isDefaultDownloadFolderName(name) {
-    return DEFAULT_DOWNLOAD_FOLDER_NAMES.has(normActorFolderName(name));
+/** @param {ReadonlySet<string | number> | readonly (string | number)[] | null | undefined} ids @returns {Set<string>} */
+function toNormalizedIdSet(ids) {
+    /** @type {Set<string>} */
+    const out = new Set();
+    const raw = ids instanceof Set ? ids : (Array.isArray(ids) ? ids : []);
+    for (const id of raw) {
+        const normalized = normalizeFolderId(id);
+        if (normalized) out.add(normalized);
+    }
+    return out;
+}
+
+/** @param {readonly unknown[]} ids @returns {string[]} */
+function dedupeNonZero(ids) {
+    /** @type {string[]} */
+    const out = [];
+    /** @type {Set<string>} */
+    const seen = new Set();
+    for (const raw of ids) {
+        const id = normalizeFolderId(raw);
+        if (!id || id === "0" || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+    }
+    return out;
+}
+
+/** @param {readonly string[]} left @param {readonly string[]} right @returns {boolean} */
+function arraysEqual(left, right) {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+        if (left[i] !== right[i]) return false;
+    }
+    return true;
+}
+
+/** @param {{ path?: string, ancestorIds?: readonly string[], hasValidBreadcrumbs?: boolean } | null | undefined} meta @returns {boolean} */
+function isMetaPathValid(meta) {
+    return typeof meta?.path === "string" && meta.path.trim().startsWith("/");
+}
+
+/** @param {{ path?: string, ancestorIds?: readonly string[], hasValidBreadcrumbs?: boolean }} meta @returns {ActorFolderMeta} */
+function cloneMeta(meta) {
+    return {
+        path: typeof meta.path === "string" ? meta.path : "",
+        ancestorIds: Array.isArray(meta.ancestorIds) ? [...meta.ancestorIds] : [],
+        hasValidBreadcrumbs: meta.hasValidBreadcrumbs === true,
+    };
+}
+
+/**
+ * Strictly validate breadcrumbs: non-empty array, every normalized id is a strictly positive integer,
+ * and last normalized id matches normalized targetFolderId.
+ * @param {unknown} rawBreadcrumbs
+ * @param {string} targetFolderId
+ * @returns {{ ancestorIds: string[], hasValidBreadcrumbs: boolean }}
+ */
+function parseBreadcrumbs(rawBreadcrumbs, targetFolderId) {
+    const targetId = normalizeFolderId(targetFolderId);
+    if (!POSITIVE_OR_ZERO_CID_RE.test(targetId) || targetId === "0") {
+        return { ancestorIds: [], hasValidBreadcrumbs: false };
+    }
+    if (!Array.isArray(rawBreadcrumbs) || rawBreadcrumbs.length === 0) {
+        return { ancestorIds: [], hasValidBreadcrumbs: false };
+    }
+    /** @type {string[]} */
+    const chain = [];
+    for (const entry of rawBreadcrumbs) {
+        if (!entry || typeof entry !== "object") {
+            return { ancestorIds: [], hasValidBreadcrumbs: false };
+        }
+        const record = /** @type {Record<string, any>} */ (entry);
+        const id = normalizeFolderId(record.folderId ?? record.cid);
+        if (!POSITIVE_OR_ZERO_CID_RE.test(id) || id === "0") {
+            return { ancestorIds: [], hasValidBreadcrumbs: false };
+        }
+        chain.push(id);
+    }
+    if (chain[chain.length - 1] !== targetId) {
+        return { ancestorIds: [], hasValidBreadcrumbs: false };
+    }
+    return {
+        ancestorIds: dedupeNonZero(chain.filter((id) => id !== targetId)),
+        hasValidBreadcrumbs: true,
+    };
+}
+
+/**
+ * Reconcile codeFolder count against folders exempted by later actors so a matched folder
+ * is never simultaneously reported as excluded.
+ * @param {ActorFolderFilteredOut} filteredOut
+ * @param {ReadonlySet<string>} codeFolderExcludedIds
+ * @param {ReadonlySet<string>} exemptedFromCodeIds
+ * @returns {ActorFolderFilteredOut}
+ */
+function finalizeFilteredOut(filteredOut, codeFolderExcludedIds, exemptedFromCodeIds) {
+    let codeFolder = 0;
+    for (const fid of codeFolderExcludedIds) {
+        if (!exemptedFromCodeIds.has(fid)) codeFolder += 1;
+    }
+    return { ...filteredOut, codeFolder };
+}
+
+/** @returns {ActorFolderFilteredOut} */
+function createEmptyFilteredOut() {
+    return {
+        selfOrExcluded: 0,
+        codeFolder: 0,
+        downloadFolder: 0,
+        unverified: 0,
+        total: 0,
+    };
+}
+
+/**
+ * Attach filteredOut only when total > 0 and pathUnverified only when true.
+ * @param {ActorFolderMatchResult} result
+ * @param {ActorFolderFilteredOut} filteredOut
+ * @param {boolean} pathUnverified
+ * @returns {ActorFolderMatchResult}
+ */
+function attachOptionalMeta(result, filteredOut, pathUnverified) {
+    const total = filteredOut.selfOrExcluded + filteredOut.codeFolder + filteredOut.downloadFolder + filteredOut.unverified;
+    if (total > 0) {
+        result.filteredOut = {
+            selfOrExcluded: filteredOut.selfOrExcluded,
+            codeFolder: filteredOut.codeFolder,
+            downloadFolder: filteredOut.downloadFolder,
+            unverified: filteredOut.unverified,
+            total,
+        };
+    }
+    if (pathUnverified) {
+        result.pathUnverified = true;
+    }
+    return result;
 }
 
 /** @param {ActorFolderSettingsPort | undefined} settings @param {string} key @returns {unknown} */
@@ -121,6 +268,16 @@ function isAccountChangedError(error) {
 /** @param {unknown} error @returns {boolean} */
 function isAuthFailure(error) {
     return AUTH_ERROR_CODES.has(getErrorCode(error));
+}
+
+/** @param {unknown} error @param {AbortSignal | undefined} signal @param {any} scope @returns {boolean} */
+function isFatalMatchError(error, signal, scope) {
+    return isAbortError(error)
+        || isAccountChangedError(error)
+        || isAuthFailure(error)
+        || Boolean(signal?.aborted)
+        || Boolean(scope?.signal?.aborted)
+        || Boolean(scope?.disposed);
 }
 
 /** @param {string} code @param {string} message @returns {Error & { code: string }} */
@@ -157,12 +314,12 @@ function collectOrderedActors(actors, options) {
     return ordered;
 }
 
-/** @param {readonly ActorFolderCandidate[]} candidates @param {string} [rootPath] @returns {ActorFolderCandidate[]} */
-function cloneCandidates(candidates, rootPath) {
+/** @param {readonly ActorFolderCandidate[]} candidates @returns {ActorFolderCandidate[]} */
+function cloneCandidates(candidates) {
     return candidates.map((candidate) => {
         const copy = { ...candidate };
-        if (rootPath) {
-            copy.path = joinDirectChildPath(rootPath, String(copy.name ?? ""));
+        if (Array.isArray(candidate.ancestorIds)) {
+            copy.ancestorIds = [...candidate.ancestorIds];
         }
         return copy;
     });
@@ -532,71 +689,293 @@ export class OneOneFiveActorFolderService {
     }
 
     /**
-     * Pick best candidate set for a single actor, filtering default download folders in global mode
-     * unless doing so would leave zero candidates.
-     * @param {string} actor
-     * @param {readonly ActorFolderEntry[]} folders
-     * @param {{ mode: ActorFolderSearchMode, aliasGraph: ActorAliasGraph, maxResults?: number, defaultDownloadFolderId: string }} ctx
+     * Resolve path and strictly validated ancestor chain for a single folder id.
+     * Shares the 60s account-isolated singleflight cache with matchActors.
+     * @param {string | number} folderId
+     * @param {{ accountId?: string, scope?: any, signal?: AbortSignal }} [options]
+     * @returns {Promise<ActorFolderMeta>}
+     * @throws {Error} 鉴权失效（AUTH_REQUIRED/LOGIN_REQUIRED）、账号切换（SUBMISSION_ACCOUNT_CHANGED）或中止（AbortError/ABORTED）时原样 reject，永不吞错或写入缓存。
      */
-    #pickForActor(actor, folders, ctx) {
-        const unfiltered = rankAndPickActorCandidates([actor], folders, {
-            aliasGraph: ctx.aliasGraph,
-            maxResults: ctx.maxResults,
-        });
-        if (ctx.mode !== "global" || unfiltered.candidates.length === 0) {
-            return unfiltered;
+    async resolveFolderMeta(folderId, { accountId = "", scope, signal } = {}) {
+        const fid = normalizeFolderId(folderId);
+        const effectiveSignal = signal ?? scope?.signal;
+        let activeAccountId = normalizeAccountId(accountId);
+        activeAccountId = await this.#verifyLiveAccount(activeAccountId, scope, effectiveSignal);
+        const accountKey = activeAccountId || "default";
+        if (!fid) {
+            return { path: "", ancestorIds: [], hasValidBreadcrumbs: false };
         }
-        /** @type {Set<string>} */
-        const excludeFolderIds = new Set();
-        if (ctx.defaultDownloadFolderId) excludeFolderIds.add(ctx.defaultDownloadFolderId);
-        for (const folder of folders) {
-            if (isDefaultDownloadFolderName(folder.name)) {
-                const fid = normalizeFolderId(folder.folderId);
-                if (fid) excludeFolderIds.add(fid);
-            }
-        }
-        if (excludeFolderIds.size === 0) return unfiltered;
-        const filtered = rankAndPickActorCandidates([actor], folders, {
-            aliasGraph: ctx.aliasGraph,
-            maxResults: ctx.maxResults,
-            excludeFolderIds,
-        });
-        return filtered.candidates.length > 0 ? filtered : unfiltered;
+        const metaById = await this.#resolveFolderMeta([fid], accountKey, activeAccountId, scope, effectiveSignal, null);
+        const meta = metaById.get(fid);
+        return meta ? cloneMeta(meta) : { path: "", ancestorIds: [], hasValidBreadcrumbs: false };
     }
 
     /**
-     * Enrich final global-mode candidates via the injected resolveFolderPaths callback without failing on errors.
-     * @param {ActorFolderCandidate[]} candidates
+     * Resolve folder path and strictly validated breadcrumbs via cached singleflight.
+     * Falls back once to resolveFolderPaths only when listDirectory is missing or throws a non-fatal error.
+     * @param {readonly string[]} folderIds
+     * @param {string} accountKey
      * @param {string} activeAccountId
      * @param {any} scope
      * @param {AbortSignal | undefined} signal
-     * @returns {Promise<ActorFolderCandidate[]>}
+     * @param {PathVerifyBudget | null} budgetState
+     * @param {Map<string, ActorFolderMeta>} [memo]
+     * @returns {Promise<Map<string, ActorFolderMeta>>}
      */
-    async #enrichGlobalPaths(candidates, activeAccountId, scope, signal) {
-        if (!candidates.length || typeof this.#resolveFolderPaths !== "function") {
-            return candidates;
-        }
-        const ids = [...new Set(candidates.map((item) => normalizeFolderId(item.folderId)).filter(Boolean))];
-        if (!ids.length) return candidates;
-        try {
-            const pathMap = await this.#resolveFolderPaths(ids, {
-                scope,
-                expectedAccountId: activeAccountId || undefined,
-            });
-            await this.#verifyLiveAccount(activeAccountId, scope, signal);
-            if (!pathMap || typeof pathMap !== "object") return candidates;
-            return candidates.map((candidate) => {
-                const fid = normalizeFolderId(candidate.folderId);
-                const resolved = fid && typeof pathMap[fid] === "string" ? pathMap[fid].trim() : "";
-                return resolved ? { ...candidate, path: resolved } : candidate;
-            });
-        } catch (error) {
-            if (isAbortError(error) || isAccountChangedError(error) || isAuthFailure(error) || signal?.aborted || scope?.signal?.aborted || scope?.disposed) {
-                throw error;
+    async #resolveFolderMeta(folderIds, accountKey, activeAccountId, scope, signal, budgetState, memo) {
+        /** @type {Map<string, ActorFolderMeta>} */
+        const metaById = new Map();
+        const uniqueIds = [...new Set(folderIds.map((id) => normalizeFolderId(id)).filter(Boolean))];
+        for (const fid of uniqueIds) {
+            if (memo?.has(fid)) {
+                metaById.set(fid, cloneMeta(/** @type {ActorFolderMeta} */ (memo.get(fid))));
+                continue;
             }
-            this.#logger?.debug?.("[actor-folder] resolveFolderPaths degraded", { error });
-            return candidates;
+            const cacheKey = `${accountKey}\0meta\0${fid}`;
+            const cached = this.#cache.get(cacheKey);
+            const isCacheHit = Boolean(cached && this.#now() < cached.expiresAt);
+            if (!isCacheHit && !this.#inFlight.has(cacheKey) && budgetState) {
+                if (budgetState.uncachedCount >= budgetState.limit) {
+                    budgetState.pathUnverified = true;
+                    budgetState.sawTruncated = true;
+                    const unverified = { path: "", ancestorIds: [], hasValidBreadcrumbs: false };
+                    metaById.set(fid, unverified);
+                    memo?.set(fid, cloneMeta(unverified));
+                    continue;
+                }
+                budgetState.uncachedCount += 1;
+            }
+
+            const resolved = await this.#withCachedSingleflight(
+                cacheKey,
+                accountKey,
+                async (sharedScope) => {
+                    this.#assertNotAborted(sharedScope.signal, sharedScope);
+                    if (typeof this.#offline?.listDirectory === "function") {
+                        try {
+                            const dir = await this.#offline.listDirectory("one115", fid, {
+                                scope: sharedScope,
+                                signal: sharedScope.signal,
+                            });
+                            await this.#verifyLiveAccount(activeAccountId, sharedScope, sharedScope.signal);
+                            const path = typeof dir?.path === "string" ? dir.path.trim() : "";
+                            const { ancestorIds, hasValidBreadcrumbs } = parseBreadcrumbs(dir?.breadcrumbs, fid);
+                            return Object.freeze({
+                                path,
+                                ancestorIds: Object.freeze(ancestorIds),
+                                hasValidBreadcrumbs,
+                                degraded: false,
+                            });
+                        } catch (error) {
+                            if (isFatalMatchError(error, sharedScope.signal, sharedScope)) {
+                                throw error;
+                            }
+                            this.#logger?.debug?.("[actor-folder] listDirectory failed, falling back to resolveFolderPaths", { folderId: fid, error });
+                        }
+                    }
+
+                    if (typeof this.#resolveFolderPaths === "function") {
+                        try {
+                            const pathMap = await this.#resolveFolderPaths([fid], {
+                                scope: sharedScope,
+                                expectedAccountId: activeAccountId || undefined,
+                            });
+                            await this.#verifyLiveAccount(activeAccountId, sharedScope, sharedScope.signal);
+                            const fallbackPath = pathMap && typeof pathMap === "object" && typeof pathMap[fid] === "string"
+                                ? pathMap[fid].trim()
+                                : "";
+                            return Object.freeze({
+                                path: fallbackPath,
+                                ancestorIds: Object.freeze([]),
+                                hasValidBreadcrumbs: false,
+                                degraded: true,
+                            });
+                        } catch (fallbackError) {
+                            if (isFatalMatchError(fallbackError, sharedScope.signal, sharedScope)) {
+                                throw fallbackError;
+                            }
+                            this.#logger?.debug?.("[actor-folder] resolveFolderPaths fallback degraded", { folderId: fid, error: fallbackError });
+                        }
+                    }
+                    return Object.freeze({
+                        path: "",
+                        ancestorIds: Object.freeze([]),
+                        hasValidBreadcrumbs: false,
+                        degraded: true,
+                    });
+                },
+                (value) => value.hasValidBreadcrumbs === true && isMetaPathValid(value),
+                signal,
+                scope,
+            );
+
+            if (resolved.degraded && budgetState) {
+                budgetState.pathUnverified = true;
+            }
+            const copy = cloneMeta(resolved);
+            metaById.set(fid, copy);
+            memo?.set(fid, cloneMeta(copy));
         }
+        return metaById;
+    }
+
+    /**
+     * Filter and rank candidates for a single actor using shared actor-match filtering rules
+     * with the actor's full search variants and deduplicated filteredOut accounting.
+     * @param {string} actor
+     * @param {readonly ActorFolderEntry[]} folders
+     * @param {{
+     *   aliasGraph: ActorAliasGraph,
+     *   variants: readonly string[],
+     *   maxResults?: number,
+     *   defaultDownloadFolderId: string,
+     *   excludeFolderIds: ReadonlySet<string>,
+     *   excludeSubtreeRootIds: ReadonlySet<string>,
+     *   excludeCodeFolders: boolean,
+     *   countedStage1Ids: Set<string>,
+     *   codeFolderExcludedIds: Set<string>,
+     *   exemptedFromCodeIds: Set<string>,
+     *   filteredOut: ActorFolderFilteredOut,
+     * }} ctx
+     */
+    #pickForActor(actor, folders, ctx) {
+        const filterOpts = {
+            excludeFolderIds: ctx.excludeFolderIds,
+            excludeSubtreeRootIds: ctx.excludeSubtreeRootIds,
+            excludeCodeFolders: ctx.excludeCodeFolders,
+            excludeDefaultDownload: true,
+            defaultDownloadFolderId: ctx.defaultDownloadFolderId,
+            variants: ctx.variants,
+        };
+        const { kept } = filterActorFolderEntries(folders, filterOpts);
+        const keptIds = new Set(kept.map((item) => normalizeFolderId(item.folderId)));
+        for (const fid of keptIds) {
+            if (fid) ctx.exemptedFromCodeIds.add(fid);
+        }
+        for (const entry of folders) {
+            const fid = normalizeFolderId(entry?.folderId);
+            if (!fid || keptIds.has(fid) || ctx.countedStage1Ids.has(fid)) continue;
+            const single = filterActorFolderEntries([entry], filterOpts);
+            if (single.stats.codeFolder > 0) {
+                ctx.codeFolderExcludedIds.add(fid);
+                continue;
+            }
+            if (single.stats.total > 0) {
+                ctx.countedStage1Ids.add(fid);
+                ctx.filteredOut.selfOrExcluded += single.stats.selfOrExcluded;
+                ctx.filteredOut.downloadFolder += single.stats.downloadFolder;
+            }
+        }
+        if (kept.length === 0) {
+            return { matchedActor: "", strong: false, candidates: [] };
+        }
+        return rankAndPickActorCandidates([actor], kept, {
+            aliasGraph: ctx.aliasGraph,
+            maxResults: ctx.maxResults,
+        });
+    }
+
+    /**
+     * Stage 2 strict meta verification for picked candidates in both root and global modes.
+     * Writes meta.path and meta.ancestorIds as single source of truth on verified candidates.
+     * @param {readonly ActorFolderCandidate[]} pickedCandidates
+     * @param {{
+     *   mode: ActorFolderSearchMode,
+     *   accountKey: string,
+     *   activeAccountId: string,
+     *   scope: any,
+     *   signal: AbortSignal | undefined,
+     *   budgetState: PathVerifyBudget,
+     *   metaMemo: Map<string, ActorFolderMeta>,
+     *   defaultDownloadFolderId: string,
+     *   dlMeta: ActorFolderMeta | null,
+     *   resolvedRootPath: string,
+     *   rootStrictChain: readonly string[],
+     *   excludeSubtreeRootIds: ReadonlySet<string>,
+     *   strictExclude: boolean,
+     *   rejectedFolderIds: Set<string>,
+     *   filteredOut: ActorFolderFilteredOut,
+     * }} ctx
+     * @returns {Promise<{ kept: ActorFolderCandidate[], rejectedAny: boolean }>}
+     */
+    async #verifyPickedCandidates(pickedCandidates, ctx) {
+        const ids = pickedCandidates.map((item) => normalizeFolderId(item.folderId)).filter(Boolean);
+        const metaById = await this.#resolveFolderMeta(
+            ids,
+            ctx.accountKey,
+            ctx.activeAccountId,
+            ctx.scope,
+            ctx.signal,
+            ctx.budgetState,
+            ctx.metaMemo,
+        );
+        /** @type {ActorFolderCandidate[]} */
+        const kept = [];
+        let rejectedAny = false;
+
+        for (const candidate of pickedCandidates) {
+            const fid = normalizeFolderId(candidate.folderId);
+            const meta = metaById.get(fid) ?? { path: "", ancestorIds: [], hasValidBreadcrumbs: false };
+            const verified = isMetaPathValid(meta)
+                && meta.hasValidBreadcrumbs === true
+                && (ctx.defaultDownloadFolderId === "" || isMetaPathValid(ctx.dlMeta));
+
+            if (!verified) {
+                ctx.budgetState.pathUnverified = true;
+                if (ctx.strictExclude) {
+                    if (fid) ctx.rejectedFolderIds.add(fid);
+                    ctx.filteredOut.unverified += 1;
+                    rejectedAny = true;
+                    continue;
+                }
+            }
+
+            if (meta.ancestorIds.some((id) => id !== ctx.defaultDownloadFolderId && ctx.excludeSubtreeRootIds.has(id))) {
+                if (fid) ctx.rejectedFolderIds.add(fid);
+                ctx.filteredOut.selfOrExcluded += 1;
+                rejectedAny = true;
+                continue;
+            }
+
+            if (
+                isUnderDefaultDownloadPath(meta.path)
+                || (ctx.defaultDownloadFolderId !== "" && meta.ancestorIds.includes(ctx.defaultDownloadFolderId))
+                || (isMetaPathValid(ctx.dlMeta) && isPathUnderPrefix(meta.path, /** @type {ActorFolderMeta} */ (ctx.dlMeta).path))
+            ) {
+                if (fid) ctx.rejectedFolderIds.add(fid);
+                ctx.filteredOut.downloadFolder += 1;
+                rejectedAny = true;
+                continue;
+            }
+
+            if (ctx.mode === "root" && verified && !arraysEqual(meta.ancestorIds, ctx.rootStrictChain)) {
+                if (ctx.strictExclude) {
+                    if (fid) ctx.rejectedFolderIds.add(fid);
+                    ctx.filteredOut.unverified += 1;
+                    ctx.budgetState.pathUnverified = true;
+                    rejectedAny = true;
+                    continue;
+                }
+            }
+
+            const copy = cloneCandidates([candidate])[0];
+            if (verified) {
+                copy.path = meta.path;
+                copy.ancestorIds = [...meta.ancestorIds];
+            } else {
+                if (meta.path) {
+                    copy.path = meta.path;
+                } else if (ctx.mode === "root" && ctx.resolvedRootPath) {
+                    copy.path = joinDirectChildPath(ctx.resolvedRootPath, String(copy.name ?? ""));
+                }
+                if (meta.hasValidBreadcrumbs) {
+                    copy.ancestorIds = [...meta.ancestorIds];
+                }
+            }
+            kept.push(copy);
+        }
+
+        return { kept, rejectedAny };
     }
 
     /**
@@ -639,8 +1018,41 @@ export class OneOneFiveActorFolderService {
             requestEpoch = this.#getEpoch(accountKey);
             let needAccountCheck = false;
 
+            const defaultDownloadFolderId = normalizeFolderId(
+                options.defaultDownloadFolderId !== undefined
+                    ? options.defaultDownloadFolderId
+                    : readSetting(this.#settings, "oneOneFiveOfflineFolderId"),
+            );
+            const excludeFolderIds = toNormalizedIdSet(options.excludeFolderIds);
+            const excludeSubtreeRootIds = toNormalizedIdSet(options.excludeSubtreeRootIds);
+            const excludeCodeFolders = options.excludeCodeFolders !== false;
+            const strictExclude = options.strictExclude !== false;
+            const filteredOut = createEmptyFilteredOut();
+            /** @type {PathVerifyBudget} */
+            const budgetState = {
+                uncachedCount: 0,
+                limit: MAX_PATH_VERIFY_IDS_PER_CALL,
+                pathUnverified: false,
+                sawTruncated: false,
+            };
+            /** @type {Map<string, ActorFolderMeta>} */
+            const metaMemo = new Map();
+            /** @type {Set<string>} */
+            const countedStage1Ids = new Set();
+            /** @type {Set<string>} */
+            const codeFolderExcludedIds = new Set();
+            /** @type {Set<string>} */
+            const exemptedFromCodeIds = new Set();
+            /** @type {Set<string>} */
+            const rejectedFolderIds = new Set();
+
             let rootCid = "";
             let resolvedRootPath = normalizedRootPath;
+            /** @type {ActorFolderMeta | null} */
+            let dlMeta = null;
+            /** @type {string[]} */
+            let rootStrictChain = [];
+
             if (mode === "root") {
                 const root = await this.#resolveRootFolder(normalizedRootPath, accountKey, activeAccountId, scope, signal);
                 this.#assertNotAborted(signal, scope);
@@ -649,6 +1061,58 @@ export class OneOneFiveActorFolderService {
                 }
                 rootCid = root.folderId;
                 resolvedRootPath = root.path;
+
+                const idsToResolve = defaultDownloadFolderId && defaultDownloadFolderId !== rootCid
+                    ? [rootCid, defaultDownloadFolderId]
+                    : [rootCid];
+                const metaById = await this.#resolveFolderMeta(
+                    idsToResolve,
+                    accountKey,
+                    activeAccountId,
+                    scope,
+                    signal,
+                    budgetState,
+                    metaMemo,
+                );
+                const rootMeta = metaById.get(rootCid) ?? { path: "", ancestorIds: [], hasValidBreadcrumbs: false };
+                dlMeta = defaultDownloadFolderId ? (metaById.get(defaultDownloadFolderId) ?? null) : null;
+                const effectiveRootPath = isMetaPathValid(rootMeta) ? rootMeta.path.trim() : resolvedRootPath;
+                if (isMetaPathValid(rootMeta)) {
+                    resolvedRootPath = effectiveRootPath;
+                }
+
+                if (
+                    isUnderDefaultDownloadPath(effectiveRootPath)
+                    || (defaultDownloadFolderId !== "" && (rootCid === defaultDownloadFolderId || rootMeta.ancestorIds.includes(defaultDownloadFolderId)))
+                    || (isMetaPathValid(dlMeta) && isPathUnderPrefix(effectiveRootPath, /** @type {ActorFolderMeta} */ (dlMeta).path))
+                ) {
+                    return { status: "root-invalid", candidates: [], matchedActor: "", strong: false, mode };
+                }
+
+                if (
+                    strictExclude
+                    && (
+                        !isMetaPathValid(rootMeta)
+                        || !rootMeta.hasValidBreadcrumbs
+                        || (defaultDownloadFolderId !== "" && !isMetaPathValid(dlMeta))
+                    )
+                ) {
+                    return { status: "empty", candidates: [], matchedActor: "", strong: false, mode, pathUnverified: true };
+                }
+
+                rootStrictChain = dedupeNonZero([...rootMeta.ancestorIds, rootCid]);
+                needAccountCheck = true;
+            } else if (defaultDownloadFolderId) {
+                const metaById = await this.#resolveFolderMeta(
+                    [defaultDownloadFolderId],
+                    accountKey,
+                    activeAccountId,
+                    scope,
+                    signal,
+                    budgetState,
+                    metaMemo,
+                );
+                dlMeta = metaById.get(defaultDownloadFolderId) ?? null;
                 needAccountCheck = true;
             }
 
@@ -657,11 +1121,6 @@ export class OneOneFiveActorFolderService {
             const baseAliasGraph = parseMultilineActorAliases(aliasesText, { favoriteActresses });
             /** @type {Record<string, string[]>} */
             const wikiExtraAliases = {};
-            const defaultDownloadFolderId = normalizeFolderId(
-                options.defaultDownloadFolderId !== undefined
-                    ? options.defaultDownloadFolderId
-                    : readSetting(this.#settings, "oneOneFiveOfflineFolderId"),
-            );
 
             let sawTruncated = false;
             /** @type {{ matchedActor: string, candidates: ActorFolderCandidate[] } | null} */
@@ -714,8 +1173,8 @@ export class OneOneFiveActorFolderService {
 
                 /** @type {Map<string, ActorFolderEntry>} */
                 const collectedById = new Map();
-                /** @type {ReturnType<typeof rankAndPickActorCandidates>} */
-                let actorPicked = { matchedActor: "", strong: false, candidates: [] };
+                /** @type {{ matchedActor: string, candidates: ActorFolderCandidate[] } | null} */
+                let verifiedWeakForActor = null;
 
                 for (const variant of variants) {
                     for (let page = 0; page < ACTOR_SEARCH_MAX_PAGES; page += 1) {
@@ -738,26 +1197,73 @@ export class OneOneFiveActorFolderService {
                             }
                         }
 
-                        if (collectedById.size > 0) {
-                            actorPicked = this.#pickForActor(actor, [...collectedById.values()], {
-                                mode,
+                        while (collectedById.size > 0) {
+                            const pool = [...collectedById.values()].filter((item) => !rejectedFolderIds.has(normalizeFolderId(item.folderId)));
+                            if (pool.length === 0) {
+                                verifiedWeakForActor = null;
+                                break;
+                            }
+                            const actorPicked = this.#pickForActor(actor, pool, {
                                 aliasGraph,
+                                variants,
                                 maxResults: options.maxResults,
                                 defaultDownloadFolderId,
+                                excludeFolderIds,
+                                excludeSubtreeRootIds,
+                                excludeCodeFolders,
+                                countedStage1Ids,
+                                codeFolderExcludedIds,
+                                exemptedFromCodeIds,
+                                filteredOut,
                             });
-                            if (actorPicked.strong) {
-                                const cloned = cloneCandidates(actorPicked.candidates, mode === "root" ? resolvedRootPath : "");
-                                const candidates = mode === "root"
-                                    ? cloned
-                                    : await this.#enrichGlobalPaths(cloned, activeAccountId, scope, signal);
-                                return {
+                            if (actorPicked.candidates.length === 0) {
+                                verifiedWeakForActor = null;
+                                break;
+                            }
+
+                            const verification = await this.#verifyPickedCandidates(actorPicked.candidates, {
+                                mode,
+                                accountKey,
+                                activeAccountId,
+                                scope,
+                                signal,
+                                budgetState,
+                                metaMemo,
+                                defaultDownloadFolderId,
+                                dlMeta,
+                                resolvedRootPath,
+                                rootStrictChain,
+                                excludeSubtreeRootIds,
+                                strictExclude,
+                                rejectedFolderIds,
+                                filteredOut,
+                            });
+                            if (verification.kept.length === 0) {
+                                verifiedWeakForActor = null;
+                                continue;
+                            }
+
+                            const stillStrong = verification.kept.some(
+                                (item) => item.level === "strong" || item.score >= ACTOR_STRONG_MATCH_SCORE,
+                            );
+                            if (stillStrong) {
+                                return attachOptionalMeta({
                                     status: "matched",
-                                    candidates,
+                                    candidates: verification.kept,
                                     matchedActor: actorPicked.matchedActor || actor,
                                     strong: true,
                                     mode,
-                                };
+                                }, finalizeFilteredOut(filteredOut, codeFolderExcludedIds, exemptedFromCodeIds), budgetState.pathUnverified);
                             }
+
+                            verifiedWeakForActor = {
+                                matchedActor: actorPicked.matchedActor || actor,
+                                candidates: verification.kept,
+                            };
+                            if (verification.rejectedAny) {
+                                continue;
+                            }
+                            break;
                         }
 
                         if (!result.hasMore) break;
@@ -767,44 +1273,40 @@ export class OneOneFiveActorFolderService {
                     }
                 }
 
-                if (!firstWeak && actorPicked.candidates.length > 0) {
-                    firstWeak = {
-                        matchedActor: actorPicked.matchedActor || actor,
-                        candidates: actorPicked.candidates,
-                    };
+                if (!firstWeak && verifiedWeakForActor && verifiedWeakForActor.candidates.length > 0) {
+                    firstWeak = verifiedWeakForActor;
                 }
             }
 
-            if (sawTruncated) {
-                const cloned = firstWeak ? cloneCandidates(firstWeak.candidates, mode === "root" ? resolvedRootPath : "") : [];
-                const candidates = mode === "root" || !cloned.length
-                    ? cloned
-                    : await this.#enrichGlobalPaths(cloned, activeAccountId, scope, signal);
-                return {
+            const finalFilteredOut = finalizeFilteredOut(filteredOut, codeFolderExcludedIds, exemptedFromCodeIds);
+
+            if (sawTruncated || budgetState.sawTruncated) {
+                const candidates = firstWeak ? cloneCandidates(firstWeak.candidates) : [];
+                return attachOptionalMeta({
                     status: "truncated",
                     truncated: true,
                     candidates,
                     matchedActor: firstWeak?.matchedActor ?? "",
                     strong: false,
                     mode,
-                };
+                }, finalFilteredOut, budgetState.pathUnverified);
             }
 
             if (firstWeak) {
-                const cloned = cloneCandidates(firstWeak.candidates, mode === "root" ? resolvedRootPath : "");
-                const candidates = mode === "root"
-                    ? cloned
-                    : await this.#enrichGlobalPaths(cloned, activeAccountId, scope, signal);
-                return {
+                return attachOptionalMeta({
                     status: "matched",
-                    candidates,
+                    candidates: cloneCandidates(firstWeak.candidates),
                     matchedActor: firstWeak.matchedActor,
                     strong: false,
                     mode,
-                };
+                }, finalFilteredOut, budgetState.pathUnverified);
             }
 
-            return { status: "empty", candidates: [], matchedActor: "", strong: false, mode };
+            return attachOptionalMeta(
+                { status: "empty", candidates: [], matchedActor: "", strong: false, mode },
+                finalFilteredOut,
+                budgetState.pathUnverified,
+            );
         } catch (error) {
             if (isAbortError(error) || signal?.aborted || scope?.signal?.aborted || scope?.disposed) {
                 return {
