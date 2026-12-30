@@ -3794,8 +3794,8 @@ describe("OneOneFiveOrganizeService", () => {
             expect(doneWithTitle?.resultFolderName).toBe("FC2-PPV-5020631-C-多视频実測タイトル");
             expect(doneWithTitle?.plan?.flattenPlan?.enabled).toBe(false);
             expect(doneWithTitle?.plan?.flattenPlan?.reason).toBe("fc2-cd-folder");
-            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "v401-1", "FC2-PPV-5020631-C.01.mp4", expect.anything());
-            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "v401-2", "FC2-PPV-5020631-C.02.mp4", expect.anything());
+            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "v401-2", "FC2-PPV-5020631-C.01.mp4", expect.anything());
+            expect(h.offline.renameFile).toHaveBeenCalledWith("one115", "v401-1", "FC2-PPV-5020631-C.02.mp4", expect.anything());
 
             expect(doneSentinel?.resultFolderName).toBe("FC2-PPV-5020632-CD");
             expect(doneSentinel?.plan?.flattenPlan?.reason).toBe("fc2-cd-folder");

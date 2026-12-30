@@ -569,7 +569,7 @@ describe("115 shared matching", () => {
         expect(matches115FileName("mdvr00317-3.mp4", "MDVR-317")).toBe(true);
         expect(matches115FileName("START-0657.mp4", "START-657")).toBe(false);
         expect(matches115FileName("MIVR00345-5 ABC-123.mp4", "MIVR-345")).toBe(false);
-        expect(preview115Rename("mdvr00317-3-4K-C.mp4", "MDVR-317")).toBe("MDVR-317-3-4K-C.mp4");
+        expect(preview115Rename("mdvr00317-3-4K-C.mp4", "MDVR-317")).toBe("MDVR-317-C-4K-cd3.mp4");
     });
 
     it("renders the rename template with safe filename characters and the original extension", () => {
@@ -577,8 +577,8 @@ describe("115 shared matching", () => {
         expect(preview115Rename(name, "mdvr-317", { template: "${code}${suffix}" })).toBe(preview115Rename(name, "mdvr-317"));
         expect(preview115Rename(name, "mdvr-317", {
             template: "${code} - ${title} [${actors}]${suffix}", title: 'A/B:C*D?E"F<G>H|I\\J', actors: "A/B",
-        })).toBe("MDVR-317 - ABCDEFGHIJ [AB]-3-4K-C.mp4");
-        expect(preview115Rename(name, "mdvr-317", { template: "${title}" })).toBe("MDVR-317-3-4K-C.mp4");
+        })).toBe("MDVR-317 - A B C D E F G H I J [A、B]-C-4K-cd3.mp4");
+        expect(preview115Rename(name, "mdvr-317", { template: "${title}" })).toBe("MDVR-317-C-4K-cd3.mp4");
     });
 
     it("trips a 10-minute auth circuit breaker on AUTH_REQUIRED and lifts on successful forced rematch", async () => {

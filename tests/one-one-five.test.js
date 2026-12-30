@@ -177,7 +177,7 @@ describe("115 domain", () => {
     });
 
     it("preserves rename suffixes", () => {
-        expect(preview115Rename("old-4K-U.mkv", "abc-1")).toBe("ABC-1-4K-U.mkv");
+        expect(preview115Rename("old-4K-U.mkv", "abc-1")).toBe("ABC-1-4K-破解.mkv");
     });
 
     it.each([false, "false", "no", 0, "0", null, "invalid"])("disabled 115 value %j owns no matching requests", async value => {
@@ -2151,7 +2151,7 @@ describe("115 viewport pool, session summary restore, transient brake, and renam
             expect(previewRoot.querySelector(".jhs-115-rename-preview__row.is-partial-error")).not.toBeNull();
             expect([...document.querySelectorAll(".jhs-115-chooser .jhs-115-match-filename")].map((n) => n.textContent)).toEqual([
                 "BAT-100 New Title.mp4",
-                "BAT-100 New Title-CD2.mp4",
+                "BAT-100 New Title-cd2.mp4",
             ]);
             expect(card1.querySelector(".jhs-115-badge")?.title).toContain("BAT-100 New Title.mp4");
             expect(card2.querySelector(".jhs-115-badge")?.title).toContain("BAT-100 New Title.mp4");
