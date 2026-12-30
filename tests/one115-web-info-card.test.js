@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { One115HostAdapter } from "../src/platform/hosts/one115-host-adapter.js";
@@ -19,6 +21,8 @@ import {
 } from "../src/features/one115-web/public-meta-loader.js";
 import {
     createOne115InfoCardController,
+    createRateLimitNotifier,
+    formatRateLimitNotice,
 } from "../src/features/one115-web/info-card-controller.js";
 import {
     AVATAR_BATCH_DELAY_MS,
@@ -1099,6 +1103,7 @@ describe("115 web info card lightbox and hover image edge cases", () => {
         const coverImg = card.querySelector(".jhs-115-info-card__cover img");
         coverImg.dispatchEvent(new Event("error"));
         expect(card.querySelector(".jhs-115-info-card__cover")).toBeNull();
+        expect(card.getAttribute("data-has-cover")).toBe("false");
     });
 });
 
@@ -1169,5 +1174,527 @@ describe("115 web info card overlay listener cleanup", () => {
         expect(overlayB.classList.contains("is-visible")).toBe(true);
         expect(overlayB.style.transform).toBe(transformBefore);
         expect(rectSpy).not.toHaveBeenCalled();
+    });
+});
+
+describe("one115-web auto-lookup extraction, layout, cover fallback, rate limit notice, and title translation", () => {
+    it("skips non-target movie/software filenames, non-video files, and extensionless files while loading folders", async () => {
+        const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+        vi.stubGlobal("IntersectionObserver", MockIO);
+        const fixture = JSON.parse(readFileSync(path.resolve("tests/fixtures/one115-auto-lookup-samples.json"), "utf8"));
+        const nonTargetNames = fixture.samples
+            .filter((item) => item.category === "reported_non_targets")
+            .map((item) => item.input);
+        expect(nonTargetNames).toHaveLength(8);
+
+        const rows = [
+            ...nonTargetNames.map((name, idx) => ({ fileId: `neg-${idx}`, isFolder: false, name })),
+            { fileId: "non-vid-1", isFolder: false, name: "SSIS-001.txt" },
+            { fileId: "non-vid-2", isFolder: false, name: "SSIS-002.zip" },
+            { fileId: "no-ext-file", isFolder: false, name: "SSIS-003" },
+            { fileId: "folder-ok", isFolder: true, folderCid: "folder-ok", name: "SSIS-004" },
+        ];
+        buildModernDom(rows);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        const pool = createObjectUrlPool({ createObjectURL: () => "blob:https://115.com/f1", revokeObjectURL: vi.fn() });
+        const metaLoader = {
+            loadMetadata: vi.fn(async (code) => ({ source: "javbus", meta: { code, title: "有效目录作品" } })),
+            resolveImageUrl: vi.fn(async () => ""),
+        };
+        const controller = createOne115InfoCardController({
+            hostAdapter: adapter,
+            metaLoader,
+            urlPool: pool,
+            openImageViewer: vi.fn(),
+            getSettings: () => ({ oneOneFiveWebInfoMode: "compact", oneOneFiveWebInfoTarget: "all", oneOneFiveWebCoverWidth: 180, oneOneFiveWebStillsWidth: 160 }),
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(10);
+
+        expect(metaLoader.loadMetadata).toHaveBeenCalledTimes(1);
+        expect(metaLoader.loadMetadata).toHaveBeenCalledWith("SSIS-004", expect.anything());
+        const cards = [...document.querySelectorAll(".jhs-115-info-card")];
+        expect(cards).toHaveLength(1);
+        expect(cards[0].getAttribute("data-has-cover")).toBe("false");
+    });
+
+    it("renders full-mode stills as a direct child of cardEl and defines single-column and align-self CSS rules", async () => {
+        const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+        vi.stubGlobal("IntersectionObserver", MockIO);
+        buildModernDom([{ fileId: "stills-1", isFolder: false, name: "STL-001.mp4" }]);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        const pool = createObjectUrlPool({ createObjectURL: () => "blob:https://115.com/s-cover", revokeObjectURL: vi.fn() });
+        const metaLoader = {
+            loadMetadata: vi.fn(async (code) => ({
+                source: "javbus",
+                meta: {
+                    code,
+                    title: "剧照排版测试",
+                    coverUrl: "https://cdn.example.test/cover.jpg",
+                    sampleImages: ["https://cdn.example.test/still-1.jpg"],
+                },
+            })),
+            resolveImageUrl: vi.fn(async (_url, opts) => pool.register(new Blob(["c"], { type: "image/jpeg" }), opts?.key || "c")),
+        };
+        const controller = createOne115InfoCardController({
+            hostAdapter: adapter,
+            metaLoader,
+            urlPool: pool,
+            openImageViewer: vi.fn(),
+            getSettings: () => ({ oneOneFiveWebInfoMode: "full", oneOneFiveWebInfoTarget: "all", oneOneFiveWebCoverWidth: 180, oneOneFiveWebStillsWidth: 160 }),
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(10);
+
+        const card = document.querySelector(".jhs-115-info-card");
+        const stills = card.querySelector(".jhs-115-info-card__stills");
+        const body = card.querySelector(".jhs-115-info-card__body");
+        expect(card.getAttribute("data-has-cover")).toBe("true");
+        expect(stills?.parentElement).toBe(card);
+        expect(body?.querySelector(".jhs-115-info-card__stills")).toBeNull();
+        expect(ONE115_WEB_STYLES).toMatch(/\.jhs-115-info-card\[data-has-cover="false"\]/);
+        expect(ONE115_WEB_STYLES).toMatch(/\.jhs-115-info-card__cover\s*\{[^}]*align-self:\s*start/);
+        expect(ONE115_WEB_STYLES).toMatch(/\.jhs-115-info-card__stills\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+    });
+
+    it("re-fetches cover fallback via resolveImageUrl, collapses on failed second fetch, and skips fallback for javdb primary source", async () => {
+        const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+        vi.stubGlobal("IntersectionObserver", MockIO);
+        buildModernDom([
+            { fileId: "fb-ok", isFolder: false, name: "FBK-001.mp4" },
+            { fileId: "fb-fail", isFolder: false, name: "FBK-002.mp4" },
+            { fileId: "fb-db", isFolder: false, name: "FBK-003.mp4" },
+        ]);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        let seq = 0;
+        const pool = createObjectUrlPool({ createObjectURL: () => `blob:https://115.com/fb-${++seq}`, revokeObjectURL: vi.fn() });
+        const logger = { debug: vi.fn(), warn: vi.fn() };
+        const fallbackSecretUrl = "https://cdn.example.test/fb-fail.jpg?token=secret-query";
+        const metaLoader = {
+            loadMetadata: vi.fn(async (code) => ({
+                source: code === "FBK-003" ? "javdb" : "javbus",
+                meta: {
+                    code,
+                    title: `封面回退 ${code}`,
+                    coverUrl: `https://cdn.example.test/primary-${code}.jpg`,
+                },
+            })),
+            resolveCoverFallback: vi.fn(async (code) => {
+                if (code === "FBK-001") return { ok: true, coverUrl: "https://cdn.example.test/fb-ok.jpg" };
+                if (code === "FBK-002") return { ok: true, coverUrl: fallbackSecretUrl };
+                return { ok: false, reason: "skipped" };
+            }),
+            resolveImageUrl: vi.fn(async (url, opts) => {
+                if (url.includes("fb-ok.jpg")) {
+                    return pool.register(new Blob(["ok"], { type: "image/jpeg" }), opts?.key || url);
+                }
+                return "";
+            }),
+        };
+        const controller = createOne115InfoCardController({
+            hostAdapter: adapter,
+            metaLoader,
+            urlPool: pool,
+            openImageViewer: vi.fn(),
+            getSettings: () => ({ oneOneFiveWebInfoMode: "standard", oneOneFiveWebInfoTarget: "all", oneOneFiveWebCoverWidth: 180, oneOneFiveWebStillsWidth: 160 }),
+            logger,
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(16);
+
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledTimes(2);
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledWith("FBK-001", expect.objectContaining({ currentSource: "javbus" }));
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledWith("FBK-002", expect.objectContaining({ currentSource: "javbus" }));
+        expect(metaLoader.resolveImageUrl).toHaveBeenCalledWith("https://cdn.example.test/fb-ok.jpg", expect.objectContaining({ key: "cover-fallback:FBK-001" }));
+        expect(metaLoader.resolveImageUrl).toHaveBeenCalledWith(fallbackSecretUrl, expect.objectContaining({ key: "cover-fallback:FBK-002" }));
+
+        const cards = [...document.querySelectorAll(".jhs-115-info-card")];
+        expect(cards).toHaveLength(3);
+        const byCode = new Map(cards.map((card) => [card.querySelector(".jhs-115-info-card__code")?.textContent, card]));
+        expect(byCode.get("FBK-001")?.getAttribute("data-has-cover")).toBe("true");
+        expect(byCode.get("FBK-001")?.querySelector(".jhs-115-info-card__cover img")?.getAttribute("src")).toMatch(/^blob:/);
+        expect(byCode.get("FBK-002")?.getAttribute("data-has-cover")).toBe("false");
+        expect(byCode.get("FBK-002")?.querySelector(".jhs-115-info-card__cover")).toBeNull();
+        expect(byCode.get("FBK-003")?.getAttribute("data-has-cover")).toBe("false");
+
+        const loggedText = JSON.stringify(logger.debug.mock.calls);
+        expect(loggedText).not.toContain("secret-query");
+        expect(loggedText).not.toContain(fallbackSecretUrl);
+    });
+
+    it("formats distinct rate-limit notices and deduplicates notifications per domain window", () => {
+        const cooldownMsg = formatRateLimitNotice({ domain: "javdb.com", remainingSeconds: 15 });
+        expect(cooldownMsg).toContain("已自动暂停并冷却约 15 秒");
+        expect(cooldownMsg).not.toContain("已跳过当前条目");
+
+        const skipMsg = formatRateLimitNotice({ domain: "javbus.com", remainingSeconds: 0 });
+        expect(skipMsg).toContain("已跳过当前条目的该源请求");
+        expect(skipMsg).not.toContain("冷却约");
+        expect(skipMsg).not.toContain("0 秒");
+
+        let clock = 1_000;
+        const onNotify = vi.fn();
+        const notifier = createRateLimitNotifier({ onNotify, now: () => clock });
+        expect(notifier.notify({ domain: "javdb.com", remainingSeconds: 15 })).toBe(true);
+        expect(notifier.notify({ domain: "javdb.com", remainingSeconds: 15 })).toBe(false);
+        expect(onNotify).toHaveBeenCalledTimes(1);
+        clock += 16_000;
+        expect(notifier.notify({ domain: "javdb.com", remainingSeconds: 0 })).toBe(true);
+        expect(onNotify).toHaveBeenCalledTimes(2);
+        expect(onNotify.mock.calls[1][0]).toContain("已跳过当前条目的该源请求");
+        expect(onNotify.mock.calls[1][0]).not.toContain("0 秒");
+
+        // Throwing consumer callback must not propagate.
+        const safeNotifier = createRateLimitNotifier({
+            onNotify: () => { throw new Error("sink error"); },
+            now: () => clock,
+        });
+        expect(() => safeNotifier.notify({ domain: "example.com", remainingSeconds: 10 })).not.toThrow();
+    });
+
+    it("translates titles across compact/standard/full, honors titleZh/Chinese/peekCached, deduplicates errors, and cancels on abort", async () => {
+        const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+        vi.stubGlobal("IntersectionObserver", MockIO);
+
+        const rows = [
+            { fileId: "tr-1", isFolder: false, name: "TRN-001.mp4" },
+            { fileId: "tr-2", isFolder: false, name: "TRN-002.mp4" },
+            { fileId: "tr-3", isFolder: false, name: "TRN-003.mp4" },
+            { fileId: "tr-4", isFolder: false, name: "TRN-004.mp4" },
+        ];
+        buildModernDom(rows);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        const pool = createObjectUrlPool({ createObjectURL: () => "blob:https://115.com/tr", revokeObjectURL: vi.fn() });
+        const metaByCode = {
+            "TRN-001": { code: "TRN-001", title: "日本語タイトル一" },
+            "TRN-002": { code: "TRN-002", title: "原題", titleZh: "已有中文标题" },
+            "TRN-003": { code: "TRN-003", title: "纯粹中文标题" },
+            "TRN-004": { code: "TRN-004", title: "キャッシュ済みタイトル" },
+        };
+        const metaLoader = {
+            loadMetadata: vi.fn(async (code) => ({ source: "javbus", meta: metaByCode[code] })),
+            resolveImageUrl: vi.fn(async () => ""),
+        };
+        const translation = {
+            peekCached: vi.fn(async (text) => (text === "キャッシュ済みタイトル" ? "已缓存中文标题" : null)),
+            translate: vi.fn(async (text) => {
+                if (text === "日本語タイトル一") return "中文译文一";
+                return "";
+            }),
+        };
+        const onFeedback = vi.fn();
+        let settings = {
+            oneOneFiveWebInfoMode: "compact",
+            oneOneFiveWebInfoTarget: "all",
+            oneOneFiveWebCoverWidth: 180,
+            oneOneFiveWebStillsWidth: 160,
+            translateTitle: true,
+        };
+        const controller = createOne115InfoCardController({
+            hostAdapter: adapter,
+            metaLoader,
+            urlPool: pool,
+            openImageViewer: vi.fn(),
+            getSettings: () => settings,
+            translation,
+            onFeedback,
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+
+        for (const mode of ["compact", "standard", "full"]) {
+            settings = { ...settings, oneOneFiveWebInfoMode: mode };
+            controller.applySettings(settings);
+            ioInstances[0].triggerAll(true);
+            await flushMicrotasks(16);
+
+            const byCode = new Map([...document.querySelectorAll(".jhs-115-info-card")]
+                .map((card) => [card.querySelector(".jhs-115-info-card__code")?.textContent, card]));
+            const t1 = byCode.get("TRN-001")?.querySelector(".jhs-115-info-card__title");
+            expect(t1?.textContent).toBe("中文译文一");
+            expect(t1?.getAttribute("title")).toBe("日本語タイトル一");
+
+            const t2 = byCode.get("TRN-002")?.querySelector(".jhs-115-info-card__title");
+            expect(t2?.textContent).toBe("已有中文标题");
+            expect(t2?.getAttribute("title")).toBe("原題");
+
+            const t3 = byCode.get("TRN-003")?.querySelector(".jhs-115-info-card__title");
+            expect(t3?.textContent).toBe("纯粹中文标题");
+            expect(t3?.hasAttribute("title")).toBe(false);
+
+            const t4 = byCode.get("TRN-004")?.querySelector(".jhs-115-info-card__title");
+            expect(t4?.textContent).toBe("已缓存中文标题");
+            expect(t4?.getAttribute("title")).toBe("キャッシュ済みタイトル");
+        }
+        // Only TRN-001 called translate (titleZh, already-Chinese, and peekCached skipped network calls).
+        expect(translation.translate.mock.calls.every(([text]) => text === "日本語タイトル一")).toBe(true);
+        expect(translation.peekCached.mock.calls.some(([text]) => text === "纯粹中文标题")).toBe(false);
+        expect(translation.peekCached.mock.calls.some(([text]) => text === "原題")).toBe(false);
+
+        // Mode off disables translation.
+        translation.translate.mockClear();
+        settings = { ...settings, oneOneFiveWebInfoMode: "off" };
+        controller.applySettings(settings);
+        expect(translation.translate).not.toHaveBeenCalled();
+
+        // Failure keeps original text, renders mild inline notice, and deduplicates page feedback by error type.
+        translation.peekCached.mockResolvedValue(null);
+        translation.translate.mockImplementation(async (text) => {
+            if (text === "キャッシュ済みタイトル") {
+                throw Object.assign(new Error("limited"), { code: "RATE_LIMITED" });
+            }
+            throw new Error("boom");
+        });
+        settings = { ...settings, oneOneFiveWebInfoMode: "compact" };
+        controller.applySettings(settings);
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(16);
+
+        const failByCode = new Map([...document.querySelectorAll(".jhs-115-info-card")]
+            .map((card) => [card.querySelector(".jhs-115-info-card__code")?.textContent, card]));
+        expect(failByCode.get("TRN-001")?.querySelector(".jhs-115-info-card__title")?.textContent).toBe("日本語タイトル一");
+        expect(failByCode.get("TRN-001")?.querySelector("[data-jhs-translate-notice]")?.textContent).toBe("标题翻译暂不可用，已保留原文");
+        expect(failByCode.get("TRN-004")?.querySelector("[data-jhs-translate-notice]")?.textContent).toBe("翻译触发限流，已保留原文");
+        expect(onFeedback).toHaveBeenCalledTimes(2);
+
+        // Abort on unmount / setting change must not throw, notify, or mutate detached title.
+        onFeedback.mockClear();
+        let resolveLate;
+        translation.translate.mockImplementationOnce((_text, opts) => new Promise((resolve, reject) => {
+            opts?.scope?.signal?.addEventListener("abort", () => {
+                reject(new DOMException("aborted", "AbortError"));
+            });
+            resolveLate = resolve;
+        }));
+        settings = { ...settings, oneOneFiveWebInfoMode: "standard" };
+        controller.applySettings(settings);
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(8);
+        const detachedTitle = document.querySelector(".jhs-115-info-card__title");
+        controller.applySettings({ ...settings, translateTitle: false });
+        resolveLate?.("迟到的译文");
+        await flushMicrotasks(8);
+        expect(detachedTitle?.textContent).not.toBe("迟到的译文");
+        expect(onFeedback).not.toHaveBeenCalled();
+    });
+
+    it("renders play SVG icon inside inline PotPlayer button while preserving textContent", () => {
+        buildModernDom([{ fileId: "ico-1", isFolder: false, name: "ICO-001.mp4" }]);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        const controller = createOne115InlinePotPlayerController({
+            hostAdapter: adapter,
+            offline: { listDirectory: vi.fn() },
+            matchService: { resolvePlayAction: vi.fn() },
+            getSettings: () => ({ oneOneFivePlayerMode: "potplayer" }),
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+        const btn = document.querySelector("[data-jhs-115-potplayer]");
+        expect(btn?.querySelector('svg[data-jhs-icon="play"]')).not.toBeNull();
+        expect(btn?.textContent).toBe("PotPlayer");
+    });
+
+    it("triggers resolveCoverFallback and re-fetches via resolveImageUrl when primary javbus source returns empty coverUrl", async () => {
+        const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+        vi.stubGlobal("IntersectionObserver", MockIO);
+        buildModernDom([
+            { fileId: "empty-ok", isFolder: false, name: "EMP-001.mp4" },
+            { fileId: "empty-db", isFolder: false, name: "EMP-002.mp4" },
+        ]);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        let seq = 0;
+        const pool = createObjectUrlPool({ createObjectURL: () => `blob:https://115.com/emp-${++seq}`, revokeObjectURL: vi.fn() });
+        const metaLoader = {
+            loadMetadata: vi.fn(async (code) => ({
+                source: code === "EMP-002" ? "javdb" : "javbus",
+                meta: {
+                    code,
+                    title: `空封面回退 ${code}`,
+                    coverUrl: "",
+                },
+            })),
+            resolveCoverFallback: vi.fn(async (code) => (
+                code === "EMP-001"
+                    ? { ok: true, coverUrl: "https://cdn.example.test/emp-fallback.jpg" }
+                    : { ok: false, reason: "skipped" }
+            )),
+            resolveImageUrl: vi.fn(async (url, opts) => (
+                url === "https://cdn.example.test/emp-fallback.jpg"
+                    ? pool.register(new Blob(["ok"], { type: "image/jpeg" }), opts?.key || url)
+                    : ""
+            )),
+        };
+        const controller = createOne115InfoCardController({
+            hostAdapter: adapter,
+            metaLoader,
+            urlPool: pool,
+            openImageViewer: vi.fn(),
+            getSettings: () => ({ oneOneFiveWebInfoMode: "standard", oneOneFiveWebInfoTarget: "all", oneOneFiveWebCoverWidth: 180, oneOneFiveWebStillsWidth: 160 }),
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(16);
+
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledTimes(1);
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledWith("EMP-001", expect.objectContaining({ currentSource: "javbus" }));
+        expect(metaLoader.resolveImageUrl).toHaveBeenCalledWith("https://cdn.example.test/emp-fallback.jpg", expect.objectContaining({ key: "cover-fallback:EMP-001" }));
+        const byCode = new Map([...document.querySelectorAll(".jhs-115-info-card")]
+            .map((card) => [card.querySelector(".jhs-115-info-card__code")?.textContent, card]));
+        expect(byCode.get("EMP-001")?.getAttribute("data-has-cover")).toBe("true");
+        expect(byCode.get("EMP-001")?.querySelector(".jhs-115-info-card__cover img")?.getAttribute("src")).toMatch(/^blob:/);
+        expect(byCode.get("EMP-002")?.getAttribute("data-has-cover")).toBe("false");
+    });
+
+    it("restores origin source from public cache snapshot on cache hits and skips fallback for cached javdb entries", async () => {
+        const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+        vi.stubGlobal("IntersectionObserver", MockIO);
+        buildModernDom([
+            { fileId: "c-db-empty", isFolder: false, name: "CDB-001.mp4" },
+            { fileId: "c-db-fail", isFolder: false, name: "CDB-002.mp4" },
+            { fileId: "c-bus-empty", isFolder: false, name: "CBS-001.mp4" },
+            { fileId: "c-bus-fail", isFolder: false, name: "CBS-002.mp4" },
+        ]);
+        const win = createWindowStub();
+        const adapter = new One115HostAdapter(document, win);
+        let seq = 0;
+        const pool = createObjectUrlPool({ createObjectURL: () => `blob:https://115.com/cache-${++seq}`, revokeObjectURL: vi.fn() });
+        const metaLoader = {
+            loadMetadata: vi.fn(async (code) => {
+                if (code === "CDB-001") return { source: "cache", meta: { code: " cdb-001 ", title: "缓存 JavDB 空封面", coverUrl: "" } };
+                if (code === "CDB-002") return { source: "cache", meta: { code: " cdb-002 ", title: "缓存 JavDB 失败封面", coverUrl: "https://cdn.example.test/fail-db.jpg" } };
+                if (code === "CBS-001") return { source: "cache", meta: { code: " cbs-001 ", title: "缓存 JavBus 空封面", coverUrl: "" } };
+                return { source: "cache", meta: { code: "CBS-002", title: "缓存 JavBus 失败封面", coverUrl: "https://cdn.example.test/fail-bus.jpg" } };
+            }),
+            readPublicCacheSnapshot: vi.fn(() => ({
+                readonlyLocked: false,
+                entries: {
+                    "CDB-001": { miss: false, source: "javdb" },
+                    "CDB-002": { miss: false, source: "javdb" },
+                    "CBS-001": { miss: false, source: "javbus" },
+                    "CBS-002": { miss: false, source: "javbus" },
+                },
+            })),
+            resolveCoverFallback: vi.fn(async (code) => ({ ok: true, coverUrl: `https://cdn.example.test/fb-${code}.jpg` })),
+            resolveImageUrl: vi.fn(async (url, opts) => (
+                url.includes("/fb-")
+                    ? pool.register(new Blob(["fb"], { type: "image/jpeg" }), opts?.key || url)
+                    : ""
+            )),
+        };
+        const controller = createOne115InfoCardController({
+            hostAdapter: adapter,
+            metaLoader,
+            urlPool: pool,
+            openImageViewer: vi.fn(),
+            getSettings: () => ({ oneOneFiveWebInfoMode: "standard", oneOneFiveWebInfoTarget: "all", oneOneFiveWebCoverWidth: 180, oneOneFiveWebStillsWidth: 160 }),
+            doc: document,
+            win,
+        });
+        cleanups.push(() => controller.destroy());
+        controller.start();
+        ioInstances[0].triggerAll(true);
+        await flushMicrotasks(20);
+
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledTimes(2);
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledWith("cbs-001", expect.objectContaining({ currentSource: "javbus" }));
+        expect(metaLoader.resolveCoverFallback).toHaveBeenCalledWith("CBS-002", expect.objectContaining({ currentSource: "javbus" }));
+        expect(metaLoader.resolveCoverFallback).not.toHaveBeenCalledWith(expect.stringMatching(/CDB-/i), expect.anything());
+        expect(metaLoader.resolveImageUrl).toHaveBeenCalledWith("https://cdn.example.test/fb-cbs-001.jpg", expect.objectContaining({ key: "cover-fallback:cbs-001" }));
+        expect(metaLoader.resolveImageUrl).toHaveBeenCalledWith("https://cdn.example.test/fb-CBS-002.jpg", expect.objectContaining({ key: "cover-fallback:CBS-002" }));
+
+        const byCode = new Map([...document.querySelectorAll(".jhs-115-info-card")]
+            .map((card) => [card.querySelector(".jhs-115-info-card__code")?.textContent?.trim().toUpperCase(), card]));
+        expect(byCode.get("CDB-001")?.getAttribute("data-has-cover")).toBe("false");
+        expect(byCode.get("CDB-002")?.getAttribute("data-has-cover")).toBe("false");
+        expect(byCode.get("CBS-001")?.getAttribute("data-has-cover")).toBe("true");
+        expect(byCode.get("CBS-002")?.getAttribute("data-has-cover")).toBe("true");
+    });
+
+    it("degrades safely when public cache snapshot throws, returns null/locked/miss, or is absent, and notices empty translations", async () => {
+        const scenarios = [
+            { name: "throws", snapshotFn: () => { throw new TypeError("secret=should-not-log"); }, expectLog: true },
+            { name: "null", snapshotFn: () => null, expectLog: false },
+            { name: "locked", snapshotFn: () => ({ readonlyLocked: true, entries: { "DEG-001": { miss: false, source: "javdb" } } }), expectLog: false },
+            { name: "miss", snapshotFn: () => ({ readonlyLocked: false, entries: { "DEG-001": { miss: true, source: "javdb" } } }), expectLog: false },
+            { name: "absent", snapshotFn: undefined, expectLog: false },
+        ];
+        for (const scenario of scenarios) {
+            document.body.innerHTML = "";
+            const { MockIO, instances: ioInstances } = createMockIntersectionObserver();
+            vi.stubGlobal("IntersectionObserver", MockIO);
+            buildModernDom([{ fileId: `deg-${scenario.name}`, isFolder: false, name: "DEG-001.mp4" }]);
+            const win = createWindowStub();
+            const adapter = new One115HostAdapter(document, win);
+            const pool = createObjectUrlPool({ createObjectURL: () => `blob:https://115.com/${scenario.name}`, revokeObjectURL: vi.fn() });
+            const logger = { debug: vi.fn(), warn: vi.fn() };
+            const metaLoader = {
+                loadMetadata: vi.fn(async (code) => ({ source: "cache", meta: { code, title: "日本語タイトル", coverUrl: "" } })),
+                resolveCoverFallback: vi.fn(async () => ({ ok: false, reason: "not-found" })),
+                resolveImageUrl: vi.fn(async () => ""),
+                ...(scenario.snapshotFn ? { readPublicCacheSnapshot: vi.fn(scenario.snapshotFn) } : {}),
+            };
+            const translation = scenario.name === "absent"
+                ? { peekCached: vi.fn(async () => null), translate: vi.fn(async () => "") }
+                : null;
+            const controller = createOne115InfoCardController({
+                hostAdapter: adapter,
+                metaLoader,
+                urlPool: pool,
+                openImageViewer: vi.fn(),
+                getSettings: () => ({
+                    oneOneFiveWebInfoMode: "compact",
+                    oneOneFiveWebInfoTarget: "all",
+                    oneOneFiveWebCoverWidth: 180,
+                    oneOneFiveWebStillsWidth: 160,
+                    translateTitle: scenario.name === "absent",
+                }),
+                translation,
+                logger,
+                doc: document,
+                win,
+            });
+            controller.start();
+            ioInstances[0].triggerAll(true);
+            await flushMicrotasks(16);
+
+            const card = document.querySelector(".jhs-115-info-card");
+            expect(card).not.toBeNull();
+            expect(card?.getAttribute("data-has-cover")).toBe("false");
+            expect(metaLoader.resolveCoverFallback).toHaveBeenCalledWith("DEG-001", expect.objectContaining({ currentSource: "cache" }));
+            if (scenario.expectLog) {
+                expect(logger.debug).toHaveBeenCalledWith("[one115-web] public cache snapshot read failed", { name: "TypeError" });
+                expect(JSON.stringify(logger.debug.mock.calls)).not.toContain("should-not-log");
+            }
+            if (scenario.name === "absent") {
+                expect(card?.querySelector(".jhs-115-info-card__title")?.textContent).toBe("日本語タイトル");
+                expect(card?.querySelector("[data-jhs-translate-notice]")?.textContent).toBe("标题翻译暂不可用，已保留原文");
+            }
+            controller.destroy();
+        }
     });
 });

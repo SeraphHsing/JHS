@@ -19,7 +19,7 @@ import {
 } from "./asset-and-jump-actions.js";
 import { createOne115AvatarAndPreviewController } from "./avatar-and-preview-controller.js";
 import { createOne115ContextMenuController } from "./context-menu-controller.js";
-import { createOne115InfoCardController } from "./info-card-controller.js";
+import { createOne115InfoCardController, createRateLimitNotifier } from "./info-card-controller.js";
 import { createOne115InlinePotPlayerController } from "./inline-potplayer-controller.js";
 import { runOne15MoveWorkflow } from "./move-workflow.js";
 import { createOne115PublicMetaLoader } from "./public-meta-loader.js";
@@ -41,6 +41,7 @@ import { open115TemplateOrganizeDialog } from "./template-organize-dialog.js";
 
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
 const FC2_CODE_PATTERN = /^FC2[-_\s]*PPV[-_\s]*(\d+)$/i;
+const SETTINGS_REFETCH_THROTTLE_MS = 300;
 
 /** @param {any} integrations @param {string} id @param {any} logger */
 function tryGetAdapter(integrations, id, logger) {
@@ -391,6 +392,7 @@ export default defineFeature({
         SERVICE.offline,
         SERVICE.storage,
         SERVICE.http,
+        SERVICE.translation,
         SERVICE.domUi,
         SERVICE.dialog,
         SERVICE.notifications,
@@ -407,6 +409,7 @@ export default defineFeature({
         const offlineBundle = deps[SERVICE.offline];
         const storage = deps[SERVICE.storage];
         const http = deps[SERVICE.http];
+        const translation = deps[SERVICE.translation] ?? null;
         const domUi = deps[SERVICE.domUi];
         const dialog = deps[SERVICE.dialog];
         const notifications = deps[SERVICE.notifications];
@@ -445,16 +448,45 @@ export default defineFeature({
         });
         scope.addCleanup(() => { urlPool.releaseAll(); });
 
+        const notifyMessage = (/** @type {string} */ msg, /** @type {{kind?: string, fallbackUrl?: string, fallbackAction?: () => unknown} | string | undefined} */ opts) => {
+            const kind = typeof opts === "string" ? opts : opts?.kind;
+            if (kind === "error" || kind === "warning") notifications?.error?.(msg);
+            else if (kind === "success") notifications?.ok?.(msg);
+            else notifications?.info?.(msg);
+            if (opts && typeof opts === "object" && typeof opts.fallbackAction === "function") {
+                try {
+                    opts.fallbackAction();
+                } catch (error) {
+                    logger?.debug?.("[one115-web] fallbackAction failed", error);
+                }
+            }
+        };
+
+        const rateLimitNotifier = createRateLimitNotifier({
+            onNotify: (msg, kind) => notifyMessage(msg, kind),
+        });
+        scope.addCleanup(() => { rateLimitNotifier.reset(); });
+
         const metaLoader = createOne115PublicMetaLoader({
             storage,
             summaryService,
             http,
             sources: createPublicMetaSources(integrations, logger),
             urlPool,
+            onRateLimited: (payload) => rateLimitNotifier.notify(payload),
             logger,
         });
 
-        const getMergedSettings = () => settingsBridge.getMergedSnapshot?.() ?? {};
+        const getMergedSettings = () => {
+            try {
+                return settingsBridge.getMergedSnapshot?.() ?? {};
+            } catch (error) {
+                logger?.debug?.("[one115-web] failed to read merged settings", {
+                    name: error instanceof Error ? error.name : "Error",
+                });
+                return {};
+            }
+        };
         const getAccountId = () => String(matchService?.accountId || "");
         const resolveCurrentAccountId = async (/** @type {any} */ scopeRef) => {
             const live = getAccountId();
@@ -468,19 +500,6 @@ export default defineFeature({
                 }
             }
             return "";
-        };
-        const notifyMessage = (/** @type {string} */ msg, /** @type {{kind?: string, fallbackUrl?: string, fallbackAction?: () => unknown} | string | undefined} */ opts) => {
-            const kind = typeof opts === "string" ? opts : opts?.kind;
-            if (kind === "error" || kind === "warning") notifications?.error?.(msg);
-            else if (kind === "success") notifications?.ok?.(msg);
-            else notifications?.info?.(msg);
-            if (opts && typeof opts === "object" && typeof opts.fallbackAction === "function") {
-                try {
-                    opts.fallbackAction();
-                } catch (error) {
-                    logger?.debug?.("[one115-web] fallbackAction failed", error);
-                }
-            }
         };
 
         /** @type {ReturnType<typeof createOne115QuickSettingsPopover> | null} */
@@ -716,7 +735,13 @@ export default defineFeature({
                 win,
                 logger,
             });
-            quickPopover.start();
+            try {
+                quickPopover.start();
+            } catch (error) {
+                logger?.debug?.("[one115-web] quick popover start deferred due to settings read failure", {
+                    name: error instanceof Error ? error.name : "Error",
+                });
+            }
         };
 
         const unmountTopBar = () => {
@@ -746,6 +771,7 @@ export default defineFeature({
                     urlPool,
                     openImageViewer: (source, options) => domUi.openImageViewer(source, options),
                     getSettings: getMergedSettings,
+                    translation,
                     copyText: (text) => (
                         typeof clipboard?.writeRaw === "function"
                             ? clipboard.writeRaw(text)
@@ -842,19 +868,116 @@ export default defineFeature({
             }, scope);
         }
 
-        settingsBridge.subscribe(() => {
-            const merged = getMergedSettings();
+        const buildSettingsState = () => {
+            try {
+                if (typeof settingsBridge.read === "function") {
+                    const snapshot = settingsBridge.read();
+                    const merged = snapshot && (snapshot.writable || snapshot.projection)
+                        ? { ...(snapshot.writable ?? {}), ...(snapshot.projection ?? {}) }
+                        : getMergedSettings();
+                    const signature = `${snapshot?.epoch ?? 0}:${snapshot?.seq ?? 0}:${JSON.stringify(merged)}`;
+                    return { merged, signature };
+                }
+                const merged = getMergedSettings();
+                return { merged, signature: `0:0:${JSON.stringify(merged)}` };
+            } catch (error) {
+                logger?.debug?.("[one115-web] failed to read settings bridge", {
+                    name: error instanceof Error ? error.name : "Error",
+                });
+                return null;
+            }
+        };
+
+        const applyMergedSettings = (/** @type {Record<string, any>} */ merged) => {
             infoCardCtrl?.applySettings(merged);
             avatarCtrl?.applySettings(merged);
             contextMenuCtrl?.applySettings(merged);
-            quickPopover?.refresh();
+            try {
+                quickPopover?.refresh();
+            } catch (error) {
+                logger?.debug?.("[one115-web] quick popover refresh skipped due to settings read failure", {
+                    name: error instanceof Error ? error.name : "Error",
+                });
+            }
+        };
+
+        let lastSettingsSignature = buildSettingsState()?.signature ?? "";
+        const syncSettingsFromBridge = () => {
+            if (scope.disposed) return;
+            const next = buildSettingsState();
+            if (!next || next.signature === lastSettingsSignature) return;
+            lastSettingsSignature = next.signature;
+            applyMergedSettings(next.merged);
+        };
+
+        let lastRefetchAt = -Infinity;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let refetchTimer = null;
+        const clearRefetchTimer = () => {
+            if (refetchTimer !== null) {
+                const clearFn = typeof win?.clearTimeout === "function" ? win.clearTimeout.bind(win) : clearTimeout;
+                clearFn(refetchTimer);
+                refetchTimer = null;
+            }
+        };
+        const scheduleSettingsRefetch = () => {
+            if (scope.disposed) return;
+            const nowMs = Date.now();
+            const elapsed = nowMs - lastRefetchAt;
+            if (elapsed >= SETTINGS_REFETCH_THROTTLE_MS) {
+                lastRefetchAt = nowMs;
+                clearRefetchTimer();
+                syncSettingsFromBridge();
+                return;
+            }
+            if (refetchTimer !== null) return;
+            const scheduleFn = typeof win?.setTimeout === "function" ? win.setTimeout.bind(win) : setTimeout;
+            refetchTimer = scheduleFn(() => {
+                refetchTimer = null;
+                if (scope.disposed) return;
+                lastRefetchAt = Date.now();
+                syncSettingsFromBridge();
+            }, SETTINGS_REFETCH_THROTTLE_MS - elapsed);
+        };
+
+        const onWindowRefetch = () => { scheduleSettingsRefetch(); };
+        const onVisibilityRefetch = () => {
+            if (doc?.visibilityState === "visible") scheduleSettingsRefetch();
+        };
+        if (win?.addEventListener) {
+            win.addEventListener("focus", onWindowRefetch);
+            win.addEventListener("pageshow", onWindowRefetch);
+            scope.addCleanup(() => {
+                win.removeEventListener("focus", onWindowRefetch);
+                win.removeEventListener("pageshow", onWindowRefetch);
+            });
+        }
+        if (doc?.addEventListener) {
+            doc.addEventListener("visibilitychange", onVisibilityRefetch);
+            scope.addCleanup(() => {
+                doc.removeEventListener("visibilitychange", onVisibilityRefetch);
+            });
+        }
+        scope.addCleanup(clearRefetchTimer);
+
+        settingsBridge.subscribe(() => {
+            const next = buildSettingsState();
+            if (!next) return;
+            lastSettingsSignature = next.signature;
+            applyMergedSettings(next.merged);
         }, scope);
 
-        return {
-            dispose() {
-                unmountListSurface();
-                unmountTopBar();
-            },
+        let disposed = false;
+        const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            clearRefetchTimer();
+            rateLimitNotifier.reset();
+            unmountListSurface();
+            unmountTopBar();
         };
+        scope.addCleanup(dispose);
+
+        return { dispose };
     },
 });

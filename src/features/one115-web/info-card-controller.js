@@ -1,7 +1,9 @@
 // @ts-check
 
+import { isAbortError } from "../../core/jhs-error.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
-import { extractLocal115Code } from "../../core/one-one-five-organize-rules.js";
+import { isAlreadyChineseTitle } from "../../core/one-one-five-file-identity.js";
+import { extractAutoLookup115Code } from "../../core/one-one-five-organize-rules.js";
 import {
     ONE115_WEB_COVER_WIDTH_DEFAULT,
     ONE115_WEB_COVER_WIDTH_MAX,
@@ -18,6 +20,62 @@ export const MAX_CARD_STILLS = 50;
 export const SINGLE_COLUMN_COVER_THRESHOLD = 300;
 export const HIGH_RES_STILL_THRESHOLD = 160;
 const IO_ROOT_MARGIN = "200px 0px";
+const DEFAULT_RATE_LIMIT_NOTICE_WINDOW_MS = 15 * 1000;
+
+/** Format a non-misleading rate-limit notice for cooldown vs skip-only responses.
+ * @param {{ domain?: unknown, remainingSeconds?: unknown }} [payload]
+ * @returns {string}
+ */
+export function formatRateLimitNotice(payload = {}) {
+    const domain = String(payload?.domain || "").trim() || "unknown";
+    const rawSeconds = Number(payload?.remainingSeconds);
+    if (Number.isFinite(rawSeconds) && rawSeconds > 0) {
+        const seconds = Math.ceil(rawSeconds);
+        return `元数据站点（${domain}）触发限流，已自动暂停并冷却约 ${seconds} 秒，请稍候再试，避免频繁刷新加重限制`;
+    }
+    return `元数据站点（${domain}）触发限流，已跳过当前条目的该源请求，请稍后再试`;
+}
+
+/** Create a per-domain deduplicated rate-limit notice reporter.
+ * @param {{
+ *   onNotify?: ((message: string, kind: "warning") => void) | null,
+ *   now?: () => number,
+ *   defaultWindowMs?: number,
+ * }} [options]
+ */
+export function createRateLimitNotifier(options = {}) {
+    const onNotify = typeof options.onNotify === "function" ? options.onNotify : null;
+    const now = options.now ?? (() => Date.now());
+    const defaultWindowMs = Number.isFinite(options.defaultWindowMs) && /** @type {number} */ (options.defaultWindowMs) > 0
+        ? /** @type {number} */ (options.defaultWindowMs)
+        : DEFAULT_RATE_LIMIT_NOTICE_WINDOW_MS;
+    /** @type {Map<string, number>} */
+    const notifiedUntil = new Map();
+    return Object.freeze({
+        /** @param {{ domain?: unknown, remainingSeconds?: unknown }} [payload] @returns {boolean} */
+        notify(payload = {}) {
+            const domain = String(payload?.domain || "").trim().toLowerCase() || "unknown";
+            const rawSeconds = Number(payload?.remainingSeconds);
+            const windowMs = Number.isFinite(rawSeconds) && rawSeconds > 0
+                ? Math.ceil(rawSeconds) * 1000
+                : defaultWindowMs;
+            const ts = now();
+            if ((notifiedUntil.get(domain) ?? 0) > ts) return false;
+            notifiedUntil.set(domain, ts + windowMs);
+            if (onNotify) {
+                try {
+                    onNotify(formatRateLimitNotice({ domain, remainingSeconds: rawSeconds }), "warning");
+                } catch {
+                    /* Keep caller flow intact if notification sink throws */
+                }
+            }
+            return true;
+        },
+        reset() {
+            notifiedUntil.clear();
+        },
+    });
+}
 
 /** @param {unknown} value */
 function normalizeInfoMode(value) {
@@ -55,6 +113,7 @@ function readNormalizedSettings(settings) {
             ONE115_WEB_STILLS_WIDTH_MIN,
             ONE115_WEB_STILLS_WIDTH_MAX,
         ),
+        translateTitle: settings?.translateTitle === true,
     };
 }
 
@@ -156,11 +215,20 @@ export function openLocalViewerWithBlobPool({
  * Uses pure DOM APIs (zero innerHTML) and deterministic Blob reference counting.
  * @param {{
  *   hostAdapter: any,
- *   metaLoader: { loadMetadata: (code: string, options?: Record<string, any>) => Promise<{ source: string, meta: Record<string, any> | null }>, resolveImageUrl: (url: string, options?: Record<string, any>) => Promise<string> },
+ *   metaLoader: {
+ *     loadMetadata: (code: string, options?: Record<string, any>) => Promise<{ source: string, meta: Record<string, any> | null, status?: string }>,
+ *     resolveImageUrl: (url: string, options?: Record<string, any>) => Promise<string>,
+ *     resolveCoverFallback?: (code: string, options?: Record<string, any>) => Promise<{ ok: boolean, coverUrl?: string, reason?: string }>,
+ *     readPublicCacheSnapshot?: () => { readonlyLocked?: boolean, entries?: Record<string, { miss?: boolean, source?: string }> } | null,
+ *   },
  *   urlPool: { retain: (url: string) => string | null, release: (url: string) => boolean, releaseAll: () => number },
  *   openImageViewer: (source: any, options?: Record<string, any>) => any,
  *   getSettings: () => Record<string, any>,
- *   extractCode?: (name: string) => string,
+ *   translation?: {
+ *     peekCached?: (text: string, options?: Record<string, any>) => Promise<string | null>,
+ *     translate?: (text: string, options?: Record<string, any>) => Promise<string>,
+ *   } | null,
+ *   extractCode?: (name: string, options?: { isFolder?: boolean }) => string,
  *   copyText?: (text: string) => Promise<boolean> | boolean,
  *   doc?: Document,
  *   win?: Window | null,
@@ -175,7 +243,8 @@ export function createOne115InfoCardController(deps) {
         urlPool,
         openImageViewer,
         getSettings,
-        extractCode = extractLocal115Code,
+        translation = null,
+        extractCode = extractAutoLookup115Code,
         copyText,
         doc = globalThis.document,
         win = doc?.defaultView ?? null,
@@ -198,6 +267,8 @@ export function createOne115InfoCardController(deps) {
     const observedRows = new Map();
     /** @type {Set<string>} */
     const loadingKeys = new Set();
+    /** @type {Set<string>} */
+    const notifiedTranslationErrors = new Set();
 
     /** @param {string} key */
     const unmountCard = (key) => {
@@ -251,41 +322,135 @@ export function createOne115InfoCardController(deps) {
         return hostAdapter.listVisibleRows().some((/** @type {any} */ item) => item.key === row.key && item.rowEl === row.rowEl);
     };
 
+    /** @param {any} row @param {number} generation @returns {boolean} */
+    const isCardRenderStillValid = (row, generation) => {
+        const latestMode = hostAdapter.detectViewMode();
+        return Boolean(
+            rootScope
+            && !rootScope.disposed
+            && generation === renderGeneration
+            && currentSettings.mode !== "off"
+            && latestMode !== "grid-or-unsupported"
+            && latestMode !== "cloud-download"
+            && isRowStillLive(row),
+        );
+    };
+
+    /** @param {HTMLElement} titleEl @param {string} noticeText @param {string} errorKind */
+    const appendTranslateNotice = (titleEl, noticeText, errorKind) => {
+        const parent = titleEl.parentElement;
+        if (parent) {
+            for (const existing of parent.querySelectorAll("[data-jhs-translate-notice]")) existing.remove();
+            const noticeEl = doc.createElement("div");
+            noticeEl.className = "jhs-115-info-card__notice";
+            noticeEl.setAttribute("data-jhs-translate-notice", "true");
+            noticeEl.textContent = noticeText;
+            titleEl.after(noticeEl);
+        }
+        if (!notifiedTranslationErrors.has(errorKind)) {
+            notifiedTranslationErrors.add(errorKind);
+            onFeedback?.(noticeText);
+        }
+    };
+
     /** @param {any} row @param {Record<string, any>} meta @param {number} generation */
     const renderCard = async (row, meta, generation) => {
-        if (!rootScope || rootScope.disposed || generation !== renderGeneration) return;
+        if (!isCardRenderStillValid(row, generation)) return;
         const settings = currentSettings;
-        if (settings.mode === "off") return;
-        const viewMode = hostAdapter.detectViewMode();
-        if (viewMode === "grid-or-unsupported" || viewMode === "cloud-download") return;
-        if (!isRowStillLive(row)) return;
 
         /** @type {string[]} */
         const ownedUrls = [];
+        const releaseOwnedUrls = () => {
+            for (const url of ownedUrls) urlPool?.release(url);
+            ownedUrls.length = 0;
+        };
+
+        const code = String(meta.code || extractCode(row.name, { isFolder: Boolean(row.isFolder) }) || "").trim();
+        const primarySource = String(meta.source || "").trim().toLowerCase();
         const rawCoverUrl = typeof meta.coverUrl === "string" ? meta.coverUrl : "";
         let coverDisplayUrl = "";
         if (rawCoverUrl) {
             const resolved = await metaLoader.resolveImageUrl(rawCoverUrl, {
                 scope: rootScope,
-                key: `cover:${meta.code || row.key}`,
+                key: `cover:${code || row.key}`,
             });
-            const latestMode = hostAdapter.detectViewMode();
-            const stillValid = Boolean(
-                rootScope
-                && !rootScope.disposed
-                && generation === renderGeneration
-                && currentSettings.mode !== "off"
-                && latestMode !== "grid-or-unsupported"
-                && latestMode !== "cloud-download"
-                && isRowStillLive(row),
-            );
-            if (!stillValid) {
+            if (!isCardRenderStillValid(row, generation)) {
                 if (resolved?.startsWith("blob:")) urlPool?.release(resolved);
                 return;
             }
             if (resolved) {
                 coverDisplayUrl = resolved;
                 if (resolved.startsWith("blob:")) ownedUrls.push(resolved);
+            }
+        }
+        if (!coverDisplayUrl && code && primarySource !== "javdb" && typeof metaLoader.resolveCoverFallback === "function") {
+            try {
+                const fallback = await metaLoader.resolveCoverFallback(code, {
+                    scope: rootScope,
+                    currentSource: primarySource,
+                });
+                if (!isCardRenderStillValid(row, generation)) return;
+                if (fallback?.ok === true && typeof fallback.coverUrl === "string" && fallback.coverUrl) {
+                    // Always re-fetch fallback cover through resolveImageUrl (anonymous, headers, magic bytes, blob pool).
+                    const fallbackResolved = await metaLoader.resolveImageUrl(fallback.coverUrl, {
+                        scope: rootScope,
+                        key: `cover-fallback:${code}`,
+                    });
+                    if (!isCardRenderStillValid(row, generation)) {
+                        if (fallbackResolved?.startsWith("blob:")) urlPool?.release(fallbackResolved);
+                        return;
+                    }
+                    if (fallbackResolved) {
+                        coverDisplayUrl = fallbackResolved;
+                        if (fallbackResolved.startsWith("blob:")) ownedUrls.push(fallbackResolved);
+                    } else {
+                        logger?.debug?.("[one115-web] cover fallback image fetch failed", {
+                            code,
+                            source: primarySource || "unknown",
+                        });
+                    }
+                }
+            } catch (error) {
+                if (isAbortError(error) || !isCardRenderStillValid(row, generation)) return;
+                logger?.debug?.("[one115-web] cover fallback lookup failed", {
+                    code,
+                    source: primarySource || "unknown",
+                });
+            }
+        }
+
+        const rawTitle = typeof meta.title === "string" ? meta.title.trim() : "";
+        const rawTitleZh = typeof meta.titleZh === "string" ? meta.titleZh.trim() : "";
+        const translateEnabled = settings.translateTitle === true && settings.mode !== "off" && Boolean(translation);
+        let resolvedTranslatedTitle = "";
+        let shouldRequestTranslate = false;
+
+        if (translateEnabled && !rawTitleZh && rawTitle && !isAlreadyChineseTitle(rawTitle)) {
+            if (typeof translation?.peekCached === "function") {
+                try {
+                    const cachedTitle = await translation.peekCached(rawTitle, {
+                        sourceLanguage: "ja",
+                        targetLanguage: "zh-CN",
+                        scope: rootScope,
+                    });
+                    if (!isCardRenderStillValid(row, generation)) {
+                        releaseOwnedUrls();
+                        return;
+                    }
+                    if (typeof cachedTitle === "string" && cachedTitle.trim()) {
+                        resolvedTranslatedTitle = cachedTitle.trim();
+                    } else {
+                        shouldRequestTranslate = typeof translation.translate === "function";
+                    }
+                } catch (error) {
+                    if (isAbortError(error) || !isCardRenderStillValid(row, generation)) {
+                        releaseOwnedUrls();
+                        return;
+                    }
+                    shouldRequestTranslate = typeof translation.translate === "function";
+                }
+            } else {
+                shouldRequestTranslate = typeof translation?.translate === "function";
             }
         }
 
@@ -300,13 +465,13 @@ export function createOne115InfoCardController(deps) {
         /** @type {Array<{ url: string, alt: string }>} */
         const viewerImages = [];
         if (coverDisplayUrl) {
-            viewerImages.push({ url: coverDisplayUrl, alt: String(meta.code || meta.title || "") });
+            viewerImages.push({ url: coverDisplayUrl, alt: String(code || meta.title || "") });
         }
         const stillItems = rawStills.map((still, idx) => {
             const displayUrl = pickStillUrl(still, preferHighRes);
             const fullUrl = pickFullStillUrl(still) || displayUrl;
             const viewerIndex = fullUrl ? viewerImages.length : -1;
-            if (fullUrl) viewerImages.push({ url: fullUrl, alt: `${meta.code || ""} 剧照 ${idx + 1}` });
+            if (fullUrl) viewerImages.push({ url: fullUrl, alt: `${code || ""} 剧照 ${idx + 1}` });
             return { displayUrl, fullUrl, viewerIndex };
         }).filter((item) => Boolean(item.displayUrl));
 
@@ -314,6 +479,7 @@ export function createOne115InfoCardController(deps) {
         const cardEl = doc.createElement("article");
         cardEl.className = "jhs-115-info-card";
         cardEl.setAttribute("data-mode", settings.mode);
+        cardEl.setAttribute("data-has-cover", coverDisplayUrl ? "true" : "false");
         cardEl.setAttribute("data-single-column", settings.coverWidth >= SINGLE_COLUMN_COVER_THRESHOLD ? "true" : "false");
         cardEl.style.setProperty("--one115-cover-width", `${settings.coverWidth}px`);
         cardEl.style.setProperty("--one115-stills-width", `${settings.stillsWidth}px`);
@@ -324,11 +490,12 @@ export function createOne115InfoCardController(deps) {
             coverWrap.className = "jhs-115-info-card__cover";
             const coverImg = doc.createElement("img");
             coverImg.src = coverDisplayUrl;
-            coverImg.alt = String(meta.code || meta.title || "");
+            coverImg.alt = String(code || meta.title || "");
             coverImg.loading = "lazy";
             coverImg.setAttribute("data-jhs-preview-url", coverDisplayUrl);
             cardScope.listen(coverImg, "error", () => {
                 coverWrap.remove();
+                cardEl.setAttribute("data-has-cover", "false");
             });
             coverImg.addEventListener("click", (event) => {
                 event.preventDefault();
@@ -355,7 +522,6 @@ export function createOne115InfoCardController(deps) {
         const header = doc.createElement("div");
         header.className = "jhs-115-info-card__header";
 
-        const code = String(meta.code || extractCode(row.name) || "").trim();
         if (code) {
             const codeBtn = doc.createElement("button");
             codeBtn.type = "button";
@@ -378,9 +544,15 @@ export function createOne115InfoCardController(deps) {
         }
         body.append(header);
 
-        const titleText = String(meta.titleZh || meta.title || "").trim();
+        const translatedDisplayText = rawTitleZh || resolvedTranslatedTitle;
+        const titleText = String(translatedDisplayText || rawTitle || "").trim();
+        const originalTitleForTooltip = (translateEnabled && rawTitle && translatedDisplayText && translatedDisplayText !== rawTitle)
+            ? rawTitle
+            : "";
+        /** @type {HTMLHeadingElement | null} */
+        let titleEl = null;
         if (titleText) {
-            const titleEl = doc.createElement("h4");
+            titleEl = doc.createElement("h4");
             titleEl.className = "jhs-115-info-card__title";
             titleEl.textContent = titleText;
             body.append(titleEl);
@@ -422,9 +594,12 @@ export function createOne115InfoCardController(deps) {
             }
         }
 
+        /** @type {HTMLDivElement | null} */
+        let stillsGrid = null;
         if (settings.mode === "full" && stillItems.length) {
-            const stillsGrid = doc.createElement("div");
+            stillsGrid = doc.createElement("div");
             stillsGrid.className = "jhs-115-info-card__stills";
+            const activeStillsGrid = stillsGrid;
             for (const item of stillItems) {
                 const wrap = doc.createElement("div");
                 wrap.className = "jhs-115-info-card__still";
@@ -435,7 +610,7 @@ export function createOne115InfoCardController(deps) {
                 img.setAttribute("data-jhs-preview-url", item.fullUrl);
                 cardScope.listen(img, "error", () => {
                     wrap.remove();
-                    if (!stillsGrid.children.length) stillsGrid.remove();
+                    if (!activeStillsGrid.children.length) activeStillsGrid.remove();
                 });
                 img.addEventListener("click", (event) => {
                     event.preventDefault();
@@ -453,43 +628,124 @@ export function createOne115InfoCardController(deps) {
                     }
                 });
                 wrap.append(img);
-                stillsGrid.append(wrap);
+                activeStillsGrid.append(wrap);
             }
-            body.append(stillsGrid);
         }
 
         stripTitleAttributes(cardEl);
+        if (titleEl && originalTitleForTooltip) {
+            titleEl.setAttribute("title", originalTitleForTooltip);
+            titleEl.setAttribute("data-jhs-translated", "true");
+        }
         cardEl.append(body);
+        if (stillsGrid) cardEl.append(stillsGrid);
 
-        const finalMode = hostAdapter.detectViewMode();
-        if (
-            !rootScope
-            || rootScope.disposed
-            || generation !== renderGeneration
-            || currentSettings.mode === "off"
-            || finalMode === "grid-or-unsupported"
-            || finalMode === "cloud-download"
-            || !isRowStillLive(row)
-        ) {
+        if (!isCardRenderStillValid(row, generation)) {
             cardScope.dispose();
-            for (const url of ownedUrls) urlPool?.release(url);
+            releaseOwnedUrls();
             return;
         }
         unmountCard(row.key);
         const cleanup = hostAdapter.insertRowInfoCard(row, cardEl);
         mountedCards.set(row.key, { cleanup, cardScope, cardEl, ownedUrls, row, meta });
+
+        const translateFn = translation?.translate;
+        if (shouldRequestTranslate && titleEl && rawTitle && typeof translateFn === "function") {
+            const targetTitleEl = titleEl;
+            const targetCardScope = cardScope;
+            void (async () => {
+                try {
+                    const translated = await translateFn.call(translation, rawTitle, {
+                        sourceLanguage: "ja",
+                        targetLanguage: "zh-CN",
+                        scope: targetCardScope,
+                    });
+                    if (
+                        targetCardScope.disposed
+                        || !rootScope
+                        || rootScope.disposed
+                        || generation !== renderGeneration
+                        || currentSettings.mode === "off"
+                        || currentSettings.translateTitle !== true
+                        || !targetTitleEl.isConnected
+                    ) {
+                        return;
+                    }
+                    const cleanTranslated = typeof translated === "string" ? translated.trim() : "";
+                    if (!cleanTranslated) {
+                        appendTranslateNotice(targetTitleEl, "标题翻译暂不可用，已保留原文", "unavailable");
+                        return;
+                    }
+                    if (cleanTranslated !== rawTitle) {
+                        targetTitleEl.textContent = cleanTranslated;
+                        targetTitleEl.setAttribute("title", rawTitle);
+                        targetTitleEl.setAttribute("data-jhs-translated", "true");
+                    }
+                } catch (error) {
+                    if (
+                        isAbortError(error)
+                        || targetCardScope.disposed
+                        || !rootScope
+                        || rootScope.disposed
+                        || generation !== renderGeneration
+                        || !targetTitleEl.isConnected
+                    ) {
+                        return;
+                    }
+                    const errorCode = String(/** @type {any} */ (error)?.code || "");
+                    const isRateLimit = errorCode === "RATE_LIMITED" || errorCode === "CIRCUIT_OPEN";
+                    appendTranslateNotice(
+                        targetTitleEl,
+                        isRateLimit ? "翻译触发限流，已保留原文" : "标题翻译暂不可用，已保留原文",
+                        isRateLimit ? "rate-limited" : "unavailable",
+                    );
+                }
+            })();
+        }
     };
 
     /** @param {any} row @param {number} generation */
     const loadRowCard = async (row, generation) => {
         if (!row?.key || mountedCards.has(row.key) || loadingKeys.has(row.key)) return;
-        const code = String(extractCode(row.name) || "").trim();
+        const code = String(extractCode(row.name, { isFolder: Boolean(row.isFolder) }) || "").trim();
         if (!code) return;
         loadingKeys.add(row.key);
         try {
             const result = await metaLoader.loadMetadata(code, { scope: rootScope });
             if (!result?.meta || !rootScope || rootScope.disposed || generation !== renderGeneration) return;
-            await renderCard(row, { code, ...result.meta }, generation);
+            const metaSource = typeof result.meta.source === "string" ? result.meta.source.trim().toLowerCase() : "";
+            let source = metaSource;
+            if (!source) {
+                const rawResultSource = typeof result.source === "string" ? result.source.trim().toLowerCase() : "";
+                if (rawResultSource === "cache") {
+                    source = "cache";
+                    if (typeof metaLoader.readPublicCacheSnapshot === "function") {
+                        try {
+                            const snapshot = metaLoader.readPublicCacheSnapshot();
+                            const cacheKey = String(result.meta.code || code).trim().toUpperCase();
+                            if (
+                                snapshot
+                                && !snapshot.readonlyLocked
+                                && snapshot.entries
+                                && typeof snapshot.entries === "object"
+                                && Object.hasOwn(snapshot.entries, cacheKey)
+                            ) {
+                                const entry = snapshot.entries[cacheKey];
+                                if (entry && entry.miss !== true && typeof entry.source === "string" && entry.source.trim()) {
+                                    source = entry.source.trim().toLowerCase();
+                                }
+                            }
+                        } catch (error) {
+                            logger?.debug?.("[one115-web] public cache snapshot read failed", {
+                                name: error instanceof Error ? error.name : "Error",
+                            });
+                        }
+                    }
+                } else {
+                    source = rawResultSource;
+                }
+            }
+            await renderCard(row, { code, ...result.meta, ...(source ? { source } : {}) }, generation);
         } catch (error) {
             logger?.debug?.(`[one115-web] info card load failed for ${code}`, error);
         } finally {
@@ -529,7 +785,7 @@ export function createOne115InfoCardController(deps) {
 
         for (const row of rows) {
             if (!matchesTarget(row, currentSettings.target)) continue;
-            const code = String(extractCode(row.name) || "").trim();
+            const code = String(extractCode(row.name, { isFolder: Boolean(row.isFolder) }) || "").trim();
             if (!code) continue;
             activeKeys.add(row.key);
             if (mountedCards.has(row.key) || loadingKeys.has(row.key)) continue;
@@ -557,6 +813,7 @@ export function createOne115InfoCardController(deps) {
 
     const destroy = () => {
         unmountAllCards();
+        notifiedTranslationErrors.clear();
         observer?.disconnect();
         observer = null;
         rootScope?.dispose();

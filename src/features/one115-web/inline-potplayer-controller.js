@@ -1,10 +1,29 @@
 // @ts-check
 
+import { getIcon } from "../../core/icons.js";
 import { ONE115_VIDEO_EXTENSIONS } from "../../core/one-one-five-file-identity.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { ensureOne115WebStyles } from "./styles.js";
 
 const VIDEO_EXT_SET = new Set(ONE115_VIDEO_EXTENSIONS);
+
+/** Build a pure-DOM play icon SVG matching the native hover action bar weight.
+ * @param {Document} doc
+ * @returns {Node | null}
+ */
+function createPlayIcon(doc) {
+    const Parser = doc.defaultView?.DOMParser ?? globalThis.DOMParser;
+    if (typeof Parser !== "function") return null;
+    try {
+        const markup = getIcon("play").replace(/>\s+</g, "><");
+        const parsed = new Parser().parseFromString(markup, "image/svg+xml");
+        const svgEl = parsed?.documentElement;
+        if (!svgEl || svgEl.tagName.toLowerCase() !== "svg") return null;
+        return doc.importNode(svgEl, true);
+    } catch {
+        return null;
+    }
+}
 
 /** Build official 115vod playback URL fallback.
  * @param {string} [pickCode]
@@ -156,7 +175,9 @@ export function createOne115InlinePotPlayerController(deps) {
             const btn = doc.createElement("button");
             btn.type = "button";
             btn.className = "jhs-115-potplayer-btn";
-            btn.textContent = "PotPlayer";
+            const icon = createPlayIcon(doc);
+            if (icon) btn.append(icon);
+            btn.append(doc.createTextNode("PotPlayer"));
             btn.setAttribute("aria-label", `使用 PotPlayer 播放 ${row.name}`);
             btn.addEventListener("click", (event) => {
                 event.preventDefault();

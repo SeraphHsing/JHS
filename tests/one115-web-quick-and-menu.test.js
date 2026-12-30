@@ -987,6 +987,300 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
         scope.dispose();
     });
 
+    it("degrades gracefully when SERVICE.translation is omitted from manifest deps", () => {
+        buildModernToolbarDom();
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "compact" }, { projection: { translateTitle: true } });
+        const { deps } = createDeps(bridge);
+        delete deps[SERVICE.translation];
+        const scope = new LifecycleScope("missing-translation-test");
+        let result = null;
+        try {
+            result = one115WebManifest.activate(deps, {
+                scope,
+                site: "one115",
+                route: "other",
+                executeCommand: vi.fn(async () => ({ ok: true })),
+            });
+            expect(result).toBeTruthy();
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
+    });
+
+    it("reports deduplicated cooldown and skip-only rate-limit notices from manifest meta loader", async () => {
+        buildModernToolbarDom();
+        const listWrap = document.querySelector(".file-list-wrap");
+        const extraRow = document.createElement("div");
+        extraRow.className = "file-list-item";
+        extraRow.setAttribute("data-file-id", "1003");
+        extraRow.setAttribute("data-index", "2");
+        extraRow.innerHTML = `
+            <div class="group relative file-list-item">
+                <div data-netdisk-list-row="true">
+                    <div class="checkbox-area sel-label"><input type="checkbox" /></div>
+                    <div class="flex-shrink-0 w-10"><img class="w-8 h-8 object-contain" src="/icons/types/mp4.svg" /></div>
+                    <div data-netdisk-name-line="true"><div class="file-name-responsive" title="XYZ-789.mp4"><span>XYZ-789.mp4</span></div></div>
+                </div>
+            </div>
+        `;
+        listWrap.append(extraRow);
+
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-30T10:00:00Z"));
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "compact" });
+        const { deps } = createDeps(bridge);
+        let javbusRateLimitCalls = 0;
+        deps[REGISTRY.integration] = {
+            getAdapter: vi.fn((id) => {
+                if (id === "javbus") {
+                    return {
+                        getDetail: vi.fn(async ({ carNum }) => {
+                            if (carNum === "FC2-PPV-123456") return null;
+                            javbusRateLimitCalls += 1;
+                            throw Object.assign(new Error("limited"), {
+                                code: "RATE_LIMITED",
+                                details: { domain: "javbus.com", remainingSeconds: 15 },
+                            });
+                        }),
+                    };
+                }
+                if (id === "javdb") {
+                    return {
+                        resolveMovie: vi.fn(async () => {
+                            throw Object.assign(new Error("skip-only"), {
+                                code: "RATE_LIMITED",
+                                details: { domain: "javdb.com", remainingSeconds: 0 },
+                            });
+                        }),
+                        getDetail: vi.fn(async () => null),
+                    };
+                }
+                return null;
+            }),
+        };
+        const scope = new LifecycleScope("rate-limit-manifest-test");
+        let result = null;
+        try {
+            result = one115WebManifest.activate(deps, {
+                scope,
+                site: "one115",
+                route: "other",
+                executeCommand: vi.fn(async () => ({ ok: true })),
+            });
+
+            await Promise.resolve();
+            await vi.advanceTimersByTimeAsync(2_000);
+
+            const errors = deps[SERVICE.notifications].error.mock.calls.map(([msg]) => msg);
+            expect(javbusRateLimitCalls).toBe(2);
+            const cooldownMsg = errors.find((msg) => msg.includes("javbus.com"));
+            expect(cooldownMsg).toBeDefined();
+            expect(cooldownMsg).toContain("已自动暂停并冷却约 15 秒");
+            expect(cooldownMsg).not.toContain("已跳过当前条目");
+            expect(errors.filter((msg) => msg.includes("javbus.com"))).toHaveLength(1);
+
+            const skipMsg = errors.find((msg) => msg.includes("javdb.com"));
+            expect(skipMsg).toBeDefined();
+            expect(skipMsg).toContain("已跳过当前条目的该源请求");
+            expect(skipMsg).not.toContain("冷却约");
+            expect(skipMsg).not.toContain("0 秒");
+            expect(errors.filter((msg) => msg.includes("javdb.com"))).toHaveLength(1);
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
+    });
+
+    it("refetches settings on focus/pageshow/visibilitychange with 300ms throttle, skips unchanged state, and cleans up on dispose", async () => {
+        buildModernToolbarDom();
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-30T10:00:00Z"));
+        const { storage, bridge } = createBridge({ oneOneFiveWebInfoMode: "off" }, { epoch: 1, seq: 1 });
+        const { deps } = createDeps(bridge);
+        deps[REGISTRY.integration] = {
+            getAdapter: vi.fn((id) => (id === "javbus"
+                ? { getDetail: vi.fn(async ({ carNum }) => ({ code: carNum, title: `标题 ${carNum}` })) }
+                : null)),
+        };
+        const readSpy = vi.spyOn(bridge, "read");
+        const scope = new LifecycleScope("settings-refetch-test");
+        let result = null;
+        try {
+            result = one115WebManifest.activate(deps, {
+                scope,
+                site: "one115",
+                route: "other",
+                executeCommand: vi.fn(async () => ({ ok: true })),
+            });
+            readSpy.mockClear();
+
+            // visibilitychange while hidden must not trigger any settings read.
+            Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+            expect(readSpy).toHaveBeenCalledTimes(0);
+
+            // First focus triggers an immediate read; unchanged state must not mount info cards or refresh controllers.
+            window.dispatchEvent(new Event("focus"));
+            expect(readSpy).toHaveBeenCalledTimes(1);
+            expect(document.querySelectorAll(".jhs-115-info-card")).toHaveLength(0);
+
+            // Burst within 300ms is throttled to a single trailing timer.
+            window.dispatchEvent(new Event("pageshow"));
+            Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+            expect(readSpy).toHaveBeenCalledTimes(1);
+
+            // Mutate underlying GM storage directly without triggering subscribe event.
+            const current = storage.getValue(ONE115_WEB_SETTINGS_KEY);
+            storage.setValue(ONE115_WEB_SETTINGS_KEY, {
+                ...current,
+                seq: 2,
+                writable: { ...current.writable, oneOneFiveWebInfoMode: "compact" },
+            });
+            await vi.advanceTimersByTimeAsync(1_000);
+            const firstCard = document.querySelector(".jhs-115-info-card");
+            expect(firstCard).not.toBeNull();
+
+            // Unchanged state after cooldown triggers exactly one read and skips redundant applySettings/refresh.
+            const countAfterChange = readSpy.mock.calls.length;
+            window.dispatchEvent(new Event("focus"));
+            expect(readSpy).toHaveBeenCalledTimes(countAfterChange + 1);
+            expect(document.querySelector(".jhs-115-info-card")).toBe(firstCard);
+
+            // Dispose clears listeners and any pending timer.
+            const countBeforeDispose = readSpy.mock.calls.length;
+            result.dispose();
+            scope.dispose();
+            result = null;
+            window.dispatchEvent(new Event("focus"));
+            document.dispatchEvent(new Event("visibilitychange"));
+            await vi.advanceTimersByTimeAsync(500);
+            expect(readSpy).toHaveBeenCalledTimes(countBeforeDispose);
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
+    });
+
+    it("pairs custom win.setTimeout with win.clearTimeout on dispose so throttled timer does not leak", () => {
+        buildModernToolbarDom();
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "off" }, { epoch: 1, seq: 1 });
+        const { deps } = createDeps(bridge);
+        const listeners = new Map();
+        const activeTimers = new Map();
+        let nextTimerId = 9000;
+        let winClearCalls = 0;
+        const customWin = {
+            innerWidth: 1280,
+            innerHeight: 800,
+            location: window.location,
+            history: window.history,
+            navigator: window.navigator,
+            document,
+            setTimeout: vi.fn((fn) => {
+                const id = ++nextTimerId;
+                activeTimers.set(id, fn);
+                return id;
+            }),
+            clearTimeout: vi.fn((id) => {
+                winClearCalls += 1;
+                activeTimers.delete(id);
+            }),
+            addEventListener: vi.fn((type, fn) => {
+                const list = listeners.get(type) ?? [];
+                list.push(fn);
+                listeners.set(type, list);
+            }),
+            removeEventListener: vi.fn((type, fn) => {
+                const list = listeners.get(type) ?? [];
+                listeners.set(type, list.filter((item) => item !== fn));
+            }),
+            dispatch(type) {
+                for (const fn of [...(listeners.get(type) ?? [])]) fn(new Event(type));
+            },
+        };
+        deps[PORT.host] = createOne115HostAdapter(document, customWin);
+        const scope = new LifecycleScope("paired-timer-test");
+        let result = null;
+        try {
+            result = one115WebManifest.activate(deps, {
+                scope,
+                site: "one115",
+                route: "other",
+                executeCommand: vi.fn(async () => ({ ok: true })),
+            });
+            customWin.dispatch("focus");
+            customWin.dispatch("focus");
+            expect(activeTimers.size).toBe(1);
+            result.dispose();
+            scope.dispose();
+            result = null;
+            expect(winClearCalls).toBe(1);
+            expect(activeTimers.size).toBe(0);
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
+    });
+
+    it("handles null and throwing settingsBridge.read across activate, focus refetch, and subscribe without crashing", () => {
+        buildModernToolbarDom();
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-30T10:00:00Z"));
+        const { bridge } = createBridge({ oneOneFiveWebInfoMode: "off" }, { epoch: 1, seq: 1 });
+        let subscriber = null;
+        let mode = "throw";
+        const readFn = vi.fn(() => {
+            if (mode === "throw") throw new Error("storage denied");
+            if (mode === "null") return null;
+            return bridge.read();
+        });
+        const flakyBridge = {
+            read: readFn,
+            getMergedSnapshot: () => ({ oneOneFiveWebInfoMode: "off" }),
+            subscribe: vi.fn((cb, scopeRef) => {
+                subscriber = cb;
+                scopeRef?.addCleanup?.(() => { subscriber = null; });
+                return () => { subscriber = null; };
+            }),
+        };
+        const { deps } = createDeps(flakyBridge);
+        const scope = new LifecycleScope("flaky-bridge-test");
+        let result = null;
+        try {
+            expect(() => {
+                result = one115WebManifest.activate(deps, {
+                    scope,
+                    site: "one115",
+                    route: "other",
+                    executeCommand: vi.fn(async () => ({ ok: true })),
+                });
+            }).not.toThrow();
+            expect(deps[SERVICE.clog].debug).toHaveBeenCalled();
+
+            // Focus refetch while read() throws must not throw out of event handler.
+            expect(() => {
+                window.dispatchEvent(new Event("focus"));
+            }).not.toThrow();
+
+            // subscribe callback while read() throws must not throw.
+            expect(() => {
+                subscriber?.();
+            }).not.toThrow();
+
+            // read() returning null falls back safely to getMergedSnapshot.
+            mode = "null";
+            vi.advanceTimersByTime(400);
+            expect(() => {
+                window.dispatchEvent(new Event("focus"));
+            }).not.toThrow();
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
+    });
+
     it("wires One115HostAdapter into bootstrap.js for PORT.host without touching openSettingsUi or Javxy", () => {
         const bootstrapSource = readFileSync(path.resolve("src/app/bootstrap.js"), "utf8");
         expect(bootstrapSource).toContain("createOne115HostAdapter");
@@ -1165,19 +1459,20 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
             route: "other",
             executeCommand: vi.fn(async () => ({ ok: true })),
         });
-
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        const codeBadge = document.querySelector(".jhs-115-info-card__code");
-        expect(codeBadge).not.toBeNull();
-        codeBadge.click();
-        await Promise.resolve();
-        await Promise.resolve();
-        expect(gmSetClipboard).toHaveBeenCalledWith("ABC-123");
-
-        result?.dispose?.();
-        scope.dispose();
+        try {
+            const codeBadge = await vi.waitFor(() => {
+                const el = document.querySelector(".jhs-115-info-card__code");
+                expect(el).not.toBeNull();
+                return el;
+            });
+            codeBadge.click();
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(gmSetClipboard).toHaveBeenCalledWith("ABC-123");
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
     });
 
     it("opens owned dialog with native <video> on DMM direct trailer success and releases src on close", async () => {
@@ -1376,26 +1671,28 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
             route: "other",
             executeCommand: vi.fn(async () => ({ ok: true })),
         });
+        try {
+            await vi.waitFor(() => expect(document.querySelector(".jhs-115-info-card")).not.toBeNull());
+            // Open quick popover and drag cover width slider (before 200ms GM write)
+            document.querySelector("[data-jhs-115-quick-trigger]").click();
+            const slider = document.querySelector('[data-setting-key="oneOneFiveWebCoverWidth"]');
+            slider.value = "280";
+            slider.dispatchEvent(new Event("input", { bubbles: true }));
+            await vi.waitFor(() => {
+                const card = document.querySelector(".jhs-115-info-card");
+                expect(card?.style.getPropertyValue("--one115-cover-width")).toBe("280px");
+            });
 
-        await vi.waitFor(() => expect(document.querySelector(".jhs-115-info-card")).not.toBeNull());
-        // Open quick popover and drag cover width slider (before 200ms GM write)
-        document.querySelector("[data-jhs-115-quick-trigger]").click();
-        const slider = document.querySelector('[data-setting-key="oneOneFiveWebCoverWidth"]');
-        slider.value = "280";
-        slider.dispatchEvent(new Event("input", { bubbles: true }));
-        await Promise.resolve();
-        const card = document.querySelector(".jhs-115-info-card");
-        expect(card.style.getPropertyValue("--one115-cover-width")).toBe("280px");
-
-        // Late accountId login after activation -> PotPlayer click must resolve latest accountId
-        deps[SERVICE.offline].match.accountId = "late-acc-99";
-        const playBtn = document.querySelector("[data-jhs-115-potplayer]");
-        playBtn.click();
-        await vi.waitFor(() => expect(deps[SERVICE.offline].match.resolvePlayAction).toHaveBeenCalledTimes(1));
-        expect(deps[SERVICE.offline].match.resolvePlayAction.mock.calls[0][0].accountId).toBe("late-acc-99");
-
-        result?.dispose?.();
-        scope.dispose();
+            // Late accountId login after activation -> PotPlayer click must resolve latest accountId
+            deps[SERVICE.offline].match.accountId = "late-acc-99";
+            const playBtn = document.querySelector("[data-jhs-115-potplayer]");
+            playBtn.click();
+            await vi.waitFor(() => expect(deps[SERVICE.offline].match.resolvePlayAction).toHaveBeenCalledTimes(1));
+            expect(deps[SERVICE.offline].match.resolvePlayAction.mock.calls[0][0].accountId).toBe("late-acc-99");
+        } finally {
+            result?.dispose?.();
+            scope.dispose();
+        }
     });
 
     it("enriches FC2 public metadata with actors from fc2ppvdb.getPeople and degrades gracefully on error", async () => {
@@ -1805,6 +2102,8 @@ function buildResetProbeFixtures(doc) {
         (el) => { el.setAttribute("aria-busy", "true"); },
         (el) => { el.disabled = true; el.setAttribute("aria-busy", "true"); },
         (el) => { el.disabled = true; el.setAttribute("aria-pressed", "true"); },
+        (el) => { el.setAttribute("data-jhs-potplayer-host", "inner"); },
+        (el) => { el.setAttribute("data-jhs-potplayer-host", "outer"); },
     ];
     const expandedButtonProbes = [];
     for (const probe of buttonProbes) {
@@ -2180,5 +2479,23 @@ describe("host button reset guards and styling contracts", () => {
         expect(ONE115_WEB_POPOVER_STYLES).toContain("min-height: 28px;");
 
         popover.destroy();
+    });
+
+    it("styles inner and outer inline PotPlayer host variants consistently", () => {
+        const webRules = parseCssRules(ONE115_WEB_STYLES);
+        const innerRule = webRules.find((r) => r.selector === `.jhs-115-potplayer-btn[data-jhs-potplayer-host="inner"]${HOST_BUTTON_RESET_GUARD}`);
+        const outerRule = webRules.find((r) => r.selector === `.jhs-115-potplayer-btn[data-jhs-potplayer-host="outer"]${HOST_BUTTON_RESET_GUARD}`);
+        expect(innerRule).toBeDefined();
+        expect(outerRule).toBeDefined();
+        const innerDecl = innerRule.declarations.join("; ");
+        expect(innerDecl).toContain("height: 28px");
+        expect(innerDecl).toContain("border: 0");
+        expect(innerDecl).toContain("border-right: 1px solid var(--jhs-border)");
+        expect(innerDecl).toContain("border-radius: 0");
+        expect(innerDecl).toContain("background: transparent");
+        const outerDecl = outerRule.declarations.join("; ");
+        expect(outerDecl).toContain("height: 28px");
+        expect(outerDecl).toContain("border: 1px solid var(--jhs-accent)");
+        expect(outerDecl).toContain("border-radius: var(--jhs-radius-xs)");
     });
 });
