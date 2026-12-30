@@ -214,11 +214,27 @@ describe("115 actor folders & folder pins app/settings wiring", () => {
             // Verify zero eager network requests during wiring.
             expect(gmRequest).not.toHaveBeenCalled();
 
-            // Verify settings adapter reads live snapshot and resolveFolderPaths callback delegates to one115Match.
+            // Verify settings adapter reads live snapshot and main path verifies folder meta via api.listDirectory.
             await ctx.services.settings.load();
             offlineSvc.match.accountId = "acc-42";
-            const matchSpy = vi.spyOn(offlineSvc.match, "resolveFolderPaths").mockResolvedValue({ "901": "/演员库/测试演员" });
+            const matchSpy = vi.spyOn(offlineSvc.match, "resolveFolderPaths").mockResolvedValue({ "901": "/旧缓存路径" });
             vi.spyOn(offlineSvc.api, "getAccountIdentity").mockResolvedValue({ accountId: "acc-42" });
+            const listDirSpy = vi.spyOn(offlineSvc.api, "listDirectory").mockImplementation(async (_integrationId, folderId) => {
+                if (String(folderId) === "888") {
+                    return {
+                        path: "/自定义默认夹",
+                        breadcrumbs: [{ folderId: "888", name: "自定义默认夹" }],
+                        items: [],
+                        hasMore: false,
+                    };
+                }
+                return {
+                    path: "/演员库/测试演员",
+                    breadcrumbs: [{ folderId: "901", name: "测试演员" }],
+                    items: [],
+                    hasMore: false,
+                };
+            });
             const searchSpy = vi.spyOn(offlineSvc.api, "searchFolders").mockResolvedValue({
                 items: [
                     { folderId: "888", parentFolderId: "0", name: "自定义默认夹" },
@@ -229,13 +245,22 @@ describe("115 actor folders & folder pins app/settings wiring", () => {
 
             const result = await offlineSvc.actorFolders.matchActors(["测试演员"], { rootPath: "" });
             expect(searchSpy).toHaveBeenCalledTimes(1);
-            expect(matchSpy).toHaveBeenCalledTimes(1);
-            expect(matchSpy).toHaveBeenCalledWith(["901"], undefined);
+            expect(listDirSpy).toHaveBeenCalledTimes(2);
+            expect(listDirSpy).toHaveBeenCalledWith("one115", "888", expect.any(Object));
+            expect(listDirSpy).toHaveBeenCalledWith("one115", "901", expect.any(Object));
+            expect(matchSpy).not.toHaveBeenCalled();
             expect(result.status).toBe("matched");
             expect(result.strong).toBe(true);
             expect(result.candidates).toEqual([
-                expect.objectContaining({ folderId: "901", path: "/演员库/测试演员" }),
+                expect.objectContaining({ folderId: "901", path: "/演员库/测试演员", ancestorIds: [] }),
             ]);
+            expect(result.filteredOut).toEqual({
+                selfOrExcluded: 0,
+                codeFolder: 0,
+                downloadFolder: 1,
+                unverified: 0,
+                total: 1,
+            });
 
             // Verify folderPins is wired to the shared storage instance.
             const pinResult = await offlineSvc.folderPins.pin("acc-42", {
@@ -473,7 +498,7 @@ describe("115 actor folders & folder pins app/settings wiring", () => {
         }
     });
 
-    it("syncs lagging one115Match.accountId via probeAccountStatus before resolveFolderPaths and returns error without tripping circuit on account mismatch", async () => {
+    it("verifies candidate path via api.listDirectory and returns error without tripping circuit on in-flight account switch", async () => {
         const { dom } = createTestDom("<!doctype html><html><body></body></html>");
         const storage = createMemoryStorage({ setting: {}, favorite_actresses: [] });
         const ctx = createAppContext({
@@ -488,39 +513,35 @@ describe("115 actor folders & folder pins app/settings wiring", () => {
             const offlineSvc = ctx.container.resolveDeclared([SERVICE.offline])[SERVICE.offline];
             await ctx.services.settings.load();
 
-            // Warm account A's folderPathCache; actorFolders will query account B.
-            offlineSvc.match.accountId = "acc-A";
-            offlineSvc.match.folderPathCache.set("acc-A:901", "/账号A/旧演员");
-
-            const probeSpy = vi.spyOn(offlineSvc.match, "probeAccountStatus").mockImplementation(async () => {
-                offlineSvc.match.accountId = "acc-B";
-                return { status: "authenticated", authenticated: true, accountId: "acc-B" };
-            });
-            vi.spyOn(offlineSvc.api, "getAccountIdentity").mockResolvedValue({ accountId: "acc-B" });
+            let liveAccount = "acc-B";
+            vi.spyOn(offlineSvc.api, "getAccountIdentity").mockImplementation(async () => ({ accountId: liveAccount }));
             vi.spyOn(offlineSvc.api, "searchFolders").mockResolvedValue({
                 items: [{ folderId: "901", parentFolderId: "0", name: "测试演员" }],
                 hasMore: false,
             });
             const listDirSpy = vi.spyOn(offlineSvc.api, "listDirectory").mockResolvedValue({
                 path: "/账号B/测试演员",
-                breadcrumbs: [{ cid: "0", name: "根目录" }, { cid: "901", name: "测试演员" }],
+                breadcrumbs: [{ folderId: "901", name: "测试演员" }],
                 items: [],
                 hasMore: false,
             });
 
             const syncedResult = await offlineSvc.actorFolders.matchActors(["测试演员"], { rootPath: "" });
-            expect(probeSpy).toHaveBeenCalledWith({ force: true, scope: undefined });
-            expect(offlineSvc.match.accountId).toBe("acc-B");
             expect(listDirSpy).toHaveBeenCalledTimes(1);
             expect(syncedResult.status).toBe("matched");
             expect(syncedResult.candidates[0]?.path).toBe("/账号B/测试演员");
+            expect(syncedResult.candidates[0]?.ancestorIds).toEqual([]);
 
-            // Account mismatch during probe returns status: "error" and must not trip circuit breaker.
+            // In-flight account switch during listDirectory returns status: "error" and must not trip circuit breaker.
             offlineSvc.actorFolders.invalidateCache();
-            offlineSvc.match.accountId = "acc-A";
-            probeSpy.mockImplementationOnce(async () => {
-                offlineSvc.match.accountId = "acc-C";
-                return { status: "authenticated", authenticated: true, accountId: "acc-C" };
+            listDirSpy.mockImplementationOnce(async () => {
+                liveAccount = "acc-C";
+                return {
+                    path: "/账号C/测试演员",
+                    breadcrumbs: [{ folderId: "901", name: "测试演员" }],
+                    items: [],
+                    hasMore: false,
+                };
             });
 
             const mismatchResult = await offlineSvc.actorFolders.matchActors(["测试演员"], { rootPath: "" });
@@ -528,13 +549,55 @@ describe("115 actor folders & folder pins app/settings wiring", () => {
             expect(mismatchResult.error).toContain("切换");
 
             // Next call for acc-B succeeds without hitting circuit-open.
-            probeSpy.mockImplementationOnce(async () => {
-                offlineSvc.match.accountId = "acc-B";
-                return { status: "authenticated", authenticated: true, accountId: "acc-B" };
-            });
+            liveAccount = "acc-B";
             const afterMismatch = await offlineSvc.actorFolders.matchActors(["测试演员"], { rootPath: "" });
             expect(afterMismatch.status).toBe("matched");
             expect(afterMismatch.status).not.toBe("circuit-open");
+        } finally {
+            ctx.rootScope.dispose();
+        }
+    });
+
+    it("syncs lagging one115Match.accountId via probeAccountStatus on resolveFolderPaths fallback and enforces strictExclude", async () => {
+        const { dom } = createTestDom("<!doctype html><html><body></body></html>");
+        const storage = createMemoryStorage({ setting: {}, favorite_actresses: [] });
+        const ctx = createAppContext({
+            gmRequest: vi.fn(),
+            storage,
+            localStorage: dom.window.localStorage,
+            layer: { open: () => 1, close: () => {} },
+            createFeedback: () => ({ clog: { log: () => {}, warn: () => {}, error: () => {}, debug: () => {} } }),
+        });
+
+        try {
+            const offlineSvc = ctx.container.resolveDeclared([SERVICE.offline])[SERVICE.offline];
+            await ctx.services.settings.load();
+
+            offlineSvc.match.accountId = "acc-A";
+            const probeSpy = vi.spyOn(offlineSvc.match, "probeAccountStatus").mockImplementation(async () => {
+                offlineSvc.match.accountId = "acc-B";
+                return { status: "authenticated", authenticated: true, accountId: "acc-B" };
+            });
+            vi.spyOn(offlineSvc.match, "resolveFolderPaths").mockResolvedValue({ "901": "/账号B/测试演员" });
+            vi.spyOn(offlineSvc.api, "getAccountIdentity").mockResolvedValue({ accountId: "acc-B" });
+            vi.spyOn(offlineSvc.api, "searchFolders").mockResolvedValue({
+                items: [{ folderId: "901", parentFolderId: "0", name: "测试演员" }],
+                hasMore: false,
+            });
+            const listDirSpy = vi.spyOn(offlineSvc.api, "listDirectory").mockRejectedValue(new Error("listDirectory unavailable"));
+
+            const degraded = await offlineSvc.actorFolders.matchActors(["测试演员"], { rootPath: "", strictExclude: false });
+            expect(probeSpy).toHaveBeenCalledWith({ force: true, scope: expect.any(LifecycleScope) });
+            expect(offlineSvc.match.accountId).toBe("acc-B");
+            expect(listDirSpy).toHaveBeenCalledTimes(1);
+            expect(degraded.status).toBe("matched");
+            expect(degraded.pathUnverified).toBe(true);
+            expect(degraded.candidates[0]?.path).toBe("/账号B/测试演员");
+
+            const strictResult = await offlineSvc.actorFolders.matchActors(["测试演员"], { rootPath: "" });
+            expect(strictResult.status).toBe("empty");
+            expect(strictResult.pathUnverified).toBe(true);
+            expect(listDirSpy).toHaveBeenCalledTimes(2);
         } finally {
             ctx.rootScope.dispose();
         }
@@ -580,12 +643,20 @@ describe("115 actor folders & folder pins app/settings wiring", () => {
             // Emit auth update -> clears breaker and cache immediately.
             searchSpy.mockResolvedValue({ items: [{ folderId: "123", parentFolderId: "0", name: "演员甲" }], hasMore: false });
             offlineSvc.match.accountId = "acc-55";
-            vi.spyOn(offlineSvc.match, "resolveFolderPaths").mockResolvedValue({ "123": "/演员库/演员甲" });
+            vi.spyOn(offlineSvc.api, "listDirectory").mockResolvedValue({
+                path: "/演员库/演员甲",
+                breadcrumbs: [{ folderId: "123", name: "演员甲" }],
+                items: [],
+                hasMore: false,
+            });
+            // Keep resolveFolderPaths mocked only to confirm main path does not invoke it.
+            const fallbackPathSpy = vi.spyOn(offlineSvc.match, "resolveFolderPaths").mockResolvedValue({ "123": "/演员库/演员甲" });
 
             await eventBus.emit("one115.auth.updated", { authenticated: true, accountId: "acc-55" });
             const recovered = await offlineSvc.actorFolders.matchActors(["演员甲"], { rootPath: "" });
             expect(recovered.status).toBe("matched");
             expect(searchSpy).toHaveBeenCalledTimes(2);
+            expect(fallbackPathSpy).not.toHaveBeenCalled();
 
             // Cached result must be invalidated on another one115.auth.updated event.
             await eventBus.emit("one115.auth.updated", { authenticated: true, accountId: "acc-55" });
