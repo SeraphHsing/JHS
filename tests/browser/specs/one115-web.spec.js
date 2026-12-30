@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import { injectUserscriptRuntime } from "../harness/runtime.js";
 import { injectRealLayer } from "../harness/real-layer.js";
 import { ONE115_FOLDER_PICKER_STYLES } from "../../../src/ui/detail/one115-folder-picker.js";
+import { formatRateLimitNotice } from "../../../src/features/one115-web/info-card-controller.js";
 
 test.beforeEach(({}, info) => {
     test.skip(!["desktop-wide", "mobile"].includes(info.project.name), "desktop-wide and mobile cover 115.com web enhancements");
@@ -209,7 +210,7 @@ function buildPublicMetaCacheSeed() {
     };
 }
 
-async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null } = {}) {
+async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null, translateText = null, rateLimitMeta = null, failCoverUrls = [] } = {}) {
     const pageErrors = [];
     const consoleErrors = [];
     const abortedUrls = new Set();
@@ -237,6 +238,13 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                 body: initialHtml ?? buildModern115Html(),
             });
         }
+        if (url.hostname === "pics.jhs-fixture.example" && !failCoverUrls.includes(request.url())) {
+            return route.fulfill({
+                status: 200,
+                contentType: "image/png",
+                body: Buffer.from(TINY_PNG_BASE64, "base64"),
+            });
+        }
         abortedUrls.add(request.url());
         return route.abort("blockedbyclient");
     });
@@ -249,7 +257,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
         beforeUserscriptInjection: async (targetPage) => {
             await injectRealLayer(targetPage);
             await targetPage.evaluate(
-                ({ settingsKey, settingsSeed, cacheKey, cacheSeed, pngBase64 }) => {
+                ({ settingsKey, settingsSeed, cacheKey, cacheSeed, pngBase64, translateText, rateLimitMeta, failCoverUrls }) => {
                     const listeners = new Map();
                     let nextListenerId = 1;
 
@@ -258,6 +266,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                         openInTabCalls: [],
                         clipboardWrites: [],
                         imageRequests: [],
+                        gmRequests: [],
                         emitRemoteGm(key, nextValue) {
                             const storageKey = `__jhs_fixture_gm_${key}`;
                             const rawOld = window.localStorage.getItem(storageKey);
@@ -313,14 +322,60 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                     const previousGmXhr = window.GM_xmlhttpRequest;
                     window.GM_xmlhttpRequest = (options) => {
                         const rawUrl = String(options.url || "");
+                        window.__jhs115Test.gmRequests.push({
+                            url: rawUrl,
+                            method: options.method || "GET",
+                            responseType: options.responseType || "text",
+                            anonymous: Boolean(options.anonymous),
+                            headers: options.headers || null,
+                        });
                         if (rawUrl.startsWith("https://pics.jhs-fixture.example/")) {
                             window.__jhs115Test.imageRequests.push({ url: rawUrl, responseType: options.responseType });
+                            if (failCoverUrls.includes(rawUrl)) {
+                                queueMicrotask(() => {
+                                    options.onload?.({
+                                        status: 403,
+                                        finalUrl: rawUrl,
+                                        response: new ArrayBuffer(0),
+                                        responseHeaders: "content-type: text/html\r\ncontent-length: 0",
+                                    });
+                                });
+                                return { abort() { options.onabort?.(); } };
+                            }
                             queueMicrotask(() => {
                                 options.onload?.({
                                     status: 200,
                                     finalUrl: rawUrl,
                                     response: pngBytes.buffer.slice(0),
                                     responseHeaders: "content-type: image/png\r\ncontent-length: " + pngBytes.byteLength,
+                                });
+                            });
+                            return { abort() { options.onabort?.(); } };
+                        }
+                        if (translateText && rawUrl.startsWith("https://translate-pa.googleapis.com/v1/translate")) {
+                            const body = JSON.stringify({ translation: translateText });
+                            queueMicrotask(() => {
+                                options.onload?.({
+                                    status: 200,
+                                    finalUrl: rawUrl,
+                                    responseText: body,
+                                    response: options.responseType === "json" ? { translation: translateText } : body,
+                                    responseHeaders: "content-type: application/json; charset=utf-8",
+                                });
+                            });
+                            return { abort() { options.onabort?.(); } };
+                        }
+                        if (rateLimitMeta && (rawUrl.includes("jdforrepam.com") || rawUrl.includes("javdb.com") || rawUrl.includes("javbus.com"))) {
+                            const retryHeader = rateLimitMeta.retryAfterSeconds
+                                ? `retry-after: ${rateLimitMeta.retryAfterSeconds}\r\n`
+                                : "";
+                            queueMicrotask(() => {
+                                options.onload?.({
+                                    status: 429,
+                                    finalUrl: rawUrl,
+                                    responseText: "Too Many Requests",
+                                    response: null,
+                                    responseHeaders: `${retryHeader}content-type: text/plain`,
                                 });
                             });
                             return { abort() { options.onabort?.(); } };
@@ -334,6 +389,9 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                     cacheKey: PUBLIC_META_CACHE_KEY,
                     cacheSeed,
                     pngBase64: TINY_PNG_BASE64,
+                    translateText,
+                    rateLimitMeta,
+                    failCoverUrls,
                 },
             );
         },
@@ -1189,17 +1247,18 @@ test("desktop topbar, context menu, and interactive states survive host button r
     const potBtn = page.locator(".jhs-115-potplayer-btn");
     try {
         await expect(potBtn).toBeVisible();
+        await expect(potBtn).toHaveAttribute("data-jhs-potplayer-host", "inner");
         await potBtn.hover();
         await expect.poll(async () => {
             const s = await readButtonStyles(potBtn);
             return { border: s.borderTopColor, bg: s.backgroundColor };
-        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"] });
+        }).toEqual({ border: tokens["--jhs-border"], bg: tokens["--jhs-accent-tint"] });
         await page.mouse.move(0, 0);
         await triggerFocusVisible(page, potBtn);
         await expect.poll(async () => {
             const s = await readButtonStyles(potBtn);
             return { border: s.borderTopColor, bg: s.backgroundColor };
-        }).toEqual({ border: tokens["--jhs-accent"], bg: tokens["--jhs-accent-tint"] });
+        }).toEqual({ border: tokens["--jhs-border"], bg: tokens["--jhs-accent-tint"] });
         await potBtn.evaluate((el) => el.setAttribute("aria-busy", "true"));
         expect((await readButtonStyles(potBtn)).cursor).toBe("progress");
     } finally {
@@ -1500,6 +1559,305 @@ test("mobile shared feedback UI probes keep reset-safe hover, active, and disabl
     } finally {
         await page.locator("#jhs-mobile-ui-probes").evaluate((el) => el.remove());
     }
+
+    assertZeroErrors();
+});
+
+function buildCustomModern115Html(rows) {
+    const itemsHtml = rows.map((row, idx) => `
+      <div class="file-list-item" data-file-id="${row.fileId}" data-index="${idx}">
+        <div class="group relative cursor-pointer transition-colors file-list-item"${row.isFolder ? ` data-netdisk-folder-cid="${row.fileId}"` : ""}>
+          <div data-netdisk-list-row="true" class="flex items-center">
+            <div class="drag-handle"></div>
+            <label class="checkbox-area sel-label"><input type="checkbox" /></label>
+            <div class="flex-shrink-0 w-10"><img class="w-8 h-8 object-contain" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'/%3E" alt="" /></div>
+            <div class="flex-1 min-w-0 px-4 pl-2">
+              <div class="flex flex-col justify-center">
+                <div data-netdisk-name-line="true">
+                  <div class="file-name-responsive" title="${row.name}"><span>${row.name}</span></div>
+                </div>
+              </div>
+            </div>
+            <div data-netdisk-size="true">${row.isFolder ? "-" : "2.1 GB"}</div>
+            <div data-netdisk-type="true">${row.isFolder ? "文件夹" : "视频"}</div>
+            <div data-netdisk-time="true">2026-12-30</div>
+          </div>
+          <div class="hidden group-hover:flex absolute left-0 right-0" data-hover-ops="true">
+            <div class="flex items-center bg-white">
+              <div data-menu-action="download"><button type="button" class="group/operation-button">下载</button></div>
+              <div data-menu-action="rename"><button type="button" class="group/operation-button">重命名</button></div>
+              <div data-menu-action="delete"><button type="button" class="group/operation-button">删除</button></div>
+            </div>
+          </div>
+        </div>
+      </div>`).join("");
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>115生活 - 全部文件</title>
+<style>
+  ${HOST_RESET_CSS}
+  body { margin: 0; font-family: system-ui, sans-serif; }
+  .hidden { display: none; }
+  .relative { position: relative; }
+  .flex { display: flex; }
+  .items-center { align-items: center; }
+  .justify-between { justify-content: space-between; }
+  .file-list-wrap { display: block; width: 100%; }
+  .file-list-item { box-sizing: border-box; }
+  [data-netdisk-list-row="true"] { display: flex; align-items: center; gap: 8px; padding: 8px 16px; min-height: 44px; }
+  [data-netdisk-toolbar="true"] { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 16px; box-sizing: border-box; }
+  .toolbar-group { display: flex; align-items: center; gap: 8px; }
+  [data-netdisk-toolbar="true"] .relative > button:not(#n1):not(#n2):not(#n3) { box-sizing: border-box; display: inline-flex; align-items: center; height: 32px; padding: 0 12px; }
+  [data-jhs-mock-context-menu="true"] button[data-menu-action]:not(#m1):not(#m2):not(#m3) { box-sizing: border-box; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 28px; padding: 6px 12px; font-family: system-ui, sans-serif; font-size: 13px; text-align: left; white-space: nowrap; }
+  [data-jhs-mock-context-menu="true"] button[data-menu-action] svg { flex: none; width: 16px; height: 16px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="toolbar-shell" style="position:relative;">
+    <div data-netdisk-toolbar="true" class="flex items-center justify-between w-full">
+      <div class="toolbar-group flex items-center">
+        <div class="relative"><button type="button" data-netdisk-upload-trigger="true">上传</button></div>
+        <div class="relative"><button type="button">+ 新建</button></div>
+      </div>
+      <div class="toolbar-group flex items-center">
+        <button type="button" data-netdisk-view="list"><i class="icon-file-model ifm-list blue"></i></button>
+        <button type="button" data-netdisk-view="grid"><i class="icon-file-model ifm-thumb"></i></button>
+      </div>
+    </div>
+  </div>
+  <div data-netdisk-keyboard="true" id="netdisk-view-host">
+    <div class="file-list-wrap" data-netdisk-keyboard="true" data-netdisk-list-selectable="true">${itemsHtml}</div>
+  </div>
+</div>
+</body>
+</html>`;
+}
+
+test("info card renders single column without cover, full-width stills grid, and zero requests for non-target filenames", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers info card layout and strict code filtering");
+    const noCoverCode = "DEF-456";
+    const cacheSeed = buildPublicMetaCacheSeed();
+    cacheSeed.entries[noCoverCode] = {
+        miss: false,
+        source: "javbus",
+        updatedAt: Date.now(),
+        lastAccessAt: Date.now(),
+        meta: {
+            code: noCoverCode,
+            title: "无封面单列测试作品",
+            coverUrl: "",
+            date: "2026-12-30",
+            duration: "90 分钟",
+            actors: ["测试演员"],
+            tags: ["高清"],
+            sampleImages: [],
+        },
+    };
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        initialHtml: buildCustomModern115Html([
+            { fileId: "9000000000000000011", name: "ABC-123.mp4" },
+            { fileId: "9000000000000000012", name: "DEF-456.mp4" },
+            { fileId: "9000000000000000013", name: "Dune.2021.2160p.HDR10.BluRay.REMUX.HEVC.mkv" },
+            { fileId: "9000000000000000014", name: "emby-ailg-115-4.9(1).mp4" },
+        ]),
+        settingsSeed: buildSettingsBridgeSeed({ oneOneFiveWebInfoMode: "full", oneOneFiveWebInfoTarget: "all" }),
+        cacheSeed,
+    });
+
+    const cards = page.locator(".jhs-115-info-card");
+    await expect(cards).toHaveCount(2);
+
+    const coverCard = cards.filter({ hasText: SAMPLE_CODE });
+    await expect(coverCard).toHaveAttribute("data-has-cover", "true");
+    const stillsLayout = await coverCard.locator(".jhs-115-info-card__stills").evaluate((el) => {
+        const s = getComputedStyle(el);
+        return {
+            parentIsCard: el.parentElement?.classList.contains("jhs-115-info-card") ?? false,
+            gridColumn: s.gridColumn,
+            gridColumnStart: s.gridColumnStart,
+            gridColumnEnd: s.gridColumnEnd,
+        };
+    });
+    expect(stillsLayout.parentIsCard).toBe(true);
+    expect(stillsLayout.gridColumnStart).toBe("1");
+    expect(stillsLayout.gridColumnEnd).toBe("-1");
+
+    const noCoverCard = cards.filter({ hasText: noCoverCode });
+    await expect(noCoverCard).toHaveAttribute("data-has-cover", "false");
+    const noCoverColumns = await noCoverCard.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return s.gridTemplateColumns.trim().split(/\s+/).length;
+    });
+    expect(noCoverColumns).toBe(1);
+
+    const metaRequests = await page.evaluate(() =>
+        window.__jhs115Test.gmRequests.filter((req) =>
+            req.url.includes("javdb.com") || req.url.includes("jdforrepam.com") || req.url.includes("javbus.com"),
+        ),
+    );
+    const nonTargetRequests = metaRequests.filter((req) =>
+        /Dune|HDR10|REMUX|HEVC|emby|ailg/i.test(req.url),
+    );
+    expect(nonTargetRequests).toEqual([]);
+    for (const req of metaRequests) {
+        expect(req.url, "only the no-cover DEF-456 row may issue a javdb cover fallback").toContain(noCoverCode);
+    }
+
+    assertZeroErrors();
+});
+
+test("info card displays translated Chinese title with original title attribute in full and compact modes", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers title translation via google-translate gm-xhr");
+    const originalTitle = "テスト作品のオリジナルタイトル";
+    const translatedTitle = "测试作品中文译文标题";
+    const cacheSeed = {
+        version: 1,
+        entries: {
+            [SAMPLE_CODE]: {
+                miss: false,
+                source: "javbus",
+                updatedAt: Date.now(),
+                lastAccessAt: Date.now(),
+                meta: {
+                    code: SAMPLE_CODE,
+                    title: originalTitle,
+                    coverUrl: COVER_URL,
+                    date: "2026-12-30",
+                    actors: ["三上悠亚"],
+                    tags: ["单体作品"],
+                    sampleImages: [{ thumb: STILL_URL, url: STILL_URL }],
+                },
+            },
+        },
+    };
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        settingsSeed: buildSettingsBridgeSeed(
+            { oneOneFiveWebInfoMode: "full", oneOneFiveWebInfoTarget: "all" },
+            { translateTitle: true },
+        ),
+        cacheSeed,
+        translateText: translatedTitle,
+    });
+
+    const card = page.locator(".jhs-115-info-card");
+    const titleEl = card.locator(".jhs-115-info-card__title");
+    await expect(titleEl).toHaveText(translatedTitle);
+    await expect(titleEl).toHaveAttribute("title", originalTitle);
+    await expect(titleEl).toHaveAttribute("data-jhs-translated", "true");
+
+    await page.evaluate(
+        ({ key, seed }) => window.__jhs115Test.emitRemoteGm(key, seed),
+        {
+            key: SETTINGS_KEY,
+            seed: buildSettingsBridgeSeed(
+                { oneOneFiveWebInfoMode: "compact", oneOneFiveWebInfoTarget: "all" },
+                { translateTitle: true },
+            ),
+        },
+    );
+    await expect(card).toHaveAttribute("data-mode", "compact");
+    await expect(titleEl).toHaveText(translatedTitle);
+    await expect(titleEl).toHaveAttribute("title", originalTitle);
+
+    const translateRequests = await page.evaluate(() =>
+        window.__jhs115Test.gmRequests.filter((req) => req.url.includes("translate-pa.googleapis.com")),
+    );
+    expect(translateRequests.length).toBeGreaterThanOrEqual(1);
+
+    assertZeroErrors();
+});
+
+test("rate-limit 429 shows cooldown notice without misleading skip wording and formats skip-only branch", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers rate-limit notice branches");
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        realFeedback: true,
+        settingsSeed: buildSettingsBridgeSeed({ oneOneFiveWebInfoMode: "compact", oneOneFiveWebInfoTarget: "all" }),
+        cacheSeed: { version: 1, entries: {} },
+        rateLimitMeta: { retryAfterSeconds: 15 },
+    });
+
+    const toast = page.locator(".toastify.jhs-toast");
+    await expect(toast).toContainText("已自动暂停并冷却约 15 秒");
+    await expect(toast).not.toContainText("已跳过当前条目");
+
+    const skipNotice = formatRateLimitNotice({ domain: "javdb.com", remainingSeconds: 0 });
+    expect(skipNotice).toContain("已跳过当前条目的该源请求");
+    expect(skipNotice).not.toContain("冷却约");
+    expect(skipNotice).not.toContain("0 秒");
+
+    assertZeroErrors();
+});
+
+test("template organize dialog keeps footer visible at 1280x768 with scrollable body and collapsed mode priority", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers 768p template organize dialog layout");
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        realFeedback: true,
+        settingsSeed: buildSettingsBridgeSeed({
+            enable115WebContextMenu: true,
+            enable115WebMenuOrganize: true,
+        }),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 1280, height: 768 });
+    try {
+        await openMockContextMenu(page, 0);
+        await page.locator('[data-jhs-mock-context-menu="true"] [data-jhs-menu-id="organize"]').click();
+
+        const dialog = page.locator(".jhs-115-torg");
+        await expect(dialog).toBeVisible();
+
+        const orderDetails = dialog.locator(".jhs-115-torg__order-details");
+        await expect(orderDetails).toHaveCount(1);
+        await expect(orderDetails).not.toHaveAttribute("open", /.*/);
+
+        const bodyEl = dialog.locator(".jhs-115-torg__body");
+        const bodyOverflow = await bodyEl.evaluate((el) => getComputedStyle(el).overflowY);
+        expect(bodyOverflow).toBe("auto");
+
+        const footer = dialog.locator(".jhs-115-torg__footer");
+        await expect(footer).toBeVisible();
+        const footerBox = await footer.boundingBox();
+        expect(footerBox).not.toBeNull();
+        expect(footerBox.y).toBeGreaterThanOrEqual(0);
+        expect(footerBox.y + footerBox.height).toBeLessThanOrEqual(768);
+
+        await orderDetails.locator("summary").click();
+        await expect(orderDetails).toHaveAttribute("open", "");
+        const expandedFooterBox = await footer.boundingBox();
+        expect(expandedFooterBox).not.toBeNull();
+        expect(expandedFooterBox.y + expandedFooterBox.height).toBeLessThanOrEqual(768);
+
+        await footer.locator("button", { hasText: "关闭" }).click();
+        await expect(dialog).toHaveCount(0);
+
+        assertZeroErrors();
+    } finally {
+        if (originalViewport) await page.setViewportSize(originalViewport);
+    }
+});
+
+test("inline PotPlayer mounts inside native hover action bar with play icon and label", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers inline PotPlayer inner bar integration");
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        settingsSeed: buildSettingsBridgeSeed({ oneOneFiveWebInfoMode: "off" }),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+
+    const potBtn = page.locator(".jhs-115-potplayer-btn");
+    await expect(potBtn).toHaveCount(1);
+    await expect(potBtn).toHaveAttribute("data-jhs-potplayer-host", "inner");
+    await expect(potBtn.locator('svg[data-jhs-icon="play"]')).toHaveCount(1);
+    await expect(potBtn).toContainText("PotPlayer");
+
+    const isInsideInnerBar = await potBtn.evaluate((btn) =>
+        Boolean(btn.parentElement?.matches('[data-hover-ops="true"] > div.flex.items-center.bg-white') && btn.parentElement.firstElementChild === btn),
+    );
+    expect(isInsideInnerBar).toBe(true);
 
     assertZeroErrors();
 });
