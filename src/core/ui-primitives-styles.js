@@ -2,6 +2,7 @@
 import { buildUiGeometryCss } from "./ui-geometry.js";
 import { buildFeedbackCss } from "./feedback-styles.js";
 import { buildControlStatesCss } from "./control-states.js";
+import { HOST_BUTTON_RESET_GUARD } from "./theme.js";
 
 const fieldSelector = `:is(.jhs-field, .jhs-input, .jhs-select, .jhs-textarea, .jhs-select-trigger,
     :where(.jhs-ui, .jhs-dialog .layui-layer-content) input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"], [type="color"], [type="file"]),
@@ -282,13 +283,18 @@ export function buildUiPrimitivesCss() {
         resize: vertical;
     }
 
-    .jhs-switch, .mini-switch {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD} {
         appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: flex-start;
+        flex: none;
         box-sizing: border-box;
         width: 40px;
         min-width: 40px;
         height: 22px;
         min-height: 22px;
+        margin: 0;
         padding: 2px;
         border: 1px solid var(--jhs-border-strong);
         border-radius: var(--jhs-radius-pill);
@@ -296,7 +302,7 @@ export function buildUiPrimitivesCss() {
         cursor: pointer;
         transition: background-color var(--jhs-motion-fast) var(--jhs-ease), border-color var(--jhs-motion-fast) var(--jhs-ease);
     }
-    :where(.jhs-switch, .mini-switch)::before {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}::before {
         display: block;
         width: 16px;
         height: 16px;
@@ -306,35 +312,35 @@ export function buildUiPrimitivesCss() {
         content: "";
         transition: transform var(--jhs-motion-fast) var(--jhs-ease);
     }
-    :where(.jhs-switch, .mini-switch):checked {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:checked {
         border-color: var(--jhs-accent);
         background: var(--jhs-accent);
     }
-    :where(.jhs-switch, .mini-switch):checked::before {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:checked::before {
         background: var(--jhs-accent-text-on);
         transform: translateX(18px);
     }
-    :is(.jhs-switch, .mini-switch):hover:not(:checked):not(:disabled):not([aria-disabled="true"]):not(:focus-visible) {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:hover:not(:checked):not(:disabled):not([aria-disabled="true"]):not(:focus-visible) {
         border-color: var(--jhs-text-muted);
     }
-    :is(.jhs-switch, .mini-switch):hover:checked:not(:disabled):not([aria-disabled="true"]) {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:hover:checked:not(:disabled):not([aria-disabled="true"]) {
         border-color: var(--jhs-accent-hover);
         background: var(--jhs-accent-hover);
     }
-    :is(.jhs-switch, .mini-switch):focus-visible:not(:disabled):not([aria-disabled="true"]) {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:focus-visible:not(:disabled):not([aria-disabled="true"]) {
         border-color: var(--jhs-accent);
         outline: 2px solid var(--jhs-accent);
         outline-offset: 2px;
         box-shadow: none;
     }
-    :is(.jhs-switch, .mini-switch):is(:disabled, [aria-disabled="true"]) {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:is(:disabled, [aria-disabled="true"]) {
         border-color: var(--jhs-border);
         background: var(--jhs-disabled-bg);
         cursor: not-allowed;
         outline: none;
         box-shadow: none;
     }
-    :is(.jhs-switch, .mini-switch):is(:disabled, [aria-disabled="true"])::before {
+    :is(.jhs-switch, .mini-switch)${HOST_BUTTON_RESET_GUARD}:is(:disabled, [aria-disabled="true"])::before {
         background: var(--jhs-disabled-text);
     }
 

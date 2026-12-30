@@ -64,6 +64,12 @@ for (const theme of ["light", "dark"]) {
             const thin = getComputedStyle(node).scrollbarWidth; node.remove(); return { auto, thin };
         });
         await boot(page, context, theme); await page.emulateMedia({ reducedMotion: "reduce" }); await probe(page);
+        await page.evaluate(() => {
+            const style = document.createElement("style");
+            style.id = "mock-host-checkbox-reset";
+            style.textContent = 'input[type="checkbox"] { padding: 0; margin: 0; }';
+            document.head.append(style);
+        });
         const root = page.locator("#control-probe"), button = root.locator("#primary"), matrix = [];
         expect((await styles(root)).colorScheme).toBe(theme);
         expect(await page.locator("#host-control-probe input").first().evaluate(n => getComputedStyle(n).accentColor)).toBe("auto");
@@ -86,7 +92,37 @@ for (const theme of ["light", "dark"]) {
         expect(await page.evaluate(() => window.__disabledActions)).toBe(0);
         await root.locator("#checkbox").check(); await root.locator("#radio").check(); await root.locator("#switch").check();
         expect(await root.locator("#checkbox").evaluate(n => getComputedStyle(n).width)).toBe("18px");
+        const switchGeom = await root.locator("#switch").evaluate(n => {
+            const s = getComputedStyle(n);
+            const k = getComputedStyle(n, "::before");
+            return {
+                padding: s.padding,
+                margin: s.margin,
+                display: s.display,
+                alignItems: s.alignItems,
+                boxSizing: s.boxSizing,
+                width: s.width,
+                height: s.height,
+                flexShrink: s.flexShrink,
+                knobWidth: k.width,
+                knobHeight: k.height,
+            };
+        });
+        expect(switchGeom).toEqual({
+            padding: "2px",
+            margin: "0px",
+            // Flex/grid container parent blockifies inline-flex to flex per CSS Display spec.
+            display: "flex",
+            alignItems: "center",
+            boxSizing: "border-box",
+            width: "40px",
+            height: "22px",
+            flexShrink: "0",
+            knobWidth: "16px",
+            knobHeight: "16px",
+        });
         const checkedPosition = await root.locator("#switch").evaluate(n => getComputedStyle(n, "::before").transform);
+        expect(checkedPosition).toBe("matrix(1, 0, 0, 1, 18, 0)");
         await root.locator("#switch").uncheck(); await expect.poll(() => root.locator("#switch").evaluate(n => getComputedStyle(n, "::before").transform)).not.toBe(checkedPosition);
         if (info.project.name === "firefox-controls") {
             const range = root.locator("#range");
@@ -109,7 +145,115 @@ for (const theme of ["light", "dark"]) {
         await page.emulateMedia({ contrast: "no-preference" });
         await page.emulateMedia({ forcedColors: "active" });
         await expect(root.locator("#scroll-probe")).toHaveCSS("scrollbar-width", nativeScrollbar.auto);
-        await root.locator("#switch").check(); expect(await root.locator("#switch").evaluate(n => getComputedStyle(n, "::before").borderTopStyle)).toBe("solid");
+        const sysColors = await page.evaluate(() => {
+            const resolve = (prop, value) => {
+                const probeEl = document.createElement("span");
+                probeEl.style.setProperty(prop, value);
+                probeEl.style.position = "fixed";
+                probeEl.style.pointerEvents = "none";
+                document.body.append(probeEl);
+                const computed = getComputedStyle(probeEl).getPropertyValue(prop);
+                probeEl.remove();
+                return computed;
+            };
+            return {
+                canvas: resolve("background-color", "Canvas"),
+                buttonText: resolve("color", "ButtonText"),
+                highlight: resolve("color", "Highlight"),
+                grayText: resolve("color", "GrayText"),
+            };
+        });
+        const readSwitchColors = () => root.locator("#switch").evaluate(n => {
+            const s = getComputedStyle(n);
+            const k = getComputedStyle(n, "::before");
+            return {
+                padding: s.padding,
+                margin: s.margin,
+                trackBorder: s.borderTopColor,
+                trackBg: s.backgroundColor,
+                knobBg: k.backgroundColor,
+                knobBorder: k.borderTopColor,
+                knobBorderStyle: k.borderTopStyle,
+            };
+        });
+        const switchEl = root.locator("#switch");
+        await switchEl.evaluate(n => { n.disabled = false; n.removeAttribute("aria-disabled"); n.checked = false; n.blur(); });
+        await page.mouse.move(0, 0);
+        expect(await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.buttonText,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.buttonText,
+            knobBorder: sysColors.buttonText,
+            knobBorderStyle: "solid",
+        });
+        await switchEl.hover();
+        await expect.poll(async () => (await readSwitchColors()).trackBorder).toBe(sysColors.highlight);
+        await page.mouse.move(0, 0);
+        await switchEl.evaluate(n => { n.checked = true; n.blur(); });
+        expect(await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.highlight,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.highlight,
+            knobBorder: sysColors.highlight,
+            knobBorderStyle: "solid",
+        });
+        await switchEl.hover();
+        await expect.poll(async () => await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.highlight,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.highlight,
+            knobBorder: sysColors.highlight,
+            knobBorderStyle: "solid",
+        });
+        await page.mouse.move(0, 0);
+        await switchEl.evaluate(n => { n.disabled = true; n.blur(); });
+        expect(await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.grayText,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.grayText,
+            knobBorder: sysColors.grayText,
+            knobBorderStyle: "solid",
+        });
+        await switchEl.hover({ force: true });
+        expect(await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.grayText,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.grayText,
+            knobBorder: sysColors.grayText,
+            knobBorderStyle: "solid",
+        });
+        await page.mouse.move(0, 0);
+        await switchEl.evaluate(n => { n.checked = false; n.blur(); });
+        expect(await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.grayText,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.grayText,
+            knobBorder: sysColors.grayText,
+            knobBorderStyle: "solid",
+        });
+        await switchEl.evaluate(n => { n.disabled = false; n.checked = true; n.setAttribute("aria-disabled", "true"); n.blur(); });
+        expect(await readSwitchColors()).toEqual({
+            padding: "2px",
+            margin: "0px",
+            trackBorder: sysColors.grayText,
+            trackBg: sysColors.canvas,
+            knobBg: sysColors.grayText,
+            knobBorder: sysColors.grayText,
+            knobBorderStyle: "solid",
+        });
+        await switchEl.evaluate(n => { n.disabled = false; n.removeAttribute("aria-disabled"); });
         await info.attach(`control-states-${theme}.json`, { body: JSON.stringify(matrix, null, 2), contentType: "application/json" });
     });
 
