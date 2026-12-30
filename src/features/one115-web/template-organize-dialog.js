@@ -1,11 +1,19 @@
 // @ts-check
 
 import { openOwnedDialog } from "../../core/dialog-shell.js";
+import { isAbortError } from "../../core/jhs-error.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { ACTOR_STRONG_MATCH_SCORE } from "../../core/one-one-five-actor-match.js";
 import { redactSensitiveXmlTags } from "../../core/one-one-five-diagnostic-redact.js";
 import {
+    normalizeCodeValue,
+    templateUses115Variable,
+} from "../../core/one-one-five-file-identity.js";
+import {
+    ONE115_ORGANIZE_MAX_DEPTH,
+    ONE115_ORGANIZE_MAX_FOLDERS,
     ONE115_VIDEO_EXTENSIONS,
+    build115TemplateFields,
     extractLocal115Code,
     plan115OrganizeTree,
     render115DirPath,
@@ -33,6 +41,16 @@ export const ONE115_ORG_MODE_LABELS = Object.freeze({
 export const ONE115_WEB_TEMPLATE_ORG_STYLE_ID = "jhs-115-web-template-org-style";
 export const DEFAULT_VERIFY_DELAYS_MS = Object.freeze([0, 800, 1600, 3200]);
 
+const DEFAULT_RENAME_TEMPLATE = "${code}${suffix}";
+const ORGANIZE_METADATA_TEMPLATE_VARS = Object.freeze([
+    "title", "titlezh", "actor", "actors", "maker", "series", "date", "year",
+]);
+const STRIP_TREE_MAX_DEPTH = ONE115_ORGANIZE_MAX_DEPTH;
+const STRIP_TREE_MAX_FOLDERS = ONE115_ORGANIZE_MAX_FOLDERS;
+const STRIP_TREE_MAX_PAGES_PER_DIR = 5;
+const STRIP_TREE_PAGE_LIMIT = 100;
+const STRIP_TREE_MAX_TOTAL_ENTRIES = 1500;
+const STRIP_TREE_LOAD_CONCURRENCY = 2;
 const MAX_VERIFY_SCAN_PAGES = 10;
 const MAX_CODE_LOOKUP_PAGES = 2;
 const CODE_LOOKUP_PAGE_LIMIT = 100;
@@ -149,6 +167,11 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLES = `
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+.jhs-115-torg__hint {
+    color: var(--jhs-text-muted);
+    font-size: var(--jhs-font-size-xs);
+    line-height: var(--jhs-line-height-ui);
 }
 .jhs-115-torg__hint--error {
     flex: 1 0 100%;
@@ -375,9 +398,276 @@ function isFolderExistsConflictError(error) {
     return /该目录名称已存在|目录已存在|名称已存在|文件夹已存在/.test(text);
 }
 
+/** @param {any} rawRenames @returns {any[]} */
+function filterPendingRenameTargets(rawRenames) {
+    if (!Array.isArray(rawRenames)) return [];
+    return rawRenames.filter((/** @type {any} */ r) => {
+        if (!r || r.isFolder || r.rename !== true || r.skipped) return false;
+        const next = String(r.targetName ?? "").trim();
+        const prev = String(r.originalName ?? "").trim();
+        return Boolean(next && next !== prev);
+    });
+}
+
+/** @param {any} rawRenames @returns {number} */
+function countEmptyTargetRenames(rawRenames) {
+    if (!Array.isArray(rawRenames)) return 0;
+    return rawRenames.filter((/** @type {any} */ r) => (
+        Boolean(r && !r.isFolder && r.skipped && r.reason === "empty-target")
+    )).length;
+}
+
+/**
+ * Normalize empty `titleZh` to lowercase `titlezh` so rename rendering and missing-field detection
+ * share the exact same metadata shape as `rename-compare-dialog.js`.
+ * @param {any} rawMeta
+ * @returns {Record<string, any>}
+ */
+function normalizeStripItemMeta(rawMeta) {
+    if (!rawMeta || typeof rawMeta !== "object") return {};
+    if (String(rawMeta.titleZh ?? "").trim()) return rawMeta;
+    const lowerZh = String(rawMeta.titlezh ?? "").trim();
+    return lowerZh ? { ...rawMeta, titleZh: lowerZh } : rawMeta;
+}
+
+/**
+ * Detect template metadata variables that resolve to empty strings using the same
+ * `normalizeStripItemMeta` + `normalizeCodeValue` + `build115TemplateFields` + `sanitize115Segment`
+ * pipeline as `plan115OrganizeTree` / `buildOrganizeRenamePreviews`.
+ * @param {any} entry
+ * @param {readonly string[]} usedMetaVars
+ * @returns {string[]}
+ */
+function collectStripMissingMetaVars(entry, usedMetaVars) {
+    if (!usedMetaVars.length) return [];
+    const item = entry?.item;
+    const baseMeta = normalizeStripItemMeta(item?.meta);
+    const normalizedMetaCode = normalizeCodeValue(String(baseMeta.code ?? baseMeta.carNum ?? ""));
+    /** @type {Set<string>} */
+    const missing = new Set();
+
+    const inspectTarget = (/** @type {string} */ fileName, /** @type {string} */ rawCode, /** @type {boolean} */ allowCrossCodeDrop) => {
+        const normalizedItemCode = normalizeCodeValue(rawCode || extractLocal115Code(fileName) || "");
+        if (!normalizedItemCode) {
+            for (const v of usedMetaVars) missing.add(v);
+            return;
+        }
+        const effectiveMeta = allowCrossCodeDrop && normalizedMetaCode && normalizedItemCode !== normalizedMetaCode
+            ? { code: normalizedItemCode }
+            : { ...baseMeta, code: normalizedItemCode };
+        const fields = /** @type {Record<string, any>} */ (build115TemplateFields(fileName, effectiveMeta));
+        for (const varName of usedMetaVars) {
+            if (!sanitize115Segment(fields[varName] ?? "")) missing.add(varName);
+        }
+    };
+
+    if (entry?.planTree) {
+        const fileRenames = Array.isArray(entry.planTree.renames)
+            ? entry.planTree.renames.filter((/** @type {any} */ r) => (
+                Boolean(r && !r.isFolder && r.reason !== "unknown" && r.reason !== "unverified")
+            ))
+            : [];
+        if (fileRenames.length === 0) return [];
+        for (const r of fileRenames) {
+            inspectTarget(String(r.originalName ?? r.name ?? ""), String(r.code || entry?.code || ""), true);
+        }
+        return [...missing];
+    }
+
+    inspectTarget(String(item?.name ?? ""), String(entry?.code ?? ""), false);
+    return [...missing];
+}
+
+/**
+ * @typedef {(
+ *   | { status: "loading" }
+ *   | { status: "ok", tree: Record<string, any> }
+ *   | { status: "truncated", reason: string }
+ *   | { status: "unavailable", reason: string }
+ *   | { status: "rate-limited", error: string }
+ *   | { status: "stopped", stopKind: "account-changed" | "auth-required", error: string }
+ *   | { status: "failed", error: string }
+ *   | { status: "aborted" }
+ * )} FolderTreeLoadState
+ */
+
+/** @param {string} reason @returns {string} */
+function formatTreeTruncatedReason(reason) {
+    if (reason === "max-depth") return `超过最大递归深度 ${STRIP_TREE_MAX_DEPTH} 层`;
+    if (reason === "max-folders") return `超过最大子目录扫描数 ${STRIP_TREE_MAX_FOLDERS} 个`;
+    if (reason === "max-pages") return `单目录超过 ${STRIP_TREE_MAX_PAGES_PER_DIR * STRIP_TREE_PAGE_LIMIT} 项或分页异常`;
+    if (reason === "max-entries") return `单文件夹累计超过 ${STRIP_TREE_MAX_TOTAL_ENTRIES} 项`;
+    if (reason === "cycle-detected") return "检测到重复子目录引用";
+    return "超出安全扫描限制";
+}
+
+/**
+ * Read one folder recursively using `offline.listDirectory` with strict bounds and fail-closed truncation.
+ * Never returns a partial tree when any cap, cycle, or paging anomaly is hit.
+ * @param {any} offline
+ * @param {any} rootItem
+ * @param {{ scope?: any, signal?: AbortSignal }} options
+ * @returns {Promise<FolderTreeLoadState>}
+ */
+async function loadBoundedFolderTree(offline, rootItem, options = {}) {
+    if (typeof offline?.listDirectory !== "function") {
+        return { status: "unavailable", reason: "当前环境缺少目录读取接口" };
+    }
+    const rootId = String(rootItem?.folderId || rootItem?.id || "").trim();
+    if (!rootId) return { status: "failed", error: "缺少文件夹 ID" };
+
+    const visitedFolderIds = new Set([rootId]);
+    let scannedFolders = 0;
+    let totalEntries = 0;
+
+    /** @param {string} dirId @param {number} depth @returns {Promise<{ ok: true, entries: Record<string, any>[] } | FolderTreeLoadState>} */
+    const readDirRecursive = async (dirId, depth) => {
+        /** @type {any[]} */
+        const rawItems = [];
+        /** @type {Set<string>} */
+        const seenFingerprints = new Set();
+        let offset = 0;
+        let completed = false;
+
+        for (let page = 0; page < STRIP_TREE_MAX_PAGES_PER_DIR; page += 1) {
+            if (options.signal?.aborted) return { status: "aborted" };
+            let res;
+            try {
+                res = await offline.listDirectory("one115", dirId, {
+                    offset,
+                    limit: STRIP_TREE_PAGE_LIMIT,
+                    scope: options.scope,
+                });
+            } catch (error) {
+                if (isAbortError(error) || options.signal?.aborted) return { status: "aborted" };
+                const stopKind = isAccountOrAuthError(error);
+                if (stopKind) {
+                    return {
+                        status: "stopped",
+                        stopKind,
+                        error: stopKind === "account-changed"
+                            ? "115 账号已切换，已立即停止读取目录"
+                            : "115 登录态已失效，已立即停止读取目录",
+                    };
+                }
+                const errCode = readErrorCode(error);
+                if (errCode === "RATE_LIMITED" || errCode === "CIRCUIT_OPEN") {
+                    return { status: "rate-limited", error: formatSafeError(error, "读取目录触发限流") };
+                }
+                return { status: "failed", error: formatSafeError(error, "读取目录内容失败") };
+            }
+            if (options.signal?.aborted) return { status: "aborted" };
+
+            const pageItems = Array.isArray(res?.items) ? res.items : [];
+            let newCount = 0;
+            for (const entry of pageItems) {
+                if (!entry || typeof entry !== "object") continue;
+                const entryFileId = String((entry.isFolder ? "" : (entry.fileId || entry.fid || entry.id)) || "").trim();
+                const entryFolderId = String((entry.isFolder ? (entry.folderId || entry.cid || entry.id) : (entry.folderId || entry.cid)) || dirId).trim();
+                const fp = JSON.stringify([entryFileId, entryFolderId, String(entry.name ?? "")]);
+                if (seenFingerprints.has(fp)) continue;
+                seenFingerprints.add(fp);
+                rawItems.push(entry);
+                newCount += 1;
+            }
+            totalEntries += newCount;
+            if (totalEntries > STRIP_TREE_MAX_TOTAL_ENTRIES) {
+                return { status: "truncated", reason: "max-entries" };
+            }
+            if (!res?.hasMore) {
+                completed = true;
+                break;
+            }
+            if (!pageItems.length || newCount === 0) {
+                return { status: "truncated", reason: "max-pages" };
+            }
+            const nextOffset = Number(res.nextOffset);
+            offset = Number.isFinite(nextOffset) && nextOffset > offset ? nextOffset : offset + pageItems.length;
+        }
+        if (!completed) return { status: "truncated", reason: "max-pages" };
+
+        /** @type {Record<string, any>[]} */
+        const normalizedEntries = [];
+        for (const entry of rawItems) {
+            if (options.signal?.aborted) return { status: "aborted" };
+            const isFolder = Boolean(entry.isFolder);
+            const name = String(entry.name ?? "");
+            if (isFolder) {
+                const subFolderId = String(entry.folderId || entry.cid || entry.id || "").trim();
+                if (!subFolderId) return { status: "failed", error: "子目录缺少文件夹 ID" };
+                if (depth >= STRIP_TREE_MAX_DEPTH) return { status: "truncated", reason: "max-depth" };
+                if (scannedFolders >= STRIP_TREE_MAX_FOLDERS) return { status: "truncated", reason: "max-folders" };
+                if (visitedFolderIds.has(subFolderId)) return { status: "truncated", reason: "cycle-detected" };
+                visitedFolderIds.add(subFolderId);
+                scannedFolders += 1;
+                const subRes = await readDirRecursive(subFolderId, depth + 1);
+                if (!("ok" in subRes)) return subRes;
+                normalizedEntries.push({
+                    id: subFolderId,
+                    fileId: "",
+                    folderId: subFolderId,
+                    name,
+                    isFolder: true,
+                    entries: subRes.entries,
+                });
+            } else {
+                const fileId = String(entry.fileId || entry.fid || entry.id || "").trim();
+                normalizedEntries.push({
+                    id: fileId,
+                    fileId,
+                    folderId: dirId,
+                    name,
+                    size: Number(entry.size ?? 0),
+                    isFolder: false,
+                });
+            }
+        }
+        return { ok: true, entries: normalizedEntries };
+    };
+
+    const rootRes = await readDirRecursive(rootId, 0);
+    if (!("ok" in rootRes)) return rootRes;
+    return {
+        status: "ok",
+        tree: {
+            id: rootId,
+            fileId: "",
+            folderId: rootId,
+            name: String(rootItem?.name ?? ""),
+            isFolder: true,
+            entries: rootRes.entries,
+        },
+    };
+}
+
 /** @param {any} entry @returns {string} */
 function formatFallbackHint(entry) {
     if (!entry?.fallbackFrom) return "";
+    if (entry.fallbackFrom === "strip") {
+        if (entry.fallbackReason === "single-file") return "仅文件夹支持去外壳删空夹，已回退";
+        if (entry.fallbackReason === "loading-folder-tree") return "正在读取目录内容，稍后自动刷新";
+        if (entry.fallbackReason === "missing-folder-tree") return "未加载目录内容，已回退";
+        if (entry.fallbackReason === "folder-tree-aborted") return "已中止读取目录，已回退；可点击「重试加载目录」";
+        if (entry.fallbackReason === "folder-tree-truncated") {
+            return `目录超过安全扫描上限（${entry.fallbackDetail}），无法安全去外壳，已回退`;
+        }
+        if (entry.fallbackReason === "folder-tree-failed") {
+            return `读取目录内容失败（${entry.fallbackDetail}），已回退；可点击「重试加载目录」`;
+        }
+        if (entry.fallbackReason === "folder-tree-rate-limited") {
+            return "读取目录触发限流，已回退；请稍后点击「重试加载目录」";
+        }
+        if (entry.fallbackReason === "folder-tree-unavailable") {
+            return "当前环境缺少目录读取接口，无法去外壳，已回退";
+        }
+        if (entry.fallbackReason === "folder-tree-stopped") {
+            return `已停止读取目录（${entry.fallbackDetail}），已回退`;
+        }
+        if (entry.fallbackReason === "truncated-tree") return "目录层级或数量超限，无法安全去外壳，已回退";
+        if (entry.fallbackReason === "cleanup-blocked") return "目录内均为待清理文件，已安全拦截去外壳，已回退";
+        if (entry.fallbackReason === "fc2-cd-folder") return "FC2 多碟目录受保护，已跳过外壳拆除，已回退";
+        return "当前目录不满足去外壳条件，已回退";
+    }
     if (entry.fallbackFrom === "code" && entry.fallbackReason === "missing-code") {
         return entry.mode === "original"
             ? "未识别到番号，已回退原位置"
@@ -849,6 +1139,7 @@ function pickStrongActorCandidate(matchResult) {
  *   folderTemplate?: string,
  *   verified?: boolean,
  *   currentFolderId?: string,
+ *   treeStatesByItemId?: Map<string, FolderTreeLoadState>,
  * }} [options]
  */
 export function planTemplateOrganize(items, options = {}) {
@@ -864,6 +1155,7 @@ export function planTemplateOrganize(items, options = {}) {
     const minSizeMb = Number(options.minSizeMb ?? 0);
     const verified = options.verified !== false;
     const currentFolderId = String(options.currentFolderId ?? "0").trim() || "0";
+    const treeStatesByItemId = options.treeStatesByItemId;
 
     return items.map((item) => {
         const itemId = getItemId(item);
@@ -873,6 +1165,7 @@ export function planTemplateOrganize(items, options = {}) {
         /** @type {OrgMode | ""} */
         let fallbackFrom = "";
         let fallbackReason = "";
+        let fallbackDetail = "";
 
         for (const mode of order) {
             if (mode === "strip") {
@@ -884,7 +1177,7 @@ export function planTemplateOrganize(items, options = {}) {
                         expectedCode: code,
                         renameTemplate: options.renameTemplate,
                         folderTemplate: options.folderTemplate,
-                        meta: item?.meta,
+                        meta: normalizeStripItemMeta(item?.meta),
                     });
                     const isTruncated = Boolean(planTree.stats?.truncated);
                     const isCleanupBlocked = Boolean(planTree.cleanupBlocked);
@@ -898,6 +1191,7 @@ export function planTemplateOrganize(items, options = {}) {
                             mode: /** @type {OrgMode} */ ("strip"),
                             fallbackFrom,
                             fallbackReason,
+                            fallbackDetail,
                             sourceLabel: fallbackFrom ? `回退到 ${ONE115_ORG_MODE_LABELS.strip}` : ONE115_ORG_MODE_LABELS.strip,
                             targetFolderId: parentFolderId,
                             targetPath: "上提至父目录并删空外壳夹",
@@ -914,7 +1208,35 @@ export function planTemplateOrganize(items, options = {}) {
                     }
                 } else if (!fallbackFrom) {
                     fallbackFrom = "strip";
-                    fallbackReason = item?.isFolder ? "missing-folder-tree" : "single-file";
+                    if (!item?.isFolder) {
+                        fallbackReason = "single-file";
+                    } else if (!item?.tree && treeStatesByItemId?.has(itemId)) {
+                        const treeState = treeStatesByItemId.get(itemId);
+                        if (treeState?.status === "loading") {
+                            fallbackReason = "loading-folder-tree";
+                        } else if (treeState?.status === "truncated") {
+                            fallbackReason = "folder-tree-truncated";
+                            fallbackDetail = formatTreeTruncatedReason(treeState.reason);
+                        } else if (treeState?.status === "failed") {
+                            fallbackReason = "folder-tree-failed";
+                            fallbackDetail = treeState.error;
+                        } else if (treeState?.status === "rate-limited") {
+                            fallbackReason = "folder-tree-rate-limited";
+                            fallbackDetail = treeState.error;
+                        } else if (treeState?.status === "unavailable") {
+                            fallbackReason = "folder-tree-unavailable";
+                            fallbackDetail = treeState.reason;
+                        } else if (treeState?.status === "stopped") {
+                            fallbackReason = "folder-tree-stopped";
+                            fallbackDetail = treeState.error;
+                        } else if (treeState?.status === "aborted") {
+                            fallbackReason = "folder-tree-aborted";
+                        } else {
+                            fallbackReason = "missing-folder-tree";
+                        }
+                    } else {
+                        fallbackReason = "missing-folder-tree";
+                    }
                 }
                 continue;
             }
@@ -932,6 +1254,7 @@ export function planTemplateOrganize(items, options = {}) {
                             mode: /** @type {OrgMode} */ ("actor"),
                             fallbackFrom,
                             fallbackReason,
+                            fallbackDetail,
                             sourceLabel: fallbackFrom ? `回退到 ${ONE115_ORG_MODE_LABELS.actor}` : ONE115_ORG_MODE_LABELS.actor,
                             targetFolderId: candidate.folderId,
                             targetPath: candidate.path || candidate.name,
@@ -963,6 +1286,7 @@ export function planTemplateOrganize(items, options = {}) {
                             mode: /** @type {OrgMode} */ ("code"),
                             fallbackFrom,
                             fallbackReason,
+                            fallbackDetail,
                             sourceLabel: fallbackFrom ? `回退到 ${ONE115_ORG_MODE_LABELS.code}` : ONE115_ORG_MODE_LABELS.code,
                             targetFolderId: "",
                             targetPath: renderedFolder,
@@ -990,6 +1314,7 @@ export function planTemplateOrganize(items, options = {}) {
                         mode: /** @type {OrgMode} */ ("custom"),
                         fallbackFrom,
                         fallbackReason,
+                        fallbackDetail,
                         sourceLabel: fallbackFrom ? `回退到 ${ONE115_ORG_MODE_LABELS.custom}` : ONE115_ORG_MODE_LABELS.custom,
                         targetFolderId,
                         targetPath: targetDir || targetFolderId,
@@ -1014,6 +1339,7 @@ export function planTemplateOrganize(items, options = {}) {
                 mode: /** @type {OrgMode} */ ("original"),
                 fallbackFrom,
                 fallbackReason,
+                fallbackDetail,
                 sourceLabel: fallbackFrom ? `回退到 ${ONE115_ORG_MODE_LABELS.original}` : ONE115_ORG_MODE_LABELS.original,
                 targetFolderId: parentFolderId,
                 targetPath: "保持原位置",
@@ -1032,6 +1358,7 @@ export function planTemplateOrganize(items, options = {}) {
             mode: /** @type {OrgMode} */ ("original"),
             fallbackFrom,
             fallbackReason,
+            fallbackDetail,
             sourceLabel: fallbackFrom ? `回退到 ${ONE115_ORG_MODE_LABELS.original}` : ONE115_ORG_MODE_LABELS.original,
             targetFolderId: parentFolderId,
             targetPath: "保持原位置",
@@ -1053,7 +1380,7 @@ function readBridgeOrgDefaults(settingsBridge) {
         actorDetect: Boolean(merged?.enable115OrgActorDetect),
         keepCode: merged?.enable115OrgKeepCode !== false,
         minSizeMb: Number(merged?.oneOneFiveOfflineMinSizeMb ?? 0),
-        renameTemplate: String(merged?.oneOneFiveRenameTemplate ?? ""),
+        renameTemplate: String(merged?.oneOneFiveRenameTemplate ?? "").trim() || DEFAULT_RENAME_TEMPLATE,
     };
 }
 
@@ -1122,6 +1449,23 @@ export function open115TemplateOrganizeDialog(options) {
     let lastFailedItems = [];
     /** @type {Set<string>} */
     const completedItemIds = new Set();
+    /** @type {Map<string, any[]>} */
+    const pendingRenamesByItemId = new Map();
+    /** @type {Map<string, any>} */
+    const pendingEntryByItemId = new Map();
+    /** @type {Map<string, number>} */
+    const renamedCountByItemId = new Map();
+    /** @type {Map<string, FolderTreeLoadState>} */
+    const treeStateByItemId = new Map();
+    let loadingTreeCount = 0;
+    let treeLoadSuppressed = false;
+    /** @type {"" | "loading" | "reloadable" | "stopped"} */
+    let treeBannerKind = "";
+    /** @type {AbortController | null} */
+    let treeLoadAbort = null;
+    /** @type {Promise<void> | null} */
+    let activeTreeLoadPromise = null;
+    const usedMetaVars = ORGANIZE_METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(initial.renameTemplate, v));
     /** @type {Map<string, string>} */
     const rowStatuses = new Map();
     /** @type {number | undefined} */
@@ -1198,7 +1542,19 @@ export function open115TemplateOrganizeDialog(options) {
     const keepCodeSwitch = buildSwitch("data-jhs-org-keep-code", "番号建夹保留番号", keepCode);
     const scrapeSwitch = buildSwitch("data-jhs-org-enable-scrape", "整理后补刮元数据", enableScrape);
     switchRow.append(actorSwitch.label, keepCodeSwitch.label, scrapeSwitch.label);
-    configSection.append(dirRow, switchRow);
+    const renameScopeHint = document.createElement("div");
+    renameScopeHint.className = "jhs-115-torg__hint";
+    renameScopeHint.setAttribute("data-jhs-org-rename-hint", "true");
+    renameScopeHint.textContent = "文件改名仅作用于『去外壳删空夹』模式并读取主站『重命名模板』；其他模式如需改名请使用右键『规范改名对比』。";
+    const metaTemplateWarning = document.createElement("div");
+    metaTemplateWarning.className = "jhs-115-torg__hint--error";
+    metaTemplateWarning.setAttribute("data-jhs-org-meta-warning", "true");
+    metaTemplateWarning.hidden = true;
+    const pendingRenameLockHint = document.createElement("div");
+    pendingRenameLockHint.className = "jhs-115-torg__hint";
+    pendingRenameLockHint.setAttribute("data-jhs-org-pending-lock-hint", "true");
+    pendingRenameLockHint.hidden = true;
+    configSection.append(dirRow, switchRow, renameScopeHint, metaTemplateWarning, pendingRenameLockHint);
 
     const tableWrap = document.createElement("div");
     tableWrap.className = "jhs-115-torg__table-wrap";
@@ -1228,6 +1584,12 @@ export function open115TemplateOrganizeDialog(options) {
     abortBtn.className = "jhs-btn";
     abortBtn.textContent = "中止";
     abortBtn.hidden = true;
+    const reloadTreesBtn = document.createElement("button");
+    reloadTreesBtn.type = "button";
+    reloadTreesBtn.className = "jhs-btn";
+    reloadTreesBtn.setAttribute("data-jhs-org-reload-trees", "true");
+    reloadTreesBtn.textContent = "重试加载目录";
+    reloadTreesBtn.hidden = true;
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
     retryBtn.className = "jhs-btn";
@@ -1243,7 +1605,7 @@ export function open115TemplateOrganizeDialog(options) {
     closeBtn.type = "button";
     closeBtn.className = "jhs-btn";
     closeBtn.textContent = "关闭";
-    footer.append(abortBtn, retryBtn, runBtn, closeBtn);
+    footer.append(abortBtn, reloadTreesBtn, retryBtn, runBtn, closeBtn);
 
     bodyEl.append(orderSection, configSection, tableWrap);
     root.append(header, bodyEl, statusEl, footer);
@@ -1271,9 +1633,164 @@ export function open115TemplateOrganizeDialog(options) {
         customDirHint.hidden = !(order.includes("custom") && !targetDir && !targetFolderId);
     };
 
+    /** @param {FolderTreeLoadState | undefined} state @returns {boolean} */
+    const isReloadableTreeState = (state) => Boolean(
+        state && (state.status === "failed" || state.status === "rate-limited" || state.status === "stopped" || state.status === "aborted"),
+    );
+
+    const syncControlsState = () => {
+        const hasPendingLock = pendingRenamesByItemId.size > 0;
+        const isTreeLoading = loadingTreeCount > 0;
+        const hasReloadableTrees = currentPlan.some(
+            (entry) => entry.fallbackFrom === "strip"
+                && !completedItemIds.has(entry.itemId)
+                && isReloadableTreeState(treeStateByItemId.get(entry.itemId)),
+        );
+        const hasActiveTreeNoticeTarget = hasReloadableTrees || currentPlan.some(
+            (entry) => entry.fallbackFrom === "strip"
+                && !completedItemIds.has(entry.itemId)
+                && treeStateByItemId.get(entry.itemId)?.status === "truncated",
+        );
+        const lockMutations = running || isTreeLoading || hasPendingLock;
+        runBtn.disabled = lockMutations;
+        pickDirBtn.disabled = lockMutations;
+        actorSwitch.input.disabled = lockMutations;
+        keepCodeSwitch.input.disabled = lockMutations;
+        const orderItems = orderList.querySelectorAll("li.jhs-115-torg__order-item");
+        orderItems.forEach((li, index) => {
+            const up = /** @type {HTMLButtonElement | null} */ (li.querySelector("[data-jhs-org-move-up]"));
+            const down = /** @type {HTMLButtonElement | null} */ (li.querySelector("[data-jhs-org-move-down]"));
+            if (up) up.disabled = lockMutations || index === 0;
+            if (down) down.disabled = lockMutations || index === orderItems.length - 1;
+        });
+        abortBtn.hidden = !(running || isTreeLoading);
+        retryBtn.hidden = running || (lastFailedItems.length === 0 && !hasPendingLock);
+        reloadTreesBtn.hidden = running || isTreeLoading || hasPendingLock || !hasReloadableTrees;
+        pendingRenameLockHint.hidden = !hasPendingLock;
+        pendingRenameLockHint.textContent = hasPendingLock
+            ? `有 ${pendingRenamesByItemId.size} 项已完成去外壳移动但尚余文件待补改名，已锁定模式排序与「开始整理」；请先点击「重试失败项」补齐改名。`
+            : "";
+        if ((treeBannerKind === "loading" || treeBannerKind === "reloadable") && !running && !isTreeLoading && !hasActiveTreeNoticeTarget) {
+            treeBannerKind = "";
+            setStatus("");
+        }
+    };
+
+    const scheduleMissingFolderTreeLoads = () => {
+        if (closed || dialogScope.signal.aborted || running || loadingTreeCount > 0 || treeLoadSuppressed) return;
+        const targets = currentPlan.filter((entry) => (
+            entry.fallbackFrom === "strip"
+            && entry.fallbackReason === "missing-folder-tree"
+            && entry.item?.isFolder
+            && !entry.item?.tree
+            && !treeStateByItemId.has(entry.itemId)
+        ));
+        if (!targets.length) return;
+
+        const controller = new AbortController();
+        treeLoadAbort = controller;
+        loadingTreeCount = targets.length;
+        for (const entry of targets) {
+            treeStateByItemId.set(entry.itemId, { status: "loading" });
+        }
+        renderPlan();
+        treeBannerKind = "loading";
+        setStatus(`正在读取待整理文件夹内容（0/${targets.length}）…`);
+
+        let nextIndex = 0;
+        let doneCount = 0;
+        let failedCount = 0;
+        let truncatedCount = 0;
+        /** @type {Extract<FolderTreeLoadState, { status: "stopped" | "rate-limited" }> | null} */
+        let globalStopState = null;
+
+        const worker = async () => {
+            while (!globalStopState && !closed && !controller.signal.aborted && !dialogScope.signal.aborted) {
+                const currentIdx = nextIndex;
+                if (currentIdx >= targets.length) return;
+                nextIndex += 1;
+                const target = targets[currentIdx];
+                const res = await loadBoundedFolderTree(offline, target.item, {
+                    scope: dialogScope,
+                    signal: controller.signal,
+                });
+                if (res.status === "aborted") {
+                    controller.abort();
+                    if (!closed && !dialogScope.signal.aborted) {
+                        treeLoadSuppressed = true;
+                        treeStateByItemId.set(target.itemId, { status: "aborted" });
+                    }
+                    return;
+                }
+                treeStateByItemId.set(target.itemId, res);
+                if (res.status === "stopped" || res.status === "rate-limited") {
+                    globalStopState = res;
+                } else if (res.status === "truncated") {
+                    truncatedCount += 1;
+                } else if (res.status === "failed" || res.status === "unavailable") {
+                    failedCount += 1;
+                }
+                doneCount += 1;
+                if (!closed && !controller.signal.aborted && !dialogScope.signal.aborted) {
+                    treeBannerKind = "loading";
+                    setStatus(`正在读取待整理文件夹内容（${doneCount}/${targets.length}）…`);
+                }
+            }
+        };
+
+        const workerCount = Math.min(STRIP_TREE_LOAD_CONCURRENCY, targets.length);
+        activeTreeLoadPromise = Promise.all(Array.from({ length: workerCount }, worker))
+            .then(() => {
+                const activeStop = /** @type {Extract<FolderTreeLoadState, { status: "stopped" | "rate-limited" }> | null} */ (globalStopState);
+                if (activeStop) {
+                    for (const entry of targets) {
+                        if (treeStateByItemId.get(entry.itemId)?.status === "loading") {
+                            treeStateByItemId.set(entry.itemId, activeStop);
+                        }
+                    }
+                } else if (controller.signal.aborted && !closed && !dialogScope.signal.aborted) {
+                    treeLoadSuppressed = true;
+                    for (const entry of targets) {
+                        if (treeStateByItemId.get(entry.itemId)?.status === "loading") {
+                            treeStateByItemId.set(entry.itemId, { status: "aborted" });
+                        }
+                    }
+                }
+            })
+            .finally(() => {
+                loadingTreeCount = 0;
+                treeLoadAbort = null;
+                activeTreeLoadPromise = null;
+                if (closed || dialogScope.signal.aborted) return;
+                renderPlan();
+                const activeStop = /** @type {Extract<FolderTreeLoadState, { status: "stopped" | "rate-limited" }> | null} */ (globalStopState);
+                if (activeStop) {
+                    treeBannerKind = activeStop.status === "stopped" ? "stopped" : "reloadable";
+                    setStatus(activeStop.error || "读取目录已暂停，请稍后重试", true);
+                } else if (controller.signal.aborted) {
+                    treeBannerKind = "reloadable";
+                    setStatus("已中止读取目录内容，可点击「重试加载目录」继续", true);
+                } else if (failedCount > 0 || truncatedCount > 0) {
+                    treeBannerKind = "reloadable";
+                    setStatus(
+                        `目录读取完成：${truncatedCount} 项超出安全扫描上限，${failedCount} 项读取失败/不可用；请查看表格提示或点击「重试加载目录」`,
+                        true,
+                    );
+                } else {
+                    treeBannerKind = "";
+                    setStatus(`已加载 ${doneCount} 项文件夹内容，可核对后开始整理`);
+                }
+            });
+    };
+
     const renderPlan = () => {
         updateCustomDirHint();
-        currentPlan = planTemplateOrganize(items, {
+        const resolvedItems = items.map((it) => {
+            if (it?.tree) return it;
+            const st = treeStateByItemId.get(getItemId(it));
+            return st?.status === "ok" ? { ...it, tree: st.tree } : it;
+        });
+        const rawPlan = planTemplateOrganize(resolvedItems, {
             order,
             targetDir,
             targetFolderId,
@@ -1284,7 +1801,28 @@ export function open115TemplateOrganizeDialog(options) {
             renameTemplate: initial.renameTemplate,
             verified: true,
             currentFolderId,
+            treeStatesByItemId: treeStateByItemId,
         });
+        currentPlan = rawPlan.map((entry) => pendingEntryByItemId.get(entry.itemId) || entry);
+
+        /** @type {Set<string>} */
+        const missingMetaVarSet = new Set();
+        for (const entry of currentPlan) {
+            const touchesStrip = entry.mode === "strip"
+                || (entry.fallbackFrom === "strip" && (
+                    entry.fallbackReason === "missing-folder-tree"
+                    || entry.fallbackReason === "loading-folder-tree"
+                    || entry.fallbackReason === "folder-tree-aborted"
+                ));
+            if (!touchesStrip || !entry.item?.isFolder) continue;
+            for (const v of collectStripMissingMetaVars(entry, usedMetaVars)) missingMetaVarSet.add(v);
+        }
+        const missingBannerVars = [...missingMetaVarSet];
+        metaTemplateWarning.hidden = missingBannerVars.length === 0;
+        metaTemplateWarning.textContent = missingBannerVars.length > 0
+            ? `当前主站「重命名模板」含影片信息变量（${missingBannerVars.join("、")}），本弹窗不拉取影片元数据：缺失字段将在改名时留空（如演员/标题被省略），渲染结果为空的文件将跳过改名。如需完整元数据改名，请改用右键「规范改名对比」。`
+            : "";
+
         tbody.textContent = "";
         for (const entry of currentPlan) {
             const tr = document.createElement("tr");
@@ -1318,11 +1856,30 @@ export function open115TemplateOrganizeDialog(options) {
             tdTarget.textContent = entry.targetPath;
 
             const tdStatus = document.createElement("td");
-            tdStatus.textContent = rowStatuses.get(entry.itemId) || "待执行";
+            const baseStatus = rowStatuses.get(entry.itemId) || "待执行";
+            if (!rowStatuses.has(entry.itemId) && entry.mode === "strip" && entry.planTree) {
+                const pendingRenameCount = filterPendingRenameTargets(entry.planTree.renames).length;
+                const emptyTargetRenameCount = countEmptyTargetRenames(entry.planTree.renames);
+                const missingMetaVars = collectStripMissingMetaVars(entry, usedMetaVars);
+                const hasMissingMeta = missingMetaVars.length > 0;
+                if (pendingRenameCount > 0 && emptyTargetRenameCount > 0) {
+                    tdStatus.textContent = `待执行（含待改名 ${pendingRenameCount} 项${hasMissingMeta ? `，缺 ${missingMetaVars.join("、")} 将留空` : ""}；另有 ${emptyTargetRenameCount} 项渲染为空将跳过）`;
+                } else if (pendingRenameCount > 0) {
+                    tdStatus.textContent = `待执行（含待改名 ${pendingRenameCount} 项${hasMissingMeta ? `，缺 ${missingMetaVars.join("、")} 将留空` : ""}）`;
+                } else if (emptyTargetRenameCount > 0) {
+                    tdStatus.textContent = `待执行（${emptyTargetRenameCount} 项缺元数据渲染为空将跳过，完整命名请用右键「规范改名对比」）`;
+                } else {
+                    tdStatus.textContent = baseStatus;
+                }
+            } else {
+                tdStatus.textContent = baseStatus;
+            }
 
             tr.append(tdName, tdCode, tdMode, tdSource, tdTarget, tdStatus);
             tbody.append(tr);
         }
+        syncControlsState();
+        scheduleMissingFolderTreeLoads();
     };
 
     const renderOrderList = () => {
@@ -1343,6 +1900,7 @@ export function open115TemplateOrganizeDialog(options) {
             upBtn.setAttribute("aria-label", `${ONE115_ORG_MODE_LABELS[mode]} 上移`);
             upBtn.setAttribute("data-jhs-org-move-up", mode);
             upBtn.addEventListener("click", () => {
+                if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
                 if (index <= 0) return;
                 const next = [...order];
                 [next[index - 1], next[index]] = [next[index], next[index - 1]];
@@ -1360,6 +1918,7 @@ export function open115TemplateOrganizeDialog(options) {
             downBtn.setAttribute("aria-label", `${ONE115_ORG_MODE_LABELS[mode]} 下移`);
             downBtn.setAttribute("data-jhs-org-move-down", mode);
             downBtn.addEventListener("click", () => {
+                if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
                 if (index >= order.length - 1) return;
                 const next = [...order];
                 [next[index], next[index + 1]] = [next[index + 1], next[index]];
@@ -1373,9 +1932,11 @@ export function open115TemplateOrganizeDialog(options) {
             li.append(label, actions);
             orderList.append(li);
         });
+        syncControlsState();
     };
 
     pickDirBtn.addEventListener("click", async () => {
+        if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
         try {
             const picked = await openFolderPicker({
                 document,
@@ -1402,11 +1963,13 @@ export function open115TemplateOrganizeDialog(options) {
     });
 
     actorSwitch.input.addEventListener("change", () => {
+        if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
         actorDetect = actorSwitch.input.checked;
         persistOrgSettings({ enable115OrgActorDetect: actorDetect });
         renderPlan();
     });
     keepCodeSwitch.input.addEventListener("change", () => {
+        if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
         keepCode = keepCodeSwitch.input.checked;
         persistOrgSettings({ enable115OrgKeepCode: keepCode });
         renderPlan();
@@ -1419,10 +1982,9 @@ export function open115TemplateOrganizeDialog(options) {
     const executeEntries = async (entries) => {
         if (running) return { succeeded: [], failed: [], stoppedReason: /** @type {const} */ (""), stopMessage: "" };
         running = true;
+        if (treeBannerKind !== "stopped") treeBannerKind = "";
         activeAbort = new AbortController();
-        runBtn.disabled = true;
-        retryBtn.hidden = true;
-        abortBtn.hidden = false;
+        syncControlsState();
 
         /** @type {any[]} */
         const succeeded = [];
@@ -1437,7 +1999,8 @@ export function open115TemplateOrganizeDialog(options) {
         const signal = activeAbort.signal;
 
         try {
-            for (const entry of entries) {
+            for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
+                const entry = entries[entryIdx];
                 if (signal.aborted) {
                     stoppedReason = "aborted";
                     stopMessage = "已中止剩余整理任务";
@@ -1446,114 +2009,237 @@ export function open115TemplateOrganizeDialog(options) {
                 if (completedItemIds.has(entry.itemId)) {
                     continue;
                 }
-                const sourceFolderId = resolveSourceFolderId(entry.item, currentFolderId);
+                const activeEntry = pendingEntryByItemId.get(entry.itemId) || entry;
+                const sourceFolderId = resolveSourceFolderId(activeEntry.item, currentFolderId);
 
                 try {
-                    if (entry.mode === "original") {
-                        rowStatuses.set(entry.itemId, "保持原位置");
-                        completedItemIds.add(entry.itemId);
-                        succeeded.push(entry);
+                    if (activeEntry.mode === "original") {
+                        rowStatuses.set(activeEntry.itemId, "保持原位置");
+                        completedItemIds.add(activeEntry.itemId);
+                        succeeded.push(activeEntry);
                         continue;
                     }
 
-                    if (entry.mode === "strip" && entry.planTree) {
-                        const shellFolderId = String(entry.item.folderId || entry.itemId);
-                        const junkIds = (entry.planTree.junk || []).map((/** @type {any} */ j) => readEntryIdentity(j)).filter(Boolean);
-                        if (junkIds.length > 0 && typeof offline.deleteFiles === "function") {
-                            await offline.deleteFiles("one115", junkIds, {
-                                ...(expectedAccountId ? { expectedAccountId } : {}),
+                    if (activeEntry.mode === "strip" && activeEntry.planTree) {
+                        const hasPendingRenames = pendingRenamesByItemId.has(activeEntry.itemId);
+                        if (!hasPendingRenames) {
+                            const shellFolderId = String(activeEntry.item.folderId || activeEntry.itemId);
+                            const junkIds = (activeEntry.planTree.junk || []).map((/** @type {any} */ j) => readEntryIdentity(j)).filter(Boolean);
+                            if (junkIds.length > 0 && typeof offline.deleteFiles === "function") {
+                                await offline.deleteFiles("one115", junkIds, {
+                                    ...(expectedAccountId ? { expectedAccountId } : {}),
+                                    scope: dialogScope,
+                                });
+                            }
+                            const moveTasks = (activeEntry.planTree.flattenPlan?.moves || [])
+                                .map((/** @type {any} */ m) => ({
+                                    itemId: readEntryIdentity(m),
+                                    name: String(m.name ?? ""),
+                                    isFolder: Boolean(m.isFolder),
+                                    sourceFolderId: shellFolderId,
+                                    targetFolderId: sourceFolderId,
+                                    conflictPolicy: m.conflictPolicy,
+                                }))
+                                .filter((/** @type {MoveTask} */ t) => Boolean(t.itemId));
+                            const moveRes = await executeMoveWithVerify(moveTasks, {
+                                offline,
+                                accountId: expectedAccountId,
                                 scope: dialogScope,
+                                signal,
+                                sleep,
                             });
+                            if (moveRes.stoppedReason) {
+                                stoppedReason = moveRes.stoppedReason;
+                                stopMessage = moveRes.stopMessage;
+                                failed.push({ ...activeEntry, error: stopMessage });
+                                rowStatuses.set(activeEntry.itemId, stopMessage);
+                                break;
+                            }
+                            if (moveRes.failed.length > 0) {
+                                const errMsg = moveRes.failed[0].error || "外壳内条目未全部上提，保留源目录";
+                                failed.push({ ...activeEntry, error: errMsg });
+                                rowStatuses.set(activeEntry.itemId, errMsg);
+                                continue;
+                            }
+                            if (typeof offline.deleteFiles === "function") {
+                                if (typeof offline.listDirectory !== "function") {
+                                    const msg = "无法回查外壳夹是否为空，已保留源目录";
+                                    failed.push({ ...activeEntry, error: msg });
+                                    rowStatuses.set(activeEntry.itemId, msg);
+                                    continue;
+                                }
+                                const verifyShell = await offline.listDirectory("one115", shellFolderId, {
+                                    offset: 0,
+                                    limit: 100,
+                                    scope: dialogScope,
+                                });
+                                const remaining = Array.isArray(verifyShell?.items) ? verifyShell.items : [];
+                                if (verifyShell?.hasMore || remaining.length > 0) {
+                                    const msg = "外壳夹仍有残留文件，已保留源目录";
+                                    failed.push({ ...activeEntry, error: msg });
+                                    rowStatuses.set(activeEntry.itemId, msg);
+                                    continue;
+                                }
+                                await offline.deleteFiles("one115", [shellFolderId], {
+                                    ...(expectedAccountId ? { expectedAccountId } : {}),
+                                    scope: dialogScope,
+                                });
+                            }
                         }
-                        const moveTasks = (entry.planTree.flattenPlan?.moves || [])
-                            .map((/** @type {any} */ m) => ({
-                                itemId: readEntryIdentity(m),
-                                name: String(m.name ?? ""),
-                                isFolder: Boolean(m.isFolder),
-                                sourceFolderId: shellFolderId,
-                                targetFolderId: sourceFolderId,
-                                conflictPolicy: m.conflictPolicy,
-                            }))
-                            .filter((/** @type {MoveTask} */ t) => Boolean(t.itemId));
-                        const moveRes = await executeMoveWithVerify(moveTasks, {
-                            offline,
-                            accountId: expectedAccountId,
-                            scope: dialogScope,
-                            signal,
-                            sleep,
-                        });
-                        if (moveRes.stoppedReason) {
-                            stoppedReason = moveRes.stoppedReason;
-                            stopMessage = moveRes.stopMessage;
-                            failed.push({ ...entry, error: stopMessage });
-                            rowStatuses.set(entry.itemId, stopMessage);
-                            break;
-                        }
-                        if (moveRes.failed.length > 0) {
-                            const errMsg = moveRes.failed[0].error || "外壳内条目未全部上提，保留源目录";
-                            failed.push({ ...entry, error: errMsg });
-                            rowStatuses.set(entry.itemId, errMsg);
+
+                        const rawRenameTargets = hasPendingRenames
+                            ? (pendingRenamesByItemId.get(activeEntry.itemId) || [])
+                            : activeEntry.planTree?.renames;
+                        const renameTargets = filterPendingRenameTargets(rawRenameTargets);
+
+                        if (renameTargets.length > 0 && typeof offline.renameFile !== "function") {
+                            const msg = "当前环境不支持文件改名接口，已完成去外壳移动但未执行改名";
+                            pendingRenamesByItemId.set(activeEntry.itemId, renameTargets);
+                            pendingEntryByItemId.set(activeEntry.itemId, activeEntry);
+                            failed.push({ ...activeEntry, error: msg });
+                            rowStatuses.set(activeEntry.itemId, msg);
                             continue;
                         }
-                        if (typeof offline.deleteFiles === "function") {
-                            if (typeof offline.listDirectory !== "function") {
-                                const msg = "无法回查外壳夹是否为空，已保留源目录";
-                                failed.push({ ...entry, error: msg });
-                                rowStatuses.set(entry.itemId, msg);
+
+                        /**
+                         * @param {"aborted" | "account-changed" | "auth-required"} reason
+                         * @param {string} message
+                         * @param {any[]} remainingTargets
+                         * @param {string} currentRowStatus
+                         * @param {string} pendingError
+                         * @param {string} pendingRowStatus
+                         */
+                        const recordRenameStop = (reason, message, remainingTargets, currentRowStatus, pendingError, pendingRowStatus) => {
+                            stoppedReason = reason;
+                            stopMessage = message;
+                            pendingRenamesByItemId.set(activeEntry.itemId, remainingTargets);
+                            pendingEntryByItemId.set(activeEntry.itemId, activeEntry);
+                            failed.push({ ...activeEntry, error: message });
+                            rowStatuses.set(activeEntry.itemId, currentRowStatus);
+                            for (const rest of entries.slice(entryIdx + 1)) {
+                                if (!completedItemIds.has(rest.itemId)) {
+                                    const restActive = pendingEntryByItemId.get(rest.itemId) || rest;
+                                    failed.push({ ...restActive, error: pendingError });
+                                    rowStatuses.set(restActive.itemId, pendingRowStatus);
+                                }
+                            }
+                        };
+
+                        /** @type {any[]} */
+                        const renameFailures = [];
+                        for (let rIdx = 0; rIdx < renameTargets.length; rIdx += 1) {
+                            const r = renameTargets[rIdx];
+                            const remaining = [...renameFailures, ...renameTargets.slice(rIdx)];
+                            if (signal.aborted) {
+                                recordRenameStop(
+                                    "aborted",
+                                    "已中止剩余整理任务",
+                                    remaining,
+                                    `已去外壳删空夹，改名已中止（剩余 ${remaining.length} 项可重试）`,
+                                    "未开始（已中止）",
+                                    "未开始（已中止），点击重试继续",
+                                );
+                                break;
+                            }
+                            const fid = readEntryIdentity(r);
+                            const nextName = String(r.targetName ?? "").trim();
+                            if (!fid) {
+                                renameFailures.push({ ...r, error: "缺少文件 ID，无法执行改名" });
                                 continue;
                             }
-                            const verifyShell = await offline.listDirectory("one115", shellFolderId, {
-                                offset: 0,
-                                limit: 100,
-                                scope: dialogScope,
-                            });
-                            const remaining = Array.isArray(verifyShell?.items) ? verifyShell.items : [];
-                            if (verifyShell?.hasMore || remaining.length > 0) {
-                                const msg = "外壳夹仍有残留文件，已保留源目录";
-                                failed.push({ ...entry, error: msg });
-                                rowStatuses.set(entry.itemId, msg);
-                                continue;
+                            try {
+                                await offline.renameFile("one115", fid, nextName, {
+                                    ...(expectedAccountId ? { expectedAccountId } : {}),
+                                    scope: dialogScope,
+                                });
+                                renamedCountByItemId.set(activeEntry.itemId, (renamedCountByItemId.get(activeEntry.itemId) || 0) + 1);
+                            } catch (error) {
+                                if (isAbortError(error) || signal.aborted) {
+                                    recordRenameStop(
+                                        "aborted",
+                                        "已中止剩余整理任务",
+                                        remaining,
+                                        `已去外壳删空夹，改名已中止（剩余 ${remaining.length} 项可重试）`,
+                                        "未开始（已中止）",
+                                        "未开始（已中止），点击重试继续",
+                                    );
+                                    break;
+                                }
+                                const stopKind = isAccountOrAuthError(error);
+                                if (stopKind) {
+                                    const reasonMsg = stopKind === "account-changed"
+                                        ? "115 账号已切换，已立即停止后续整理"
+                                        : "115 登录态已失效，已立即停止后续整理";
+                                    recordRenameStop(
+                                        stopKind,
+                                        reasonMsg,
+                                        remaining,
+                                        `已去外壳删空夹，改名已暂停（${reasonMsg}）`,
+                                        "未开始（已停止）",
+                                        "未开始（已停止），点击重试继续",
+                                    );
+                                    break;
+                                }
+                                renameFailures.push({ ...r, error: formatSafeError(error, "文件改名失败") });
                             }
-                            await offline.deleteFiles("one115", [shellFolderId], {
-                                ...(expectedAccountId ? { expectedAccountId } : {}),
-                                scope: dialogScope,
-                            });
                         }
-                        rowStatuses.set(entry.itemId, "已去外壳并删空夹");
-                        completedItemIds.add(entry.itemId);
-                        succeeded.push(entry);
+                        if (stoppedReason) break;
+                        if (renameFailures.length > 0) {
+                            pendingRenamesByItemId.set(activeEntry.itemId, renameFailures);
+                            pendingEntryByItemId.set(activeEntry.itemId, activeEntry);
+                            const errMsg = `已去外壳删空夹，${renameFailures.length} 项文件改名失败（点击重试仅补改名）`;
+                            failed.push({ ...activeEntry, error: errMsg });
+                            rowStatuses.set(activeEntry.itemId, errMsg);
+                            continue;
+                        }
+                        const totalRenamedCount = renamedCountByItemId.get(activeEntry.itemId) || 0;
+                        const emptyTargetSkippedCount = countEmptyTargetRenames(activeEntry.planTree?.renames);
+                        const missingMetaVars = collectStripMissingMetaVars(activeEntry, usedMetaVars);
+                        const hasMissingMeta = missingMetaVars.length > 0;
+                        pendingRenamesByItemId.delete(activeEntry.itemId);
+                        pendingEntryByItemId.delete(activeEntry.itemId);
+                        renamedCountByItemId.delete(activeEntry.itemId);
+                        let finalStatus = "已去外壳并删空夹";
+                        if (totalRenamedCount > 0) {
+                            finalStatus = `已去外壳删空夹并改名 ${totalRenamedCount} 项${hasMissingMeta ? `（缺 ${missingMetaVars.join("、")} 已留空，完整命名请用右键「规范改名对比」）` : ""}${emptyTargetSkippedCount > 0 ? `，另有 ${emptyTargetSkippedCount} 项渲染为空已跳过` : ""}`;
+                        } else if (emptyTargetSkippedCount > 0) {
+                            finalStatus = `已去外壳删空夹（${emptyTargetSkippedCount} 项缺元数据渲染为空未改名，请用右键「规范改名对比」补全）`;
+                        }
+                        rowStatuses.set(activeEntry.itemId, finalStatus);
+                        completedItemIds.add(activeEntry.itemId);
+                        succeeded.push(activeEntry);
                         continue;
                     }
 
-                    let destFolderId = entry.targetFolderId;
-                    if (entry.mode === "code" && !destFolderId) {
+                    let destFolderId = activeEntry.targetFolderId;
+                    if (activeEntry.mode === "code" && !destFolderId) {
                         const folderResult = await resolveOrCreateCodeFolder(
                             offline,
                             sourceFolderId,
-                            entry.targetName || entry.code,
+                            activeEntry.targetName || activeEntry.code,
                             { cache: codeFolderCache, expectedAccountId, scope: dialogScope, signal },
                         );
                         if (folderResult.aborted || signal.aborted) {
                             stoppedReason = "aborted";
                             stopMessage = "已中止剩余整理任务";
-                            failed.push({ ...entry, error: stopMessage });
-                            rowStatuses.set(entry.itemId, stopMessage);
+                            failed.push({ ...activeEntry, error: stopMessage });
+                            rowStatuses.set(activeEntry.itemId, stopMessage);
                             break;
                         }
                         if (folderResult.error) {
                             failed.push({
-                                ...entry,
+                                ...activeEntry,
                                 error: folderResult.error,
                                 ...(folderResult.truncatedConflict ? { truncatedConflict: true } : {}),
                                 ...(folderResult.ambiguousConflict ? { ambiguousConflict: true } : {}),
                             });
-                            rowStatuses.set(entry.itemId, folderResult.error);
+                            rowStatuses.set(activeEntry.itemId, folderResult.error);
                             continue;
                         }
                         destFolderId = folderResult.folderId;
-                    } else if (entry.mode === "custom" && !destFolderId && entry.targetName) {
+                    } else if (activeEntry.mode === "custom" && !destFolderId && activeEntry.targetName) {
                         if (typeof offline.ensureFolderPath === "function") {
-                            const resolved = await offline.ensureFolderPath("one115", entry.targetName, {
+                            const resolved = await offline.ensureFolderPath("one115", activeEntry.targetName, {
                                 create: false,
                                 ...(expectedAccountId ? { expectedAccountId } : {}),
                                 scope: dialogScope,
@@ -1565,23 +2251,23 @@ export function open115TemplateOrganizeDialog(options) {
                         }
                         if (!destFolderId) {
                             const msg = "未找到已配置的自定义目录，请点击选择重新确认";
-                            failed.push({ ...entry, error: msg });
-                            rowStatuses.set(entry.itemId, msg);
+                            failed.push({ ...activeEntry, error: msg });
+                            rowStatuses.set(activeEntry.itemId, msg);
                             continue;
                         }
                     }
                     if (!destFolderId) {
                         const msg = "缺少有效目标目录 ID";
-                        failed.push({ ...entry, error: msg });
-                        rowStatuses.set(entry.itemId, msg);
+                        failed.push({ ...activeEntry, error: msg });
+                        rowStatuses.set(activeEntry.itemId, msg);
                         continue;
                     }
 
                     const moveRes = await executeMoveWithVerify(
                         [{
-                            itemId: entry.itemId,
-                            name: entry.name,
-                            isFolder: Boolean(entry.item?.isFolder),
+                            itemId: activeEntry.itemId,
+                            name: activeEntry.name,
+                            isFolder: Boolean(activeEntry.item?.isFolder),
                             sourceFolderId,
                             targetFolderId: destFolderId,
                         }],
@@ -1596,30 +2282,30 @@ export function open115TemplateOrganizeDialog(options) {
                     if (moveRes.stoppedReason) {
                         stoppedReason = moveRes.stoppedReason;
                         stopMessage = moveRes.stopMessage;
-                        failed.push({ ...entry, error: stopMessage });
-                        rowStatuses.set(entry.itemId, stopMessage);
+                        failed.push({ ...activeEntry, error: stopMessage });
+                        rowStatuses.set(activeEntry.itemId, stopMessage);
                         break;
                     }
                     if (moveRes.failed.length > 0) {
                         const errMsg = moveRes.failed[0].error;
-                        failed.push({ ...entry, error: errMsg });
-                        rowStatuses.set(entry.itemId, errMsg);
+                        failed.push({ ...activeEntry, error: errMsg });
+                        rowStatuses.set(activeEntry.itemId, errMsg);
                         continue;
                     }
 
-                    if (enableScrape && scrape && typeof scrape.scrapeTarget === "function" && entry.code) {
+                    if (enableScrape && scrape && typeof scrape.scrapeTarget === "function" && activeEntry.code) {
                         try {
                             /** @type {string[]} */
                             let videoNames = [];
-                            if (!entry.item?.isFolder) {
-                                videoNames = [entry.name];
-                            } else if (Array.isArray(entry.planTree?.keeps)) {
-                                videoNames = entry.planTree.keeps
+                            if (!activeEntry.item?.isFolder) {
+                                videoNames = [activeEntry.name];
+                            } else if (Array.isArray(activeEntry.planTree?.keeps)) {
+                                videoNames = activeEntry.planTree.keeps
                                     .filter((/** @type {any} */ k) => !k.isFolder && k.category === "video" && k.name)
                                     .map((/** @type {any} */ k) => String(k.name));
                             }
-                            if (entry.item?.isFolder && !videoNames.length && typeof offline.listDirectory === "function") {
-                                const folderListing = await offline.listDirectory("one115", String(entry.item.folderId || entry.itemId), {
+                            if (activeEntry.item?.isFolder && !videoNames.length && typeof offline.listDirectory === "function") {
+                                const folderListing = await offline.listDirectory("one115", String(activeEntry.item.folderId || activeEntry.itemId), {
                                     offset: 0,
                                     limit: 100,
                                     scope: dialogScope,
@@ -1636,44 +2322,44 @@ export function open115TemplateOrganizeDialog(options) {
                                     .map((/** @type {any} */ f) => String(f.name));
                             }
                             if (videoNames.length > 0) {
-                                const isSharedDir = entry.mode === "actor" || entry.mode === "custom";
+                                const isSharedDir = activeEntry.mode === "actor" || activeEntry.mode === "custom";
                                 await scrape.scrapeTarget({
                                     accountId: expectedAccountId,
                                     targetFolderId: destFolderId,
                                     videoNames,
                                     movieRef: {
-                                        carNum: entry.code,
-                                        movieId: String(entry.item?.meta?.movieId ?? ""),
-                                        url: String(entry.item?.meta?.url ?? ""),
+                                        carNum: activeEntry.code,
+                                        movieId: String(activeEntry.item?.meta?.movieId ?? ""),
+                                        url: String(activeEntry.item?.meta?.url ?? ""),
                                     },
                                     ...(isSharedDir ? { isSharedDir: true } : {}),
-                                    meta: entry.item?.meta || { code: entry.code },
+                                    meta: activeEntry.item?.meta || { code: activeEntry.code },
                                     verified: true,
                                     scope: dialogScope,
                                 });
                             } else {
-                                rowStatuses.set(entry.itemId, "已移动（未发现真实视频文件，跳过补刮）");
-                                completedItemIds.add(entry.itemId);
-                                succeeded.push(entry);
+                                rowStatuses.set(activeEntry.itemId, "已移动（未发现真实视频文件，跳过补刮）");
+                                completedItemIds.add(activeEntry.itemId);
+                                succeeded.push(activeEntry);
                                 continue;
                             }
                         } catch (scrapeError) {
-                            rowStatuses.set(entry.itemId, `已移动（补刮警告：${formatSafeError(scrapeError, "补刮失败")}）`);
-                            completedItemIds.add(entry.itemId);
-                            succeeded.push(entry);
+                            rowStatuses.set(activeEntry.itemId, `已移动（补刮警告：${formatSafeError(scrapeError, "补刮失败")}）`);
+                            completedItemIds.add(activeEntry.itemId);
+                            succeeded.push(activeEntry);
                             continue;
                         }
                     }
 
-                    rowStatuses.set(entry.itemId, "已完成");
-                    completedItemIds.add(entry.itemId);
-                    succeeded.push(entry);
+                    rowStatuses.set(activeEntry.itemId, "已完成");
+                    completedItemIds.add(activeEntry.itemId);
+                    succeeded.push(activeEntry);
                 } catch (error) {
                     const stopKind = isAccountOrAuthError(error);
                     if (stopKind) {
                         const safeMsg = formatSafeError(error, "整理失败");
-                        failed.push({ ...entry, error: safeMsg });
-                        rowStatuses.set(entry.itemId, safeMsg);
+                        failed.push({ ...activeEntry, error: safeMsg });
+                        rowStatuses.set(activeEntry.itemId, safeMsg);
                         stoppedReason = /** @type {any} */ (stopKind);
                         stopMessage = stopKind === "account-changed"
                             ? "115 账号已切换，已立即停止后续整理"
@@ -1683,23 +2369,21 @@ export function open115TemplateOrganizeDialog(options) {
                     if (signal.aborted) {
                         stoppedReason = "aborted";
                         stopMessage = "已中止剩余整理任务";
-                        failed.push({ ...entry, error: stopMessage });
-                        rowStatuses.set(entry.itemId, stopMessage);
+                        failed.push({ ...activeEntry, error: stopMessage });
+                        rowStatuses.set(activeEntry.itemId, stopMessage);
                         break;
                     }
                     const safeMsg = formatSafeError(error, "整理失败");
-                    failed.push({ ...entry, error: safeMsg });
-                    rowStatuses.set(entry.itemId, safeMsg);
+                    failed.push({ ...activeEntry, error: safeMsg });
+                    rowStatuses.set(activeEntry.itemId, safeMsg);
                 }
             }
         } finally {
             running = false;
             activeAbort = null;
-            runBtn.disabled = false;
-            abortBtn.hidden = true;
             lastFailedItems = failed;
-            retryBtn.hidden = failed.length === 0;
             renderPlan();
+            syncControlsState();
             if (stopMessage) {
                 setStatus(stopMessage, true);
             } else if (failed.length > 0) {
@@ -1731,6 +2415,8 @@ export function open115TemplateOrganizeDialog(options) {
     const close = () => {
         if (closed) return;
         closed = true;
+        treeLoadSuppressed = true;
+        treeLoadAbort?.abort();
         activeAbort?.abort();
         if (layerId != null) {
             dialogScope.dispose();
@@ -1740,9 +2426,51 @@ export function open115TemplateOrganizeDialog(options) {
         }
     };
 
-    abortBtn.addEventListener("click", () => { activeAbort?.abort(); });
-    runBtn.addEventListener("click", () => { void executeEntries(currentPlan); });
-    retryBtn.addEventListener("click", () => { void executeEntries(lastFailedItems); });
+    abortBtn.addEventListener("click", () => {
+        activeAbort?.abort();
+        if (loadingTreeCount > 0 || treeLoadAbort) {
+            treeLoadSuppressed = true;
+            treeLoadAbort?.abort();
+        }
+    });
+    reloadTreesBtn.addEventListener("click", () => {
+        if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
+        const hasReloadableOrMissing = currentPlan.some((entry) => (
+            entry.fallbackFrom === "strip"
+            && !completedItemIds.has(entry.itemId)
+            && entry.item?.isFolder
+            && !entry.item?.tree
+            && (
+                entry.fallbackReason === "missing-folder-tree"
+                || isReloadableTreeState(treeStateByItemId.get(entry.itemId))
+            )
+        ));
+        if (!hasReloadableOrMissing) {
+            treeBannerKind = "";
+            setStatus("当前模式无需读取目录内容");
+            syncControlsState();
+            return;
+        }
+        treeLoadSuppressed = false;
+        for (const entry of currentPlan) {
+            if (entry.fallbackFrom !== "strip" || completedItemIds.has(entry.itemId)) continue;
+            const st = treeStateByItemId.get(entry.itemId);
+            if (isReloadableTreeState(st)) treeStateByItemId.delete(entry.itemId);
+        }
+        renderPlan();
+        if (loadingTreeCount === 0) {
+            treeBannerKind = "";
+            setStatus("当前模式无需读取目录内容");
+            syncControlsState();
+        }
+    });
+    runBtn.addEventListener("click", () => {
+        if (pendingRenamesByItemId.size > 0 || loadingTreeCount > 0 || running) return;
+        void executeEntries(currentPlan);
+    });
+    retryBtn.addEventListener("click", () => {
+        void executeEntries(lastFailedItems.length > 0 ? lastFailedItems : [...pendingEntryByItemId.values()]);
+    });
     closeBtn.addEventListener("click", close);
 
     renderOrderList();
@@ -1771,6 +2499,8 @@ export function open115TemplateOrganizeDialog(options) {
                 root.remove();
                 if (!closed) {
                     closed = true;
+                    treeLoadSuppressed = true;
+                    treeLoadAbort?.abort();
                     activeAbort?.abort();
                     dialogScope.dispose();
                 }
@@ -1793,7 +2523,14 @@ export function open115TemplateOrganizeDialog(options) {
         getOrder: () => [...order],
         getPlan: () => [...currentPlan],
         runExecution: () => executeEntries(currentPlan),
-        retryFailed: () => executeEntries(lastFailedItems),
-        abort: () => { activeAbort?.abort(); },
+        retryFailed: () => executeEntries(lastFailedItems.length > 0 ? lastFailedItems : [...pendingEntryByItemId.values()]),
+        waitForTreeLoads: () => activeTreeLoadPromise || Promise.resolve(),
+        abort: () => {
+            activeAbort?.abort();
+            if (loadingTreeCount > 0 || treeLoadAbort) {
+                treeLoadSuppressed = true;
+                treeLoadAbort?.abort();
+            }
+        },
     };
 }
