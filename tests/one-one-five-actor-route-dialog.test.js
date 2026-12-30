@@ -464,4 +464,198 @@ describe("one115-actor-route-dialog", () => {
         await openAndCancel();
         expect(document.querySelectorAll(`#${ONE115_ACTOR_ROUTE_DIALOG_STYLE_ID}`)).toHaveLength(1);
     });
+
+    it("renders guidance banners for root-invalid, pathUnverified, filteredOut, and combinations without leaking paths or turning neutral", async () => {
+        // root-invalid: explicit rejection + main-site settings guidance, no neutral empty fallback
+        {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: { status: "root-invalid", strong: false, candidates: [] },
+            });
+            const root = queryRoot();
+            const text = root.textContent || "";
+            expect(text).toContain("默认下载目录");
+            expect(text).toContain("设置 → 云盘 → 演员文件夹匹配");
+            expect(text).toContain("手动选择");
+            expect(text).not.toContain("未找到匹配的演员目录");
+            expect(root.querySelector('[data-route-section="actor"] .jhs-115-ar__banner.is-error')).not.toBeNull();
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+
+        // empty + pathUnverified: warning banner, no neutral empty fallback
+        {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: { status: "empty", strong: false, candidates: [], pathUnverified: true },
+            });
+            const root = queryRoot();
+            const text = root.textContent || "";
+            expect(text).toContain("未能核验");
+            expect(text).toContain("手动选择");
+            expect(text).not.toContain("未找到匹配的演员目录");
+            expect(root.querySelector('[data-route-section="actor"] .jhs-115-ar__banner.is-warning')).not.toBeNull();
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+
+        // filteredOut.total > 0: numeric count only, never leaks folder names or paths
+        {
+            const secretWorkName = "三上悠亜-SSIS-001-C-私密标题";
+            const secretPath = "/云下载/私密子目录";
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: {
+                    status: "empty",
+                    strong: false,
+                    candidates: [],
+                    filteredOut: /** @type {any} */ ({
+                        selfOrExcluded: 1,
+                        codeFolder: 2,
+                        downloadFolder: 1,
+                        unverified: 0,
+                        total: 4,
+                        sampleName: secretWorkName,
+                        samplePath: secretPath,
+                    }),
+                },
+            });
+            const text = queryRoot().textContent || "";
+            expect(text).toContain("已自动拦截 4 条");
+            expect(text).not.toContain(secretWorkName);
+            expect(text).not.toContain(secretPath);
+            /** @type {HTMLButtonElement} */ (queryRoot().querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+
+        // combined: matched + pathUnverified + filteredOut keeps candidates clickable and displays both banners
+        {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: {
+                    status: "matched",
+                    strong: true,
+                    matchedActor: "三上悠亜",
+                    pathUnverified: true,
+                    filteredOut: { selfOrExcluded: 0, codeFolder: 2, downloadFolder: 0, unverified: 1, total: 3 },
+                    candidates: [{ folderId: "501", name: "三上悠亜", path: "/演员/三上悠亜", score: 100, strong: true }],
+                },
+            });
+            const root = queryRoot();
+            const text = root.textContent || "";
+            expect(text).toContain("未能核验");
+            expect(text).toContain("已自动拦截 3 条");
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__candidate")).click();
+            expect(await promise).toMatchObject({ action: "actor", folderId: "501" });
+        }
+
+        // plain empty without pathUnverified or filteredOut stays neutral with zero warning/error banners
+        {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: { status: "empty", strong: false, candidates: [] },
+            });
+            const root = queryRoot();
+            expect(root.textContent).toContain("未找到匹配的演员目录");
+            expect(root.querySelector('[data-route-section="actor"] .jhs-115-ar__banner.is-warning')).toBeNull();
+            expect(root.querySelector('[data-route-section="actor"] .jhs-115-ar__banner.is-error')).toBeNull();
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+    });
+
+    it("suppresses candidates and weak hints, overrides truncated/pathUnverified on root-invalid, and rejects non-integer filteredOut.total", async () => {
+        // root-invalid + candidates (weak & strong): no clickable candidates, no weak-match hint
+        for (const strong of [false, true]) {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: {
+                    status: "root-invalid",
+                    strong,
+                    candidates: [{ folderId: "501", name: "三上悠亜", path: "/云下载/三上悠亜", score: strong ? 100 : 70, strong }],
+                },
+            });
+            const root = queryRoot();
+            expect(root.querySelector('[data-route-section="actor"] .jhs-115-ar__banner.is-error')?.textContent || "").toContain("默认下载目录");
+            expect(root.querySelectorAll(".jhs-115-ar__candidate")).toHaveLength(0);
+            expect(root.textContent || "").not.toContain("弱匹配，建议核对");
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+
+        // root-invalid + truncated: keeps root-invalid error banner instead of letting truncated swallow it
+        {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: { status: "root-invalid", truncated: true, candidates: [] },
+            });
+            const root = queryRoot();
+            const errText = root.querySelector('[data-route-section="actor"] .jhs-115-ar__banner.is-error')?.textContent || "";
+            expect(errText).toContain("默认下载目录");
+            expect(errText).toContain("设置 → 云盘 → 演员文件夹匹配");
+            expect(root.textContent || "").not.toContain("根目录未确认扫全，请手动选择");
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+
+        // root-invalid + pathUnverified: does not stack pathUnverified warning text
+        {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: { status: "root-invalid", pathUnverified: true, filteredOut: { total: 2 }, candidates: [] },
+            });
+            const root = queryRoot();
+            const text = root.textContent || "";
+            expect(text).toContain("默认下载目录");
+            expect(text).toContain("已自动拦截 2 条");
+            expect(text).not.toContain("未能核验");
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+
+        // filteredOut.total negative boundaries: must ignore non-positive / non-integer / non-number values
+        const invalidTotals = [0, -1, Number.NaN, 0.5, 1.9, "3", "2.9", true, [3]];
+        for (const total of invalidTotals) {
+            const harness = createDialogHarness(document);
+            const promise = open115ActorRouteDialog({
+                document,
+                dialog: harness.dialog,
+                ui: harness.ui,
+                matchResult: {
+                    status: "empty",
+                    strong: false,
+                    candidates: [],
+                    filteredOut: /** @type {any} */ ({ total }),
+                },
+            });
+            const root = queryRoot();
+            expect(root.textContent || "", `total=${String(total)}`).not.toContain("已自动拦截");
+            /** @type {HTMLButtonElement} */ (root.querySelector(".jhs-115-ar__cancel")).click();
+            await promise;
+        }
+    });
 });

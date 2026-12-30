@@ -2529,6 +2529,137 @@ describe("actor routing and offline organize safeguards", () => {
         expect(h.offline.submitWithIntegration).not.toHaveBeenCalled();
     });
 
+    it("blocks silent custom fallback and opens actor route dialog when autoSelect encounters root-invalid or pathUnverified", async () => {
+        const makeCustomOffline = () => ({
+            ensureFolderPath: vi.fn(async (_id, dirPath) => ({
+                exists: dirPath === "自定目录/精选",
+                folderId: dirPath === "自定目录/精选" ? "666010" : "",
+                path: `/${dirPath}`,
+            })),
+        });
+
+        const blockedCases = [
+            {
+                name: "root-invalid with custom first",
+                order: "custom,actor,manual",
+                matchResult: { status: "root-invalid", strong: false, matchedActor: "", candidates: [] },
+                expectedText: "默认下载目录",
+            },
+            {
+                name: "root-invalid with actor first",
+                order: "actor,manual,custom",
+                matchResult: { status: "root-invalid", strong: false, matchedActor: "", candidates: [] },
+                expectedText: "设置 → 云盘 → 演员文件夹匹配",
+            },
+            {
+                name: "empty + pathUnverified with custom first",
+                order: "custom,actor,manual",
+                matchResult: { status: "empty", strong: false, matchedActor: "", candidates: [], pathUnverified: true },
+                expectedText: "未能核验",
+            },
+            {
+                name: "matched + strong + pathUnverified with actor first",
+                order: "actor,manual,custom",
+                matchResult: {
+                    status: "matched",
+                    strong: true,
+                    matchedActor: "三上悠亜",
+                    pathUnverified: true,
+                    candidates: [{ folderId: "777010", name: "三上悠亜", path: "/演员/三上悠亜", score: 100, strong: true }],
+                },
+                expectedText: "未能核验",
+            },
+        ];
+
+        for (const testCase of blockedCases) {
+            const h = createHarness({
+                settings: {
+                    enable115ActorFolderMatch: true,
+                    enable115ActorAutoSelect: true,
+                    oneOneFiveActorOrder: testCase.order,
+                    oneOneFiveActorCustomDir: "/自定目录/精选",
+                },
+                actorFolders: { matchActors: vi.fn(async () => testCase.matchResult) },
+                offline: makeCustomOffline(),
+            });
+            let capturedText = "";
+            const dialogMock = createInteractiveDialog(h.dom, ({ rootEl }) => {
+                capturedText = rootEl.textContent || "";
+                queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__cancel")?.click());
+            });
+            h.controller.dialog = dialogMock;
+            await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+            expect(dialogMock.open, testCase.name).toHaveBeenCalledOnce();
+            expect(capturedText, testCase.name).toContain(testCase.expectedText);
+            expect(h.offline.submitWithIntegration, testCase.name).not.toHaveBeenCalled();
+        }
+
+        // Control: plain empty without pathUnverified under custom-first still auto-selects custom
+        {
+            const h = createHarness({
+                settings: {
+                    enable115ActorFolderMatch: true,
+                    enable115ActorAutoSelect: true,
+                    oneOneFiveActorOrder: "custom,actor,manual",
+                    oneOneFiveActorCustomDir: "/自定目录/精选",
+                },
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({ status: "empty", strong: false, matchedActor: "", candidates: [] })),
+                },
+                offline: makeCustomOffline(),
+            });
+            const dialog = { open: vi.fn(() => 1), close: vi.fn() };
+            h.controller.dialog = dialog;
+            await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+            expect(dialog.open).not.toHaveBeenCalled();
+            expect(h.offline.submitWithIntegration).toHaveBeenCalledWith(
+                "one115",
+                MAGNET_SSIS,
+                expect.objectContaining({ folderId: "666010" }),
+            );
+        }
+    });
+
+    it("filters out ${actor}-${code}${suffix}-${title} work folder via real OneOneFiveActorFolderService and shows numeric filteredOut count in route dialog", async () => {
+        const { OneOneFiveActorFolderService } = await import("../src/services/one-one-five-actor-folder-service.js");
+        const workFolderName = "三上悠亜-SSIS-001-C-示例标题";
+        const actorFolders = new OneOneFiveActorFolderService({
+            offline: {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "10086" })),
+                searchFolders: vi.fn(async () => ({
+                    items: [{ folderId: "902", parentFolderId: "0", name: workFolderName }],
+                    hasMore: false,
+                })),
+                ensureFolderPath: vi.fn(async () => ({ exists: false, folderId: "", path: "" })),
+                listDirectory: vi.fn(async (_id, cid) => (
+                    String(cid) === "5193736"
+                        ? { path: "/默认下载", breadcrumbs: [{ folderId: "5193736", name: "默认下载" }] }
+                        : { path: `/演员/${workFolderName}`, breadcrumbs: [{ folderId: String(cid), name: workFolderName }] }
+                )),
+            },
+        });
+        const h = createHarness({
+            settings: {
+                enable115ActorFolderMatch: true,
+                enable115ActorAutoSelect: true,
+                oneOneFiveActorOrder: "actor,manual,custom",
+                oneOneFiveOfflineFolderId: "",
+            },
+            actorFolders,
+        });
+        let capturedText = "";
+        const dialogMock = createInteractiveDialog(h.dom, ({ rootEl }) => {
+            capturedText = rootEl.textContent || "";
+            queueMicrotask(() => rootEl.querySelector(".jhs-115-ar__cancel")?.click());
+        });
+        h.controller.dialog = dialogMock;
+        await h.controller.submitResource({}, MAGNET_SSIS, h.button);
+        expect(dialogMock.open).toHaveBeenCalledOnce();
+        expect(capturedText).toContain("已自动拦截 1 条");
+        expect(capturedText).not.toContain(workFolderName);
+        expect(h.offline.submitWithIntegration).not.toHaveBeenCalled();
+    });
+
     it.each([
         "AUTH_REQUIRED",
         "LOGIN_REQUIRED",

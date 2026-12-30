@@ -17,8 +17,15 @@ const KNOWN_OFFLINE_CODES = new Set([
 ]);
 const ACTOR_STRONG_SCORE = 88;
 const TRUNCATED_BANNER_TEXT = "根目录未确认扫全，请手动选择";
+const ROOT_INVALID_BANNER_TEXT = "演员根目录位于默认下载目录或其子目录，已拒绝匹配。请前往主站「设置 → 云盘 → 演员文件夹匹配」修改根路径，或在当前弹窗手动选择目标目录。";
+const PATH_UNVERIFIED_BANNER_TEXT = "演员目录路径或祖先关系未能核验，已阻止未核验候选自动命中。请人工核对、重试或手动选择目标目录。";
 const WEAK_MATCH_HINT_TEXT = "弱匹配，建议核对";
 const CUSTOM_MISSING_HINT_TEXT = "目标目录尚未创建，未开启自动整理时将回退默认目录";
+
+/** @param {number} total @returns {string} */
+function formatFilteredOutBannerText(total) {
+    return `已自动拦截 ${total} 条指向自身、子孙、作品目录、默认下载目录或未核验的候选。`;
+}
 
 export const ONE115_ACTOR_ROUTE_DIALOG_STYLES = `
 .jhs-115-actor-route {
@@ -243,6 +250,8 @@ export const ONE115_ACTOR_ROUTE_DIALOG_STYLES = `
  *   candidates?: readonly ActorRouteCandidateInput[],
  *   errorCode?: string,
  *   error?: unknown,
+ *   filteredOut?: { selfOrExcluded?: number, codeFolder?: number, downloadFolder?: number, unverified?: number, total?: number } | null,
+ *   pathUnverified?: boolean,
  * }} ActorRouteMatchResultInput
  */
 /**
@@ -472,14 +481,24 @@ export function open115ActorRouteDialog({
             section.append(heading);
 
             const status = typeof matchResult?.status === "string" ? matchResult.status : "";
+            const isRootInvalid = status === "root-invalid";
             const isTruncated = status === "truncated" || matchResult?.truncated === true;
+            const isPathUnverified = !isRootInvalid && matchResult?.pathUnverified === true;
+            const rawFilteredTotal = matchResult?.filteredOut?.total;
+            const filteredTotal = typeof rawFilteredTotal === "number" && Number.isInteger(rawFilteredTotal) && rawFilteredTotal > 0
+                ? rawFilteredTotal
+                : 0;
             const candidates = Array.isArray(matchResult?.candidates) ? matchResult.candidates : [];
-            const validCandidates = candidates.filter(
-                (candidate) => candidate && typeof candidate === "object" && Boolean(toSafeString(candidate.folderId)),
-            );
+            const validCandidates = isRootInvalid
+                ? []
+                : candidates.filter(
+                    (candidate) => candidate && typeof candidate === "object" && Boolean(toSafeString(candidate.folderId)),
+                );
             const defaultActorName = toSafeString(matchResult?.matchedActor);
 
-            if (isTruncated) {
+            if (isRootInvalid) {
+                section.append(createBanner(ROOT_INVALID_BANNER_TEXT, "error"));
+            } else if (isTruncated) {
                 section.append(createBanner(TRUNCATED_BANNER_TEXT, "warning"));
             } else if (status === "root-missing") {
                 section.append(createBanner("演员根目录不存在（不会自动创建文件夹），请手动选择目录或跳过匹配。", "warning"));
@@ -488,10 +507,17 @@ export function open115ActorRouteDialog({
             } else if (status === "error") {
                 const safeErrorCode = toSafeString(matchResult?.errorCode) || toSafeString(matchResult?.error);
                 section.append(createBanner(formatSafeError(safeErrorCode, "演员目录检索失败，请手动选择目录或跳过匹配。"), "error"));
-            } else if (!validCandidates.length && status === "empty") {
+            } else if (!validCandidates.length && !isPathUnverified && status === "empty") {
                 section.append(createBanner("未找到匹配的演员目录，可手动选择或跳过匹配。", "neutral"));
-            } else if (!validCandidates.length) {
+            } else if (!validCandidates.length && !isPathUnverified) {
                 section.append(createBanner("暂无演员候选目录。", "neutral"));
+            }
+
+            if (isPathUnverified) {
+                section.append(createBanner(PATH_UNVERIFIED_BANNER_TEXT, "warning"));
+            }
+            if (filteredTotal > 0) {
+                section.append(createBanner(formatFilteredOutBannerText(filteredTotal), "warning"));
             }
 
             const isWeakSelection = matchResult?.strong === false
