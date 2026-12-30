@@ -3035,7 +3035,7 @@ describe("template-organize-dialog: 同番号建夹复用、大目录查重、�
             createFolder: vi.fn(async (integrationId, name, pid) => {
                 void integrationId;
                 void name;
-                const folderId = `cf-${pid}-${createdIds.length + 1}`;
+                const folderId = `${pid}00${createdIds.length + 1}`;
                 createdIds.push(folderId);
                 dirs[folderId] = [];
                 return { folderId };
@@ -3060,7 +3060,7 @@ describe("template-organize-dialog: 同番号建夹复用、大目录查重、�
         expect(firstRun.succeeded).toHaveLength(2);
         expect(firstRun.failed).toHaveLength(1);
         expect(searchKeys).toEqual(["10:ISO-001", "20:iso-001"]);
-        expect(createdIds).toEqual(["cf-10-1", "cf-20-2"]);
+        expect(createdIds).toEqual(["10001", "20002"]);
 
         const retryBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector("[data-jhs-org-retry]"));
         expect(retryBtn?.hidden).toBe(false);
@@ -3068,7 +3068,7 @@ describe("template-organize-dialog: 同番号建夹复用、大目录查重、�
         await flushMicrotasks();
 
         expect(searchKeys).toEqual(["10:ISO-001", "20:iso-001", "20:iso-001"]);
-        expect(createdIds).toEqual(["cf-10-1", "cf-20-2", "cf-20-3"]);
+        expect(createdIds).toEqual(["10001", "20002", "20003"]);
         expect(retryBtn?.hidden).toBe(true);
     });
 
