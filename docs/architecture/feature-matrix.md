@@ -69,6 +69,6 @@ JavDB 页面先按路径及该页面自己的参数识别语义（`src/core/site
 | 115.com List | `all` | Vitest + real-origin Edge/Chromium fixture | 现代 SPA 与经典版 DOM 及跨源桥可能变化 |
 | Compact / landscape | profile-driven | Edge/Chromium fixture viewport matrix | 设备字体和浏览器 UI 可能不同 |
 
-`magnet-dialog` 通过 `magnet.open` 命令按需提供磁力聚合弹窗。`one115-manual-offline` 通过 `offline.manual15` 命令按需提供统一手动离线与目录选择器入口。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由提供 115 匹配、筛选条与匹配选择器。`one115-web` 在 `115.com` 站内自动激活，提供顶栏同步设置、信息卡（含复用的 `translation` 标题翻译服务，强制仅 Google `gm-xhr` 通道）、演员头像、悬浮预览、行内播放、右键工作流及整理归档；`subtitle-workspace` 在 `115.com` 通过跨源只读设置上下文打开字幕工作区。
+`magnet-dialog` 通过 `magnet.open` 命令按需提供磁力聚合弹窗。`one115-manual-offline` 通过 `offline.manual115` 命令按需提供统一手动离线与目录选择器入口。`one-one-five` 在 `list`、`detail`、`owned-detail` 路由提供 115 匹配、筛选条与匹配选择器。`one115-web` 在 `115.com` 站内自动激活，提供顶栏同步设置、信息卡（含复用的 `translation` 标题翻译服务，强制仅 Google `gm-xhr` 通道）、演员头像、悬浮预览、行内播放、右键工作流及整理归档；`subtitle-workspace` 在 `115.com` 通过跨源只读设置上下文打开字幕工作区。
 
 性能与请求预算由 `performance-budget.json` 管理（包体软阈值 `4 MB` / 硬阈值 `5 MB`，由 `scripts/release-invariants.mjs` 校验），模块边界由 `npm run check:architecture` 校验。自动检查使用同一个独立 Dev 产物。正式发布验收另行记录登录实站结果和正式构建产物。
