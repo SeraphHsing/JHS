@@ -3,10 +3,16 @@
 import { defineFeature } from "../../contracts/manifests.js";
 import { PORT, REGISTRY, SERVICE } from "../../contracts/tokens.js";
 import { openOwnedDialog } from "../../core/dialog-shell.js";
+import { isAbortError } from "../../core/jhs-error.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { createObjectUrlPool } from "../../core/object-url-pool.js";
 import { redactSensitiveXmlTags } from "../../core/one-one-five-diagnostic-redact.js";
-import { extractLocal115Code } from "../../core/one-one-five-organize-rules.js";
+import { isAlreadyChineseTitle, templateUses115Variable } from "../../core/one-one-five-file-identity.js";
+import {
+    extractLocal115Code,
+    extractUniqueParentFolderCode,
+    isPureNumericDiscPart,
+} from "../../core/one-one-five-organize-rules.js";
 import { classifyOne15Frame } from "../../core/site-context.js";
 import { open115FolderPicker } from "../../ui/detail/one115-folder-picker.js";
 import {
@@ -31,16 +37,45 @@ import {
 import {
     buildRenameComparePlan,
     copyRenameCompareText,
+    createRenameCompareDialogController,
     executeRenamePlan,
     exportRenameCompareTxt,
-    renderRenameCompareDialogContent,
 } from "./rename-compare-dialog.js";
 import { open115SmartActorArchiveDialog } from "./smart-actor-archive-dialog.js";
 import { ONE115_WEB_STYLE_ID, ONE115_WEB_STYLES } from "./styles.js";
 import { open115TemplateOrganizeDialog } from "./template-organize-dialog.js";
 
+/** @typedef {import("./rename-compare-dialog.js").NoticeItem} NoticeItem */
+/** @typedef {import("./rename-compare-dialog.js").RenameComparePlan} RenameComparePlan */
+/** @typedef {import("./rename-compare-dialog.js").FetchMetaResult} FetchMetaResult */
+
 const POTPLAYER_CLIPBOARD_URI = "potplayer:///clipboard";
 const FC2_CODE_PATTERN = /^FC2[-_\s]*PPV[-_\s]*(\d+)$/i;
+const META_FETCH_CONCURRENCY = 2;
+const TRANSLATE_CONCURRENCY = 2;
+const METADATA_TEMPLATE_VARS = ["title", "titlezh", "actor", "actors", "maker", "series", "date", "year"];
+
+/**
+ * Bounded concurrency runner stopping dispatch immediately once shouldStop() becomes true.
+ * @template T
+ * @param {readonly T[]} list
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<void>} worker
+ * @param {() => boolean} shouldStop
+ */
+async function runBoundedConcurrent(list, limit, worker, shouldStop) {
+    let nextIndex = 0;
+    const count = Math.min(Math.max(1, limit), list.length);
+    const runners = Array.from({ length: count }, async () => {
+        while (!shouldStop()) {
+            const current = nextIndex;
+            if (current >= list.length) return;
+            nextIndex += 1;
+            await worker(list[current], current);
+        }
+    });
+    await Promise.all(runners);
+}
 
 /** @param {any} integrations @param {string} id @param {any} logger */
 function tryGetAdapter(integrations, id, logger) {
@@ -397,6 +432,7 @@ export default defineFeature({
         SERVICE.clipboard,
         SERVICE.screenshot,
         SERVICE.clog,
+        SERVICE.translation,
         REGISTRY.integration,
     ],
     contributes: [],
@@ -413,6 +449,7 @@ export default defineFeature({
         const clipboard = deps[SERVICE.clipboard];
         const screenshotService = deps[SERVICE.screenshot];
         const logger = deps[SERVICE.clog];
+        const translationService = deps[SERVICE.translation] ?? null;
         const integrations = deps[REGISTRY.integration];
         const scope = runtime.scope;
         const doc = hostAdapter?.document ?? globalThis.document;
@@ -573,16 +610,289 @@ export default defineFeature({
                     return;
                 }
                 if (actionId === "rename") {
-                    const plan = buildRenameComparePlan(items, {
-                        template: String(merged.oneOneFiveRenameTemplate || "${code}${suffix}"),
-                    });
+                    const bridgeSnap = settingsBridge.read();
+                    const rawTemplate = String(bridgeSnap?.projection?.oneOneFiveRenameTemplate ?? "");
+                    const bridgeReadonlyLocked = Boolean(bridgeSnap?.readonlyLocked);
+                    const bridgeNeverSynced = !bridgeReadonlyLocked && bridgeSnap.epoch === 0 && bridgeSnap.seq === 0;
+                    const metaCacheReadonlyLocked = Boolean(metaLoader.readPublicCacheSnapshot?.()?.readonlyLocked);
+                    const effectiveTemplate = rawTemplate.trim() || "${code}${suffix}";
+                    const usedMetaVars = METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(effectiveTemplate, v));
                     const dialogScope = new LifecycleScope("one115-web:rename-compare");
-                    const content = renderRenameCompareDialogContent({
+
+                    /** @type {Record<string, string[]>} */
+                    const siblingNamesByFolderId = {};
+                    const selectedKeys = new Set(rows.map((r) => String(r?.fileId || r?.folderCid || r?.key || "")).filter(Boolean));
+                    /** @type {string[]} */
+                    const existingNames = [];
+                    for (const row of hostAdapter.listVisibleRows?.() ?? []) {
+                        if (!row || !row.name) continue;
+                        const pid = String(row.parentFolderId ?? "");
+                        if (!row.isFolder) {
+                            if (!siblingNamesByFolderId[pid]) siblingNamesByFolderId[pid] = [];
+                            siblingNamesByFolderId[pid].push(String(row.name));
+                        }
+                        const rKey = String(row.fileId || row.folderCid || row.key || "");
+                        if (pid === String(currentCid) && !selectedKeys.has(rKey)) existingNames.push(String(row.name));
+                    }
+
+                    const needsParentFolderCode = Boolean(currentCid && currentCid !== "0")
+                        && items.some((it) => !it?.isFolder && !extractLocal115Code(it?.name ?? "") && Boolean(isPureNumericDiscPart(it?.name ?? "")));
+                    let parentFolderName = "";
+                    /** @type {"skipped" | "ok" | "empty" | "failed"} */
+                    let parentFolderLookupStatus = "skipped";
+                    if (needsParentFolderCode) {
+                        if (typeof offlineApi?.listDirectory !== "function") {
+                            parentFolderLookupStatus = "failed";
+                        } else {
+                            try {
+                                const dirRes = await offlineApi.listDirectory("one115", currentCid, { offset: 0, limit: 1, scope: dialogScope });
+                                if (dialogScope.signal.aborted) { dialogScope.dispose(); return; }
+                                const tail = Array.isArray(dirRes?.breadcrumbs) ? dirRes.breadcrumbs.at(-1) : null;
+                                const resolvedName = String(tail?.name ?? "").trim();
+                                if (resolvedName) {
+                                    parentFolderName = resolvedName;
+                                    parentFolderLookupStatus = "ok";
+                                } else {
+                                    parentFolderLookupStatus = "empty";
+                                }
+                            } catch (err) {
+                                if (isAbortError(err) || dialogScope.signal.aborted) { dialogScope.dispose(); return; }
+                                parentFolderLookupStatus = "failed";
+                            }
+                        }
+                    }
+
+                    /** @type {Record<string, Record<string, any>>} */
+                    const metaByCode = {};
+                    if (usedMetaVars.length > 0) {
+                        const seenCodes = new Set();
+                        for (const item of items) {
+                            const code = extractLocal115Code(item?.name ?? "");
+                            if (!code || seenCodes.has(code)) continue;
+                            seenCodes.add(code);
+                            const peeked = metaLoader.peekMetadata(code);
+                            if (peeked?.status === "ok" && peeked.meta) metaByCode[code] = peeked.meta;
+                        }
+                        if (parentFolderName) {
+                            const parentCode = extractUniqueParentFolderCode(parentFolderName);
+                            if (parentCode && !seenCodes.has(parentCode)) {
+                                seenCodes.add(parentCode);
+                                const peekedParent = metaLoader.peekMetadata(parentCode);
+                                if (peekedParent?.status === "ok" && peekedParent.meta) metaByCode[parentCode] = peekedParent.meta;
+                            }
+                        }
+                    }
+
+                    /**
+                     * @param {NoticeItem | null} [metaNotice]
+                     * @param {NoticeItem | null} [translationNotice]
+                     * @param {string} [autoBusyText]
+                     */
+                    const buildPlan = (metaNotice = null, translationNotice = null, autoBusyText = "") =>
+                        buildRenameComparePlan(items, {
+                            template: rawTemplate,
+                            metaByCode,
+                            existingNames,
+                            siblingNamesByFolderId,
+                            parentFolderName,
+                            parentFolderLookupStatus,
+                            templateMeta: {
+                                rawTemplate,
+                                bridgeReadonlyLocked,
+                                bridgeNeverSynced,
+                                metaCacheReadonlyLocked,
+                                fetchStatusNotice: metaNotice,
+                                translationStatusNotice: translationNotice,
+                                autoBusyText,
+                            },
+                        });
+
+                    const initialPlan = buildPlan(null, null, "");
+                    let latestPlan = initialPlan;
+
+                    /** @param {{ onProgress?: (text: string) => void }} [context] @returns {Promise<FetchMetaResult>} */
+                    const onFetchMeta = async ({ onProgress } = {}) => {
+                        const pendingMetaCodes = [...latestPlan.fetchableMissingCodes];
+                        let metaFetchedCount = 0;
+                        let metaNotFoundCount = 0;
+                        let metaFailedCount = 0;
+                        /** @type {"rate_limited" | "error" | "aborted" | undefined} */
+                        let metaStoppedReason = undefined;
+                        let aborted = false;
+
+                        if (pendingMetaCodes.length > 0) {
+                            onProgress?.("正在自动拉取元数据…");
+                            await runBoundedConcurrent(
+                                pendingMetaCodes,
+                                META_FETCH_CONCURRENCY,
+                                async (code) => {
+                                    if (aborted || dialogScope.signal.aborted) return;
+                                    try {
+                                        const res = await metaLoader.loadMetadata(code, { scope: dialogScope });
+                                        if (dialogScope.signal.aborted) { aborted = true; return; }
+                                        if (res.status === "rate_limited" || res.reason === "CIRCUIT_OPEN") {
+                                            metaStoppedReason = "rate_limited";
+                                            return;
+                                        }
+                                        if (res.status === "error") { metaFailedCount += 1; return; }
+                                        if (res.status === "not_found") { metaNotFoundCount += 1; return; }
+                                        if (res.status === "ok" && res.meta) { metaByCode[code] = res.meta; metaFetchedCount += 1; }
+                                    } catch (err) {
+                                        if (isAbortError(err) || dialogScope.signal.aborted) { aborted = true; return; }
+                                        metaFailedCount += 1;
+                                    }
+                                },
+                                () => aborted || dialogScope.signal.aborted || metaStoppedReason === "rate_limited",
+                            );
+                            if (aborted || dialogScope.signal.aborted) return { plan: latestPlan, stoppedReason: "aborted" };
+                        }
+
+                        const metaRemaining = Math.max(0, pendingMetaCodes.length - (metaFetchedCount + metaNotFoundCount + metaFailedCount));
+                        /** @type {NoticeItem | null} */
+                        let metaNotice = null;
+                        if (metaStoppedReason === "rate_limited") {
+                            metaNotice = {
+                                level: "warning",
+                                code: "fetch-rate-limited",
+                                text: `元数据触发公共源限流/冷却（未写入负缓存），已暂停剩余拉取（已补全 ${metaFetchedCount} 项，未收录 ${metaNotFoundCount} 项，剩余 ${metaRemaining} 项待重试）。请稍后点击「重新拉取 / 重试补全」。`,
+                            };
+                        } else if (metaFailedCount > 0) {
+                            metaStoppedReason = "error";
+                            metaNotice = {
+                                level: "warning",
+                                code: "fetch-partial-error",
+                                text: `有 ${metaFailedCount} 项元数据请求失败/超时（未写入负缓存），已补全 ${metaFetchedCount} 项（另有 ${metaNotFoundCount} 项未收录）。请检查网络后点击「重新拉取 / 重试补全」。`,
+                            };
+                        } else if (metaNotFoundCount > 0) {
+                            metaNotice = {
+                                level: "info",
+                                code: "fetch-not-found",
+                                text: `已向公共源查询 ${pendingMetaCodes.length} 项：成功补全 ${metaFetchedCount} 项，${metaNotFoundCount} 项公共源未收录（已写入 5 分钟未命中缓存）。未收录项可核对番号或在主站手动补录后重试。`,
+                            };
+                        }
+
+                        const midPlan = buildPlan(metaNotice, null, "");
+                        let txCachedCount = 0;
+                        let txFetchedCount = 0;
+                        let txFailedCount = 0;
+                        /** @type {"rate_limited" | "error" | "aborted" | undefined} */
+                        let txStoppedReason = undefined;
+                        /** @type {NoticeItem | null} */
+                        let translationNotice = null;
+
+                        if (midPlan.usesTitleZh && midPlan.translatableMissingCodes.length > 0) {
+                            const txTargets = midPlan.translatableMissingCodes
+                                .map((code) => ({ code, title: String(metaByCode[code]?.title ?? "").trim() }))
+                                .filter((item) => item.title && !isAlreadyChineseTitle(item.title));
+                            /** @type {Array<{ code: string, title: string }>} */
+                            const toTranslate = [];
+                            for (const item of txTargets) {
+                                if (dialogScope.signal.aborted) return { plan: latestPlan, stoppedReason: "aborted" };
+                                let cached = "";
+                                try {
+                                    cached = String(await translationService?.peekCached?.(item.title, {
+                                        sourceLanguage: "ja",
+                                        targetLanguage: "zh-CN",
+                                        cacheAlias: item.code,
+                                        scope: dialogScope,
+                                    }) ?? "").trim();
+                                } catch (err) {
+                                    if (isAbortError(err) || dialogScope.signal.aborted) {
+                                        return { plan: latestPlan, stoppedReason: "aborted" };
+                                    }
+                                    logger?.debug?.("[one115-web] translation peekCached failed", err);
+                                }
+                                if (dialogScope.signal.aborted) return { plan: latestPlan, stoppedReason: "aborted" };
+                                if (cached) {
+                                    metaByCode[item.code] = { ...metaByCode[item.code], titleZh: cached };
+                                    txCachedCount += 1;
+                                } else {
+                                    toTranslate.push(item);
+                                }
+                            }
+                            if (toTranslate.length > 0) {
+                                const canAutoTranslate = Boolean(
+                                    translationService
+                                    && translationService.googleOnly === true
+                                    && typeof translationService.translate === "function",
+                                );
+                                if (!canAutoTranslate) {
+                                    translationNotice = {
+                                        level: "warning",
+                                        code: "translation-channel-unavailable",
+                                        text: "中文标题自动翻译通道尚未就绪（需先完成 115 站内安全 Google 翻译通道接入），当前仅使用本地已有译文或回退原标题。",
+                                    };
+                                } else {
+                                    onProgress?.("正在自动翻译中文标题…");
+                                    await runBoundedConcurrent(
+                                        toTranslate,
+                                        TRANSLATE_CONCURRENCY,
+                                        async (item) => {
+                                            if (aborted || dialogScope.signal.aborted) return;
+                                            try {
+                                                const translated = await translationService.translate(item.title, {
+                                                    sourceLanguage: "ja",
+                                                    targetLanguage: "zh-CN",
+                                                    cacheAlias: item.code,
+                                                    scope: dialogScope,
+                                                    automatic: true,
+                                                });
+                                                if (dialogScope.signal.aborted) { aborted = true; return; }
+                                                if (translated) {
+                                                    metaByCode[item.code] = { ...metaByCode[item.code], titleZh: translated };
+                                                    txFetchedCount += 1;
+                                                }
+                                            } catch (err) {
+                                                if (isAbortError(err) || dialogScope.signal.aborted) { aborted = true; return; }
+                                                const errCode = String(/** @type {any} */ (err)?.code ?? "");
+                                                if (errCode === "RATE_LIMITED" || errCode === "CIRCUIT_OPEN") {
+                                                    txStoppedReason = "rate_limited";
+                                                    return;
+                                                }
+                                                txFailedCount += 1;
+                                            }
+                                        },
+                                        () => aborted || dialogScope.signal.aborted || txStoppedReason === "rate_limited",
+                                    );
+                                    if (aborted || dialogScope.signal.aborted) return { plan: latestPlan, stoppedReason: "aborted" };
+                                    const txRemaining = Math.max(0, toTranslate.length - (txFetchedCount + txFailedCount));
+                                    if (txStoppedReason === "rate_limited") {
+                                        translationNotice = {
+                                            level: "warning",
+                                            code: "translation-rate-limited",
+                                            text: `中文标题翻译触发限流/冷却，已暂停剩余翻译（缓存命中 ${txCachedCount} 项，新翻译 ${txFetchedCount} 项，剩余 ${txRemaining} 项暂用原标题回退）。请稍后重试。`,
+                                        };
+                                    } else if (txFailedCount > 0) {
+                                        txStoppedReason = "error";
+                                        translationNotice = {
+                                            level: "warning",
+                                            code: "translation-partial-error",
+                                            text: `有 ${txFailedCount} 项中文标题翻译失败，已暂用原标题回退（缓存命中 ${txCachedCount} 项，新翻译 ${txFetchedCount} 项）。请稍后点击「重新拉取 / 重试补全」。`,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+
+                        const nextPlan = buildPlan(metaNotice, translationNotice, "");
+                        latestPlan = nextPlan;
+                        const summaryParts = [];
+                        if (metaNotice) summaryParts.push(metaNotice.text);
+                        else if (metaFetchedCount > 0) summaryParts.push(`已补全 ${metaFetchedCount} 项元数据`);
+                        if (translationNotice) summaryParts.push(translationNotice.text);
+                        else if (txCachedCount > 0 || txFetchedCount > 0) summaryParts.push(`中文标题已复用缓存 ${txCachedCount} 项、新翻译 ${txFetchedCount} 项`);
+                        const summaryText = summaryParts.length > 0 ? summaryParts.join(" ") : "预览已刷新。";
+                        return { plan: nextPlan, summaryText, stoppedReason: metaStoppedReason || txStoppedReason };
+                    };
+
+                    const controller = createRenameCompareDialogController({
                         document: doc,
-                        entries: plan.entries,
+                        plan: initialPlan,
+                        scope: dialogScope,
                         styles: safeStyles,
-                        onCopy: (entries) => copyRenameCompareText(entries, { clipboard: win?.navigator?.clipboard }),
-                        onExport: (entries) => exportRenameCompareTxt(entries, { document: doc }),
+                        autoFetchOnOpen: true,
+                        onCopy: (selectedEntries) => copyRenameCompareText(selectedEntries, { clipboard: win?.navigator?.clipboard }),
+                        onExport: (selectedEntries) => exportRenameCompareTxt(selectedEntries, { document: doc }),
                         onConfirm: async (selected) => {
                             const result = await executeRenamePlan({
                                 entries: selected,
@@ -594,23 +904,27 @@ export default defineFeature({
                             notifyMessage(`重命名完成：成功 ${result.succeeded.length} 项，失败 ${result.failed.length} 项`, result.failed.length ? "warning" : "success");
                         },
                         onCancel: () => { dialogScope.dispose(); },
+                        onFetchMeta,
                     });
                     if (doc.body) {
-                        content.style.display = "none";
-                        doc.body.append(content);
+                        controller.root.style.display = "none";
+                        doc.body.append(controller.root);
                     }
                     const layerId = openOwnedDialog(guardDialogCloseId(dialog), dialogScope, {
                         title: "规范改名对比",
                         type: 1,
-                        content: safeJquery ? safeJquery(content) : content,
-                        root: content,
+                        content: safeJquery ? safeJquery(controller.root) : controller.root,
+                        root: controller.root,
                         ui: { size: "md" },
-                        success: () => { content.style.display = ""; },
-                        end: () => { content.remove(); },
+                        success: () => {
+                            controller.root.style.display = "";
+                            void controller.triggerAutoFetch();
+                        },
+                        end: () => { controller.root.remove(); },
                     });
                     if (layerId == null) {
                         dialogScope.dispose();
-                        content.remove();
+                        controller.root.remove();
                     }
                     return;
                 }
