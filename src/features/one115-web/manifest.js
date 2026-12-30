@@ -24,9 +24,11 @@ import { createOne115InlinePotPlayerController } from "./inline-potplayer-contro
 import { runOne15MoveWorkflow } from "./move-workflow.js";
 import { createOne115PublicMetaLoader } from "./public-meta-loader.js";
 import {
+    DEFAULT_MAIN_SETTINGS_URL,
     ONE115_WEB_POPOVER_STYLE_ID,
     ONE115_WEB_POPOVER_STYLES,
     createOne115QuickSettingsPopover,
+    resolveMainSiteSettingsUrl,
 } from "./quick-settings-popover.js";
 import {
     buildRenameComparePlan,
@@ -548,6 +550,11 @@ export default defineFeature({
                     return;
                 }
                 if (actionId === "smartActor") {
+                    const liveAccountId = accountId || await resolveCurrentAccountId(scope);
+                    if (!liveAccountId) {
+                        notifyMessage("未能确认 115 账号，请登录或刷新后重试", "error");
+                        return;
+                    }
                     await open115SmartActorArchiveDialog({
                         document: doc,
                         offline: offlineApi,
@@ -560,10 +567,14 @@ export default defineFeature({
                         folderPins,
                         openFolderPicker: open115FolderPicker,
                         items,
-                        accountId,
+                        accountId: liveAccountId,
                         currentFolderId: currentCid,
+                        actorMatchEnabled: Boolean(merged.enable115ActorFolderMatch),
+                        defaultDownloadFolderId: String(merged.oneOneFiveOfflineFolderId ?? "").trim(),
                         rootPath: String(merged.oneOneFiveActorFolderRoot ?? ""),
                         aliasesText: String(merged.oneOneFiveActorAliases ?? ""),
+                        openInTab: /** @type {any} */ (win?.GM_openInTab ?? /** @type {any} */ (globalThis).GM_openInTab),
+                        mainSiteUrl: resolveMainSiteSettingsUrl(DEFAULT_MAIN_SETTINGS_URL),
                         dialog,
                         ui: domUi,
                         styles: safeStyles,

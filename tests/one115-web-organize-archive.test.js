@@ -466,7 +466,7 @@ describe("smart-actor-archive-dialog: 偏好双 fail-closed、分级预览、中
         expect(storage.store.get(ONE115_SMART_ACTOR_PREFS_KEY)).toEqual({
             version: 1,
             multiActorPolicy: "skip",
-            unmatchedPolicy: "custom",
+            unmatchedPolicy: "pending",
             targetDirPath: "/待归档",
             targetFolderId: "321",
         });
@@ -508,7 +508,7 @@ describe("smart-actor-archive-dialog: 偏好双 fail-closed、分级预览、中
         expect(loaded.prefs).toEqual({
             version: 1,
             multiActorPolicy: "skip",
-            unmatchedPolicy: "custom",
+            unmatchedPolicy: "pending",
             targetDirPath: "/归档",
             targetFolderId: "789",
         });
@@ -936,7 +936,7 @@ describe("organize and archive edge-case regressions", () => {
                 status: "matched",
                 strong: true,
                 matchedActor: "演员乙",
-                candidates: [{ folderId: "556", name: "演员乙", path: "/演员乙", score: 100 }],
+                candidates: [{ folderId: "556", name: "演员乙", path: "/演员乙", score: 100, ancestorIds: [] }],
             })),
         };
         const sHandle = await open115SmartActorArchiveDialog({
@@ -1097,7 +1097,12 @@ describe("organize and archive edge-case regressions", () => {
             offline: createOfflineStub("u1", { "10": [] }),
             actorFolders: actorFolders2,
             storage: createMemoryStorage(),
-            openFolderPicker: vi.fn(async () => ({ folderId: "999", name: "手选", path: "/手选", trail: [] })),
+            openFolderPicker: vi.fn(async () => ({
+                folderId: "999",
+                name: "手选",
+                path: "/手选",
+                trail: [{ cid: "999", name: "手选" }],
+            })),
             items: [
                 { fileId: "m1", folderId: "10", name: "SSIS-201.mp4", isFolder: false, actors: ["演员甲", "演员乙"] },
                 { fileId: "u1", folderId: "10", name: "NO-MATCH.mp4", isFolder: false, actors: [] },
@@ -1118,7 +1123,7 @@ describe("organize and archive edge-case regressions", () => {
         /** @type {HTMLButtonElement} */ (sHandle.root.querySelector("[data-jhs-archive-pick-dir]")).click();
         await flushMicrotasks();
         expect(sHandle.getPlan().find((r) => r.itemId === "u1")?.targetFolderId).toBe("");
-        unmatchedSel.value = "custom";
+        unmatchedSel.value = "pending";
         unmatchedSel.dispatchEvent(new dom.window.Event("change"));
         expect(sHandle.getPlan().find((r) => r.itemId === "u1")?.targetFolderId).toBe("999");
     });
@@ -1269,5 +1274,1022 @@ describe("organize and archive edge-case regressions", () => {
         expect(actorHandle.root.isConnected).toBe(false);
         actorHandle.close();
         expect(actorDialog.close).not.toHaveBeenCalled();
+    });
+
+    it("兼容迁移旧值 custom 为 pending 且不置 readonlyLocked，下拉仅保留两项", async () => {
+        const legacyStorage = createMemoryStorage({
+            [ONE115_SMART_ACTOR_PREFS_KEY]: {
+                version: 1,
+                multiActorPolicy: "first",
+                unmatchedPolicy: "custom",
+                targetDirPath: "/待整理",
+                targetFolderId: "456",
+            },
+        });
+        const loaded = readSmartActorPrefs(legacyStorage);
+        expect(loaded.readonlyLocked).toBe(false);
+        expect(loaded.prefs.unmatchedPolicy).toBe("pending");
+
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const handle = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline: createOfflineStub("acct-1", { "10": [] }),
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            storage: legacyStorage,
+            accountId: "acct-1",
+            items: [],
+        });
+        cleanups.push(() => handle.close());
+        const opts = [...handle.root.querySelectorAll("[data-jhs-archive-unmatched-policy] option")].map((el) => ({
+            value: /** @type {HTMLOptionElement} */ (el).value,
+            text: el.textContent,
+        }));
+        expect(opts).toEqual([
+            { value: "pending", text: "移至指定目录" },
+            { value: "skip", text: "跳过" },
+        ]);
+        expect(handle.root.querySelector(".jhs-115-sarch__title")).toBeNull();
+    });
+
+    it("evaluateRootFolder 三态（SUBMISSION_ACCOUNT_CHANGED / AUTH_REQUIRED / AbortError）拒开弹窗并清理样式", async () => {
+        const fatalErrors = [
+            Object.assign(new Error("账号已切换"), { code: "SUBMISSION_ACCOUNT_CHANGED" }),
+            Object.assign(new Error("需要登录"), { code: "AUTH_REQUIRED" }),
+            Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORTED" }),
+        ];
+        for (const err of fatalErrors) {
+            const scenarios = [
+                {
+                    name: "ensureFolderPath",
+                    offline: {
+                        ...createOfflineStub("acct-1", {}),
+                        ensureFolderPath: vi.fn(async () => { throw err; }),
+                    },
+                    actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+                    defaultDownloadFolderId: "",
+                },
+                {
+                    name: "dlMeta.resolveFolderMeta",
+                    offline: {
+                        ...createOfflineStub("acct-1", {}),
+                        ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+                    },
+                    actorFolders: {
+                        matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })),
+                        resolveFolderMeta: vi.fn(async (fid) => {
+                            if (String(fid) === "888") throw err;
+                            return { path: "/演员库", ancestorIds: [], hasValidBreadcrumbs: true };
+                        }),
+                    },
+                    defaultDownloadFolderId: "888",
+                },
+                {
+                    name: "dlMeta.listDirectory",
+                    offline: {
+                        ...createOfflineStub("acct-1", {}),
+                        ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+                        listDirectory: vi.fn(async (_id, fid) => {
+                            if (String(fid) === "888") throw err;
+                            return { items: [], hasMore: false, nextOffset: 0, path: "/演员库", breadcrumbs: [{ folderId: "200", name: "演员库" }] };
+                        }),
+                    },
+                    actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+                    defaultDownloadFolderId: "888",
+                },
+                {
+                    name: "rootMeta.resolveFolderMeta",
+                    offline: {
+                        ...createOfflineStub("acct-1", {}),
+                        ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+                    },
+                    actorFolders: {
+                        matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })),
+                        resolveFolderMeta: vi.fn(async (fid) => {
+                            if (String(fid) === "200") throw err;
+                            return { path: "/下载", ancestorIds: [], hasValidBreadcrumbs: true };
+                        }),
+                    },
+                    defaultDownloadFolderId: "",
+                },
+                {
+                    name: "rootMeta.listDirectory",
+                    offline: {
+                        ...createOfflineStub("acct-1", {}),
+                        ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+                        listDirectory: vi.fn(async (_id, fid) => {
+                            if (String(fid) === "200") throw err;
+                            return { items: [], hasMore: false, nextOffset: 0, path: "/下载", breadcrumbs: [{ folderId: "888", name: "下载" }] };
+                        }),
+                    },
+                    actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+                    defaultDownloadFolderId: "",
+                },
+            ];
+            for (const s of scenarios) {
+                const dom = createTestDom();
+                cleanups.push(() => dom.window.close());
+                const doc = dom.window.document;
+                await expect(open115SmartActorArchiveDialog({
+                    document: doc,
+                    offline: s.offline,
+                    actorFolders: s.actorFolders,
+                    accountId: "acct-1",
+                    defaultDownloadFolderId: s.defaultDownloadFolderId,
+                    rootPath: "/演员库",
+                    items: [],
+                }), `${s.name} / ${err.code}`).rejects.toThrow();
+                expect(doc.querySelectorAll(`#${ONE115_WEB_SMART_ARCHIVE_STYLE_ID}`).length, `${s.name} style cleanup`).toBe(0);
+                expect(doc.querySelector(".jhs-115-sarch"), `${s.name} root absent`).toBeNull();
+            }
+        }
+    });
+
+    it("ensureFolderPath 缺方法或抛非鉴权错均降级为 rootUnverified 而非 root-missing", async () => {
+        // 缺 ensureFolderPath
+        const dom1 = createTestDom();
+        cleanups.push(() => dom1.window.close());
+        const h1 = await open115SmartActorArchiveDialog({
+            document: dom1.window.document,
+            offline: createOfflineStub("acct-1", {}),
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            accountId: "acct-1",
+            rootPath: "/演员库",
+            items: [],
+        });
+        cleanups.push(() => h1.close());
+        const banners1 = h1.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+        expect(banners1).toContain("未能核验");
+        expect(banners1).not.toContain("不存在");
+
+        // 抛非鉴权错
+        const dom2 = createTestDom();
+        cleanups.push(() => dom2.window.close());
+        const offline2 = {
+            ...createOfflineStub("acct-1", {}),
+            ensureFolderPath: vi.fn(async () => { throw Object.assign(new Error("timeout"), { code: "TIMEOUT" }); }),
+        };
+        const h2 = await open115SmartActorArchiveDialog({
+            document: dom2.window.document,
+            offline: offline2,
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            accountId: "acct-1",
+            rootPath: "/演员库",
+            items: [],
+        });
+        cleanups.push(() => h2.close());
+        const banners2 = h2.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+        expect(banners2).toContain("未能核验");
+        expect(banners2).not.toContain("不存在");
+    });
+
+    it("最小依赖（无 resolveFolderMeta）+ 生产 listDirectory 成功推导 defaultParent，且无演员+嵌套根+空下载目录同样核验", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const offline = {
+            ...createOfflineStub("acct-1", { "200": [] }),
+            ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/媒体/演员库" })),
+            listDirectory: vi.fn(async (integrationId, folderId) => {
+                void integrationId;
+                if (String(folderId) === "200") {
+                    return {
+                        items: [],
+                        hasMore: false,
+                        nextOffset: 0,
+                        path: "/媒体/演员库",
+                        breadcrumbs: [
+                            { folderId: "100", name: "媒体" },
+                            { folderId: "200", name: "演员库" },
+                        ],
+                    };
+                }
+                return { items: [], hasMore: false, nextOffset: 0 };
+            }),
+        };
+        const matchActors = vi.fn(async () => ({ status: "empty", candidates: [] }));
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: { matchActors },
+            accountId: "acct-1",
+            rootPath: "/媒体/演员库",
+            defaultDownloadFolderId: "",
+            items: [{ fileId: "f0", folderId: "10", name: "NO-ACTOR.mp4", isFolder: false, actors: [] }],
+        });
+        cleanups.push(() => h.close());
+        expect(matchActors).not.toHaveBeenCalled();
+        expect(offline.ensureFolderPath).toHaveBeenCalledWith(
+            "one115",
+            "/媒体/演员库",
+            expect.objectContaining({ create: false, expectedAccountId: "acct-1" }),
+        );
+        expect(offline.listDirectory).toHaveBeenCalledWith("one115", "200", expect.objectContaining({ offset: 0, limit: 1 }));
+        const banners = h.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+        expect(banners).not.toContain("未能核验");
+        expect(banners).not.toContain("不存在");
+        expect(banners).not.toContain("默认下载目录");
+    });
+
+    it("空 trail 且补查 listDirectory 失败时拒绝变更/回退 fail-closed，且当前目录子目录可选、选回自身拦截", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const storage = createMemoryStorage();
+        const offline = {
+            ...createOfflineStub("acct-1", { "10": [] }),
+            listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, breadcrumbs: [] })),
+        };
+        let pickResult = { folderId: "10", name: "当前目录", path: "/当前目录", trail: [{ cid: "10", name: "当前目录" }] };
+        let capturedDisallow = /** @type {any[]} */ ([]);
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            storage,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            defaultDownloadFolderId: "888",
+            openFolderPicker: vi.fn(async (opts) => {
+                capturedDisallow = [...(opts.disallowIds || [])];
+                return pickResult;
+            }),
+            items: [{ fileId: "", folderId: "20", name: "SSIS-001", isFolder: true, actors: [] }],
+        });
+        cleanups.push(() => h.close());
+
+        // 顶部选目录：disallowIds 不含 currentFolderId "10"，但含文件夹自身 "20" 与下载目录 "888"
+        /** @type {HTMLButtonElement} */ (h.root.querySelector("[data-jhs-archive-pick-dir]")).click();
+        await flushMicrotasks();
+        expect(capturedDisallow).toContain("20");
+        expect(capturedDisallow).toContain("888");
+        expect(capturedDisallow).not.toContain("10");
+        expect(h.root.textContent).toContain("不能移入当前目录");
+        expect(readSmartActorPrefs(storage).prefs.targetFolderId).toBe("");
+
+        // 空 trail 且补查失败 -> fail-closed 拒绝保存
+        pickResult = { folderId: "999", name: "未核验", path: "/未核验", trail: [] };
+        /** @type {HTMLButtonElement} */ (h.root.querySelector("[data-jhs-archive-pick-dir]")).click();
+        await flushMicrotasks();
+        expect(readSmartActorPrefs(storage).prefs.targetFolderId).toBe("");
+        expect(h.root.textContent).toContain("祖先");
+
+        // 选择当前目录的子目录（合法 trail 含 "10"）-> 允许保存
+        pickResult = { folderId: "11", name: "子目录", path: "/当前目录/子目录", trail: [{ cid: "10", name: "当前目录" }, { cid: "11", name: "子目录" }] };
+        /** @type {HTMLButtonElement} */ (h.root.querySelector("[data-jhs-archive-pick-dir]")).click();
+        await flushMicrotasks();
+        expect(readSmartActorPrefs(storage).prefs.targetFolderId).toBe("11");
+        expect(storage.store.get(ONE115_SMART_ACTOR_PREFS_KEY)).not.toHaveProperty("targetDirAncestorIds");
+    });
+
+    it("文件 ID 不入排除集、8 类横幅纯数值不泄路径、点击前往主站设置调用 openInTab", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const openInTab = vi.fn();
+        const matchActors = vi.fn(async () => ({
+            status: "truncated",
+            truncated: true,
+            pathUnverified: true,
+            filteredOut: { selfOrExcluded: 1, codeFolder: 2, downloadFolder: 1, unverified: 0, total: 4 },
+            candidates: [],
+        }));
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline: createOfflineStub("acct-1", { "10": [] }),
+            actorFolders: { matchActors },
+            accountId: "acct-1",
+            currentFolderId: "10",
+            actorMatchEnabled: false,
+            defaultDownloadFolderId: "888",
+            rootPath: "",
+            openInTab,
+            mainSiteUrl: "https://javdb.com/",
+            items: [
+                { fileId: "file-999", folderId: "10", isFolder: false, name: "SSIS-500.mp4", actors: ["三上悠亚"] },
+            ],
+        });
+        cleanups.push(() => h.close());
+        expect(matchActors).toHaveBeenCalledWith(["三上悠亚"], expect.objectContaining({
+            accountId: "acct-1",
+            defaultDownloadFolderId: "888",
+            excludeFolderIds: ["10"],
+            excludeSubtreeRootIds: [],
+            excludeCodeFolders: true,
+            strictExclude: true,
+            useWikiAliases: true,
+        }));
+        const banners = h.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+        expect(banners).toContain("未开启");
+        expect(banners).toContain("未配置演员目录根路径");
+        expect(banners).toContain("截断");
+        expect(banners).toContain("未能核验");
+        expect(banners).toContain("4");
+        expect(banners).toContain("尚未选择目标目录");
+        expect(banners).not.toContain("SSIS-500");
+
+        /** @type {HTMLButtonElement} */ (h.root.querySelector("[data-jhs-archive-open-settings]")).click();
+        expect(openInTab).toHaveBeenCalledWith("https://javdb.com/", expect.objectContaining({ active: true }));
+    });
+
+    it("默认勾选与状态文案覆盖未匹配单/多演员、无演员、跳过策略、无默认父目录、手选回退及强匹配多演员门控", async () => {
+        // 未匹配单演员默认 checked=true；multiActorPolicy=skip 时未匹配多演员默认 checked=false 且禁用
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const storage = createMemoryStorage({
+            [ONE115_SMART_ACTOR_PREFS_KEY]: {
+                version: 1,
+                multiActorPolicy: "skip",
+                unmatchedPolicy: "pending",
+                targetDirPath: "",
+                targetFolderId: "",
+            },
+        });
+        const actorFolders = {
+            matchActors: vi.fn(async (actors) => {
+                if (actors[0] === "强演员") {
+                    return {
+                        status: "matched",
+                        strong: true,
+                        matchedActor: "强演员",
+                        candidates: [{ folderId: "500", name: "强演员", path: "/演员/强演员", score: 100, ancestorIds: [] }],
+                    };
+                }
+                return { status: "empty", strong: false, matchedActor: "", candidates: [] };
+            }),
+        };
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline: createOfflineStub("acct-1", { "10": [] }),
+            actorFolders,
+            storage,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [
+                { fileId: "s1", folderId: "10", isFolder: false, name: "SSIS-001.mp4", actors: ["单演员"] },
+                { fileId: "m-un", folderId: "10", isFolder: false, name: "SSIS-002.mp4", actors: ["演员A", "演员B"] },
+                { fileId: "no-act", folderId: "10", isFolder: false, name: "NO-ACT.mp4", actors: [] },
+                { fileId: "m-strong", folderId: "10", isFolder: false, name: "SSIS-003.mp4", actors: ["强演员", "副演员"] },
+            ],
+        });
+        cleanups.push(() => h.close());
+
+        const cbSingle = /** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="s1"]'));
+        const cbMultiUn = /** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="m-un"]'));
+        const cbNoAct = /** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="no-act"]'));
+        const cbMultiStrong = /** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="m-strong"]'));
+
+        // 未匹配单演员默认勾选且可用，multiActorPolicy=skip 时未匹配多演员不勾选且禁用
+        expect(cbSingle.checked).toBe(true);
+        expect(cbSingle.disabled).toBe(false);
+        expect(cbMultiUn.checked).toBe(false);
+        expect(cbMultiUn.disabled).toBe(true);
+        // 无演员未匹配行不勾选且禁用
+        expect(cbNoAct.checked).toBe(false);
+        expect(cbNoAct.disabled).toBe(true);
+        // 强匹配多演员行在 skip 策略下默认不勾选
+        expect(cbMultiStrong.checked).toBe(false);
+        expect(h.getPlan().find((r) => r.itemId === "m-strong")?.statusText).toBe("多演员默认跳过，可勾选归档");
+
+        // 强匹配多演员行在 manual 策略下默认不勾选
+        const multiSel = /** @type {HTMLSelectElement} */ (h.root.querySelector("[data-jhs-archive-multi-policy]"));
+        multiSel.value = "manual";
+        multiSel.dispatchEvent(new dom.window.Event("change"));
+        expect(h.getPlan().find((r) => r.itemId === "m-strong")?.checked).toBe(false);
+        expect(h.getPlan().find((r) => r.itemId === "m-strong")?.statusText).toBe("多演员待人工勾选");
+
+        // 强匹配多演员行在 first 策略下默认勾选
+        multiSel.value = "first";
+        multiSel.dispatchEvent(new dom.window.Event("change"));
+        expect(h.getPlan().find((r) => r.itemId === "m-strong")?.checked).toBe(true);
+        expect(h.getPlan().find((r) => r.itemId === "m-strong")?.statusText).toBe("待归档");
+
+        // 手动点「回退未匹配」置 checked=false 且同步刷新第 4 分支未勾选文案
+        /** @type {HTMLButtonElement} */ (h.root.querySelector('[data-jhs-archive-reset="m-strong"]')).click();
+        const afterReset = h.getPlan().find((r) => r.itemId === "m-strong");
+        expect(afterReset?.checked).toBe(false);
+        expect(afterReset?.tier).toBe("unmatched");
+        expect(afterReset?.manualOverride).toBe(false);
+        expect(afterReset?.statusText).toBe("未匹配（未勾选），勾选后开始归档时询问新建演员目录");
+        const mStrongRowStatus = h.root.querySelector('[data-jhs-archive-row="m-strong"] td:last-child')?.textContent || "";
+        expect(mStrongRowStatus).toBe("未匹配（未勾选），勾选后开始归档时询问新建演员目录");
+
+        // unmatchedPolicy=skip 下含演员未匹配行仍默认 checked=true、statusText 无矛盾、点取消零写入
+        const unmatchedSel = /** @type {HTMLSelectElement} */ (h.root.querySelector("[data-jhs-archive-unmatched-policy]"));
+        unmatchedSel.value = "skip";
+        unmatchedSel.dispatchEvent(new dom.window.Event("change"));
+        const singleAfterSkip = h.getPlan().find((r) => r.itemId === "s1");
+        expect(singleAfterSkip?.checked).toBe(true);
+        expect(singleAfterSkip?.statusText).toBe("未匹配（默认勾选），开始归档时询问新建或跳过");
+
+        // defaultParent===null 点开始归档仍弹出建夹窗且提交禁至选父目录；取消零写入
+        const runPromise = h.runExecution();
+        await flushMicrotasks();
+        const createDialog = dom.window.document.querySelector('[data-jhs-create-dialog="true"]');
+        expect(createDialog).not.toBeNull();
+        const confirmBtn = /** @type {HTMLButtonElement} */ (createDialog?.querySelector('[data-jhs-create-confirm="true"]'));
+        expect(confirmBtn.disabled).toBe(true);
+        /** @type {HTMLButtonElement} */ (createDialog?.querySelector('[data-jhs-create-cancel="true"]')).click();
+        await runPromise;
+        expect(h.getPlan().find((r) => r.itemId === "s1")?.checked).toBe(true);
+        expect(h.root.textContent).toContain("已取消新建演员目录，未执行归档");
+    });
+
+    it("同批 A 行建夹失败 + B 行移动失败合并 lastFailedRows，重试 A 重进建夹窗、B 直走移动", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const dirs = {
+            "10": [
+                { fileId: "a1", folderId: "10", name: "SSIS-111.mp4", isFolder: false },
+                { fileId: "b1", folderId: "10", name: "SSIS-222.mp4", isFolder: false },
+            ],
+            "200": [],
+            "500": [],
+        };
+        let failCreate = true;
+        let failMove = true;
+        const offline = {
+            ...createOfflineStub("acct-1", dirs, async (integrationId, ids, targetCid) => {
+                void integrationId;
+                if (failMove && ids.includes("b1")) {
+                    throw Object.assign(new Error("move boom"), { code: "UNSUPPORTED" });
+                }
+                for (const id of ids) {
+                    const idx = dirs["10"].findIndex((x) => x.fileId === id);
+                    if (idx >= 0) {
+                        const [m] = dirs["10"].splice(idx, 1);
+                        dirs[targetCid] = dirs[targetCid] || [];
+                        dirs[targetCid].push({ ...m, folderId: targetCid });
+                    }
+                }
+                return { success: true, moved: ids.length };
+            }),
+            ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+            listDirectory: vi.fn(async (integrationId, folderId) => {
+                void integrationId;
+                if (String(folderId) === "200") {
+                    return { items: [...dirs["200"]], hasMore: false, nextOffset: dirs["200"].length, path: "/演员库", breadcrumbs: [{ folderId: "200", name: "演员库" }] };
+                }
+                return { items: [...(dirs[String(folderId)] || [])], hasMore: false, nextOffset: (dirs[String(folderId)] || []).length };
+            }),
+            createFolder: vi.fn(async (integrationId, name, parentFolderId) => {
+                void integrationId;
+                if (failCreate) throw Object.assign(new Error("create boom"), { code: "UNSUPPORTED" });
+                const fid = "701";
+                dirs[parentFolderId].push({ fileId: "", folderId: fid, name, isFolder: true });
+                return { success: true, folderId: fid, name, parentFolderId };
+            }),
+        };
+        const invalidateCache = vi.fn();
+        const actorFolders = {
+            invalidateCache,
+            matchActors: vi.fn(async (actors) => {
+                if (actors[0] === "已匹配B") {
+                    return { status: "matched", strong: true, matchedActor: "已匹配B", candidates: [{ folderId: "500", name: "已匹配B", path: "/演员库/已匹配B", score: 100, ancestorIds: ["200"] }] };
+                }
+                return { status: "empty", strong: false, matchedActor: "", candidates: [] };
+            }),
+        };
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders,
+            storage: createMemoryStorage(),
+            accountId: "acct-1",
+            currentFolderId: "10",
+            rootPath: "/演员库",
+            sleep: async () => {},
+            items: [
+                { fileId: "a1", folderId: "10", isFolder: false, name: "SSIS-111.mp4", actors: ["缺失A"] },
+                { fileId: "b1", folderId: "10", isFolder: false, name: "SSIS-222.mp4", actors: ["已匹配B"] },
+            ],
+        });
+        cleanups.push(() => h.close());
+
+        // 第 1 轮：A 建夹失败 + B 移动失败
+        const run1 = h.runExecution();
+        await flushMicrotasks();
+        /** @type {HTMLButtonElement} */ (dom.window.document.querySelector('[data-jhs-create-confirm="true"]')).click();
+        await run1;
+
+        const retryBtn = /** @type {HTMLButtonElement} */ (h.root.querySelector("[data-jhs-archive-retry]"));
+        expect(retryBtn.hidden).toBe(false);
+        expect(h.getPlan().find((r) => r.itemId === "a1")?.checked).toBe(true);
+        expect(h.getPlan().find((r) => r.itemId === "a1")?.manualOverride).toBeFalsy();
+
+        // 第 2 轮重试：B 成功、A 仍建夹失败 -> 重试按钮保持可见
+        failMove = false;
+        const run2 = h.retryFailed();
+        await flushMicrotasks();
+        const createDialog2 = dom.window.document.querySelector('[data-jhs-create-dialog="true"]');
+        expect(createDialog2).not.toBeNull();
+        /** @type {HTMLButtonElement} */ (createDialog2?.querySelector('[data-jhs-create-confirm="true"]')).click();
+        await run2;
+        expect(retryBtn.hidden).toBe(false);
+        expect(offline.moveItems).toHaveBeenCalledTimes(2);
+
+        // 第 3 轮重试：A 建夹并移动成功 -> invalidateCache 调用一次
+        failCreate = false;
+        const run3 = h.retryFailed();
+        await flushMicrotasks();
+        /** @type {HTMLButtonElement} */ (dom.window.document.querySelector('[data-jhs-create-confirm="true"]')).click();
+        await run3;
+        expect(retryBtn.hidden).toBe(true);
+        expect(invalidateCache).toHaveBeenCalledWith("acct-1");
+    });
+
+    it("fallbackItemIds 回填置 manualOverride=true 后移动失败，重试不再弹出建夹窗", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const storage = createMemoryStorage({
+            [ONE115_SMART_ACTOR_PREFS_KEY]: {
+                version: 1,
+                multiActorPolicy: "first",
+                unmatchedPolicy: "pending",
+                targetDirPath: "/待整理",
+                targetFolderId: "800",
+            },
+        });
+        let failMove = true;
+        const dirs = { "10": [{ fileId: "fb1", folderId: "10", name: "SSIS-333.mp4", isFolder: false }], "200": [], "800": [] };
+        const offline = {
+            ...createOfflineStub("acct-1", dirs, async () => {
+                if (failMove) throw Object.assign(new Error("move err"), { code: "UNSUPPORTED" });
+                dirs["800"].push(dirs["10"].pop());
+                return { success: true, moved: 1 };
+            }),
+            ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+            listDirectory: vi.fn(async (integrationId, folderId) => {
+                void integrationId;
+                const fid = String(folderId);
+                return {
+                    items: [...(dirs[fid] || [])],
+                    hasMore: false,
+                    nextOffset: (dirs[fid] || []).length,
+                    path: fid === "200" ? "/演员库" : (fid === "800" ? "/待整理" : "/"),
+                    breadcrumbs: [{ folderId: fid, name: fid }],
+                };
+            }),
+        };
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            storage,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            rootPath: "/演员库",
+            sleep: async () => {},
+            items: [{ fileId: "fb1", folderId: "10", isFolder: false, name: "SSIS-333.mp4", actors: ["演员X"] }],
+        });
+        cleanups.push(() => h.close());
+
+        const run1 = h.runExecution();
+        await flushMicrotasks();
+        const actionSel = /** @type {HTMLSelectElement} */ (dom.window.document.querySelector('[data-jhs-create-action="fb1"]'));
+        actionSel.value = "fallback";
+        actionSel.dispatchEvent(new dom.window.Event("change"));
+        /** @type {HTMLButtonElement} */ (dom.window.document.querySelector('[data-jhs-create-confirm="true"]')).click();
+        await run1;
+
+        const rowAfterFallback = h.getPlan().find((r) => r.itemId === "fb1");
+        expect(rowAfterFallback?.manualOverride).toBe(true);
+        expect(rowAfterFallback?.matchedActor).toBe("");
+        expect(rowAfterFallback?.targetFolderId).toBe("800");
+
+        // 重试不应再弹建夹窗
+        failMove = false;
+        const run2 = h.retryFailed();
+        await flushMicrotasks();
+        expect(dom.window.document.querySelector('[data-jhs-create-dialog="true"]')).toBeNull();
+        await run2;
+        expect(h.root.querySelector("[data-jhs-archive-retry]").hidden).toBe(true);
+    });
+
+    it("同目录复用 30 条不调用 invalidateCache", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const dirs = {
+            "10": Array.from({ length: 30 }, (_, i) => ({ fileId: `f${i}`, folderId: "10", name: `SSIS-${i + 1}.mp4`, isFolder: false })),
+            "200": [{ fileId: "", folderId: "777", name: "同名演员", isFolder: true }],
+            "777": [],
+        };
+        const offline = {
+            ...createOfflineStub("acct-1", dirs),
+            ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "/演员库" })),
+            listDirectory: vi.fn(async (integrationId, folderId) => {
+                void integrationId;
+                const fid = String(folderId);
+                return {
+                    items: [...(dirs[fid] || [])],
+                    hasMore: false,
+                    nextOffset: (dirs[fid] || []).length,
+                    path: fid === "200" ? "/演员库" : "/",
+                    breadcrumbs: [{ folderId: fid, name: fid }],
+                };
+            }),
+        };
+        const invalidateCache = vi.fn();
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: {
+                invalidateCache,
+                matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })),
+            },
+            storage: createMemoryStorage(),
+            accountId: "acct-1",
+            currentFolderId: "10",
+            rootPath: "/演员库",
+            sleep: async () => {},
+            items: dirs["10"].map((d) => ({ ...d, actors: ["同名演员"] })),
+        });
+        cleanups.push(() => h.close());
+        const run = h.runExecution();
+        await flushMicrotasks();
+        /** @type {HTMLButtonElement} */ (dom.window.document.querySelector('[data-jhs-create-confirm="true"]')).click();
+        const res = await run;
+        expect(res.succeeded).toHaveLength(30);
+        expect(offline.createFolder).not.toHaveBeenCalled();
+        expect(invalidateCache).not.toHaveBeenCalled();
+    });
+
+    it("多候选下拉原子切换、文件夹缺祖先链执行前扫描阻断、行内改选排除自身但放行当前目录子目录", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const offline = {
+            ...createOfflineStub("acct-1", { "10": [], "501": [], "502": [] }),
+            listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, breadcrumbs: [] })),
+        };
+        const actorFolders = {
+            matchActors: vi.fn(async () => ({
+                status: "matched",
+                strong: true,
+                matchedActor: "演员甲",
+                candidates: [
+                    { folderId: "501", name: "演员甲", path: "/演员/演员甲", score: 100 }, // 故意缺 ancestorIds -> null
+                    { folderId: "502", name: "演员乙", path: "/演员/演员乙", score: 90, ancestorIds: ["200"] },
+                ],
+            })),
+        };
+        let capturedRowDisallow = /** @type {any[]} */ ([]);
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders,
+            storage: createMemoryStorage(),
+            accountId: "acct-1",
+            currentFolderId: "10",
+            defaultDownloadFolderId: "888",
+            sleep: async () => {},
+            openFolderPicker: vi.fn(async (opts) => {
+                capturedRowDisallow = [...(opts.disallowIds || [])];
+                return { folderId: "10", name: "当前目录", path: "/当前目录", trail: [{ cid: "10", name: "当前目录" }] };
+            }),
+            items: [{ id: "fld-1", folderId: "30", name: "SSIS-900", isFolder: true, actors: ["演员甲"] }],
+        });
+        cleanups.push(() => h.close());
+
+        // 1. 行内「改选…」disallowIds 含自身 "fld-1" 与下载目录 "888"，不含 currentFolderId "10"；选回自身报错不改行
+        /** @type {HTMLButtonElement} */ (h.root.querySelector('[data-jhs-archive-pick="fld-1"]')).click();
+        await flushMicrotasks();
+        expect(capturedRowDisallow).toContain("fld-1");
+        expect(capturedRowDisallow).toContain("888");
+        expect(capturedRowDisallow).not.toContain("10");
+        expect(h.root.textContent).toContain("不能移入当前目录");
+        expect(h.getPlan()[0].targetFolderId).toBe("501");
+
+        // 2. 文件夹行 targetAncestorIds === null 且补查 listDirectory 失败 -> 执行前扫描阻断，不调用 moveItems
+        const blocked = await h.runExecution();
+        expect(blocked.failed).toHaveLength(1);
+        expect(blocked.failed[0].code).toBe("ANCESTOR_UNVERIFIED");
+        expect(offline.moveItems).not.toHaveBeenCalled();
+
+        // 3. 多候选下拉切换至有 ancestorIds 的 502 -> 原子更新并置 manualOverride=true
+        const candSel = /** @type {HTMLSelectElement} */ (h.root.querySelector('[data-jhs-archive-candidate="fld-1"]'));
+        expect(candSel).not.toBeNull();
+        candSel.value = "502";
+        candSel.dispatchEvent(new dom.window.Event("change"));
+        const switched = h.getPlan()[0];
+        expect(switched.targetFolderId).toBe("502");
+        expect(switched.targetAncestorIds).toEqual(["200"]);
+        expect(switched.manualOverride).toBe(true);
+        expect(switched.matchedActor).toBe("演员乙");
+    });
+
+    it("filteredOut.total 仅接受严格安全正整数，拒绝小数、字符串、布尔与数组", async () => {
+        for (const badTotal of [0, -1, Number.NaN, 0.5, "2", true, [2]]) {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const h = await open115SmartActorArchiveDialog({
+                document: dom.window.document,
+                offline: createOfflineStub("acct-1", { "10": [] }),
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({
+                        status: "empty",
+                        candidates: [],
+                        filteredOut: { selfOrExcluded: 0, codeFolder: 0, downloadFolder: 0, unverified: 0, total: badTotal },
+                    })),
+                },
+                accountId: "acct-1",
+                items: [{ fileId: "f1", folderId: "10", isFolder: false, name: "SSIS-001.mp4", actors: ["演员甲"] }],
+            });
+            cleanups.push(() => h.close());
+            const banners = h.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+            expect(banners, `bad total ${String(badTotal)}`).not.toContain("已自动排除");
+        }
+
+        const domOk = createTestDom();
+        cleanups.push(() => domOk.window.close());
+        const hOk = await open115SmartActorArchiveDialog({
+            document: domOk.window.document,
+            offline: createOfflineStub("acct-1", { "10": [] }),
+            actorFolders: {
+                matchActors: vi.fn(async () => ({
+                    status: "empty",
+                    candidates: [],
+                    filteredOut: { selfOrExcluded: 1, codeFolder: 1, downloadFolder: 0, unverified: 0, total: 2 },
+                })),
+            },
+            accountId: "acct-1",
+            items: [{ fileId: "f2", folderId: "10", isFolder: false, name: "SSIS-002.mp4", actors: ["演员甲"] }],
+        });
+        cleanups.push(() => hOk.close());
+        expect(hOk.root.querySelector(".jhs-115-sarch__banners")?.textContent || "").toContain("已自动排除 2 个");
+    });
+
+    it("evaluateRootFolder 仅对 / 开头绝对路径执行下载目录前缀冲突判定", async () => {
+        // 场景 A：rootMeta 无效且 ensureRes.path 为相对路径 "actors"，对比 dlMeta.path = "/actors" -> rootUnverified 而非 root-invalid
+        const domA = createTestDom();
+        cleanups.push(() => domA.window.close());
+        const offlineA = {
+            ...createOfflineStub("acct-1", {}),
+            ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "200", path: "actors" })),
+            listDirectory: vi.fn(async (_id, folderId) => {
+                if (String(folderId) === "888") {
+                    return { items: [], hasMore: false, nextOffset: 0, path: "/actors", breadcrumbs: [{ folderId: "888", name: "actors" }] };
+                }
+                return { items: [], hasMore: false, nextOffset: 0, path: "", breadcrumbs: [] };
+            }),
+        };
+        const hA = await open115SmartActorArchiveDialog({
+            document: domA.window.document,
+            offline: offlineA,
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            accountId: "acct-1",
+            defaultDownloadFolderId: "888",
+            rootPath: "actors",
+            items: [],
+        });
+        cleanups.push(() => hA.close());
+        const bannersA = hA.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+        expect(bannersA).toContain("未能核验");
+        expect(bannersA).not.toContain("默认下载目录下或与其冲突");
+
+        // 场景 B：rootMeta.path 为合法绝对路径 "/演员库"，但 ensureRes.path 为相对路径 "云下载/sub" -> 不误报 root-invalid
+        const domB = createTestDom();
+        cleanups.push(() => domB.window.close());
+        const offlineB = {
+            ...createOfflineStub("acct-1", {}),
+            ensureFolderPath: vi.fn(async () => ({ exists: true, folderId: "201", path: "云下载/sub" })),
+            listDirectory: vi.fn(async (_id, folderId) => {
+                if (String(folderId) === "201") {
+                    return { items: [], hasMore: false, nextOffset: 0, path: "/演员库", breadcrumbs: [{ folderId: "201", name: "演员库" }] };
+                }
+                return { items: [], hasMore: false, nextOffset: 0, path: "", breadcrumbs: [] };
+            }),
+        };
+        const hB = await open115SmartActorArchiveDialog({
+            document: domB.window.document,
+            offline: offlineB,
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            accountId: "acct-1",
+            rootPath: "/演员库",
+            items: [{ fileId: "f-b", folderId: "10", isFolder: false, name: "SSIS-555.mp4", actors: ["演员丙"] }],
+        });
+        cleanups.push(() => hB.close());
+        const bannersB = hB.root.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+        expect(bannersB).not.toContain("默认下载目录下或与其冲突");
+        expect(bannersB).not.toContain("未能核验");
+
+        // 断言场景 B 传递给建夹弹窗的 defaultParent.path 为 "/演员库"，而非相对路径 "云下载/sub"
+        const runB = hB.runExecution();
+        await flushMicrotasks();
+        const createDialogB = domB.window.document.querySelector('[data-jhs-create-dialog="true"]');
+        expect(createDialogB).not.toBeNull();
+        const parentTextB = createDialogB?.querySelector('[data-jhs-create-default-parent="true"]')?.textContent || "";
+        expect(parentTextB).toContain("/演员库");
+        expect(parentTextB).not.toContain("云下载/sub");
+        /** @type {HTMLButtonElement} */ (createDialogB?.querySelector('[data-jhs-create-cancel="true"]')).click();
+        await runB;
+    });
+
+    it("顶部 pickDirBtn 在 currentFolderId 与所选 folderId 均无效时拒绝误报不能移入当前目录", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const storage = createMemoryStorage();
+        const offline = {
+            ...createOfflineStub("acct-1", {}),
+            listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, breadcrumbs: [] })),
+        };
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            storage,
+            accountId: "acct-1",
+            currentFolderId: "",
+            openFolderPicker: vi.fn(async () => ({
+                folderId: "bad-id",
+                name: "非法目录",
+                path: "/非法目录",
+                trail: [],
+            })),
+            items: [],
+        });
+        cleanups.push(() => h.close());
+        /** @type {HTMLButtonElement} */ (h.root.querySelector("[data-jhs-archive-pick-dir]")).click();
+        await flushMicrotasks();
+        const statusText = h.root.querySelector(".jhs-115-sarch__status")?.textContent || "";
+        expect(statusText).toBe("无法核验所选目录祖先关系，已拒绝保存");
+        expect(statusText).not.toContain("不能移入当前目录");
+        expect(readSmartActorPrefs(storage).prefs.targetFolderId).toBe("");
+    });
+
+    it("手动取消与恢复勾选可新建未匹配行时状态文案同步刷新，取消勾选后开始归档不弹建夹窗", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const storage = createMemoryStorage({
+            [ONE115_SMART_ACTOR_PREFS_KEY]: {
+                version: 1,
+                multiActorPolicy: "first",
+                unmatchedPolicy: "pending",
+                targetDirPath: "/待整理",
+                targetFolderId: "800",
+            },
+        });
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline: createOfflineStub("acct-1", { "10": [] }),
+            actorFolders: { matchActors: vi.fn(async () => ({ status: "empty", candidates: [] })) },
+            storage,
+            accountId: "acct-1",
+            items: [{ fileId: "u-toggle", folderId: "10", isFolder: false, name: "SSIS-601.mp4", actors: ["演员丁"] }],
+        });
+        cleanups.push(() => h.close());
+
+        const getStatusDom = () => h.root.querySelector('[data-jhs-archive-row="u-toggle"] td:last-child')?.textContent || "";
+        const getCheckbox = () => /** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="u-toggle"]'));
+
+        // 有目标目录：勾选 -> 未勾选 -> 再次勾选
+        expect(getCheckbox().checked).toBe(true);
+        expect(getStatusDom()).toBe("未匹配（默认勾选），开始归档时询问新建或改走未匹配");
+
+        getCheckbox().checked = false;
+        getCheckbox().dispatchEvent(new dom.window.Event("change"));
+        expect(h.getPlan()[0].checked).toBe(false);
+        expect(h.getPlan()[0].statusText).toBe("未匹配（未勾选），勾选后开始归档时询问新建或改走未匹配");
+        expect(getStatusDom()).toBe("未匹配（未勾选），勾选后开始归档时询问新建或改走未匹配");
+
+        // 取消勾选状态下点「开始归档」不弹建夹窗
+        const runUnchecked = h.runExecution();
+        await flushMicrotasks();
+        expect(dom.window.document.querySelector('[data-jhs-create-dialog="true"]')).toBeNull();
+        await runUnchecked;
+
+        getCheckbox().checked = true;
+        getCheckbox().dispatchEvent(new dom.window.Event("change"));
+        expect(h.getPlan()[0].statusText).toBe("未匹配（默认勾选），开始归档时询问新建或改走未匹配");
+        expect(getStatusDom()).toBe("未匹配（默认勾选），开始归档时询问新建或改走未匹配");
+
+        // skip 策略：勾选 -> 未勾选
+        const unmatchedSel = /** @type {HTMLSelectElement} */ (h.root.querySelector("[data-jhs-archive-unmatched-policy]"));
+        unmatchedSel.value = "skip";
+        unmatchedSel.dispatchEvent(new dom.window.Event("change"));
+        expect(getStatusDom()).toBe("未匹配（默认勾选），开始归档时询问新建或跳过");
+        getCheckbox().checked = false;
+        getCheckbox().dispatchEvent(new dom.window.Event("change"));
+        expect(getStatusDom()).toBe("未匹配（未勾选），勾选后开始归档时询问新建或跳过");
+    });
+
+    it("多候选下拉切换保持原勾选态，覆盖默认未勾选与默认已勾选的强匹配单演员行", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const offline = createOfflineStub("acct-1", {
+            "10": [
+                { fileId: "w-1", folderId: "10", isFolder: false, name: "SSIS-700.mp4" },
+                { fileId: "m-1", folderId: "10", isFolder: false, name: "SSIS-800.mp4" },
+                { fileId: "s-1", folderId: "10", isFolder: false, name: "SSIS-901.mp4" },
+            ],
+            "701": [],
+            "702": [],
+            "801": [],
+            "802": [],
+            "901": [],
+            "902": [],
+        });
+        const storage = createMemoryStorage({
+            [ONE115_SMART_ACTOR_PREFS_KEY]: {
+                version: 1,
+                multiActorPolicy: "skip",
+                unmatchedPolicy: "pending",
+                targetDirPath: "",
+                targetFolderId: "",
+            },
+        });
+        const actorFolders = {
+            matchActors: vi.fn(async (actors) => {
+                if (actors[0] === "弱演员") {
+                    return {
+                        status: "matched",
+                        strong: false,
+                        matchedActor: "弱演员",
+                        candidates: [
+                            { folderId: "701", name: "弱演员甲", path: "/演员/弱演员甲", score: 74, ancestorIds: [] },
+                            { folderId: "702", name: "弱演员乙", path: "/演员/弱演员乙", score: 72, ancestorIds: [] },
+                        ],
+                    };
+                }
+                if (actors[0] === "强单演员") {
+                    return {
+                        status: "matched",
+                        strong: true,
+                        matchedActor: "强单演员",
+                        candidates: [
+                            { folderId: "901", name: "强单演员甲", path: "/演员/强单演员甲", score: 100, ancestorIds: [] },
+                            { folderId: "902", name: "强单演员乙", path: "/演员/强单演员乙", score: 92, ancestorIds: [] },
+                        ],
+                    };
+                }
+                return {
+                    status: "matched",
+                    strong: true,
+                    matchedActor: "强演员",
+                    candidates: [
+                        { folderId: "801", name: "强演员甲", path: "/演员/强演员甲", score: 100, ancestorIds: [] },
+                        { folderId: "802", name: "强演员乙", path: "/演员/强演员乙", score: 92, ancestorIds: [] },
+                    ],
+                };
+            }),
+        };
+        const h = await open115SmartActorArchiveDialog({
+            document: dom.window.document,
+            offline,
+            actorFolders,
+            storage,
+            accountId: "acct-1",
+            sleep: async () => {},
+            items: [
+                { fileId: "w-1", folderId: "10", isFolder: false, name: "SSIS-700.mp4", actors: ["弱演员"] },
+                { fileId: "m-1", folderId: "10", isFolder: false, name: "SSIS-800.mp4", actors: ["强演员", "副演员"] },
+                { fileId: "s-1", folderId: "10", isFolder: false, name: "SSIS-901.mp4", actors: ["强单演员"] },
+            ],
+        });
+        cleanups.push(() => h.close());
+
+        // 弱匹配行默认未勾选，切换候选下拉后仍未勾选
+        const wSel = /** @type {HTMLSelectElement} */ (h.root.querySelector('[data-jhs-archive-candidate="w-1"]'));
+        wSel.value = "702";
+        wSel.dispatchEvent(new dom.window.Event("change"));
+        const wRow = h.getPlan().find((r) => r.itemId === "w-1");
+        expect(wRow?.checked).toBe(false);
+        expect(wRow?.targetFolderId).toBe("702");
+        expect(wRow?.manualOverride).toBe(true);
+        expect(wRow?.statusText).toBe("弱匹配，建议人工核对");
+
+        // 强匹配多演员行在 skip 下默认未勾选，切换候选下拉后仍未勾选
+        const mSelSkip = /** @type {HTMLSelectElement} */ (h.root.querySelector('[data-jhs-archive-candidate="m-1"]'));
+        mSelSkip.value = "802";
+        mSelSkip.dispatchEvent(new dom.window.Event("change"));
+        const mRowSkip = h.getPlan().find((r) => r.itemId === "m-1");
+        expect(mRowSkip?.checked).toBe(false);
+        expect(mRowSkip?.targetFolderId).toBe("802");
+        expect(mRowSkip?.manualOverride).toBe(true);
+        expect(mRowSkip?.statusText).toBe("多演员默认跳过，可勾选归档");
+
+        // manual 策略下切换也不自动勾选
+        const multiSel = /** @type {HTMLSelectElement} */ (h.root.querySelector("[data-jhs-archive-multi-policy]"));
+        multiSel.value = "manual";
+        multiSel.dispatchEvent(new dom.window.Event("change"));
+        const mSelManual = /** @type {HTMLSelectElement} */ (h.root.querySelector('[data-jhs-archive-candidate="m-1"]'));
+        mSelManual.value = "801";
+        mSelManual.dispatchEvent(new dom.window.Event("change"));
+        expect(h.getPlan().find((r) => r.itemId === "m-1")?.checked).toBe(false);
+
+        // 强匹配单演员行默认已勾选，切换至另一强候选后仍保持 checked=true 与“待归档”
+        const sSel = /** @type {HTMLSelectElement} */ (h.root.querySelector('[data-jhs-archive-candidate="s-1"]'));
+        expect(/** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="s-1"]')).checked).toBe(true);
+        sSel.value = "902";
+        sSel.dispatchEvent(new dom.window.Event("change"));
+        const sRow = h.getPlan().find((r) => r.itemId === "s-1");
+        const sCheckbox = /** @type {HTMLInputElement} */ (h.root.querySelector('[data-jhs-archive-check="s-1"]'));
+        expect(sRow?.checked).toBe(true);
+        expect(sCheckbox.checked).toBe(true);
+        expect(sRow?.targetFolderId).toBe("902");
+        expect(sRow?.manualOverride).toBe(true);
+        expect(sRow?.statusText).toBe("待归档");
+        expect(h.root.querySelector('[data-jhs-archive-row="s-1"] td:last-child')?.textContent).toBe("待归档");
+
+        // 开始归档仅移动已勾选的 s-1 至新选候选目录 902，其余未勾选行零移动
+        await h.runExecution();
+        expect(offline.moveItems).toHaveBeenCalledTimes(1);
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["s-1"], "902", expect.anything());
     });
 });
