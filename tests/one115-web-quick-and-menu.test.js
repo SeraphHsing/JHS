@@ -1520,6 +1520,92 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
         }
     });
 
+    it("organize 冷启动取号失败拒开弹窗，取号成功时透传 accountId 打开弹窗", async () => {
+        buildModernToolbarDom();
+        const { bridge } = createBridge({
+            enable115WebContextMenu: true,
+            enable115WebMenuOrganize: true,
+            enable115WebMenuSmartActor: true,
+        });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+
+        // 1. match.accountId 与 getAccountIdentity 均为空 -> 报错且拒开弹窗
+        const { deps: emptyDeps } = createDeps(bridge);
+        emptyDeps[SERVICE.offline].match.accountId = "";
+        emptyDeps[SERVICE.offline].api.getAccountIdentity = vi.fn(async () => ({ accountId: "" }));
+        const scope1 = new LifecycleScope("organize-empty-acct");
+        const r1 = await one115WebManifest.activate(emptyDeps, { scope: scope1, site: "one115", route: "other", executeCommand: vi.fn() });
+        const menu1 = appendModernContextMenu();
+        await Promise.resolve();
+        menu1.querySelector('[data-jhs-menu-id="organize"]').click();
+        await vi.waitFor(() => expect(emptyDeps[SERVICE.notifications].error).toHaveBeenCalledWith(expect.stringContaining("未能确认 115 账号")));
+        expect(emptyDeps[SERVICE.dialog].open).not.toHaveBeenCalled();
+        r1?.dispose?.();
+        scope1.dispose();
+
+        // 2. match.accountId 为纯空格且 getAccountIdentity 返回空 -> organize 与 smartActor 均报错且拒开弹窗
+        document.body.innerHTML = "";
+        buildModernToolbarDom();
+        const { deps: blankDeps } = createDeps(bridge);
+        blankDeps[SERVICE.offline].match.accountId = "   ";
+        blankDeps[SERVICE.offline].api.getAccountIdentity = vi.fn(async () => ({ accountId: "" }));
+        const scopeBlank = new LifecycleScope("organize-blank-acct");
+        const rBlank = await one115WebManifest.activate(blankDeps, { scope: scopeBlank, site: "one115", route: "other", executeCommand: vi.fn() });
+        const menuBlank = appendModernContextMenu();
+        await Promise.resolve();
+        menuBlank.querySelector('[data-jhs-menu-id="organize"]').click();
+        await vi.waitFor(() => expect(blankDeps[SERVICE.notifications].error).toHaveBeenCalledTimes(1));
+        expect(blankDeps[SERVICE.notifications].error).toHaveBeenCalledWith(expect.stringContaining("未能确认 115 账号"));
+        expect(blankDeps[SERVICE.offline].api.getAccountIdentity).toHaveBeenCalledTimes(1);
+        expect(blankDeps[SERVICE.dialog].open).not.toHaveBeenCalled();
+        menuBlank.querySelector('[data-jhs-menu-id="smartActor"]').click();
+        await vi.waitFor(() => expect(blankDeps[SERVICE.notifications].error).toHaveBeenCalledTimes(2));
+        expect(blankDeps[SERVICE.offline].api.getAccountIdentity).toHaveBeenCalledTimes(2);
+        expect(blankDeps[SERVICE.dialog].open).not.toHaveBeenCalled();
+        rBlank?.dispose?.();
+        scopeBlank.dispose();
+
+        // 3. match.accountId 为空但 getAccountIdentity 返回有效账号 -> 正常打开并透传 accountId
+        document.body.innerHTML = "";
+        buildModernToolbarDom();
+        const { deps } = createDeps(bridge);
+        deps[SERVICE.offline].match.accountId = "";
+        const createFolderSpy = vi.fn(async () => ({ folderId: "300" }));
+        deps[SERVICE.offline].api = {
+            getAccountIdentity: vi.fn(async () => ({ accountId: "live-org-9" })),
+            listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, path: "/", breadcrumbs: [] })),
+            createFolder: createFolderSpy,
+            moveItems: vi.fn(async () => ({ success: true })),
+        };
+        let openedRoot = null;
+        deps[SERVICE.domUi].jquery = (el) => ({ jquery: "test", 0: el, closest: () => null });
+        deps[SERVICE.dialog].open = vi.fn((opts) => {
+            openedRoot = opts.content?.[0] ?? opts.content;
+            opts.success?.(openedRoot, 1);
+            return 1;
+        });
+        const scope2 = new LifecycleScope("organize-live-acct");
+        const r2 = await one115WebManifest.activate(deps, { scope: scope2, site: "one115", route: "other", executeCommand: vi.fn() });
+        const menu2 = appendModernContextMenu();
+        await Promise.resolve();
+        menu2.querySelector('[data-jhs-menu-id="organize"]').click();
+        await vi.waitFor(() => expect(openedRoot).not.toBeNull());
+        expect(deps[SERVICE.offline].api.getAccountIdentity).toHaveBeenCalled();
+        openedRoot.querySelector('[data-jhs-org-run="true"]')?.click();
+        await vi.waitFor(() => expect(createFolderSpy).toHaveBeenCalled());
+        expect(createFolderSpy).toHaveBeenCalledWith(
+            "one115",
+            "ABC-123",
+            expect.anything(),
+            expect.objectContaining({ expectedAccountId: "live-org-9" }),
+        );
+        r2?.dispose?.();
+        scope2.dispose();
+    });
+
     it("activates, toggles spa-top <-> shell-top, and reopens dialogs safely with real BrowserStyleAdapter", async () => {
         buildModernToolbarDom();
         const { bridge } = createBridge({
