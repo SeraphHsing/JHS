@@ -3162,3 +3162,1275 @@ describe("template-organize-dialog: 同番号建夹复用、大目录查重、�
         expect(statusText).not.toContain("重试失败项");
     });
 });
+
+describe("template-organize-dialog: strip 模式自动规范改名与失败补跑", () => {
+    /** @param {{ id: string, name: string, code: string, entries: any[], parentFolderId?: string }} spec */
+    const makeStripFolderItem = ({ id, name, code, entries, parentFolderId = "10" }) => ({
+        id,
+        fileId: "",
+        folderId: id,
+        isFolder: true,
+        name,
+        code,
+        parentFolderId,
+        meta: { code, title: "示例标题" },
+        tree: {
+            folderId: id,
+            name,
+            isFolder: true,
+            entries,
+        },
+    });
+
+    /** @param {string} [renameTemplate] */
+    const makeStripBridge = (renameTemplate = "${code}${suffix}") => {
+        const bridge = new One115WebSettingsBridge({
+            storage: createMemoryStorage(),
+            defaults: { projection: { oneOneFiveRenameTemplate: renameTemplate } },
+        });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["strip", "original", "code", "actor", "custom"],
+        });
+        return bridge;
+    };
+
+    it("全量成功时预览标注含待改名与非 strip 提示，执行后按 fid 顺序改名并更新状态", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "301", name: "SSIS-101-shell", isFolder: true }],
+            "301": [
+                { fileId: "3011", folderId: "301", name: "SSIS-101_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "3012", folderId: "301", name: "SSIS-101_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "3013", folderId: "301", name: "promo.txt", isFolder: false, size: 1024 },
+                { fileId: "3014", folderId: "301", name: "readme.nfo", isFolder: false, size: 512 },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "301",
+                name: "SSIS-101-shell",
+                code: "SSIS-101",
+                entries: [
+                    { fileId: "3011", name: "SSIS-101_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "3012", name: "SSIS-101_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "3013", name: "promo.txt", isFolder: false, size: 1024 },
+                    { fileId: "3014", name: "readme.nfo", isFolder: false, size: 512 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const configText = handle.root.querySelector(".jhs-115-torg__controls")?.textContent || "";
+        expect(configText).toContain("文件改名仅作用于『去外壳删空夹』模式并读取主站『重命名模板』");
+        expect(configText).toContain("其他模式如需改名请使用右键『规范改名对比』");
+
+        const initialRowText = handle.root.querySelector('[data-jhs-org-row="301"]')?.textContent || "";
+        expect(initialRowText).toContain("待执行（含待改名 2 项）");
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(1);
+        expect(res.failed).toHaveLength(0);
+        expect(offline.deleteFiles).toHaveBeenNthCalledWith(1, "one115", ["3013", "3014"], expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["3011"], "10", expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["3012"], "10", expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.deleteFiles).toHaveBeenNthCalledWith(2, "one115", ["301"], expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.renameFile).toHaveBeenCalledTimes(2);
+        expect(offline.renameFile.mock.calls.map((c) => [c[0], c[1], c[2]])).toEqual([
+            ["one115", "3011", "SSIS-101-cd1.mp4"],
+            ["one115", "3012", "SSIS-101-cd2.mp4"],
+        ]);
+        expect(offline.renameFile.mock.calls[0][3]).toEqual(expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.renameFile.mock.calls[0][3].scope).toBeTruthy();
+
+        const finalRowText = handle.root.querySelector('[data-jhs-org-row="301"]')?.textContent || "";
+        expect(finalRowText).toContain("已去外壳删空夹并改名 2 项");
+    });
+
+    it("移动失败时不执行改名", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "302", name: "SSIS-102-shell", isFolder: true }],
+            "302": [
+                { fileId: "3021", folderId: "302", name: "SSIS-102_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs, async () => {
+            throw Object.assign(new Error("移动被拒绝"), { code: "OPERATION_FAILED" });
+        });
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "302",
+                name: "SSIS-102-shell",
+                code: "SSIS-102",
+                entries: [
+                    { fileId: "3021", name: "SSIS-102_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(0);
+        expect(res.failed).toHaveLength(1);
+        expect(offline.renameFile).not.toHaveBeenCalled();
+    });
+
+    it("单条改名失败不中断后续条目，且点击重试跳过 deleteFiles 与 moveItems 仅补跑失败项", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [
+                { fileId: "", folderId: "303", name: "SSIS-103-shell", isFolder: true },
+                { fileId: "", folderId: "304", name: "SSIS-104-shell", isFolder: true },
+            ],
+            "303": [
+                { fileId: "3031", folderId: "303", name: "SSIS-103_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "3032", folderId: "303", name: "SSIS-103_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+            "304": [
+                { fileId: "3041", folderId: "304", name: "SSIS-104_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+        };
+        let failFirstAttempt = true;
+        const offline = createOfflineStub("acct-1", dirs);
+        offline.renameFile = vi.fn(async (_integrationId, fid) => {
+            if (fid === "3032" && failFirstAttempt) {
+                failFirstAttempt = false;
+                throw Object.assign(new Error("接口限流"), { code: "RATE_LIMITED" });
+            }
+            return { success: true };
+        });
+
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                makeStripFolderItem({
+                    id: "303",
+                    name: "SSIS-103-shell",
+                    code: "SSIS-103",
+                    entries: [
+                        { fileId: "3031", name: "SSIS-103_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                        { fileId: "3032", name: "SSIS-103_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    ],
+                }),
+                makeStripFolderItem({
+                    id: "304",
+                    name: "SSIS-104-shell",
+                    code: "SSIS-104",
+                    entries: [
+                        { fileId: "3041", name: "SSIS-104_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    ],
+                }),
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        const firstRes = await handle.runExecution();
+        expect(firstRes.succeeded.map((it) => it.itemId)).toEqual(["304"]);
+        expect(firstRes.failed.map((it) => it.itemId)).toEqual(["303"]);
+        expect(offline.renameFile.mock.calls.map((c) => c[1])).toEqual(["3031", "3032", "3041"]);
+        expect(handle.root.querySelector('[data-jhs-org-row="303"]')?.textContent).toContain("1 项文件改名失败（点击重试仅补改名）");
+        const retryBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-retry="true"]'));
+        expect(retryBtn?.hidden).toBe(false);
+
+        const deleteCallsBeforeRetry = offline.deleteFiles.mock.calls.length;
+        const moveCallsBeforeRetry = offline.moveItems.mock.calls.length;
+        const retryRes = await handle.retryFailed();
+        expect(retryRes.succeeded.map((it) => it.itemId)).toEqual(["303"]);
+        expect(retryRes.failed).toHaveLength(0);
+        expect(offline.deleteFiles.mock.calls.length).toBe(deleteCallsBeforeRetry);
+        expect(offline.moveItems.mock.calls.length).toBe(moveCallsBeforeRetry);
+        expect(offline.renameFile.mock.calls.map((c) => c[1])).toEqual(["3031", "3032", "3041", "3032"]);
+        expect(handle.root.querySelector('[data-jhs-org-row="303"]')?.textContent).toContain("已去外壳删空夹并改名 2 项");
+    });
+
+    it("待改名项缺少 fileId/fid/id 时显式记失败而非静默成功", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "305", name: "SSIS-105-shell", isFolder: true }],
+            "305": [],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "305",
+                name: "SSIS-105-shell",
+                code: "SSIS-105",
+                entries: [
+                    { name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(0);
+        expect(res.failed).toHaveLength(1);
+        expect(offline.renameFile).not.toHaveBeenCalled();
+        expect(handle.root.querySelector('[data-jhs-org-row="305"]')?.textContent).toContain("1 项文件改名失败（点击重试仅补改名）");
+        const retryBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-retry="true"]'));
+        expect(retryBtn?.hidden).toBe(false);
+    });
+
+    it.each([
+        { label: "切号", code: "SUBMISSION_ACCOUNT_CHANGED", message: "账号变了", expectedReason: "account-changed", expectedStop: "115 账号已切换，已立即停止后续整理", expectedPendingHint: "未开始（已停止），点击重试继续" },
+        { label: "LOGIN_REQUIRED", code: "LOGIN_REQUIRED", message: "请先登录", expectedReason: "auth-required", expectedStop: "115 登录态已失效，已立即停止后续整理", expectedPendingHint: "未开始（已停止），点击重试继续" },
+        { label: "AUTH_REQUIRED", code: "AUTH_REQUIRED", message: "鉴权失效", expectedReason: "auth-required", expectedStop: "115 登录态已失效，已立即停止后续整理", expectedPendingHint: "未开始（已停止），点击重试继续" },
+        { label: "AbortError", code: "ABORTED", name: "AbortError", message: "已取消", expectedReason: "aborted", expectedStop: "已中止剩余整理任务", expectedPendingHint: "未开始（已中止），点击重试继续" },
+    ])("改名遇到 $label 立即停止并保持重试按钮可见，点击重试跳过已完成步骤仅补跑剩余改名", async ({ code, name, message, expectedReason, expectedStop, expectedPendingHint }) => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [
+                { fileId: "", folderId: "306", name: "SSIS-106-shell", isFolder: true },
+                { fileId: "", folderId: "307", name: "SSIS-107-shell", isFolder: true },
+            ],
+            "306": [
+                { fileId: "3061", folderId: "306", name: "SSIS-106_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "3062", folderId: "306", name: "SSIS-106_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+            "307": [
+                { fileId: "3071", folderId: "307", name: "SSIS-107_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+        };
+        let triggerStop = true;
+        const offline = createOfflineStub("acct-1", dirs);
+        offline.renameFile = vi.fn(async (_integrationId, fid) => {
+            if (fid === "3061" && triggerStop) {
+                triggerStop = false;
+                throw Object.assign(new Error(message), { code, ...(name ? { name } : {}) });
+            }
+            return { success: true };
+        });
+
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                makeStripFolderItem({
+                    id: "306",
+                    name: "SSIS-106-shell",
+                    code: "SSIS-106",
+                    entries: [
+                        { fileId: "3061", name: "SSIS-106_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                        { fileId: "3062", name: "SSIS-106_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    ],
+                }),
+                makeStripFolderItem({
+                    id: "307",
+                    name: "SSIS-107-shell",
+                    code: "SSIS-107",
+                    entries: [
+                        { fileId: "3071", name: "SSIS-107_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    ],
+                }),
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        const firstRes = await handle.runExecution();
+        expect(firstRes.stoppedReason).toBe(expectedReason);
+        expect(firstRes.stopMessage).toBe(expectedStop);
+        expect(firstRes.failed.map((it) => it.itemId)).toEqual(["306", "307"]);
+        expect(handle.root.querySelector('[data-jhs-org-row="307"]')?.textContent).toContain(expectedPendingHint);
+        const retryBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-retry="true"]'));
+        expect(retryBtn?.hidden).toBe(false);
+
+        const deleteCallsFor306 = offline.deleteFiles.mock.calls.filter((c) => c[1].includes("306")).length;
+        const moveCallsFor306 = offline.moveItems.mock.calls.filter((c) => c[1].includes("3061")).length;
+        expect(deleteCallsFor306).toBe(1);
+        expect(moveCallsFor306).toBe(1);
+
+        const retryRes = await handle.retryFailed();
+        expect(retryRes.stoppedReason).toBe("");
+        expect(retryRes.succeeded.map((it) => it.itemId)).toEqual(["306", "307"]);
+        expect(offline.deleteFiles.mock.calls.filter((c) => c[1].includes("306")).length).toBe(1);
+        expect(offline.moveItems.mock.calls.filter((c) => c[1].includes("3061")).length).toBe(1);
+        expect(offline.renameFile.mock.calls.map((c) => c[1])).toEqual(["3061", "3061", "3062", "3071"]);
+        expect(handle.root.querySelector('[data-jhs-org-row="306"]')?.textContent).toContain("已去外壳删空夹并改名 2 项");
+        expect(handle.root.querySelector('[data-jhs-org-row="307"]')?.textContent).toContain("已去外壳删空夹并改名 1 项");
+    });
+
+    it("缺少 offline.renameFile 接口时显式提示并保留待补改名状态", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "308", name: "SSIS-108-shell", isFolder: true }],
+            "308": [
+                { fileId: "3081", folderId: "308", name: "SSIS-108_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+        };
+        const offline = /** @type {any} */ (createOfflineStub("acct-1", dirs));
+        delete offline.renameFile;
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "308",
+                name: "SSIS-108-shell",
+                code: "SSIS-108",
+                entries: [
+                    { fileId: "3081", name: "SSIS-108_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(0);
+        expect(res.failed).toHaveLength(1);
+        expect(res.failed[0].error).toBe("当前环境不支持文件改名接口，已完成去外壳移动但未执行改名");
+        expect(handle.root.querySelector('[data-jhs-org-row="308"]')?.textContent).toContain("当前环境不支持文件改名接口，已完成去外壳移动但未执行改名");
+        expect(/** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-retry="true"]'))?.hidden).toBe(false);
+    });
+
+    it("original 与 code 模式不进入 strip 改名块、不触发 renameFile 且保持各自既有状态", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({
+            storage: createMemoryStorage(),
+            defaults: { projection: { oneOneFiveRenameTemplate: "${code}${suffix}" } },
+        });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const dirs = {
+            "10": [
+                { fileId: "401", folderId: "10", name: "SSIS-201_A.mp4", isFolder: false },
+                { fileId: "402", folderId: "10", name: "无番号杂项.mp4", isFolder: false },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [
+                { id: "401", fileId: "401", folderId: "10", isFolder: false, name: "SSIS-201_A.mp4", code: "SSIS-201", parentFolderId: "10" },
+                { id: "402", fileId: "402", folderId: "10", isFolder: false, name: "无番号杂项.mp4", parentFolderId: "10" },
+            ],
+        });
+        cleanups.push(() => handle.close());
+
+        expect(handle.root.querySelector('[data-jhs-org-row="401"]')?.textContent).not.toContain("含待改名");
+        expect(handle.root.querySelector('[data-jhs-org-row="402"]')?.textContent).not.toContain("含待改名");
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(2);
+        expect(res.failed).toHaveLength(0);
+        expect(offline.renameFile).not.toHaveBeenCalled();
+        expect(handle.root.querySelector('[data-jhs-org-row="401"]')?.textContent).toContain("已完成");
+        expect(handle.root.querySelector('[data-jhs-org-row="402"]')?.textContent).toContain("保持原位置");
+    });
+
+    it("预览仅统计实际需要改名的非文件夹文件（跳过同名与未知项）", () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const offline = createOfflineStub("acct-1", { "10": [] });
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [makeStripFolderItem({
+                id: "309",
+                name: "SSIS-109-shell",
+                code: "SSIS-109",
+                entries: [
+                    { fileId: "3091", name: "SSIS-109.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "3092", name: "SSIS-109_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "3093", name: "unknown-note.bin", isFolder: false, size: 1500 * 1024 * 1024 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const rowText = handle.root.querySelector('[data-jhs-org-row="309"]')?.textContent || "";
+        expect(rowText).toContain("待执行（含待改名 1 项）");
+    });
+
+    it("扁平文件夹条目结合默认空模板会按需懒加载目录树并执行规范改名", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({
+            storage: createMemoryStorage(),
+            defaults: { projection: { oneOneFiveRenameTemplate: "" } },
+        });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["strip", "original", "code", "actor", "custom"],
+        });
+        const dirs = {
+            "10": [{ fileId: "", folderId: "501", name: "SSIS-501-shell", isFolder: true }],
+            "501": [
+                { fileId: "5011", folderId: "501", name: "SSIS-501_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "5012", folderId: "501", name: "SSIS-501_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "5013", folderId: "501", name: "promo.txt", isFolder: false, size: 512 },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{
+                id: "501",
+                fileId: "",
+                folderId: "501",
+                parentFolderId: "10",
+                name: "SSIS-501-shell",
+                isFolder: true,
+                ext: "",
+            }],
+        }));
+        cleanups.push(() => handle.close());
+
+        await handle.waitForTreeLoads();
+        expect(offline.listDirectory).toHaveBeenCalledWith("one115", "501", expect.objectContaining({ offset: 0, limit: 100 }));
+        const previewRow = handle.root.querySelector('[data-jhs-org-row="501"]')?.textContent || "";
+        expect(previewRow).toContain("待执行（含待改名 2 项）");
+
+        const res = await handle.runExecution();
+        expect(res.succeeded).toHaveLength(1);
+        expect(res.failed).toHaveLength(0);
+        expect(offline.deleteFiles).toHaveBeenNthCalledWith(1, "one115", ["5013"], expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["5011"], "10", expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.moveItems).toHaveBeenCalledWith("one115", ["5012"], "10", expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.deleteFiles).toHaveBeenNthCalledWith(2, "one115", ["501"], expect.objectContaining({ expectedAccountId: "acct-1" }));
+        expect(offline.renameFile.mock.calls.map((c) => [c[0], c[1], c[2]])).toEqual([
+            ["one115", "5011", "SSIS-501-cd1.mp4"],
+            ["one115", "5012", "SSIS-501-cd2.mp4"],
+        ]);
+        expect(handle.root.querySelector('[data-jhs-org-row="501"]')?.textContent).toContain("已去外壳删空夹并改名 2 项");
+    });
+
+    it("元数据缺失与渲染为空时在警告栏、预览及终态如实提示且不误报无关项", async () => {
+        // 1. 无 meta + ${actor}-${code}${suffix}-${title}
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${actor}-${code}${suffix}-${title}");
+            const dirs = {
+                "10": [{ fileId: "", folderId: "511", name: "SSIS-511-shell", isFolder: true }],
+                "511": [{ fileId: "5111", folderId: "511", name: "SSIS-511_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+            };
+            const offline = createOfflineStub("acct-1", dirs);
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{
+                    id: "511",
+                    fileId: "",
+                    folderId: "511",
+                    isFolder: true,
+                    name: "SSIS-511-shell",
+                    code: "SSIS-511",
+                    parentFolderId: "10",
+                    tree: {
+                        folderId: "511",
+                        name: "SSIS-511-shell",
+                        isFolder: true,
+                        entries: [{ fileId: "5111", name: "SSIS-511_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                    },
+                }],
+            });
+            cleanups.push(() => handle.close());
+            const warn = /** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-meta-warning="true"]'));
+            expect(warn?.hidden).toBe(false);
+            expect(warn?.textContent).toContain("title、actor");
+            const previewText = handle.root.querySelector('[data-jhs-org-row="511"]')?.textContent || "";
+            expect(previewText).toContain("缺 title、actor 将留空");
+            await handle.runExecution();
+            const finalText = handle.root.querySelector('[data-jhs-org-row="511"]')?.textContent || "";
+            expect(finalText).toContain("（缺 title、actor 已留空，完整命名请用右键「规范改名对比」）");
+        }
+
+        // 2. 部分 meta（缺 actor）
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${actor}-${code}${suffix}-${title}");
+            const dirs = {
+                "10": [{ fileId: "", folderId: "512", name: "SSIS-512-shell", isFolder: true }],
+                "512": [{ fileId: "5121", folderId: "512", name: "SSIS-512_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+            };
+            const offline = createOfflineStub("acct-1", dirs);
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{
+                    id: "512",
+                    fileId: "",
+                    folderId: "512",
+                    isFolder: true,
+                    name: "SSIS-512-shell",
+                    code: "SSIS-512",
+                    parentFolderId: "10",
+                    meta: { code: "SSIS-512", title: "标题乙" },
+                    tree: {
+                        folderId: "512",
+                        name: "SSIS-512-shell",
+                        isFolder: true,
+                        entries: [{ fileId: "5121", name: "SSIS-512_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                    },
+                }],
+            });
+            cleanups.push(() => handle.close());
+            const warn = /** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-meta-warning="true"]'));
+            expect(warn?.hidden).toBe(false);
+            expect(warn?.textContent).toContain("actor");
+            expect(warn?.textContent).not.toContain("title");
+            expect(handle.root.querySelector('[data-jhs-org-row="512"]')?.textContent).toContain("缺 actor 将留空");
+            await handle.runExecution();
+            expect(handle.root.querySelector('[data-jhs-org-row="512"]')?.textContent).toContain("（缺 actor 已留空，完整命名请用右键「规范改名对比」）");
+        }
+
+        // 3. 无 meta + ${titlezh} -> 渲染为空跳过
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${titlezh}");
+            const dirs = {
+                "10": [{ fileId: "", folderId: "513", name: "SSIS-513-shell", isFolder: true }],
+                "513": [{ fileId: "5131", folderId: "513", name: "SSIS-513_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+            };
+            const offline = createOfflineStub("acct-1", dirs);
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{
+                    id: "513",
+                    fileId: "",
+                    folderId: "513",
+                    isFolder: true,
+                    name: "SSIS-513-shell",
+                    code: "SSIS-513",
+                    parentFolderId: "10",
+                    tree: {
+                        folderId: "513",
+                        name: "SSIS-513-shell",
+                        isFolder: true,
+                        entries: [{ fileId: "5131", name: "SSIS-513_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                    },
+                }],
+            });
+            cleanups.push(() => handle.close());
+            expect(handle.root.querySelector('[data-jhs-org-row="513"]')?.textContent).toContain("1 项缺元数据渲染为空将跳过");
+            await handle.runExecution();
+            expect(offline.renameFile).not.toHaveBeenCalled();
+            expect(handle.root.querySelector('[data-jhs-org-row="513"]')?.textContent).toContain("已去外壳删空夹（1 项缺元数据渲染为空未改名，请用右键「规范改名对比」补全）");
+        }
+
+        // 4. titleZh 为空回退小写 titlezh；两者均空则 empty-target 且 missingMetaVars 为 ["titlezh"]
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${actor}-${titlezh}");
+            const offline = createOfflineStub("acct-1", {
+                "10": [{ fileId: "", folderId: "514", name: "SSIS-105-shell", isFolder: true }],
+                "514": [{ fileId: "5141", folderId: "514", name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+            });
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{
+                    id: "514",
+                    fileId: "",
+                    folderId: "514",
+                    isFolder: true,
+                    name: "SSIS-105-shell",
+                    code: "SSIS-105",
+                    parentFolderId: "10",
+                    meta: { code: "SSIS-105", actor: "演员甲", title: "", titleZh: "", titlezh: "中文译名" },
+                    tree: {
+                        folderId: "514",
+                        name: "SSIS-105-shell",
+                        isFolder: true,
+                        entries: [{ fileId: "5141", name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                    },
+                }],
+            });
+            cleanups.push(() => handle.close());
+            expect(/** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-meta-warning="true"]'))?.hidden).toBe(true);
+            await handle.runExecution();
+            expect(offline.renameFile).toHaveBeenCalledWith("one115", "5141", "演员甲-中文译名.mp4", expect.anything());
+        }
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${titlezh}");
+            const offline = createOfflineStub("acct-1", {
+                "10": [{ fileId: "", folderId: "515", name: "SSIS-105-shell", isFolder: true }],
+                "515": [{ fileId: "5151", folderId: "515", name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+            });
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [{
+                    id: "515",
+                    fileId: "",
+                    folderId: "515",
+                    isFolder: true,
+                    name: "SSIS-105-shell",
+                    code: "SSIS-105",
+                    parentFolderId: "10",
+                    meta: { code: "SSIS-105", title: "", titleZh: "", titlezh: "" },
+                    tree: {
+                        folderId: "515",
+                        name: "SSIS-105-shell",
+                        isFolder: true,
+                        entries: [{ fileId: "5151", name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                    },
+                }],
+            });
+            cleanups.push(() => handle.close());
+            const warn = /** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-meta-warning="true"]'));
+            expect(warn?.hidden).toBe(false);
+            expect(warn?.textContent).toContain("（titlezh）");
+            expect(handle.getPlan()[0].planTree.renames[0].reason).toBe("empty-target");
+        }
+
+        // 5. FC2 别名码与哨兵码保留元数据且不误报警
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${actor}-${code}${suffix}-${title}");
+            const offline = createOfflineStub("acct-1", {
+                "10": [
+                    { fileId: "", folderId: "516", name: "FC2-123-shell", isFolder: true },
+                    { fileId: "", folderId: "517", name: "SSIS-105-shell", isFolder: true },
+                ],
+                "516": [{ fileId: "5161", folderId: "516", name: "FC2-123_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                "517": [{ fileId: "5171", folderId: "517", name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+            });
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                sleep: async () => {},
+                items: [
+                    {
+                        id: "516",
+                        fileId: "",
+                        folderId: "516",
+                        isFolder: true,
+                        name: "FC2-123-shell",
+                        code: "FC2-123",
+                        parentFolderId: "10",
+                        meta: { code: "FC2-123", title: "标题", actor: "演员甲" },
+                        tree: {
+                            folderId: "516",
+                            name: "FC2-123-shell",
+                            isFolder: true,
+                            entries: [{ fileId: "5161", name: "FC2-123_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                        },
+                    },
+                    {
+                        id: "517",
+                        fileId: "",
+                        folderId: "517",
+                        isFolder: true,
+                        name: "SSIS-105-shell",
+                        code: "SSIS-105",
+                        parentFolderId: "10",
+                        meta: { code: "未知", title: "标题", actor: "演员甲" },
+                        tree: {
+                            folderId: "517",
+                            name: "SSIS-105-shell",
+                            isFolder: true,
+                            entries: [{ fileId: "5171", name: "SSIS-105_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                        },
+                    },
+                ],
+            });
+            cleanups.push(() => handle.close());
+            expect(/** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-meta-warning="true"]'))?.hidden).toBe(true);
+            await handle.runExecution();
+            expect(offline.renameFile).toHaveBeenCalledWith("one115", "5161", "演员甲-FC2-PPV-123-cd1-标题.mp4", expect.anything());
+            expect(offline.renameFile).toHaveBeenCalledWith("one115", "5171", "演员甲-SSIS-105-cd1-标题.mp4", expect.anything());
+        }
+
+        // 6. 无 meta 空文件夹与无 code 的 unverified 视频不误报缺失
+        {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge("${actor}-${code}${suffix}-${title}");
+            const offline = createOfflineStub("acct-1", { "10": [] });
+            const handle = open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                items: [
+                    {
+                        id: "518",
+                        fileId: "",
+                        folderId: "518",
+                        isFolder: true,
+                        name: "SSIS-518-empty",
+                        code: "SSIS-518",
+                        parentFolderId: "10",
+                        tree: { folderId: "518", name: "SSIS-518-empty", isFolder: true, entries: [] },
+                    },
+                    {
+                        id: "519",
+                        fileId: "",
+                        folderId: "519",
+                        isFolder: true,
+                        name: "SSIS-519-unverified",
+                        code: "SSIS-519",
+                        parentFolderId: "10",
+                        meta: { title: "标题", actor: "演员甲" },
+                        tree: {
+                            folderId: "519",
+                            name: "SSIS-519-unverified",
+                            isFolder: true,
+                            entries: [{ fileId: "5191", name: "无番号视频.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                        },
+                    },
+                ],
+            });
+            cleanups.push(() => handle.close());
+            expect(/** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-meta-warning="true"]'))?.hidden).toBe(true);
+            expect(handle.root.querySelector('[data-jhs-org-row="518"]')?.textContent).not.toContain("缺 ");
+            expect(handle.root.querySelector('[data-jhs-org-row="519"]')?.textContent).not.toContain("缺 ");
+        }
+    });
+
+    it("默认非 strip 顺序零请求、重排不重复请求、单文件回退文案准确", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["original", "strip", "code", "actor", "custom"],
+        });
+        const offline = createOfflineStub("acct-1", {
+            "520": [{ fileId: "5201", folderId: "520", name: "SSIS-520.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+        });
+        const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [
+                { id: "520", fileId: "", folderId: "520", parentFolderId: "10", name: "SSIS-520-shell", isFolder: true, ext: "" },
+                { id: "521", fileId: "521", folderId: "10", parentFolderId: "10", name: "SSIS-521.mp4", isFolder: false, ext: "mp4" },
+            ],
+        }));
+        cleanups.push(() => handle.close());
+
+        expect(offline.listDirectory).not.toHaveBeenCalled();
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-up="strip"]'))?.click();
+        await handle.waitForTreeLoads();
+        expect(offline.listDirectory).toHaveBeenCalledTimes(1);
+        expect(handle.root.querySelector('[data-jhs-org-row="521"]')?.textContent).toContain("仅文件夹支持去外壳删空夹，已回退");
+        expect(handle.root.querySelector('[data-jhs-org-row="521"]')?.textContent).not.toContain("当前目录不满足去外壳条件");
+
+        // 重排回 original 再移回 strip 不重复请求已缓存目录
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-down="strip"]'))?.click();
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-up="strip"]'))?.click();
+        await handle.waitForTreeLoads();
+        expect(offline.listDirectory).toHaveBeenCalledTimes(1);
+    });
+
+    it("目录树读取遇超限、环检测、限流、切号、鉴权与缺接口时均 fail-closed 且不误删空夹", async () => {
+        const cases = [
+            {
+                label: "max-depth",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async (_id, cid) => ({
+                        items: [{ fileId: "", folderId: `${cid}-d`, name: `sub-${cid}`, isFolder: true }],
+                        hasMore: false,
+                        nextOffset: 1,
+                    }));
+                },
+                expectedText: "超过最大递归深度 4 层",
+            },
+            {
+                label: "max-folders",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async (_id, cid) => ({
+                        items: cid === "601"
+                            ? Array.from({ length: 41 }, (_, i) => ({ fileId: "", folderId: `sub-${i}`, name: `d-${i}`, isFolder: true }))
+                            : [],
+                        hasMore: false,
+                        nextOffset: 0,
+                    }));
+                },
+                expectedText: "超过最大子目录扫描数 40 个",
+            },
+            {
+                label: "max-pages",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async (_id, _cid, opts) => ({
+                        items: [{ fileId: `f-${opts?.offset ?? 0}`, folderId: "601", name: `v-${opts?.offset ?? 0}.mp4`, isFolder: false, size: 100 }],
+                        hasMore: true,
+                        nextOffset: (opts?.offset ?? 0) + 1,
+                    }));
+                },
+                expectedText: "单目录超过 500 项或分页异常",
+            },
+            {
+                label: "max-entries",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    let seq = 0;
+                    offline.listDirectory = vi.fn(async (_id, cid) => {
+                        if (cid === "601") {
+                            return {
+                                items: Array.from({ length: 16 }, (_, i) => ({ fileId: "", folderId: `e-${i}`, name: `e-${i}`, isFolder: true })),
+                                hasMore: false,
+                                nextOffset: 16,
+                            };
+                        }
+                        return {
+                            items: Array.from({ length: 100 }, (_, i) => {
+                                seq += 1;
+                                return { fileId: `ef-${seq}`, folderId: cid, name: `v-${seq}-${i}.mp4`, isFolder: false, size: 100 };
+                            }),
+                            hasMore: false,
+                            nextOffset: 100,
+                        };
+                    });
+                },
+                expectedText: "单文件夹累计超过 1500 项",
+            },
+            {
+                label: "cycle-detected",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async () => ({
+                        items: [{ fileId: "", folderId: "601", name: "self", isFolder: true }],
+                        hasMore: false,
+                        nextOffset: 1,
+                    }));
+                },
+                expectedText: "检测到重复子目录引用",
+            },
+            {
+                label: "rate-limited",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async () => {
+                        throw Object.assign(new Error("限流"), { code: "RATE_LIMITED" });
+                    });
+                },
+                expectedText: "读取目录触发限流",
+            },
+            {
+                label: "account-changed",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async () => {
+                        throw Object.assign(new Error("切号"), { code: "SUBMISSION_ACCOUNT_CHANGED" });
+                    });
+                },
+                expectedText: "115 账号已切换，已立即停止读取目录",
+            },
+            {
+                label: "auth-required",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    offline.listDirectory = vi.fn(async () => {
+                        throw Object.assign(new Error("失效"), { code: "LOGIN_REQUIRED" });
+                    });
+                },
+                expectedText: "115 登录态已失效，已立即停止读取目录",
+            },
+            {
+                label: "missing-listDirectory",
+                setup: () => createOfflineStub("acct-1", {}),
+                overrideList: (/** @type {any} */ offline) => {
+                    delete offline.listDirectory;
+                },
+                expectedText: "当前环境缺少目录读取接口",
+            },
+        ];
+
+        for (const tc of cases) {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge();
+            const offline = tc.setup();
+            tc.overrideList(offline);
+            const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                items: [{ id: "601", fileId: "", folderId: "601", parentFolderId: "10", name: "SSIS-601-shell", isFolder: true, ext: "" }],
+            }));
+            cleanups.push(() => handle.close());
+            await handle.waitForTreeLoads();
+            expect(handle.root.querySelector('[data-jhs-org-row="601"]')?.textContent, tc.label).toContain(tc.expectedText);
+            await handle.runExecution();
+            expect(offline.deleteFiles, tc.label).not.toHaveBeenCalled();
+            expect(offline.renameFile, tc.label).not.toHaveBeenCalled();
+        }
+    });
+
+    it("树加载中止后抑制自动重拉，移出/移回 strip 按钮与状态严格同步，点击重试恢复", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge();
+        /** @type {Array<() => void>} */
+        const releases = [];
+        let callCount = 0;
+        const offline = createOfflineStub("acct-1", {});
+        offline.listDirectory = vi.fn(async (_id, cid) => {
+            callCount += 1;
+            if (callCount <= 2) {
+                await new Promise((resolve) => {
+                    releases.push(() => resolve(undefined));
+                });
+                return {
+                    items: [{ fileId: `${cid}1`, folderId: cid, name: `SSIS-${cid}.mp4`, isFolder: false, size: 1500 * 1024 * 1024 }],
+                    hasMore: false,
+                    nextOffset: 1,
+                };
+            }
+            return {
+                items: [{ fileId: `${cid}1`, folderId: cid, name: `SSIS-${cid}.mp4`, isFolder: false, size: 1500 * 1024 * 1024 }],
+                hasMore: false,
+                nextOffset: 1,
+            };
+        });
+
+        const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [
+                { id: "701", fileId: "", folderId: "701", parentFolderId: "10", name: "SSIS-701-shell", isFolder: true, ext: "" },
+                { id: "702", fileId: "", folderId: "702", parentFolderId: "10", name: "SSIS-702-shell", isFolder: true, ext: "" },
+                { id: "703", fileId: "", folderId: "703", parentFolderId: "10", name: "SSIS-703-shell", isFolder: true, ext: "" },
+            ],
+        }));
+        cleanups.push(() => handle.close());
+
+        await flushMicrotasks();
+        const abortBtn = /** @type {HTMLButtonElement | null} */ (Array.from(handle.root.querySelectorAll("button")).find((b) => b.textContent === "中止") || null);
+        expect(abortBtn?.hidden).toBe(false);
+        abortBtn?.click();
+        for (const release of releases) release();
+        await handle.waitForTreeLoads();
+
+        const callsAfterAbort = callCount;
+        expect(callsAfterAbort).toBe(2);
+        const statusEl = handle.root.querySelector(".jhs-115-torg__status");
+        expect(statusEl?.textContent).toBe("已中止读取目录内容，可点击「重试加载目录」继续");
+        const reloadBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-reload-trees="true"]'));
+        expect(reloadBtn?.hidden).toBe(false);
+
+        // 将 strip 移出生效位（下移到 original 后）
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-down="strip"]'))?.click();
+        expect(reloadBtn?.hidden).toBe(true);
+        expect(statusEl?.textContent).toBe("");
+        // 程序直调隐藏按钮时重置文案且不发请求
+        reloadBtn?.click();
+        expect(statusEl?.textContent).toBe("当前模式无需读取目录内容");
+        expect(callCount).toBe(callsAfterAbort);
+
+        // 移回 strip 首位仍保持中止抑制不发请求，但重试按钮复现
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-up="strip"]'))?.click();
+        await handle.waitForTreeLoads();
+        expect(callCount).toBe(callsAfterAbort);
+        expect(reloadBtn?.hidden).toBe(false);
+
+        // 显式点击重试加载目录后恢复拉取
+        reloadBtn?.click();
+        await handle.waitForTreeLoads();
+        expect(callCount).toBeGreaterThan(callsAfterAbort);
+        expect(reloadBtn?.hidden).toBe(true);
+    });
+
+    it("多轮部分改名失败累计总数且待补改名期间锁定控件防脱节", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "801", name: "SSIS-801-shell", isFolder: true }],
+            "801": [
+                { fileId: "8011", folderId: "801", name: "SSIS-801_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "8012", folderId: "801", name: "SSIS-801_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "8013", folderId: "801", name: "SSIS-801_C.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        let round = 0;
+        offline.renameFile = vi.fn(async (_id, fid) => {
+            if (round === 0 && (fid === "8012" || fid === "8013")) {
+                throw Object.assign(new Error("临时失败"), { code: "RATE_LIMITED" });
+            }
+            if (round === 1 && fid === "8013") {
+                throw Object.assign(new Error("再次失败"), { code: "RATE_LIMITED" });
+            }
+            return { success: true };
+        });
+
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "801",
+                name: "SSIS-801-shell",
+                code: "SSIS-801",
+                entries: [
+                    { fileId: "8011", name: "SSIS-801_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "8012", name: "SSIS-801_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "8013", name: "SSIS-801_C.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const r1 = await handle.runExecution();
+        expect(r1.failed).toHaveLength(1);
+        const lockHint = /** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-pending-lock-hint="true"]'));
+        expect(lockHint?.hidden).toBe(false);
+        expect(/** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-run="true"]'))?.disabled).toBe(true);
+        expect(/** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-pick-dir="true"]'))?.disabled).toBe(true);
+        expect(/** @type {HTMLInputElement | null} */ (handle.root.querySelector('[data-jhs-org-actor-detect="true"]'))?.disabled).toBe(true);
+        expect(/** @type {HTMLInputElement | null} */ (handle.root.querySelector('[data-jhs-org-keep-code="true"]'))?.disabled).toBe(true);
+        expect(/** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-down="strip"]'))?.disabled).toBe(true);
+
+        // 绕过按钮禁用直接调用 runExecution 仍强制走 strip 补跑，绝不覆盖为「保持原位置」
+        round = 1;
+        const r2 = await handle.runExecution();
+        expect(r2.failed).toHaveLength(1);
+        expect(handle.root.querySelector('[data-jhs-org-row="801"]')?.textContent).not.toContain("保持原位置");
+        expect(handle.root.querySelector('[data-jhs-org-row="801"]')?.textContent).toContain("1 项文件改名失败");
+
+        round = 2;
+        const r3 = await handle.retryFailed();
+        expect(r3.succeeded).toHaveLength(1);
+        expect(r3.failed).toHaveLength(0);
+        expect(handle.root.querySelector('[data-jhs-org-row="801"]')?.textContent).toContain("已去外壳删空夹并改名 3 项");
+        expect(lockHint?.hidden).toBe(true);
+        expect(/** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-run="true"]'))?.disabled).toBe(false);
+        expect(/** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-pick-dir="true"]'))?.disabled).toBe(false);
+        expect(/** @type {HTMLInputElement | null} */ (handle.root.querySelector('[data-jhs-org-actor-detect="true"]'))?.disabled).toBe(false);
+        expect(/** @type {HTMLInputElement | null} */ (handle.root.querySelector('[data-jhs-org-keep-code="true"]'))?.disabled).toBe(false);
+    });
+
+    it("并发读取目录首项抛出外部 AbortError 时立即停止派发剩余条目且保持中止提示", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge();
+        /** @type {string[]} */
+        const requested = [];
+        let releaseSecond = () => {};
+        const offline = createOfflineStub("acct-1", {});
+        offline.listDirectory = vi.fn(async (_id, cid) => {
+            requested.push(String(cid));
+            if (cid === "911") {
+                throw Object.assign(new Error("外部取消"), { name: "AbortError", code: "ABORTED" });
+            }
+            if (cid === "912") {
+                await new Promise((resolve) => {
+                    releaseSecond = () => resolve(undefined);
+                });
+                return {
+                    items: [{ fileId: "9121", folderId: "912", name: "SSIS-912.mp4", isFolder: false, size: 1500 * 1024 * 1024 }],
+                    hasMore: false,
+                    nextOffset: 1,
+                };
+            }
+            return { items: [], hasMore: false, nextOffset: 0 };
+        });
+
+        const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [
+                { id: "911", fileId: "", folderId: "911", parentFolderId: "10", name: "SSIS-911-shell", isFolder: true, ext: "" },
+                { id: "912", fileId: "", folderId: "912", parentFolderId: "10", name: "SSIS-912-shell", isFolder: true, ext: "" },
+                { id: "913", fileId: "", folderId: "913", parentFolderId: "10", name: "SSIS-913-shell", isFolder: true, ext: "" },
+            ],
+        }));
+        cleanups.push(() => handle.close());
+
+        await flushMicrotasks();
+        releaseSecond();
+        await handle.waitForTreeLoads();
+
+        expect(requested).toEqual(["911", "912"]);
+        expect(requested).not.toContain("913");
+        const statusText = handle.root.querySelector(".jhs-115-torg__status")?.textContent || "";
+        expect(statusText).toBe("已中止读取目录内容，可点击「重试加载目录」继续");
+        expect(statusText).not.toContain("已加载");
+        const reloadBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-reload-trees="true"]'));
+        expect(reloadBtn?.hidden).toBe(false);
+    });
+
+    it("限流与熔断横幅移出 strip 自动清屏，而切号与鉴权失效全局停批告警仍保留", async () => {
+        for (const tc of [
+            { label: "RATE_LIMITED", code: "RATE_LIMITED", message: "请求过快", shouldClear: true, expectedBefore: "请求过快" },
+            { label: "CIRCUIT_OPEN", code: "CIRCUIT_OPEN", message: "通道冷却中", shouldClear: true, expectedBefore: "通道冷却中" },
+            { label: "SUBMISSION_ACCOUNT_CHANGED", code: "SUBMISSION_ACCOUNT_CHANGED", message: "账号变化", shouldClear: false, expectedBefore: "115 账号已切换，已立即停止读取目录" },
+            { label: "LOGIN_REQUIRED", code: "LOGIN_REQUIRED", message: "未登录", shouldClear: false, expectedBefore: "115 登录态已失效，已立即停止读取目录" },
+        ]) {
+            const dom = createTestDom();
+            cleanups.push(() => dom.window.close());
+            const bridge = makeStripBridge();
+            const offline = createOfflineStub("acct-1", {});
+            offline.listDirectory = vi.fn(async () => {
+                throw Object.assign(new Error(tc.message), { code: tc.code });
+            });
+            const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+                document: dom.window.document,
+                offline,
+                settingsBridge: bridge,
+                accountId: "acct-1",
+                currentFolderId: "10",
+                items: [{ id: "921", fileId: "", folderId: "921", parentFolderId: "10", name: "SSIS-921-shell", isFolder: true, ext: "" }],
+            }));
+            cleanups.push(() => handle.close());
+            await handle.waitForTreeLoads();
+
+            const statusEl = handle.root.querySelector(".jhs-115-torg__status");
+            expect(statusEl?.textContent, tc.label).toBe(tc.expectedBefore);
+            expect(statusEl?.textContent, tc.label).not.toContain("重试加载目录");
+            const reloadBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-reload-trees="true"]'));
+            expect(reloadBtn?.hidden, tc.label).toBe(false);
+
+            /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-down="strip"]'))?.click();
+            expect(reloadBtn?.hidden, tc.label).toBe(true);
+            if (tc.shouldClear) {
+                expect(statusEl?.textContent, tc.label).toBe("");
+            } else {
+                expect(statusEl?.textContent, tc.label).toBe(tc.expectedBefore);
+            }
+        }
+    });
+
+    it("目录读取失败后已回退完成原位置的条目隐藏重试加载按钮且直调点击零重发", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge();
+        let listCalls = 0;
+        const offline = createOfflineStub("acct-1", {});
+        offline.listDirectory = vi.fn(async () => {
+            listCalls += 1;
+            throw Object.assign(new Error("网络断开"), { code: "NETWORK_ERROR" });
+        });
+        const handle = /** @type {any} */ (open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            items: [{ id: "931", fileId: "", folderId: "931", parentFolderId: "10", name: "SSIS-931-shell", isFolder: true, ext: "" }],
+        }));
+        cleanups.push(() => handle.close());
+        await handle.waitForTreeLoads();
+
+        const reloadBtn = /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-reload-trees="true"]'));
+        expect(listCalls).toBe(1);
+        expect(reloadBtn?.hidden).toBe(false);
+
+        const execRes = await handle.runExecution();
+        expect(execRes.succeeded).toHaveLength(1);
+        expect(handle.root.querySelector('[data-jhs-org-row="931"]')?.textContent).toContain("保持原位置");
+        expect(reloadBtn?.hidden).toBe(true);
+
+        // 程序直调隐藏按钮不重发请求且保持当前模式提示
+        reloadBtn?.click();
+        await handle.waitForTreeLoads();
+        expect(listCalls).toBe(1);
+        expect(handle.root.querySelector(".jhs-115-torg__status")?.textContent).toBe("当前模式无需读取目录内容");
+
+        // 重排回 strip 也不应自动重发已完成条目的目录读取
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-down="strip"]'))?.click();
+        /** @type {HTMLButtonElement | null} */ (handle.root.querySelector('[data-jhs-org-move-up="strip"]'))?.click();
+        await handle.waitForTreeLoads();
+        expect(listCalls).toBe(1);
+        expect(reloadBtn?.hidden).toBe(true);
+    });
+});
