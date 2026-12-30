@@ -211,7 +211,7 @@ function buildPublicMetaCacheSeed() {
     };
 }
 
-async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null, translateText = null, rateLimitMeta = null, failCoverUrls = [], mock115Api = false } = {}) {
+async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null, translateText = null, rateLimitMeta = null, failCoverUrls = [], mock115Api = false, mock115Directories = null } = {}) {
     const pageErrors = [];
     const consoleErrors = [];
     const abortedUrls = new Set();
@@ -258,9 +258,10 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
         beforeUserscriptInjection: async (targetPage) => {
             await injectRealLayer(targetPage);
             await targetPage.evaluate(
-                ({ settingsKey, settingsSeed, cacheKey, cacheSeed, pngBase64, translateText, rateLimitMeta, failCoverUrls, mock115Api }) => {
+                ({ settingsKey, settingsSeed, cacheKey, cacheSeed, pngBase64, translateText, rateLimitMeta, failCoverUrls, mock115Api, mock115Directories }) => {
                     const listeners = new Map();
                     let nextListenerId = 1;
+                    const mockDirs = mock115Directories ? JSON.parse(JSON.stringify(mock115Directories)) : null;
 
                     window.__jhs115Test = {
                         gmSetCalls: [],
@@ -268,6 +269,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                         clipboardWrites: [],
                         imageRequests: [],
                         gmRequests: [],
+                        apiCalls: [],
                         emitRemoteGm(key, nextValue) {
                             const storageKey = `__jhs_fixture_gm_${key}`;
                             const rawOld = window.localStorage.getItem(storageKey);
@@ -382,6 +384,16 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                             return { abort() { options.onabort?.(); } };
                         }
                         if (mock115Api) {
+                            const reqBody = typeof options.data === "string"
+                                ? options.data
+                                : (typeof options.body === "string" ? options.body : "");
+                            if (rawUrl.includes("webapi.115.com/")) {
+                                window.__jhs115Test.apiCalls.push({
+                                    url: rawUrl,
+                                    method: options.method || "GET",
+                                    body: reqBody,
+                                });
+                            }
                             const replyJson = (data) => {
                                 queueMicrotask(() => {
                                     options.onload?.({
@@ -403,7 +415,70 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                             if (rawUrl.startsWith("https://webapi.115.com/files/search")) {
                                 return replyJson({ state: true, count: 0, data: [] });
                             }
+                            if (mockDirs && rawUrl.startsWith("https://webapi.115.com/files/move")) {
+                                const params = new URLSearchParams(reqBody);
+                                const targetPid = params.get("pid") || "0";
+                                const moveIds = new Set();
+                                for (const [k, v] of params.entries()) {
+                                    if (/^fid\[\d+\]$/.test(k) && v) moveIds.add(v);
+                                }
+                                if (!mockDirs[targetPid]) mockDirs[targetPid] = [];
+                                for (const [cid, list] of Object.entries(mockDirs)) {
+                                    if (!Array.isArray(list)) continue;
+                                    const kept = [];
+                                    for (const entry of list) {
+                                        const eid = String(entry.fid || entry.cid || "");
+                                        if (moveIds.has(eid)) {
+                                            mockDirs[targetPid].push({ ...entry, pid: targetPid });
+                                        } else {
+                                            kept.push(entry);
+                                        }
+                                    }
+                                    mockDirs[cid] = kept;
+                                }
+                                return replyJson({ state: true });
+                            }
+                            if (mockDirs && rawUrl.startsWith("https://webapi.115.com/rb/delete")) {
+                                const params = new URLSearchParams(reqBody);
+                                const delIds = new Set();
+                                for (const [k, v] of params.entries()) {
+                                    if (/^fid\[\d+\]$/.test(k) && v) delIds.add(v);
+                                }
+                                for (const [cid, list] of Object.entries(mockDirs)) {
+                                    if (!Array.isArray(list)) continue;
+                                    mockDirs[cid] = list.filter((entry) => !delIds.has(String(entry.fid || entry.cid || "")));
+                                }
+                                for (const id of delIds) delete mockDirs[id];
+                                return replyJson({ state: true });
+                            }
+                            if (mockDirs && rawUrl.startsWith("https://webapi.115.com/files/edit")) {
+                                const params = new URLSearchParams(reqBody);
+                                const fid = params.get("fid") || "";
+                                const nextName = params.get("file_name") || "";
+                                for (const list of Object.values(mockDirs)) {
+                                    if (!Array.isArray(list)) continue;
+                                    for (const entry of list) {
+                                        if (String(entry.fid || entry.cid || "") === fid) {
+                                            entry.n = nextName;
+                                        }
+                                    }
+                                }
+                                return replyJson({ state: true });
+                            }
                             if (rawUrl.startsWith("https://webapi.115.com/files")) {
+                                if (mockDirs) {
+                                    const reqUrl = new URL(rawUrl);
+                                    const cid = reqUrl.searchParams.get("cid") || "0";
+                                    const items = Array.isArray(mockDirs[cid]) ? mockDirs[cid] : [];
+                                    return replyJson({
+                                        state: true,
+                                        count: items.length,
+                                        data: items,
+                                        path: cid === "0"
+                                            ? [{ cid: "0", name: "根目录" }]
+                                            : [{ cid: "0", name: "根目录" }, { cid, name: `目录-${cid}` }],
+                                    });
+                                }
                                 return replyJson({
                                     state: true,
                                     count: 0,
@@ -428,6 +503,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                     rateLimitMeta,
                     failCoverUrls,
                     mock115Api,
+                    mock115Directories,
                 },
             );
         },
@@ -1832,6 +1908,7 @@ test("template organize dialog keeps footer visible at 1280x768 with scrollable 
     test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers 768p template organize dialog layout");
     const { assertZeroErrors } = await boot115Page(page, context, {
         realFeedback: true,
+        mock115Api: true,
         settingsSeed: buildSettingsBridgeSeed({
             enable115WebContextMenu: true,
             enable115WebMenuOrganize: true,
@@ -2017,6 +2094,297 @@ test("smart actor archive dialog keeps UI fixes, banners, and batch create cance
     await expect(createDialog).toHaveCount(0);
     await expect(rowCheck).toBeChecked();
     await expect(archiveDialog.locator(".jhs-115-sarch__status")).toContainText("已取消新建演员目录，未执行归档");
+
+    assertZeroErrors();
+});
+
+test("quick settings popover switches stay grid right-aligned and survive host checkbox reset with forced-colors probes", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers quick popover switch alignment and forced-colors states");
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        settingsSeed: buildSettingsBridgeSeed({
+            enable115WebContextMenu: true,
+        }),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.evaluate(() => {
+        const style = document.createElement("style");
+        style.id = "mock-host-checkbox-reset";
+        style.textContent = 'input[type="checkbox"] { padding: 0; margin: 0; }';
+        document.head.append(style);
+    });
+
+    await page.locator("[data-jhs-115-quick-trigger='true']").click();
+    const popover = page.locator("[data-jhs-115-quick-popover='true']");
+    await expect(popover).toBeVisible();
+
+    const tokens = await resolveTokenColors(page, [
+        "--jhs-accent",
+        "--jhs-accent-hover",
+        "--jhs-accent-text-on",
+        "--jhs-border",
+        "--jhs-text-muted",
+        "--jhs-disabled-bg",
+        "--jhs-disabled-text",
+    ]);
+
+    const layout = await popover.evaluate((root) => {
+        const switchInputs = [...root.querySelectorAll('input.jhs-switch.mini-switch[role="switch"]')];
+        const switchRows = switchInputs.map((input) => {
+            const label = input.closest("label.jhs-115-popover__row");
+            const rect = input.getBoundingClientRect();
+            const s = getComputedStyle(input);
+            return {
+                display: label ? getComputedStyle(label).display : "",
+                right: rect.right,
+                padding: s.padding,
+                margin: s.margin,
+            };
+        });
+        const checkLabels = [...root.querySelectorAll("label.jhs-115-popover__check")];
+        const checkStates = checkLabels.map((label) => {
+            const s = getComputedStyle(label);
+            return {
+                display: s.display,
+                gridTemplateColumns: s.gridTemplateColumns,
+                matchesSwitchRow: label.matches("label.jhs-115-popover__row:has(> :is(.jhs-switch, .mini-switch))"),
+            };
+        });
+        let declaredCheckDisplay = "";
+        for (const sheet of document.styleSheets) {
+            try {
+                for (const rule of sheet.cssRules || []) {
+                    if (rule.selectorText === ".jhs-115-popover__check") {
+                        declaredCheckDisplay = rule.style?.display || "";
+                    }
+                }
+            } catch {}
+        }
+        return { switchRows, checkStates, declaredCheckDisplay };
+    });
+
+    expect(layout.switchRows).toHaveLength(4);
+    for (const row of layout.switchRows) {
+        expect(row.display).toBe("grid");
+        expect(row.padding).toBe("2px");
+        expect(row.margin).toBe("0px");
+    }
+    const maxRight = Math.max(...layout.switchRows.map((r) => r.right));
+    const minRight = Math.min(...layout.switchRows.map((r) => r.right));
+    expect(maxRight - minRight, "4 top-level switches share right edge within 1px").toBeLessThanOrEqual(1);
+
+    expect(layout.declaredCheckDisplay).toBe("inline-flex");
+    expect(layout.checkStates).toHaveLength(8);
+    for (const state of layout.checkStates) {
+        // Parent .jhs-115-popover__menu-grid is display:grid, blockifying inline-flex to flex per CSS Display spec.
+        expect(state.display).toBe("flex");
+        expect(state.gridTemplateColumns).toBe("none");
+        expect(state.matchesSwitchRow).toBe(false);
+    }
+
+    const switchEl = popover.locator('input.jhs-switch[data-setting-key="enable115WebActressAvatar"]');
+    const readSwitchState = () => switchEl.evaluate((el) => {
+        const s = getComputedStyle(el);
+        const k = getComputedStyle(el, "::before");
+        return {
+            padding: s.padding,
+            margin: s.margin,
+            cursor: s.cursor,
+            border: s.borderTopColor,
+            bg: s.backgroundColor,
+            knobBg: k.backgroundColor,
+            knobBorder: k.borderTopColor,
+            knobBorderStyle: k.borderTopStyle,
+            transform: k.transform,
+            outlineStyle: s.outlineStyle,
+            outlineWidth: s.outlineWidth,
+        };
+    });
+
+    // Unchecked base -> checked knob position -> hover -> focus-visible -> disabled.
+    await switchEl.evaluate((el) => { el.checked = false; el.disabled = false; el.blur(); });
+    await page.mouse.move(0, 0);
+    const offBase = await readSwitchState();
+    expect(offBase.cursor).toBe("pointer");
+    expect(offBase.padding).toBe("2px");
+    expect(offBase.margin).toBe("0px");
+    await switchEl.hover();
+    await expect.poll(async () => (await readSwitchState()).border).toBe(tokens["--jhs-text-muted"]);
+
+    await switchEl.evaluate((el) => { el.checked = true; el.blur(); });
+    await page.mouse.move(0, 0);
+    const onBase = await readSwitchState();
+    expect(onBase.transform).toBe("matrix(1, 0, 0, 1, 18, 0)");
+    expect(onBase.bg).toBe(tokens["--jhs-accent"]);
+    expect(onBase.knobBg).toBe(tokens["--jhs-accent-text-on"]);
+    await switchEl.hover();
+    await expect.poll(async () => (await readSwitchState()).bg).toBe(tokens["--jhs-accent-hover"]);
+
+    await page.mouse.move(0, 0);
+    await triggerFocusVisible(page, switchEl);
+    await expect.poll(async () => {
+        const s = await readSwitchState();
+        return { outlineStyle: s.outlineStyle, outlineWidth: s.outlineWidth, border: s.border };
+    }).toEqual({ outlineStyle: "solid", outlineWidth: "2px", border: tokens["--jhs-accent"] });
+
+    await switchEl.evaluate((el) => { el.disabled = true; el.blur(); });
+    const disabledState = await readSwitchState();
+    expect(disabledState.cursor).toBe("not-allowed");
+    expect(disabledState.border).toBe(tokens["--jhs-border"]);
+    expect(disabledState.bg).toBe(tokens["--jhs-disabled-bg"]);
+    expect(disabledState.knobBg).toBe(tokens["--jhs-disabled-text"]);
+
+    // Forced-colors active system color probes.
+    await page.emulateMedia({ forcedColors: "active" });
+    const sysColors = await page.evaluate(() => {
+        const resolve = (prop, value) => {
+            const probeEl = document.createElement("span");
+            probeEl.style.setProperty(prop, value);
+            probeEl.style.position = "fixed";
+            probeEl.style.pointerEvents = "none";
+            document.body.append(probeEl);
+            const computed = getComputedStyle(probeEl).getPropertyValue(prop);
+            probeEl.remove();
+            return computed;
+        };
+        return {
+            canvas: resolve("background-color", "Canvas"),
+            buttonText: resolve("color", "ButtonText"),
+            highlight: resolve("color", "Highlight"),
+            grayText: resolve("color", "GrayText"),
+        };
+    });
+
+    await switchEl.evaluate((el) => { el.disabled = false; el.checked = false; el.blur(); });
+    await page.mouse.move(0, 0);
+    expect(await readSwitchState()).toMatchObject({
+        padding: "2px",
+        margin: "0px",
+        border: sysColors.buttonText,
+        bg: sysColors.canvas,
+        knobBg: sysColors.buttonText,
+        knobBorder: sysColors.buttonText,
+        knobBorderStyle: "solid",
+    });
+    await switchEl.hover();
+    await expect.poll(async () => (await readSwitchState()).border).toBe(sysColors.highlight);
+
+    await switchEl.evaluate((el) => { el.checked = true; el.blur(); });
+    await page.mouse.move(0, 0);
+    expect(await readSwitchState()).toMatchObject({
+        border: sysColors.highlight,
+        bg: sysColors.canvas,
+        knobBg: sysColors.highlight,
+        knobBorder: sysColors.highlight,
+        knobBorderStyle: "solid",
+    });
+    await switchEl.hover();
+    await expect.poll(async () => (await readSwitchState()).border).toBe(sysColors.highlight);
+
+    await switchEl.evaluate((el) => { el.disabled = true; el.blur(); });
+    await page.mouse.move(0, 0);
+    expect(await readSwitchState()).toMatchObject({
+        border: sysColors.grayText,
+        bg: sysColors.canvas,
+        knobBg: sysColors.grayText,
+        knobBorder: sysColors.grayText,
+        knobBorderStyle: "solid",
+    });
+
+    assertZeroErrors();
+});
+
+test("template organize strip mode auto-loads flat folder tree, falls back to default template, and renames via files/edit", async ({ page, context }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-wide", "desktop-wide covers end-to-end strip tree lazy-load and rename");
+    const folderId = "9000000000000000099";
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        realFeedback: true,
+        mock115Api: true,
+        mock115Directories: {
+            "0": [{ cid: folderId, pid: "0", n: "SSIS-105" }],
+            [folderId]: [
+                { fid: "9000000000000000101", pid: folderId, n: "SSIS-105-A.mp4", s: 2 * 1024 * 1024 * 1024 },
+                { fid: "9000000000000000102", pid: folderId, n: "SSIS-105-B.mp4", s: 2 * 1024 * 1024 * 1024 },
+            ],
+        },
+        initialHtml: buildCustomModern115Html([
+            { fileId: folderId, name: "SSIS-105", isFolder: true },
+        ]),
+        settingsSeed: buildSettingsBridgeSeed(
+            {
+                enable115WebContextMenu: true,
+                enable115WebMenuOrganize: true,
+                oneOneFiveOrgOrder: ["original", "code", "strip", "actor", "custom"],
+            },
+            {
+                oneOneFiveRenameTemplate: "${actor}-${code}${suffix}",
+            },
+        ),
+        cacheSeed: { version: 1, entries: {} },
+    });
+
+    // Check explicit warning banner when template uses missing metadata variables (e.g. ${actor}).
+    await openMockContextMenu(page, 0);
+    await page.locator('[data-jhs-mock-context-menu="true"] [data-jhs-menu-id="organize"]').click();
+    const warnDialog = page.locator(".jhs-115-torg");
+    await expect(warnDialog).toBeVisible();
+    await warnDialog.locator(".jhs-115-torg__order-details summary").click();
+    await warnDialog.locator('[data-jhs-org-move-up="strip"]').click();
+    await warnDialog.locator('[data-jhs-org-move-up="strip"]').click();
+    await expect(warnDialog.locator('[data-jhs-org-meta-warning="true"]')).toBeVisible();
+    await expect(warnDialog.locator('[data-jhs-org-meta-warning="true"]')).toContainText("actor");
+    await warnDialog.locator(".jhs-115-torg__footer button", { hasText: "关闭" }).click();
+    await expect(warnDialog).toHaveCount(0);
+
+    // Switch back to empty template to verify default ${code}${suffix} fallback and end-to-end rename.
+    await page.evaluate(
+        ({ key, seed }) => {
+            const raw = window.localStorage.getItem(`__jhs_fixture_gm_${key}`);
+            const currentSeq = raw ? (JSON.parse(raw).seq || 0) : 0;
+            window.__jhs115Test.emitRemoteGm(key, { ...seed, seq: currentSeq + 1 });
+        },
+        {
+            key: SETTINGS_KEY,
+            seed: buildSettingsBridgeSeed(
+                {
+                    enable115WebContextMenu: true,
+                    enable115WebMenuOrganize: true,
+                    oneOneFiveOrgOrder: ["strip", "original", "code", "actor", "custom"],
+                },
+                {
+                    oneOneFiveRenameTemplate: "",
+                },
+            ),
+        },
+    );
+
+    await openMockContextMenu(page, 0);
+    await page.locator('[data-jhs-mock-context-menu="true"] [data-jhs-menu-id="organize"]').click();
+
+    const dialog = page.locator(".jhs-115-torg");
+    await expect(dialog).toBeVisible();
+
+    const row = dialog.locator(`[data-jhs-org-row="${folderId}"]`);
+    await expect(row).toContainText("待执行（含待改名 2 项）");
+
+    const listCalls = await page.evaluate((cid) =>
+        window.__jhs115Test.apiCalls.filter((c) => c.url.includes("webapi.115.com/files?") && c.url.includes(`cid=${cid}`)),
+    folderId);
+    expect(listCalls.length).toBeGreaterThanOrEqual(1);
+
+    await dialog.locator('[data-jhs-org-run="true"]').click();
+    await expect(row).toContainText("已去外壳删空夹并改名 2 项");
+
+    const renameCalls = await page.evaluate(() =>
+        window.__jhs115Test.apiCalls.filter((c) => c.url.startsWith("https://webapi.115.com/files/edit")),
+    );
+    const renamedFiles = renameCalls
+        .map((c) => new URLSearchParams(c.body).get("file_name"))
+        .sort();
+    expect(renamedFiles).toEqual(["SSIS-105-cd1.mp4", "SSIS-105-cd2.mp4"]);
+
+    await dialog.locator(".jhs-115-torg__footer button", { hasText: "关闭" }).click();
+    await expect(dialog).toHaveCount(0);
 
     assertZeroErrors();
 });
