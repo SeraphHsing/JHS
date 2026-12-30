@@ -524,7 +524,7 @@ export default defineFeature({
                 return {};
             }
         };
-        const getAccountId = () => String(matchService?.accountId || "");
+        const getAccountId = () => String(matchService?.accountId || "").trim();
         const resolveCurrentAccountId = async (/** @type {any} */ scopeRef) => {
             const live = getAccountId();
             if (live) return live;
@@ -585,6 +585,11 @@ export default defineFeature({
                     return;
                 }
                 if (actionId === "organize") {
+                    const liveAccountId = accountId || await resolveCurrentAccountId(scope);
+                    if (!liveAccountId) {
+                        notifyMessage("未能确认 115 账号，请登录或刷新后重试", "error");
+                        return;
+                    }
                     open115TemplateOrganizeDialog({
                         document: doc,
                         offline: offlineApi,
@@ -593,7 +598,7 @@ export default defineFeature({
                         folderPins,
                         openFolderPicker: open115FolderPicker,
                         items,
-                        accountId,
+                        accountId: liveAccountId,
                         currentFolderId: currentCid,
                         dialog,
                         ui: domUi,

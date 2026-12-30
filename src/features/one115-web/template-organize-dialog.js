@@ -2053,10 +2053,21 @@ export function open115TemplateOrganizeDialog(options) {
         /** @type {"" | "aborted" | "account-changed" | "auth-required"} */
         let stoppedReason = "";
         let stopMessage = "";
-        const expectedAccountId = String(accountId || "").trim();
+        const expectedAccountId = String(options.accountId || "").trim();
         const signal = activeAbort.signal;
 
         try {
+            if (!expectedAccountId) {
+                stoppedReason = "auth-required";
+                stopMessage = "未能确认 115 账号，请登录或刷新后重试";
+                for (const entry of entries) {
+                    if (completedItemIds.has(entry.itemId)) continue;
+                    const activeEntry = pendingEntryByItemId.get(entry.itemId) || entry;
+                    failed.push({ ...activeEntry, error: stopMessage });
+                    rowStatuses.set(activeEntry.itemId, stopMessage);
+                }
+                return { succeeded, failed, stoppedReason, stopMessage };
+            }
             for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
                 const entry = entries[entryIdx];
                 if (signal.aborted) {

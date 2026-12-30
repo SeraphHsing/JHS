@@ -4433,4 +4433,148 @@ describe("template-organize-dialog: strip 模式自动规范改名与失败补�
         expect(listCalls).toBe(1);
         expect(reloadBtn?.hidden).toBe(true);
     });
+
+    it("strip 模式在空 accountId 下前置阻断，零删改零移动且提示确认账号", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "941", name: "SSIS-941-shell", isFolder: true }],
+            "941": [
+                { fileId: "9411", folderId: "941", name: "SSIS-941.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "9412", folderId: "941", name: "promo.txt", isFolder: false, size: 1024 },
+            ],
+        };
+        const offline = createOfflineStub("", dirs);
+        offline.deleteFiles = vi.fn(async () => ({ success: true }));
+        offline.moveItems = vi.fn(async () => ({ success: true }));
+        offline.renameFile = vi.fn(async () => ({ success: true }));
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "941",
+                name: "SSIS-941-shell",
+                code: "SSIS-941",
+                entries: [
+                    { fileId: "9411", name: "SSIS-941.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "9412", name: "promo.txt", isFolder: false, size: 1024 },
+                ],
+            })],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(offline.deleteFiles).not.toHaveBeenCalled();
+        expect(offline.moveItems).not.toHaveBeenCalled();
+        expect(offline.renameFile).not.toHaveBeenCalled();
+        expect(res.stoppedReason).toBe("auth-required");
+        expect(res.stopMessage).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(res.failed).toHaveLength(1);
+        expect(res.failed[0].error).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(handle.root.querySelector(".jhs-115-torg__status")?.textContent).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(handle.root.querySelector('[data-jhs-org-row="941"]')?.textContent).toContain("未能确认 115 账号，请登录或刷新后重试");
+    });
+
+    it("code 模式在空白 accountId 下前置阻断，零建夹零移动且提示确认账号", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = new One115WebSettingsBridge({ storage: createMemoryStorage() });
+        bridge.patchWritable({
+            oneOneFiveOrgOrder: ["code", "original", "strip", "actor", "custom"],
+            enable115OrgKeepCode: true,
+        });
+        const offline = createOfflineStub("", { "10": [] });
+        offline.createFolder = vi.fn(async () => ({ folderId: "9510" }));
+        offline.moveItems = vi.fn(async () => ({ success: true }));
+        const handle = open115TemplateOrganizeDialog({
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "   ",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [{ id: "951", fileId: "951", folderId: "10", parentFolderId: "10", name: "XYZ-951.mp4", isFolder: false, code: "XYZ-951" }],
+        });
+        cleanups.push(() => handle.close());
+
+        const res = await handle.runExecution();
+        expect(offline.createFolder).not.toHaveBeenCalled();
+        expect(offline.moveItems).not.toHaveBeenCalled();
+        expect(res.stoppedReason).toBe("auth-required");
+        expect(res.stopMessage).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(res.failed).toHaveLength(1);
+        expect(res.failed[0].error).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(handle.root.querySelector(".jhs-115-torg__status")?.textContent).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(handle.root.querySelector('[data-jhs-org-row="951"]')?.textContent).toContain("未能确认 115 账号，请登录或刷新后重试");
+    });
+
+    it("重试待补改名阶段 accountId 变空时零改名调用并保留 pending 状态，恢复账号后可继续补齐", async () => {
+        const dom = createTestDom();
+        cleanups.push(() => dom.window.close());
+        const bridge = makeStripBridge("${code}${suffix}");
+        const dirs = {
+            "10": [{ fileId: "", folderId: "961", name: "SSIS-961-shell", isFolder: true }],
+            "961": [
+                { fileId: "9611", folderId: "961", name: "SSIS-961_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                { fileId: "9612", folderId: "961", name: "SSIS-961_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+            ],
+        };
+        const offline = createOfflineStub("acct-1", dirs);
+        let failOnce = true;
+        offline.renameFile = vi.fn(async (_id, fid) => {
+            if (failOnce && fid === "9612") {
+                failOnce = false;
+                throw Object.assign(new Error("临时限流"), { code: "RATE_LIMITED" });
+            }
+            return { success: true };
+        });
+        const dialogOptions = {
+            document: dom.window.document,
+            offline,
+            settingsBridge: bridge,
+            accountId: "acct-1",
+            currentFolderId: "10",
+            sleep: async () => {},
+            items: [makeStripFolderItem({
+                id: "961",
+                name: "SSIS-961-shell",
+                code: "SSIS-961",
+                entries: [
+                    { fileId: "9611", name: "SSIS-961_A.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                    { fileId: "9612", name: "SSIS-961_B.mp4", isFolder: false, size: 1500 * 1024 * 1024 },
+                ],
+            })],
+        };
+        const handle = open115TemplateOrganizeDialog(dialogOptions);
+        cleanups.push(() => handle.close());
+
+        const firstRes = await handle.runExecution();
+        expect(firstRes.failed).toHaveLength(1);
+        const renameCountAfterFirst = offline.renameFile.mock.calls.length;
+        const lockHint = /** @type {HTMLElement | null} */ (handle.root.querySelector('[data-jhs-org-pending-lock-hint="true"]'));
+        expect(lockHint?.hidden).toBe(false);
+
+        // 重试前账号变空 -> 零新增 renameFile 调用且保留 pending 锁
+        dialogOptions.accountId = "";
+        const blockedRetry = await handle.retryFailed();
+        expect(offline.renameFile).toHaveBeenCalledTimes(renameCountAfterFirst);
+        expect(blockedRetry.stoppedReason).toBe("auth-required");
+        expect(blockedRetry.stopMessage).toContain("未能确认 115 账号，请登录或刷新后重试");
+        expect(blockedRetry.failed).toHaveLength(1);
+        expect(lockHint?.hidden).toBe(false);
+        expect(handle.root.querySelector(".jhs-115-torg__status")?.textContent).toContain("未能确认 115 账号，请登录或刷新后重试");
+
+        // 恢复账号后继续补齐剩余改名
+        dialogOptions.accountId = "acct-1";
+        const recoveredRetry = await handle.retryFailed();
+        expect(recoveredRetry.succeeded).toHaveLength(1);
+        expect(recoveredRetry.failed).toHaveLength(0);
+        expect(lockHint?.hidden).toBe(true);
+        expect(handle.root.querySelector('[data-jhs-org-row="961"]')?.textContent).toContain("已去外壳删空夹并改名 2 项");
+    });
 });
