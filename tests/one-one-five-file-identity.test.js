@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+    ONE115_VIDEO_EXTENSIONS,
     build115MatchKeywords,
     build115SearchVariants,
     isAlreadyChineseTitle,
@@ -52,77 +53,102 @@ describe("115 match keywords convergence", () => {
 
 describe("preview115Rename disc and suffix preservation", () => {
     it("preserves disc suffixes for numeric-prefix and FC2 codes as well as legacy examples", () => {
-        expect(preview115Rename("FC2-5019077-CD2-C.mp4", "FC2-5019077")).toBe("FC2-5019077-CD2-C.mp4");
-        expect(preview115Rename("FC2-PPV-5019077-CD2.mp4", "FC2-5019077")).toBe("FC2-5019077-CD2.mp4");
-        expect(preview115Rename("259LUXU-1234-2.mp4", "LUXU-1234")).toBe("LUXU-1234-2.mp4");
-        expect(preview115Rename("259LUXU-1234-2.mp4", "259LUXU-1234")).toBe("259LUXU-1234-2.mp4");
-        expect(preview115Rename("T28-123-CD1.mp4", "T28-123")).toBe("T28-123-CD1.mp4");
-        expect(preview115Rename("mdvr00317-3-4K-C.mp4", "MDVR-317")).toBe("MDVR-317-3-4K-C.mp4");
-        expect(preview115Rename("START657-CD2.mkv", "START-657")).toBe("START-657-CD2.mkv");
+        expect(preview115Rename("FC2-5019077-CD2-C.mp4", "FC2-5019077")).toBe("FC2-5019077-C-cd2.mp4");
+        expect(preview115Rename("FC2-PPV-5019077-CD2.mp4", "FC2-5019077")).toBe("FC2-5019077-cd2.mp4");
+        expect(preview115Rename("259LUXU-1234-2.mp4", "LUXU-1234")).toBe("LUXU-1234-cd2.mp4");
+        expect(preview115Rename("259LUXU-1234-2.mp4", "259LUXU-1234")).toBe("259LUXU-1234-cd2.mp4");
+        expect(preview115Rename("T28-123-CD1.mp4", "T28-123")).toBe("T28-123-cd1.mp4");
+        expect(preview115Rename("mdvr00317-3-4K-C.mp4", "MDVR-317")).toBe("MDVR-317-C-4K-cd3.mp4");
+        expect(preview115Rename("START657-CD2.mkv", "START-657")).toBe("START-657-cd2.mkv");
     });
 
     it("preserves compact attached UC/C tags and bracketed/underscored/localized suffix tokens without duplication", () => {
-        expect(preview115Rename("SSIS402UC.mp4", "SSIS-402")).toBe("SSIS-402-UC.mp4");
+        expect(preview115Rename("SSIS402UC.mp4", "SSIS-402")).toBe("SSIS-402-C-破解.mp4");
         expect(preview115Rename("PPPD510c.mp4", "PPPD-510")).toBe("PPPD-510-C.mp4");
-        expect(preview115Rename("PPPD510c_1.mp4", "PPPD-510")).toBe("PPPD-510-1-C.mp4");
+        expect(preview115Rename("PPPD510c_1.mp4", "PPPD-510")).toBe("PPPD-510-cd1.mp4");
         expect(preview115Rename("ABC-123 [4K].mp4", "ABC-123")).toBe("ABC-123-4K.mp4");
         expect(preview115Rename("ABC-123_4K.mp4", "ABC-123")).toBe("ABC-123-4K.mp4");
-        expect(preview115Rename("ABC-123.2160P.mp4", "ABC-123")).toBe("ABC-123-2160P.mp4");
+        expect(preview115Rename("ABC-123.2160P.mp4", "ABC-123")).toBe("ABC-123-4K.mp4");
         expect(preview115Rename("ABC-123 [LTX].mp4", "ABC-123")).toBe("ABC-123-LTX.mp4");
-        expect(preview115Rename("ABC-123 [中字].mp4", "ABC-123")).toBe("ABC-123-中字.mp4");
-        expect(preview115Rename("ABC-123 中文.mp4", "ABC-123")).toBe("ABC-123-中文.mp4");
+        expect(preview115Rename("ABC-123 [中字].mp4", "ABC-123")).toBe("ABC-123-C.mp4");
+        expect(preview115Rename("ABC-123 中文.mp4", "ABC-123")).toBe("ABC-123-C.mp4");
         expect(preview115Rename("ABC-123_破解.mp4", "ABC-123")).toBe("ABC-123-破解.mp4");
-        expect(preview115Rename("ABC-123-4K中字.mp4", "ABC-123")).toBe("ABC-123-4K-中字.mp4");
+        expect(preview115Rename("ABC-123-4K中字.mp4", "ABC-123")).toBe("ABC-123-C-4K.mp4");
         expect(preview115Rename("ABC-123-4K破解.mp4", "ABC-123")).toBe("ABC-123-4K-破解.mp4");
-        expect(preview115Rename("ABC-123【UC】(LTX).mp4", "ABC-123")).toBe("ABC-123-UC-LTX.mp4");
+        expect(preview115Rename("ABC-123【UC】(LTX).mp4", "ABC-123")).toBe("ABC-123-C-LTX.mp4");
         expect(preview115Rename("ABC-123-4K [4K]-4k.mp4", "ABC-123")).toBe("ABC-123-4K.mp4");
-        expect(preview115Rename("SSIS402UC-UC.mp4", "SSIS-402")).toBe("SSIS-402-UC.mp4");
-        expect(preview115Rename("SSIS-402-UHD.mp4", "SSIS-402")).toBe("SSIS-402-UHD.mp4");
-        expect(preview115Rename("SSIS402FHD.mp4", "SSIS-402")).toBe("SSIS-402.mp4");
-        expect(preview115Rename("SSIS402HD.mp4", "SSIS-402")).toBe("SSIS-402.mp4");
+        expect(preview115Rename("SSIS402UC-UC.mp4", "SSIS-402")).toBe("SSIS-402-C-破解.mp4");
+        expect(preview115Rename("SSIS-402-UHD.mp4", "SSIS-402")).toBe("SSIS-402-4K.mp4");
+        expect(preview115Rename("SSIS402FHD.mp4", "SSIS-402")).toBe("SSIS-402-1080P.mp4");
+        expect(preview115Rename("SSIS402HD.mp4", "SSIS-402")).toBe("SSIS-402-720P.mp4");
         expect(preview115Rename("FAYS-019[4K].mp4", "FAYS-019")).toBe("FAYS-019-4K.mp4");
-        expect(preview115Rename("FAYS-019_4K_2160P_LTX_中字_破解.mp4", "FAYS-019")).toBe("FAYS-019-4K-2160P-LTX-中字-破解.mp4");
-        expect(preview115Rename("ABC-123-H.265-h265-3840x2160-3840*2160.mp4", "ABC-123")).toBe("ABC-123-H265-3840X2160.mp4");
-        expect(preview115Rename("ABC-123-4K-C-CD2.mp4", "ABC-123")).toBe("ABC-123-CD2-4K-C.mp4");
+        expect(preview115Rename("FAYS-019_4K_2160P_LTX_中字_破解.mp4", "FAYS-019")).toBe("FAYS-019-C-4K-LTX.mp4");
+        expect(preview115Rename("ABC-123-H.265-h265-3840x2160-3840*2160.mp4", "ABC-123")).toBe("ABC-123-4K.mp4");
+        expect(preview115Rename("ABC-123-4K-C-CD2.mp4", "ABC-123")).toBe("ABC-123-C-4K-cd2.mp4");
     });
 
     it("preserves separated CU/CH suffix tags like compact equivalents", () => {
-        expect(preview115Rename("SSIS-402-CU.mp4", "SSIS-402")).toBe("SSIS-402-UC.mp4");
-        expect(preview115Rename("SSIS-402 [CU].mp4", "SSIS-402")).toBe("SSIS-402-UC.mp4");
+        expect(preview115Rename("SSIS-402-CU.mp4", "SSIS-402")).toBe("SSIS-402-C-破解.mp4");
+        expect(preview115Rename("SSIS-402 [CU].mp4", "SSIS-402")).toBe("SSIS-402-C-破解.mp4");
         expect(preview115Rename("SSIS-402-CH.mp4", "SSIS-402")).toBe("SSIS-402-C.mp4");
         expect(preview115Rename("SSIS-402 [CH].mp4", "SSIS-402")).toBe("SSIS-402-C.mp4");
-        expect(preview115Rename("SSIS-402-UC-CU.mp4", "SSIS-402")).toBe("SSIS-402-UC.mp4");
+        expect(preview115Rename("SSIS-402-UC-CU.mp4", "SSIS-402")).toBe("SSIS-402-C-破解.mp4");
     });
 
     it("does not misparse U from compact UHD suffix as uncensored U tag", () => {
-        expect(preview115Rename("SSIS402UHD.mp4", "SSIS-402")).toBe("SSIS-402-UHD.mp4");
-        expect(preview115Rename("SSIS402UHDUC.mp4", "SSIS-402")).toBe("SSIS-402-UHD-UC.mp4");
-        expect(preview115Rename("SSIS402UHD-C.mp4", "SSIS-402")).toBe("SSIS-402-UHD-C.mp4");
-        expect(preview115Rename("SSIS402FHDUC.mp4", "SSIS-402")).toBe("SSIS-402-UC.mp4");
-        expect(preview115Rename("SSIS402UHDU.mp4", "SSIS-402")).toBe("SSIS-402-UHD-U.mp4");
+        expect(preview115Rename("SSIS402UHD.mp4", "SSIS-402")).toBe("SSIS-402-4K.mp4");
+        expect(preview115Rename("SSIS402UHDUC.mp4", "SSIS-402")).toBe("SSIS-402-C-4K-破解.mp4");
+        expect(preview115Rename("SSIS402UHD-C.mp4", "SSIS-402")).toBe("SSIS-402-C-4K.mp4");
+        expect(preview115Rename("SSIS402FHDUC.mp4", "SSIS-402")).toBe("SSIS-402-C-1080P-破解.mp4");
+        expect(preview115Rename("SSIS402UHDU.mp4", "SSIS-402")).toBe("SSIS-402-4K-破解.mp4");
     });
 
     it("strips promo domain watermarks before extracting suffix tags and keeps existing template rules", () => {
         expect(preview115Rename("4k.me@FAYS-019.mp4", "FAYS-019")).toBe("FAYS-019.mp4");
         expect(preview115Rename("x1080x.com@FC2-5019077.mp4", "FC2-5019077")).toBe("FC2-5019077.mp4");
-        expect(preview115Rename("x1080x.com@FC2-5019077-CD2-C.mp4", "FC2-5019077")).toBe("FC2-5019077-CD2-C.mp4");
+        expect(preview115Rename("x1080x.com@FC2-5019077-CD2-C.mp4", "FC2-5019077")).toBe("FC2-5019077-C-cd2.mp4");
         expect(preview115Rename("[www.4k.cc]FAYS-019.mp4", "FAYS-019")).toBe("FAYS-019.mp4");
         expect(preview115Rename("4k688.com@FAYS-019-4K.mp4", "FAYS-019")).toBe("FAYS-019-4K.mp4");
-        expect(preview115Rename("old-4K-U.mkv", "abc-1")).toBe("ABC-1-4K-U.mkv");
-        expect(preview115Rename("SSIS-402-CD2", "SSIS-402")).toBe("SSIS-402-CD2");
-        expect(preview115Rename("SSIS-402-4K-C", "SSIS-402")).toBe("SSIS-402-4K-C");
-        expect(preview115Rename("  ssis-402  [4k] (uc) .mp4", "SSIS-402")).toBe("SSIS-402-4K-UC.mp4");
+        expect(preview115Rename("old-4K-U.mkv", "abc-1")).toBe("ABC-1-4K-破解.mkv");
+        expect(preview115Rename("SSIS-402-CD2", "SSIS-402")).toBe("SSIS-402-cd2");
+        expect(preview115Rename("SSIS-402-4K-C", "SSIS-402")).toBe("SSIS-402-C-4K");
+        expect(preview115Rename("  ssis-402  [4k] (uc) .mp4", "SSIS-402")).toBe("SSIS-402-C-4K-破解.mp4");
         expect(preview115Rename("SSIS-402.mp4", "ssis-402", { uppercase: false })).toBe("ssis-402.mp4");
         expect(preview115Rename("start00657-3-4K-C.mp4", "START-657", {
             template: "${code}/${title}${suffix}",
             title: "START-657 Browser Fixture",
-        })).toBe("START-657START-657 Browser Fixture-3-4K-C.mp4");
+        })).toBe("START-657 Browser Fixture-C-4K-cd3.mp4");
         expect(preview115Rename("SSIS-402-4K.mp4", "SSIS-402", {
             template: "${code}-${title}[${actors}]${suffix}",
             title: "",
             actors: "ActorA",
-        })).toBe("SSIS-402-[ActorA]-4K.mp4");
-        expect(preview115Rename("FC2-5019077-CD2-C.mp4", "FC2-5019077", { keepSuffix: false })).toBe("FC2-5019077-CD2.mp4");
+        })).toBe("SSIS-402[ActorA]-4K.mp4");
+        expect(preview115Rename("FC2-5019077-CD2-C.mp4", "FC2-5019077", { keepSuffix: false })).toBe("FC2-5019077-cd2.mp4");
+    });
+
+    it("preserves legacy media extensions outside ONE115_VIDEO_EXTENSIONS without mis-stripping non-extension dot tokens", () => {
+        for (const ext of ["rm", "3gp", "mts", "vob"]) {
+            expect(ONE115_VIDEO_EXTENSIONS).not.toContain(ext);
+        }
+        expect(preview115Rename("SSIS-001.rm", "SSIS-001")).toBe("SSIS-001.rm");
+        expect(preview115Rename("SSIS-001.RM", "SSIS-001")).toBe("SSIS-001.RM");
+        expect(preview115Rename("SSIS-001.3gp", "SSIS-001")).toBe("SSIS-001.3gp");
+        expect(preview115Rename("SSIS-001.mts", "SSIS-001")).toBe("SSIS-001.mts");
+        expect(preview115Rename("SSIS-001.vob", "SSIS-001")).toBe("SSIS-001.vob");
+        expect(preview115Rename("SSIS-001-C.rm", "SSIS-001")).toBe("SSIS-001-C.rm");
+        expect(preview115Rename("SSIS-001.cd2.rm", "SSIS-001")).toBe("SSIS-001-cd2.rm");
+        expect(preview115Rename("SSIS-001-C.rm", "SSIS-001", {
+            template: "${code}-${title}${suffix}",
+            title: "Sample Title",
+        })).toBe("SSIS-001-Sample Title-C.rm");
+        expect(preview115Rename("SSIS-001-C-CD2.rm", "SSIS-001", { keepSuffix: false })).toBe("SSIS-001-cd2.rm");
+        expect(preview115Rename("SSIS-001-C.rm", "SSIS-001", { verified: false })).toBe("SSIS-001-C.rm");
+
+        expect(preview115Rename("SSIS-001.part1", "SSIS-001")).toBe("SSIS-001-cd1");
+        expect(preview115Rename("SSIS-001.cd2", "SSIS-001")).toBe("SSIS-001-cd2");
+        expect(preview115Rename("SSIS-001.4k", "SSIS-001")).toBe("SSIS-001-4K");
+        expect(preview115Rename("SSIS-001.foo", "SSIS-001")).toBe("SSIS-001");
+        expect(preview115Rename("Brazzers.2024.05.09", "BRAZZERS.2024.05.09")).toBe("BRAZZERS.2024.05.09");
     });
 });
 

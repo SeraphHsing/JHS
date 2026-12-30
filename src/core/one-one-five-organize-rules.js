@@ -1,17 +1,28 @@
 // @ts-check
 
-import { normalizeCarNum } from "./constants.js";
 import { extractWesternReleaseCode } from "./movie-identity.js";
 import {
+    ARTWORK_CJK_TOKENS,
+    ARTWORK_ENGLISH_TOKENS,
+    BARE_DISC_MAX_NUMBER,
     ONE115_MGSTAGE_PREFIX_MAP,
     ONE115_SUBTITLE_EXTENSIONS,
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
-    extract115CodePrefix,
+    SUFFIX_ORDER,
+    build115TemplateFieldsCore,
+    buildAlphaDiscContext,
+    detect115SuffixTagsCore,
+    extractAlphaDiscFromAfterCode,
+    extractOrganizeDisc,
+    formatDiscToken,
+    normalizeCodeValue,
+    normalizeTextForParse,
     rank115Candidates,
     render115TemplateString,
-    resolve115TitleZhField,
     sanitize115Segment,
+    sort115SuffixTags,
+    splitNameAndExt,
     strip115CodeFromTitle,
     strip115WatermarkNoise,
 } from "./one-one-five-file-identity.js";
@@ -21,23 +32,16 @@ export {
     ONE115_SUBTITLE_EXTENSIONS,
     ONE115_UNCENSORED_SOURCE_ALIASES,
     ONE115_VIDEO_EXTENSIONS,
+    SUFFIX_ORDER,
+    buildAlphaDiscContext,
+    extractAlphaDiscFromAfterCode,
+    extractOrganizeDisc,
+    formatDiscToken,
     sanitize115Segment,
+    sort115SuffixTags,
     strip115WatermarkNoise,
     strip115CodeFromTitle as stripCodeFromTitle,
 };
-
-/** Fixed canonical suffix ordering: C > 8K > 4K > 1440P > 1080P > 720P > VR > 60FPS > 120FPS > LTX > 破解 > 流出 (artwork and cd* are appended in `artwork > cd*` order by `sort115SuffixTags`). @type {readonly string[]} */
-export const SUFFIX_ORDER = Object.freeze([
-    "C", "8K", "4K", "1440P", "1080P", "720P", "VR", "60FPS", "120FPS", "LTX", "破解", "流出",
-]);
-
-const SUFFIX_ORDER_INDEX = new Map(SUFFIX_ORDER.map((tag, index) => [tag, index]));
-
-const ARTWORK_ENGLISH_TOKENS = new Set([
-    "poster", "cover", "fanart", "folder", "thumb", "thumbnail",
-    "backdrop", "banner", "logo", "clearlogo", "disc", "discart", "landscape", "keyart",
-]);
-const ARTWORK_CJK_TOKENS = Object.freeze(["预览图", "剧照", "海报", "封面", "预览"]);
 
 const NON_CODE_PREFIXES = new Set([
     "HD", "FHD", "UHD", "SD", "VR", "AV", "AVC", "HEVC", "AAC", "AC3", "DTS", "FLAC",
@@ -55,14 +59,9 @@ const NON_CODE_PREFIXES = new Set([
 
 const RESOLUTION_NUMBERS = new Set(["2160", "1440", "1080", "720", "480"]);
 const SINGLE_DIGIT_PSEUDO_PREFIX = /^(?:[KD](?:UHD|FHD|HD|SD|VR|MP4|MKV|AVC|HEVC|AV)|[KD]?(?:HD|FHD|UHD|SD|VR))$/;
-const MEDIA_OR_ARCHIVE_EXTS = new Set([
-    ...ONE115_VIDEO_EXTENSIONS,
-    ...ONE115_SUBTITLE_EXTENSIONS,
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "svg", "ico",
-    "nfo", "txt", "md", "json", "xml", "csv", "log", "url", "html", "htm",
-    "torrent", "zip", "rar", "7z", "tar", "gz", "iso", "pdf", "doc", "docx",
-    "xls", "xlsx", "exe", "apk", "mp3", "flac", "aac", "wav", "m4a", "ogg",
-    "lrc", "cue", "idx", "sup", "bin", "dat",
+const GENERIC_PARENT_FOLDER_NAMES = new Set([
+    "全部文件", "根目录", "云下载", "离线下载", "我的接收", "最近上传", "未分类", "杂项", "新建文件夹", "默认", "共享", "收藏", "网盘",
+    "downloads", "download", "videos", "video", "movies", "movie", "media", "temp", "tmp", "inbox", "share", "115", "netdisk",
 ]);
 
 /** @param {string} value */
@@ -70,94 +69,141 @@ function escapeRegex(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** @param {string} rawName @param {{isFolder?: boolean}} [options] */
-function splitNameAndExt(rawName, options = {}) {
-    const str = String(rawName ?? "").trim();
-    if (options.isFolder) return { stem: str, ext: "" };
-    const dotIndex = str.lastIndexOf(".");
-    if (dotIndex <= 0 || dotIndex === str.length - 1) return { stem: str, ext: "" };
-    const ext = str.slice(dotIndex);
-    const extLower = ext.slice(1).toLowerCase();
-    // Only split genuine file extensions; ignore numeric suffixes (.09), resolutions (.1080p/.4k), codecs (.x265/.hevc), and TLDs (.com).
-    if (!MEDIA_OR_ARCHIVE_EXTS.has(extLower)) {
-        return { stem: str, ext: "" };
-    }
-    return { stem: str.slice(0, dotIndex), ext };
-}
-
-/** @param {string} text */
-function normalizeTextForParse(text) {
-    return String(text ?? "")
-        .normalize("NFKC")
-        .replace(/[‐‑‒–—―﹘﹣－]/g, "-")
-        .replace(/urn:btih:[a-z0-9]+/gi, " ")
-        .replace(/\|(?:\d{6,}|[a-f0-9]{32})(?=\|)/gi, "| ");
-}
-
 /** @param {unknown} value @returns {boolean} */
 export function is115Fc2Code(value) {
     return /^FC2(?:-?PPV)?-\d+$/i.test(String(value ?? "").trim());
 }
 
-/** @param {string} code @returns {string} */
-function normalizeCodeValue(code) {
-    const trimmed = String(code ?? "").trim();
-    if (!trimmed || /^(?:N\/?A|NONE|UNKNOWN|UNDEFINED|NULL|未知|暂无|无|[-?]+)$/i.test(trimmed)) return "";
-    const fc2Match = trimmed.match(/^FC2[-_.\s]*(?:PPV[-_.\s]*)?(\d+)$/i);
-    if (fc2Match) return `FC2-PPV-${fc2Match[1]}`;
-    const mgsPrefixed = trimmed.match(/^(\d{3})([A-Z]{2,10})[-_.\s]*(\d{2,6})$/i);
-    if (mgsPrefixed && ONE115_MGSTAGE_PREFIX_MAP[mgsPrefixed[2].toUpperCase()] === `${mgsPrefixed[1]}${mgsPrefixed[2].toUpperCase()}`) {
-        return `${mgsPrefixed[1]}${mgsPrefixed[2].toUpperCase()}-${mgsPrefixed[3]}`;
-    }
-    return normalizeCarNum(trimmed) || trimmed.toUpperCase();
-}
-
-/** Extract normalized local movie code from a filename (supporting MGS 20-group, 6-digit uncensored aliases, FC2, Tokyo-Hot, Western dates).
+/**
+ * Shared collector backing both extractLocal115Code (early return) and extractAllLocal115Codes (deduped full scan).
+ * When a conventional media/software whole-string rejection guard is integrated, invoke it right before numericPrefixedPattern.
  * @param {unknown} fileName
- * @returns {string}
+ * @param {{ stopAfterFirst?: boolean }} [options]
+ * @returns {string[]}
  */
-export function extractLocal115Code(fileName) {
+function collectLocal115Codes(fileName, { stopAfterFirst = true } = {}) {
     const { stem } = splitNameAndExt(String(fileName ?? ""));
     const cleaned = strip115WatermarkNoise(normalizeTextForParse(stem));
-    if (!cleaned) return "";
+    if (!cleaned) return [];
 
-    const western = extractWesternReleaseCode(cleaned);
-    if (western) return western;
+    /** @type {string[]} */
+    const collected = [];
+    /** @type {Set<string>} */
+    const seen = new Set();
+    /** @type {Array<[number, number]>} */
+    const consumedSpans = [];
+    const overlapsConsumed = (/** @type {number} */ start, /** @type {number} */ end) => (
+        consumedSpans.some(([s, e]) => start < e && end > s)
+    );
+    const record = (/** @type {string} */ code, /** @type {number} */ start = -1, /** @type {number} */ end = -1) => {
+        if (start >= 0 && end > start) {
+            if (overlapsConsumed(start, end)) return false;
+            consumedSpans.push([start, end]);
+        }
+        if (!code || seen.has(code)) return false;
+        seen.add(code);
+        collected.push(code);
+        return stopAfterFirst;
+    };
 
-    const tokyoHot = cleaned.match(/Tokyo[-_\s.]*Hot[-_\s.]*n?(\d{3,5})(?=$|[^0-9])/i);
-    if (tokyoHot) return `Tokyo-Hot-n${tokyoHot[1].padStart(4, "0")}`;
-
-    const fc2Patterns = [
-        /FC2[-_\s.]*PPV[-_\s.]*(\d{4,9})(?=$|[^0-9])/i,
-        /FC2PPV[-_\s.]*(\d{4,9})(?=$|[^0-9])/i,
-        /FC2[-_\s.]*(\d{4,9})(?=$|[^0-9])/i,
-        /(?<![A-Z0-9])PPV[-_\s.]*(\d{5,9})(?=$|[^0-9])/i,
-    ];
-    for (const pattern of fc2Patterns) {
-        const match = cleaned.match(pattern);
-        if (match) return `FC2-PPV-${match[1]}`;
+    let westernScanText = cleaned;
+    while (true) {
+        const western = extractWesternReleaseCode(westernScanText);
+        if (!western) break;
+        let wStart = -1;
+        let wEnd = -1;
+        const wm = western.match(/^([A-Za-z][A-Za-z0-9]*)\.(\d{4})\.(\d{2})\.(\d{2})$/);
+        if (wm) {
+            const sep = "[._\\s-]+";
+            const westernSpan = westernScanText.match(new RegExp(
+                `(?<![A-Za-z0-9])${escapeRegex(wm[1])}${sep}(?:${wm[2]}|${wm[2].slice(2)})${sep}0?${Number(wm[3])}${sep}0?${Number(wm[4])}(?![A-Za-z0-9])`,
+                "i",
+            ));
+            if (westernSpan && westernSpan.index !== undefined) {
+                wStart = westernSpan.index;
+                wEnd = westernSpan.index + westernSpan[0].length;
+            }
+        }
+        if (record(western, wStart, wEnd)) return collected;
+        if (wStart < 0 || wEnd <= wStart) break;
+        // Mask matched span with equal-length spaces to preserve coordinates for later Western and non-Western codes.
+        westernScanText = `${westernScanText.slice(0, wStart)}${" ".repeat(wEnd - wStart)}${westernScanText.slice(wEnd)}`;
     }
 
-    const sixDigit = cleaned.match(/(?:^|[^0-9])(\d{6})[-_\s.](\d{2,4})(?=$|[^A-Za-z0-9])/);
-    if (sixDigit) {
-        const upper = cleaned.toUpperCase();
-        if (/\b(?:1PON|1PONDO)\b|1PONDO|1PON/i.test(upper)) return `${sixDigit[1]}_${sixDigit[2]}-1Pondo`;
-        if (/\b(?:CARIB|CARIBBEANCOM)\b|CARIBBEANCOM|CARIB/i.test(upper)) return `${sixDigit[1]}-${sixDigit[2]}-Carib`;
-        if (/\b(?:PACO|PACOPACOMAMA)\b|PACOPACOMAMA|PACO/i.test(upper)) return `${sixDigit[1]}_${sixDigit[2]}-Paco`;
-        if (/\b(?:10MU|10MUSUME)\b|10MUSUME|10MU/i.test(upper)) return `${sixDigit[1]}_${sixDigit[2]}-10mu`;
-        if (/HEYDOUGA/i.test(upper)) return `${sixDigit[1]}-${sixDigit[2]}-Heydouga`;
-        return `${sixDigit[1]}-${sixDigit[2]}`;
+    for (const tokyoHot of cleaned.matchAll(/Tokyo[-_\s.]*Hot[-_\s.]*n?(\d{3,5})(?=$|[^0-9])/gi)) {
+        const start = tokyoHot.index ?? -1;
+        if (record(`Tokyo-Hot-n${tokyoHot[1].padStart(4, "0")}`, start, start + tokyoHot[0].length)) return collected;
+    }
+
+    const fc2Patterns = [
+        /FC2[-_\s.]*PPV[-_\s.]*(\d{4,9})(?=$|[^0-9])/gi,
+        /FC2PPV[-_\s.]*(\d{4,9})(?=$|[^0-9])/gi,
+        /FC2[-_\s.]*(\d{4,9})(?=$|[^0-9])/gi,
+        /(?<![A-Z0-9])PPV[-_\s.]*(\d{5,9})(?=$|[^0-9])/gi,
+    ];
+    for (const pattern of fc2Patterns) {
+        for (const match of cleaned.matchAll(pattern)) {
+            const start = match.index ?? -1;
+            if (record(`FC2-PPV-${match[1]}`, start, start + match[0].length)) return collected;
+        }
     }
 
     const upper = cleaned.toUpperCase();
+    const sixDigitMatches = [...cleaned.matchAll(/(?:^|[^0-9])(\d{6})[-_\s.](\d{2,4})(?=$|[^A-Za-z0-9])/g)];
+    /** @param {string} text @param {string} d1 @param {string} d2 */
+    const formatSixDigitByStudio = (text, d1, d2) => {
+        if (/\b(?:1PON|1PONDO)\b|1PONDO|1PON/i.test(text)) return `${d1}_${d2}-1Pondo`;
+        if (/\b(?:CARIB|CARIBBEANCOM)\b|CARIBBEANCOM|CARIB/i.test(text)) return `${d1}-${d2}-Carib`;
+        if (/\b(?:PACO|PACOPACOMAMA)\b|PACOPACOMAMA|PACO/i.test(text)) return `${d1}_${d2}-Paco`;
+        if (/\b(?:10MU|10MUSUME)\b|10MUSUME|10MU/i.test(text)) return `${d1}_${d2}-10mu`;
+        if (/HEYDOUGA/i.test(text)) return `${d1}-${d2}-Heydouga`;
+        return "";
+    };
+    const trailingStudioPattern = /^[-_.]*(1PONDO|1PON|CARIBBEANCOM|CARIB|PACOPACOMAMA|PACO|10MUSUME|10MU|HEYDOUGA)(?=$|[^A-Za-z0-9])/i;
+    let prevSixDigitSuffixEnd = 0;
+    for (let i = 0; i < sixDigitMatches.length; i += 1) {
+        const sixDigit = sixDigitMatches[i];
+        const start = sixDigit.index ?? -1;
+        const end = start + sixDigit[0].length;
+        const digitsStart = end - sixDigit[1].length - 1 - sixDigit[2].length;
+        const nextMatch = sixDigitMatches[i + 1];
+        const nextDigitsStart = nextMatch
+            ? (nextMatch.index ?? cleaned.length) + nextMatch[0].length - nextMatch[1].length - 1 - nextMatch[2].length
+            : cleaned.length;
+        if (start >= 0 && overlapsConsumed(start, end)) {
+            prevSixDigitSuffixEnd = Math.max(prevSixDigitSuffixEnd, end);
+            continue;
+        }
+        const leftRaw = cleaned.slice(prevSixDigitSuffixEnd, digitsStart);
+        const leftWindow = i === 0 ? leftRaw : leftRaw.trim().split(/\s+/).at(-1) || "";
+        const rightRaw = cleaned.slice(end, nextDigitsStart);
+        const directTrailing = rightRaw.match(trailingStudioPattern);
+        const rightWindow = i === sixDigitMatches.length - 1
+            ? rightRaw
+            : (directTrailing ? directTrailing[0] : (rightRaw.split(/\s+/)[0] || ""));
+        const code = formatSixDigitByStudio(rightWindow, sixDigit[1], sixDigit[2])
+            || formatSixDigitByStudio(leftWindow, sixDigit[1], sixDigit[2])
+            || `${sixDigit[1]}-${sixDigit[2]}`;
+        prevSixDigitSuffixEnd = directTrailing ? end + directTrailing[0].length : end;
+        if (record(code, start, prevSixDigitSuffixEnd)) return collected;
+    }
+
     for (const [barePrefix, mappedPrefix] of Object.entries(ONE115_MGSTAGE_PREFIX_MAP)) {
         if (mappedPrefix !== barePrefix) {
-            const numberedMatch = upper.match(new RegExp(`(?<![A-Z0-9])${escapeRegex(mappedPrefix)}[-_\\s.]*(\\d{2,6})(?=$|[^0-9])`));
-            if (numberedMatch) return `${mappedPrefix}-${numberedMatch[1]}`;
+            const numberedPattern = new RegExp(`(?<![A-Z0-9])${escapeRegex(mappedPrefix)}[-_\\s.]*(\\d{2,6})(?=$|[^0-9])`, "g");
+            for (const numberedMatch of upper.matchAll(numberedPattern)) {
+                const start = numberedMatch.index ?? -1;
+                if (record(`${mappedPrefix}-${numberedMatch[1]}`, start, start + numberedMatch[0].length)) return collected;
+            }
         }
-        const bareMatch = upper.match(new RegExp(`(?<![A-Z0-9])${escapeRegex(barePrefix)}[-_\\s.]*(\\d{2,6})(?=$|[^0-9])`));
-        if (bareMatch) return `${mappedPrefix}-${bareMatch[1]}`;
+        const barePattern = new RegExp(`(?<![A-Z0-9])${escapeRegex(barePrefix)}[-_\\s.]*(\\d{2,6})(?=$|[^0-9])`, "g");
+        for (const bareMatch of upper.matchAll(barePattern)) {
+            const start = bareMatch.index ?? -1;
+            if (record(`${mappedPrefix}-${bareMatch[1]}`, start, start + bareMatch[0].length)) return collected;
+        }
     }
+
+    // Integration seam: apply conventional media/software whole-string rejection guard here so Scene releases never fall through to generic patterns.
 
     const numericPrefixedPattern = /(?<![A-Z0-9])(\d{1,4})([A-Z]{2,10})[-_\s.]*(\d{2,6})(?=$|[^0-9])/g;
     for (const match of upper.matchAll(numericPrefixedPattern)) {
@@ -167,9 +213,11 @@ export function extractLocal115Code(fileName) {
         if (NON_CODE_PREFIXES.has(prefix)) continue;
         if (numPrefix.length === 1 && SINGLE_DIGIT_PSEUDO_PREFIX.test(prefix)) continue;
         if (numPrefix.length === 1 && /^[KD][XH]$/.test(prefix) && (digits === "264" || digits === "265")) continue;
-        const tail = upper.slice((match.index ?? 0) + match[0].length, (match.index ?? 0) + match[0].length + 3);
+        const start = match.index ?? 0;
+        const end = start + match[0].length;
+        const tail = upper.slice(end, end + 3);
         if (RESOLUTION_NUMBERS.has(String(Number(digits))) && /^(?:P|I|FPS)/i.test(tail)) continue;
-        return `${numPrefix}${prefix}-${digits}`;
+        if (record(`${numPrefix}${prefix}-${digits}`, start, end)) return collected;
     }
 
     const genericPattern = /(?<![A-Z0-9])([A-Z]{2,12})[-_\s.]*(\d{2,7})(?=$|[^0-9])/g;
@@ -177,321 +225,82 @@ export function extractLocal115Code(fileName) {
         const prefix = match[1];
         const digits = match[2];
         if (NON_CODE_PREFIXES.has(prefix)) continue;
-        const tail = upper.slice((match.index ?? 0) + match[0].length, (match.index ?? 0) + match[0].length + 3);
+        const start = match.index ?? 0;
+        const end = start + match[0].length;
+        const tail = upper.slice(end, end + 3);
         if (RESOLUTION_NUMBERS.has(String(Number(digits))) && /^(?:P|I|FPS)/i.test(tail)) continue;
-        return `${prefix}-${digits}`;
+        if (record(`${prefix}-${digits}`, start, end)) return collected;
     }
 
-    return "";
+    return collected;
 }
 
-/** Sort suffix tags according to SUFFIX_ORDER, artwork tokens, and trailing cd* / sp* disc tokens.
- * @param {readonly string[]} tags
+/** Extract normalized local movie code from a filename (supporting MGS 20-group, 6-digit uncensored aliases, FC2, Tokyo-Hot, Western dates).
+ * @param {unknown} fileName
+ * @returns {string}
+ */
+export function extractLocal115Code(fileName) {
+    return collectLocal115Codes(fileName, { stopAfterFirst: true })[0] || "";
+}
+
+/** Extract all deduplicated normalized movie codes from a filename or folder name.
+ * @param {unknown} fileName
  * @returns {string[]}
  */
-export function sort115SuffixTags(tags) {
-    const unique = [...new Set((Array.isArray(tags) ? tags : []).filter(Boolean))];
-    return unique.sort((left, right) => {
-        const leftDisc = /^(?:cd|sp)/i.test(left);
-        const rightDisc = /^(?:cd|sp)/i.test(right);
-        if (leftDisc || rightDisc) {
-            if (leftDisc !== rightDisc) return leftDisc ? 1 : -1;
-            return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
-        }
-        const leftIdx = SUFFIX_ORDER_INDEX.get(left) ?? 999;
-        const rightIdx = SUFFIX_ORDER_INDEX.get(right) ?? 999;
-        if (leftIdx !== rightIdx) return leftIdx - rightIdx;
-        return 0;
-    });
+export function extractAllLocal115Codes(fileName) {
+    return collectLocal115Codes(fileName, { stopAfterFirst: false });
 }
 
-/** @param {string} code */
-function buildCodeSearchRegex(code) {
-    if (!code) return null;
-    const fc2 = code.match(/^FC2[-_.\s]*(?:PPV[-_.\s]*)?0*(\d+)$/i);
-    if (fc2) {
-        return new RegExp(`(?:FC2[-_.\\s]*(?:PPV[-_.\\s]*)?|PPV[-_.\\s]*)0*${escapeRegex(fc2[1])}(?![0-9])`, "i");
-    }
-    const mgsMatch = code.match(/^(\d{3})([A-Z]{2,10})-(\d{2,6})$/i);
-    if (mgsMatch) {
-        const bare = `${escapeRegex(mgsMatch[2])}[-_.\\s]*0*${escapeRegex(String(Number(mgsMatch[3])))}`;
-        const full = `${escapeRegex(mgsMatch[1])}${bare}`;
-        return new RegExp(`(?:${full}|${bare})(?![0-9])`, "i");
-    }
-    const std = code.match(/^([A-Z]+)-(\d+)$/i);
-    if (std) {
-        return new RegExp(`${escapeRegex(std[1])}[-_.\\s]*0*${escapeRegex(String(Number(std[2])))}`, "i");
-    }
-    return new RegExp(escapeRegex(code).replace(/[-_]/g, "[-_.\\s]*"), "i");
+/** Detect pure numeric video disc part filenames such as `1.mp4`, `01.mp4`, `15.mkv`.
+ * @param {unknown} fileName
+ * @returns {{ isPart: true, discNumber: number } | null}
+ */
+export function isPureNumericDiscPart(fileName) {
+    const { stem, ext } = splitNameAndExt(String(fileName ?? ""));
+    const extLower = ext.slice(1).toLowerCase();
+    if (!extLower || !ONE115_VIDEO_EXTENSIONS.includes(extLower)) return null;
+    const cleaned = strip115WatermarkNoise(normalizeTextForParse(stem)).trim();
+    const match = cleaned.match(/^0*([1-9]\d{0,2})$/);
+    if (!match) return null;
+    const num = Number(match[1]);
+    return num >= 1 && num <= BARE_DISC_MAX_NUMBER ? { isPart: true, discNumber: num } : null;
 }
 
-const BARE_DISC_MAX_NUMBER = 15;
-const BARE_DISC_TRAILING_PATTERN = new RegExp(
-    "^(?:[\\s\\]】)）]*$|[-_.\\s\\[\\]()【】（）]+(?:"
-    + "(?:中文字幕|中文版|中字|中文|硬字幕|内嵌字幕|字幕|简中|繁中|雙語|双语|內封|内封|內嵌|内嵌|外掛|外挂|破解|无码|無碼|流出|预览图|剧照|海报|封面|预览)(?=$|[^A-Za-z0-9\\p{Script=Han}])"
-    + "|(?:(?:8K|4K|2160P|1440P|1080P|720P|UHD|FHD|HD)(?:(?:30|60|120)(?:FPS)?|(?:UC|CU|UNC|CHS|CHT|CH|C|U))?|3840[x×*]2160|1920[x×*]1080|1280[x×*]720)(?=$|[^A-Za-z0-9]|[\\u4e00-\\u9fff])"
-    + "|(?:60|120)\\s*FPS(?=$|[^A-Za-z0-9])"
-    + "|(?:LTX|VR|UC|CU|UNC|CHS|CHT|CH|C|U|UN|BIG5|CHINESE|SUBTITLE|SUBBED|HACK|CRACK|UNCENSORED|UNCENSOR|RESTORED|LEAK|LEAKED|HEVC|AVC|X264|X265|H\\.?264|H\\.?265)(?=$|[^A-Za-z0-9])"
-    + "|(?:poster|cover|fanart|folder|thumb|thumbnail|backdrop|banner|logo|clearlogo|disc|discart|landscape|keyart)(?=$|[^A-Za-z0-9])"
-    + "))",
-    "iu",
-);
-
-/** @param {string} stem @param {string} code @returns {string} */
-function extractOrganizeDisc(stem, code) {
-    const codeRegex = buildCodeSearchRegex(code);
-    if (codeRegex) {
-        const explicitAfterCode = stem.match(new RegExp(`${codeRegex.source}[-_.\\s\\[\\](){}]*(?:part|pt|cd|disc|vol|volume|ep)[-_.\\s\\[\\](){}]*0*(\\d{1,3}|[ab])(?=$|[^A-Za-z0-9])`, "i"));
-        if (explicitAfterCode) {
-            const val = /^\d+$/.test(explicitAfterCode[1]) ? String(Number(explicitAfterCode[1])) : explicitAfterCode[1].toLowerCase();
-            return `cd${val}`;
-        }
-        // Bare disc tokens without an explicit keyword must attach via - / _ / . and end at EOS or a known tech/artwork tag so spaces, units (GB/FPS), and title words never become cd*.
-        const bareAfterCode = stem.match(new RegExp(`${codeRegex.source}[-_.]+0*(\\d{1,2}|[ab])(?=$|[^A-Za-z0-9])`, "i"));
-        if (bareAfterCode) {
-            const afterDisc = stem.slice((bareAfterCode.index ?? 0) + bareAfterCode[0].length);
-            const rawToken = bareAfterCode[1];
-            const isNumeric = /^\d+$/.test(rawToken);
-            const numericVal = isNumeric ? Number(rawToken) : 0;
-            if ((!isNumeric || (numericVal >= 1 && numericVal <= BARE_DISC_MAX_NUMBER)) && BARE_DISC_TRAILING_PATTERN.test(afterDisc)) {
-                return `cd${isNumeric ? String(numericVal) : rawToken.toLowerCase()}`;
-            }
-        }
-    }
-    const standalone = stem.match(/(?:^|[^A-Za-z0-9])(?:part|pt|cd|disc|vol|volume|ep)[-_. \s\[\](){}]*0*(\d{1,3}|[ab])(?=$|[^A-Za-z0-9])/i);
-    if (standalone) {
-        const val = /^\d+$/.test(standalone[1]) ? String(Number(standalone[1])) : standalone[1].toLowerCase();
-        return `cd${val}`;
-    }
-    return "";
-}
-
-/** @param {string} stem */
-function detectArtworkToken(stem) {
-    const withoutDiscs = stem.replace(/(?:^|[^A-Za-z0-9])(?:disc|cd)[-_\s]*\d+/gi, " ");
-    const english = withoutDiscs.toLowerCase().split(/[^a-z0-9]+/).find((token) => ARTWORK_ENGLISH_TOKENS.has(token));
-    if (english) return english;
-    return ARTWORK_CJK_TOKENS.find((token) => withoutDiscs.includes(token)) || "";
+/** Extract a unique movie code from a parent folder name, rejecting generic folders and multi-code names.
+ * @param {unknown} parentFolderName
+ * @returns {string}
+ */
+export function extractUniqueParentFolderCode(parentFolderName) {
+    const trimmed = String(parentFolderName ?? "").trim();
+    if (!trimmed || GENERIC_PARENT_FOLDER_NAMES.has(trimmed.toLowerCase())) return "";
+    const codes = extractAllLocal115Codes(trimmed);
+    return codes.length === 1 ? codes[0] : "";
 }
 
 /** Detect normalized, mutually-exclusive, canonically ordered suffix tags from a filename.
  * @param {unknown} fileName
  * @param {unknown} [code]
- * @param {{forceLtx?: boolean, includeDisc?: boolean}} [options]
+ * @param {{forceLtx?: boolean, includeDisc?: boolean, includeTags?: boolean, siblingNames?: readonly string[]}} [options]
  * @returns {string[]}
  */
 export function detect115SuffixTags(fileName, code = "", options = {}) {
-    const { stem } = splitNameAndExt(String(fileName ?? ""));
-    const cleaned = strip115WatermarkNoise(normalizeTextForParse(stem));
-    if (!cleaned) return [];
-
     const resolvedCode = normalizeCodeValue(String(code ?? "")) || extractLocal115Code(fileName);
-    const codeRegex = buildCodeSearchRegex(resolvedCode);
-    const codeMatch = codeRegex ? codeRegex.exec(cleaned) : null;
-    const withoutCode = codeMatch
-        ? `${cleaned.slice(0, codeMatch.index)} ${cleaned.slice(codeMatch.index + codeMatch[0].length)}`
-        : cleaned;
-    const afterCode = codeMatch ? cleaned.slice(codeMatch.index + codeMatch[0].length) : cleaned;
-
-    /** @type {Set<string>} */
-    const found = new Set();
-    const hasLtx = Boolean(options.forceLtx) || /(?:^|[^A-Za-z0-9])ltx(?=$|[^A-Za-z0-9])/i.test(withoutCode);
-    if (hasLtx) found.add("LTX");
-
-    if (/(?:中字|硬字幕|内嵌字幕|字幕|简中|繁中|雙語|双语|內封|内封|內嵌|内嵌|外掛|外挂)|(?<!\p{Script=Han})(?:中文字幕|中文版|中文)(?=$|[^A-Za-z0-9\p{Script=Han}])|(?<![A-Za-z0-9])(?:chs|cht|big5|chinese|subtitle|subbed)(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?<!\d\s*)gb(?![A-Za-z0-9])/iu.test(withoutCode)) {
-        found.add("C");
-    }
-    if (!hasLtx && (/(?:破解|无码|無碼)|(?<![A-Za-z0-9])(?:hack|crack|uncensored|uncensor|restored)(?![A-Za-z0-9])/i.test(withoutCode))) {
-        found.add("破解");
-    }
-    if (/(?:流出)|(?<![A-Za-z0-9])(?:leak|leaked)(?![A-Za-z0-9])/i.test(withoutCode)) found.add("流出");
-    if (/(?:^|[^A-Za-z0-9])vr(?=$|[^A-Za-z0-9])/i.test(withoutCode)) found.add("VR");
-
-    /** @type {Record<string, string>} */
-    const compactResMap = { "8k": "8K", "4k": "4K", "2160p": "4K", uhd: "4K", "1440p": "1440P", "1080p": "1080P", fhd: "1080P", "720p": "720P", hd: "720P" };
-    let afterCompactSafe = afterCode;
-    let compactPending720 = false;
-    if (resolvedCode) {
-        const compactRegex = /(?:^|([-_.\s\[\](){}【】（）]))(8K|4K|2160P|1440P|1080P|720P|FHD|UHD|HD)(UC|CU|UNC|CHS|CHT|CH|C|U)(?=$|[^A-Za-z0-9])/gi;
-        afterCompactSafe = afterCode.replace(compactRegex, (_, sep = "", res, suffix) => {
-            const mapped = compactResMap[res.toLowerCase()];
-            if (mapped === "720P") compactPending720 = true;
-            else if (mapped) found.add(mapped);
-            return `${sep || " "}${suffix}`;
-        });
-    }
-
-    if (/(?:^|[^A-Za-z0-9])8k(?=$|[^A-Za-z0-9])/i.test(withoutCode)) found.add("8K");
-    if (/(?:^|[^A-Za-z0-9])(?:4k|2160p|uhd|3840[x×*]2160)(?=$|[^A-Za-z0-9]|[\u4e00-\u9fff])/i.test(withoutCode)) found.add("4K");
-    if (/(?:^|[^A-Za-z0-9])1440p(?=$|[^A-Za-z0-9])/i.test(withoutCode)) found.add("1440P");
-    if (/(?:^|[^A-Za-z0-9])(?:1080p|fhd|1920[x×*]1080)(?=$|[^A-Za-z0-9])/i.test(withoutCode)) found.add("1080P");
-    if ((compactPending720 || /(?:^|[^A-Za-z0-9])(?:720p|hd|1280[x×*]720)(?=$|[^A-Za-z0-9])/i.test(withoutCode))
-        && !found.has("8K") && !found.has("4K") && !found.has("1440P") && !found.has("1080P")) {
-        found.add("720P");
-    }
-
-    if (/(?:^|[^A-Za-z0-9])60\s*fps(?=$|[^A-Za-z0-9])/i.test(withoutCode)) found.add("60FPS");
-    if (/(?:^|[^A-Za-z0-9])120\s*fps(?=$|[^A-Za-z0-9])/i.test(withoutCode)) found.add("120FPS");
-
-    const stuckResFps = withoutCode.match(/(?:^|[^A-Za-z0-9])(8k|4k|2160p|1440p|1080p|fhd|720p|uhd)(60|120)(?:\s*fps)?(?=$|[^A-Za-z0-9])/i);
-    if (stuckResFps) {
-        const mappedRes = compactResMap[stuckResFps[1].toLowerCase()];
-        if (mappedRes) {
-            if (mappedRes === "720P" && (found.has("8K") || found.has("4K") || found.has("1440P") || found.has("1080P"))) {
-                // Higher resolution suppresses 720P
-            } else {
-                found.add(mappedRes);
-            }
-        }
-        found.add(`${Number(stuckResFps[2])}FPS`);
-    }
-
-    if (resolvedCode) {
-        if (/(?:^|[^A-Za-z0-9])(?:uc|cu|unc)(?=$|[^A-Za-z0-9])/i.test(afterCompactSafe)) {
-            found.add("C");
-            if (!hasLtx) found.add("破解");
-        } else {
-            if (/(?:^|[^A-Za-z0-9])(?:chs|cht|ch|c)(?=$|[^A-Za-z0-9])(?![-_]\d+(?!\d)(?!(?:k(?=$|[^A-Za-z]|\d)|p(?=$|[^A-Za-z0-9])|\s*fps(?=$|[^A-Za-z0-9])|[x×*]\d)))/i.test(afterCompactSafe)) found.add("C");
-            if (!hasLtx && /(?:^|[^A-Za-z0-9])(?:u|un|unc|uncensored|restored)(?=$|[^A-Za-z0-9])/i.test(afterCompactSafe)) {
-                found.add("破解");
-            }
-        }
-    }
-
-    const artwork = detectArtworkToken(withoutCode);
-    if (artwork) found.add(artwork);
-
-    if (options.includeDisc !== false) {
-        const disc = extractOrganizeDisc(cleaned, resolvedCode);
-        if (disc) found.add(disc);
-    }
-
-    return sort115SuffixTags([...found]);
+    return detect115SuffixTagsCore(fileName, resolvedCode, options);
 }
-
-/** @param {unknown} rawDate @returns {string} */
-function normalizeDateString(rawDate) {
-    const str = String(rawDate ?? "").trim();
-    if (!str) return "";
-    const separated = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
-    if (separated) {
-        return `${separated[1]}-${separated[2].padStart(2, "0")}-${separated[3].padStart(2, "0")}`;
-    }
-    const compact = str.match(/^(\d{4})(\d{2})(\d{2})$/);
-    if (compact) return `${compact[1]}-${compact[2]}-${compact[3]}`;
-    return str;
-}
-
-/** @param {unknown} rawActors @param {unknown} rawSingleActor @returns {string[]} */
-function normalizeActorList(rawActors, rawSingleActor) {
-    const source = rawActors !== undefined && rawActors !== null ? rawActors : rawSingleActor;
-    if (Array.isArray(source)) {
-        return [...new Set(source.map((item) => sanitize115Segment(typeof item === "object" && item ? item.name : item)).filter(Boolean))];
-    }
-    if (typeof source === "string" && source.trim()) {
-        return [...new Set(source.split(/[,、;/|]+/).map((item) => sanitize115Segment(item)).filter(Boolean))];
-    }
-    return [];
-}
-
-/**
- * @typedef {Object} Template115Fields
- * @property {string} code
- * @property {string} prefix
- * @property {string} c
- * @property {string} crack
- * @property {string} ltx
- * @property {string} leak
- * @property {string} vr
- * @property {string} res
- * @property {string} fps
- * @property {string} disc
- * @property {string} tags
- * @property {string} suffix
- * @property {string} title
- * @property {string} titlezh
- * @property {string} actor
- * @property {string} actors
- * @property {string} maker
- * @property {string} series
- * @property {string} date
- * @property {string} year
- */
 
 /** Build all 18+ normalized template fields from a filename and movie metadata.
  * @param {unknown} fileName
  * @param {Record<string, any>} [meta]
- * @param {{forceLtx?: boolean, verified?: boolean, includeDisc?: boolean, tags?: readonly string[]}} [options]
- * @returns {Template115Fields}
+ * @param {{forceLtx?: boolean, verified?: boolean, includeDisc?: boolean, tags?: readonly string[], siblingNames?: readonly string[]}} [options]
+ * @returns {import("./one-one-five-file-identity.js").Template115Fields}
  */
 export function build115TemplateFields(fileName, meta = {}, options = {}) {
     const rawName = String(fileName ?? "");
-    const { ext } = splitNameAndExt(rawName);
     const safeMeta = meta && typeof meta === "object" ? meta : {};
     const explicitVerified = options.verified === false || safeMeta.verified === false ? false : undefined;
-
     const explicitCode = normalizeCodeValue(safeMeta.code ?? safeMeta.carNum ?? "");
-    const detectedCode = explicitVerified === false ? "" : (explicitCode || extractLocal115Code(rawName));
-    const verified = explicitVerified !== false && Boolean(detectedCode);
-    const code = verified ? detectedCode : "";
-
-    const includeDisc = options.includeDisc !== false;
-    const allTags = code
-        ? (Array.isArray(options.tags)
-            ? sort115SuffixTags(
-                options.tags
-                    .map((tag) => String(tag ?? "").trim())
-                    .filter((tag) => Boolean(tag) && (includeDisc || !/^(?:cd|sp)/i.test(tag))),
-            )
-            : detect115SuffixTags(rawName, code, {
-                forceLtx: Boolean(options.forceLtx),
-                includeDisc,
-            }))
-        : [];
-    const disc = allTags.find((tag) => /^(?:cd|sp)/i.test(tag)) || "";
-    const res = allTags.find((tag) => /^(?:8K|4K|1440P|1080P|720P)$/i.test(tag)) || "";
-    const fps = allTags.find((tag) => /^\d+FPS$/i.test(tag)) || "";
-    const hasTag = (/** @type {string} */ name) => (allTags.includes(name) ? name : "");
-
-    const actorList = normalizeActorList(safeMeta.actors, safeMeta.actor);
-    const date = normalizeDateString(safeMeta.date ?? "");
-    const yearMatch = String(safeMeta.year ?? date).match(/\d{4}/);
-    const year = yearMatch ? yearMatch[0] : "";
-    const prefix = extract115CodePrefix(code);
-
-    /** @type {Template115Fields} */
-    const fields = {
-        code,
-        prefix,
-        c: hasTag("C"),
-        crack: hasTag("破解"),
-        ltx: hasTag("LTX"),
-        leak: hasTag("流出"),
-        vr: hasTag("VR"),
-        res,
-        fps,
-        disc,
-        tags: allTags.join("-"),
-        suffix: allTags.map((tag) => `-${tag}`).join(""),
-        title: strip115CodeFromTitle(safeMeta.title ?? "", code),
-        titlezh: resolve115TitleZhField({
-            titleZh: safeMeta.titleZh ?? safeMeta.titlezh ?? "",
-            title: safeMeta.title ?? "",
-            code,
-        }),
-        actor: actorList[0] || "",
-        actors: actorList.join("、"),
-        maker: sanitize115Segment(safeMeta.maker ?? ""),
-        series: sanitize115Segment(safeMeta.series ?? ""),
-        date,
-        year,
-    };
-
-    Object.defineProperties(fields, {
-        verified: { value: verified, enumerable: false },
-        ext: { value: ext, enumerable: false },
-    });
-    return fields;
+    const resolvedCode = explicitVerified === false ? "" : (explicitCode || extractLocal115Code(rawName));
+    return build115TemplateFieldsCore(rawName, resolvedCode, safeMeta, options);
 }
 
 /** Render a 115 filename template with separator absorption, illegal char cleanup, and unverified-code protection.
@@ -628,11 +437,12 @@ export function aggregate115KeptVideoTags(keptVideos = [], code = "", options = 
 
     const [mainVideo, ...otherVideos] = rank115Candidates(normalized);
     const forceLtx = Boolean(options?.forceLtx);
+    const siblingNames = normalized.map((v) => v.name);
     const merged = new Set(
-        detect115SuffixTags(mainVideo.name, code, { forceLtx, includeDisc: false }).filter(isOuterFolderSuffixTag),
+        detect115SuffixTags(mainVideo.name, code, { forceLtx, includeDisc: false, siblingNames }).filter(isOuterFolderSuffixTag),
     );
     for (const video of otherVideos) {
-        for (const tag of detect115SuffixTags(video.name, code, { forceLtx, includeDisc: false })) {
+        for (const tag of detect115SuffixTags(video.name, code, { forceLtx, includeDisc: false, siblingNames })) {
             if (isOuterFolderSuffixTag(tag) && SHARED_QUALITY_TAGS.has(tag)) {
                 merged.add(tag);
             }
@@ -698,6 +508,7 @@ export function resolve115OuterFolderName({
     };
 
     const mainVideo = normalizedVideos.length ? rank115Candidates(normalizedVideos)[0] : null;
+    const siblingNames = normalizedVideos.map((v) => v.name);
     const aggregatedTags = normalizedVideos.length
         ? aggregate115KeptVideoTags(normalizedVideos, resolvedCode, { forceLtx })
         : undefined;
@@ -706,6 +517,7 @@ export function resolve115OuterFolderName({
         verified,
         forceLtx,
         includeDisc: false,
+        siblingNames,
         ...(aggregatedTags ? { tags: aggregatedTags } : {}),
     });
     const rendered = render115Template(template, fields, { verified });
@@ -715,7 +527,7 @@ export function resolve115OuterFolderName({
 /** Resolve safe rename plan for a single file, guarding unverified codes from being renamed.
  * @param {unknown} fileName
  * @param {Record<string, any>} [meta]
- * @param {{template?: string, forceLtx?: boolean, maxLength?: number, verified?: boolean}} [options]
+ * @param {{template?: string, forceLtx?: boolean, maxLength?: number, verified?: boolean, siblingNames?: readonly string[]}} [options]
  * @returns {{rename: boolean, skipped: boolean, reason: string, targetName: string, code: string}}
  */
 export function resolve115FileRename(fileName, meta = {}, options = {}) {
@@ -724,6 +536,7 @@ export function resolve115FileRename(fileName, meta = {}, options = {}) {
     const fields = build115TemplateFields(original, safeMeta, {
         forceLtx: Boolean(options.forceLtx),
         verified: options.verified === false || safeMeta.verified === false ? false : undefined,
+        siblingNames: options.siblingNames,
     });
     if (!fields.code) {
         return { rename: false, skipped: true, reason: "unverified", targetName: original, code: "" };
@@ -768,7 +581,19 @@ function writeTargetName(item, nextName) {
     return nextName;
 }
 
-/** Deduplicate colliding target filenames in the same directory case-insensitively using .01, .02 before the extension while avoiding existing names.
+const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/** @param {string | Record<string, any>} itemA @param {string | Record<string, any>} itemB @param {number} idxA @param {number} idxB */
+function compareDedupeEntry(itemA, itemB, idxA, idxB) {
+    const keyA = String((itemA && typeof itemA === "object" ? (itemA.originalName ?? itemA.name) : "") || readTargetName(itemA)).trim();
+    const keyB = String((itemB && typeof itemB === "object" ? (itemB.originalName ?? itemB.name) : "") || readTargetName(itemB)).trim();
+    const cmp = NATURAL_COLLATOR.compare(keyA, keyB);
+    return cmp !== 0 ? cmp : idxA - idxB;
+}
+
+/**
+ * Deduplicate colliding target filenames case-insensitively with natural-order sequence assignment
+ * in O(n) grouping + cursor-advancing sequence allocation while strictly preserving input array index order.
  * @template {string | Record<string, any>} T
  * @param {readonly T[]} items
  * @param {Iterable<string>} [existingNames]
@@ -776,37 +601,61 @@ function writeTargetName(item, nextName) {
  */
 export function dedupe115TargetNames(items, existingNames = []) {
     const list = Array.isArray(items) ? items : [];
-    const existingSet = new Set(
-        Array.from(existingNames ?? [], (name) => String(name ?? "").trim().toLowerCase()).filter(Boolean),
-    );
-    /** @type {Map<string, number>} */
-    const counts = new Map();
-    for (const item of list) {
-        const key = readTargetName(item).trim().toLowerCase();
-        if (!key) continue;
-        counts.set(key, (counts.get(key) ?? 0) + 1);
+    /** @type {Set<string>} */
+    const occupied = new Set();
+    if (existingNames) {
+        for (const name of existingNames) {
+            const key = String(name ?? "").trim().toLowerCase();
+            if (key) occupied.add(key);
+        }
     }
-    const occupied = new Set(existingSet);
-    return list.map((item) => {
-        const rawTarget = readTargetName(item).trim();
-        if (!rawTarget) return item;
+    const results = new Array(list.length);
+    /** @type {Map<string, number[]>} */
+    const groups = new Map();
+
+    // Pass 1: single O(n) scan preserving first-seen group order.
+    for (let i = 0; i < list.length; i += 1) {
+        const rawTarget = readTargetName(list[i]).trim();
+        if (!rawTarget) {
+            results[i] = list[i];
+            continue;
+        }
         const lowerKey = rawTarget.toLowerCase();
-        const needsSeq = (counts.get(lowerKey) ?? 0) > 1 || occupied.has(lowerKey);
-        if (!needsSeq) {
+        const bucket = groups.get(lowerKey);
+        if (bucket) bucket.push(i);
+        else groups.set(lowerKey, [i]);
+    }
+
+    // Pass 2: assign in first-seen order without pre-occupying singletons so generated sequences stay stable.
+    /** @type {Map<string, number>} */
+    const nextSeqByBase = new Map();
+    for (const [lowerKey, groupIndices] of groups.entries()) {
+        if (groupIndices.length === 1 && !occupied.has(lowerKey)) {
+            const idx = groupIndices[0];
+            const rawTarget = readTargetName(list[idx]).trim();
             occupied.add(lowerKey);
-            return /** @type {T} */ (writeTargetName(item, rawTarget));
+            results[idx] = writeTargetName(list[idx], rawTarget);
+            continue;
         }
-        const isFolder = Boolean(item && typeof item === "object" && item.isFolder);
-        const { stem, ext } = splitNameAndExt(rawTarget, { isFolder });
-        let seq = 1;
-        let candidate = `${stem}.${String(seq).padStart(2, "0")}${ext}`;
-        while (occupied.has(candidate.toLowerCase())) {
-            seq += 1;
-            candidate = `${stem}.${String(seq).padStart(2, "0")}${ext}`;
+        groupIndices.sort((a, b) => compareDedupeEntry(list[a], list[b], a, b));
+        for (const origIdx of groupIndices) {
+            const entry = list[origIdx];
+            const entryRaw = readTargetName(entry).trim();
+            const isFolder = Boolean(entry && typeof entry === "object" && entry.isFolder);
+            const { stem, ext } = splitNameAndExt(entryRaw, { isFolder });
+            const baseKey = `${stem.toLowerCase()}\0${ext.toLowerCase()}`;
+            let seq = nextSeqByBase.get(baseKey) ?? 1;
+            let candidate = `${stem}.${String(seq).padStart(2, "0")}${ext}`;
+            while (occupied.has(candidate.toLowerCase())) {
+                seq += 1;
+                candidate = `${stem}.${String(seq).padStart(2, "0")}${ext}`;
+            }
+            nextSeqByBase.set(baseKey, seq + 1);
+            occupied.add(candidate.toLowerCase());
+            results[origIdx] = writeTargetName(entry, candidate);
         }
-        occupied.add(candidate.toLowerCase());
-        return /** @type {T} */ (writeTargetName(item, candidate));
-    });
+    }
+    return results;
 }
 
 // ============================================================================
@@ -1019,6 +868,7 @@ function hasMatchingSiblingSubtitle(videoName, videoCode, siblingSubtitles, expe
  * @property {Iterable<string | {name?: unknown, code?: unknown}>} [siblingSubtitles]
  * @property {boolean} [hasHardSub]
  * @property {string} [expectedCode]
+ * @property {readonly string[]} [siblingNames]
  */
 
 /** Classify a single 115 entry under the strict 6-level cleanup priority.
@@ -1093,7 +943,7 @@ export function classify115Item(entry, options = {}) {
             && size < minSizeMb * 1024 * 1024;
         if (isTooSmall) {
             const hasHardSub = safeOptions.hasHardSub === true
-                || detect115SuffixTags(name, code, { includeDisc: false }).includes("C");
+                || detect115SuffixTags(name, code, { includeDisc: false, siblingNames: safeOptions.siblingNames }).includes("C");
             const hasSiblingSub = hasMatchingSiblingSubtitle(
                 name,
                 code,
@@ -1267,8 +1117,12 @@ function buildOrganizeFlattenPlan(
     });
 }
 
-/** @param {readonly Record<string, any>[]} keeps @param {Plan115OrganizeOptions} options */
-function buildOrganizeRenamePreviews(keeps, options) {
+/**
+ * @param {readonly Record<string, any>[]} keeps
+ * @param {Plan115OrganizeOptions} options
+ * @param {Map<string, readonly string[]>} [siblingNamesByDirPath]
+ */
+function buildOrganizeRenamePreviews(keeps, options, siblingNamesByDirPath = new Map()) {
     const template = String(options.renameTemplate ?? "").trim();
     if (!template) return Object.freeze([]);
 
@@ -1286,7 +1140,9 @@ function buildOrganizeRenamePreviews(keeps, options) {
 
     /** @type {Readonly<Record<string, any>>[]} */
     const previews = [];
-    for (const groupItems of dirGroups.values()) {
+    for (const [dirKey, groupItems] of dirGroups.entries()) {
+        const dirSiblings = siblingNamesByDirPath.get(dirKey)
+            ?? groupItems.map((it) => String(it.name ?? "")).filter(Boolean);
         /** @type {Set<string>} */
         const unrenamedNames = new Set();
         /** @type {Record<string, any>[]} */
@@ -1313,6 +1169,7 @@ function buildOrganizeRenamePreviews(keeps, options) {
             const resolved = resolve115FileRename(name, itemMeta, {
                 template,
                 verified: options.verified,
+                siblingNames: dirSiblings,
             });
             if (resolved.skipped) {
                 unrenamedNames.add(name);
@@ -1378,6 +1235,8 @@ export function plan115OrganizeTree(tree, options = {}) {
     const rootDirectFileKeepMap = new WeakMap();
     /** @type {WeakSet<OrganizeTreeNode>} */
     const junkRootFolderSet = new WeakSet();
+    /** @type {Map<string, readonly string[]>} */
+    const siblingNamesByDirPath = new Map();
 
     /** @param {OrganizeTreeNode} folderNode @param {number} currentDepth @param {string} currentPath */
     function scanFolder(folderNode, currentDepth, currentPath) {
@@ -1393,8 +1252,14 @@ export function plan115OrganizeTree(tree, options = {}) {
             else directFiles.push(entry);
         }
 
-        const siblingSubtitles = directFiles
+        const directFileNames = directFiles
             .map((file) => String(file.name ?? "").trim())
+            .filter(Boolean);
+        const siblingVideoNames = directFileNames
+            .filter((name) => VIDEO_EXT_SET.has(splitRawFileExtension(name).ext));
+        siblingNamesByDirPath.set(currentPath, siblingVideoNames);
+
+        const siblingSubtitles = directFileNames
             .filter((name) => SUBTITLE_EXT_SET.has(splitRawFileExtension(name).ext));
 
         /** @type {Readonly<Record<string, any>>[]} */
@@ -1410,6 +1275,7 @@ export function plan115OrganizeTree(tree, options = {}) {
                 minSizeMb,
                 siblingSubtitles,
                 expectedCode,
+                siblingNames: siblingVideoNames,
             });
             const planItem = buildFrozenPlanItem(file, {
                 isFolder: false,
@@ -1530,7 +1396,7 @@ export function plan115OrganizeTree(tree, options = {}) {
         effectiveKind,
         safeOptions,
     );
-    const renames = buildOrganizeRenamePreviews(keeps, safeOptions);
+    const renames = buildOrganizeRenamePreviews(keeps, safeOptions, siblingNamesByDirPath);
     const truncated = maxDepthReached || maxFoldersReached;
 
     return Object.freeze({
