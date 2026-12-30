@@ -131,6 +131,19 @@ export const ONE115_WEB_POPOVER_STYLES = `
 .jhs-owned-popover.jhs-115-popover label:is(.jhs-115-popover__row, .jhs-115-popover__check):has(> :is(.jhs-switch, .mini-switch, .jhs-checkbox)) {
     min-height: 26px;
 }
+.jhs-owned-popover.jhs-115-popover label.jhs-115-popover__row:has(> :is(.jhs-switch, .mini-switch)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--jhs-space-2);
+    width: 100%;
+    box-sizing: border-box;
+}
+.jhs-owned-popover.jhs-115-popover label.jhs-115-popover__row > :is(.jhs-switch, .mini-switch) {
+    margin: 0;
+    justify-self: end;
+    flex: none;
+}
 .jhs-115-popover__row.is-disabled .jhs-115-popover__label,
 .jhs-115-popover__row.is-disabled .jhs-115-popover__output {
     color: var(--jhs-text-disabled);

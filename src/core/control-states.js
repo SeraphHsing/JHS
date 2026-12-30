@@ -1,4 +1,5 @@
 // @ts-check
+import { HOST_BUTTON_RESET_GUARD } from "./theme.js";
 
 /** Shared interaction states; ownership and variant colors stay explicit. @param {string} fields */
 export function buildControlStatesCss(fields) {
@@ -91,11 +92,14 @@ export function buildControlStatesCss(fields) {
     @media (forced-colors:active) {
         .jhs-ui { --jhs-surface:Canvas; --jhs-surface-2:Canvas; --jhs-surface-hover:Canvas; --jhs-input-bg:Canvas; --jhs-text:CanvasText; --jhs-text-muted:CanvasText; --jhs-border:ButtonText; --jhs-border-strong:ButtonText; --jhs-accent:Highlight; --jhs-accent-hover:Highlight; --jhs-accent-tint:Canvas; --jhs-focus:Highlight; --jhs-disabled-bg:Canvas; --jhs-disabled-text:GrayText; }
         .jhs-ui :focus-visible,.jhs-btn:focus-visible { outline-color:Highlight!important; }
-        :is(.jhs-switch,.mini-switch) { border-color:ButtonText; background:Canvas; }
-        :is(.jhs-switch,.mini-switch)::before { background:ButtonText; border:1px solid ButtonText; box-sizing:border-box; }
-        :is(.jhs-switch,.mini-switch):checked { border-color:Highlight; background:Canvas; }
-        :is(.jhs-switch,.mini-switch):checked::before { background:Highlight; border-color:Highlight; }
-        :is(.jhs-switch,.mini-switch):disabled::before { background:GrayText; border-color:GrayText; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD} { border-color:ButtonText; background:Canvas; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}::before { background:ButtonText; border:1px solid ButtonText; box-sizing:border-box; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}:checked { border-color:Highlight; background:Canvas; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}:checked::before { background:Highlight; border-color:Highlight; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}:hover:not(:checked):not(:disabled):not([aria-disabled="true"]):not(:focus-visible) { border-color:Highlight; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}:hover:checked:not(:disabled):not([aria-disabled="true"]) { border-color:Highlight; background:Canvas; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}:is(:disabled,[aria-disabled="true"]) { border-color:GrayText; background:Canvas; }
+        :is(.jhs-switch,.mini-switch)${HOST_BUTTON_RESET_GUARD}:is(:disabled,[aria-disabled="true"])::before { background:GrayText; border-color:GrayText; }
         .jhs-ui :is([role="tab"][aria-selected="true"],.jhs-btn[aria-pressed="true"],[role="menuitemradio"][aria-checked="true"],.tabulator-selected,.jhs-select-option[aria-selected="true"],.pagination-btn:is(.active,.is-current,[aria-current="page"])) { outline:2px solid Highlight; outline-offset:-2px; }
         .jhs-link { color:LinkText; }
     }
