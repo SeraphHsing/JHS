@@ -792,7 +792,8 @@ export class UnifiedOfflineController {
         await probeCustomDir();
         if (!active()) return { cancelled: true, route: null };
 
-        if (actorSettings.autoSelect) {
+        const blockAutoFallback = matchResult?.status === "root-invalid" || matchResult?.pathUnverified === true;
+        if (actorSettings.autoSelect && !blockAutoFallback) {
             const strongCandidate = matchResult?.status === "matched" && matchResult.strong === true
                 ? matchResult.candidates?.[0] ?? null
                 : null;

@@ -83,6 +83,22 @@ function readSafeCloudSetting(settingsSnapshot, key, fallback) {
     }
 }
 
+/** @param {any} matched @returns {string} */
+function formatActorMatchNotice(matched) {
+    /** @type {string[]} */
+    const parts = [];
+    if (matched?.status === "root-invalid") {
+        parts.push("演员根目录位于默认下载目录或其子目录，已拒绝匹配；请前往主站「设置 → 云盘 → 演员文件夹匹配」修改根路径，或在弹窗中手动选择目录");
+    } else if (matched?.pathUnverified === true) {
+        parts.push("演员目录路径或祖先关系未能核验，已阻止未核验候选自动命中；请人工核对、重试或手动选择目标目录");
+    }
+    const rawTotal = matched?.filteredOut?.total;
+    if (typeof rawTotal === "number" && Number.isInteger(rawTotal) && rawTotal > 0) {
+        parts.push(`已自动拦截 ${rawTotal} 条指向自身、子孙、作品目录、默认下载目录或未核验的候选`);
+    }
+    return parts.join("；");
+}
+
 export default defineFeature({
     id: "one115-manual-offline",
     kind: "feature",
@@ -130,6 +146,10 @@ export default defineFeature({
                                 useWikiAliases: true,
                                 scope: parentScope,
                             });
+                            const matchNotice = formatActorMatchNotice(matched);
+                            if (matchNotice) {
+                                deps[SERVICE.notifications]?.info?.(matchNotice);
+                            }
                             const first = matched?.status === "matched" ? matched.candidates?.[0] : null;
                             if (first?.folderId) {
                                 actorRecommendation = {

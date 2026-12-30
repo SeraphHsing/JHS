@@ -1082,4 +1082,254 @@ describe("unified offline button state", () => {
             dom.window.close();
         }
     });
+
+    it("notifies once for root-invalid, pathUnverified, and filteredOut without leaking paths, safely ignores missing notifications, and keeps disabled gate", async () => {
+        const { default: manualManifest } = await import("../src/features/external-bridge/one115-manual-offline-manifest.js");
+        const { OneOneFiveActorFolderService } = await import("../src/services/one-one-five-actor-folder-service.js");
+        const { PORT, SERVICE } = await import("../src/contracts/tokens.js");
+
+        const runCase = async ({
+            enableMatch = true,
+            actorFolders,
+            withNotifications = true,
+            notificationsValue,
+            actors = ["三上悠亜"],
+        }) => {
+            const dom = new JSDOM("<!doctype html><html><body></body></html>");
+            const prevDoc = globalThis.document;
+            const prevWin = globalThis.window;
+            globalThis.document = dom.window.document;
+            globalThis.window = dom.window;
+            const scope = new LifecycleScope(`test:manual115-notice-${Math.random().toString(16).slice(2)}`);
+            const notifications = notificationsValue !== undefined
+                ? notificationsValue
+                : (withNotifications ? { ok: vi.fn(), error: vi.fn(), info: vi.fn() } : undefined);
+            const recordError = vi.fn();
+            const diagnostics = { recordError };
+            const dialogEntries = new Map();
+            let nextId = 1;
+            const dialog = {
+                open: vi.fn((opts) => {
+                    const id = nextId++;
+                    const layerEl = dom.window.document.createElement("div");
+                    layerEl.className = "jhs-dialog";
+                    const rootEl = opts.content?.[0] ?? opts.content;
+                    if (rootEl) layerEl.append(rootEl);
+                    dom.window.document.body.append(layerEl);
+                    dialogEntries.set(id, { opts, layerEl });
+                    opts.success?.(layerEl, id);
+                    return id;
+                }),
+                close: vi.fn((id) => {
+                    const entry = dialogEntries.get(id);
+                    if (!entry) return;
+                    dialogEntries.delete(id);
+                    entry.layerEl.remove();
+                    entry.opts.end?.();
+                }),
+            };
+            try {
+                const $ = jqueryFactory(dom.window);
+                const deps = {
+                    [PORT.style]: { register: vi.fn(() => () => {}) },
+                    [SERVICE.dialog]: dialog,
+                    [SERVICE.domUi]: { jquery: $, getDialogArea: () => [] },
+                    [SERVICE.settings]: {
+                        snapshot: () => ({ enable115Offline: true, enable115ActorFolderMatch: enableMatch }),
+                    },
+                    [SERVICE.offline]: { api: {}, folderPins: null, actorFolders },
+                };
+                if (notifications !== undefined) deps[SERVICE.notifications] = notifications;
+                const activated = await manualManifest.activate(deps, {
+                    scope,
+                    diagnostics,
+                    getCapability: () => null,
+                });
+                const runPromise = activated.commands["offline.manual115"]({
+                    movieContext: { actors },
+                    initialText: "",
+                    trigger: null,
+                });
+                await vi.waitFor(() => expect(dialog.open).toHaveBeenCalledOnce());
+                const dialogText = dom.window.document.querySelector(".jhs-dialog")?.textContent || "";
+                const adoptRecText = dom.window.document.querySelector(".jhs-115-mo__adopt-rec")?.textContent || "";
+                dom.window.document.querySelector(".jhs-115-mo__cancel")?.click();
+                await runPromise;
+                return { notifications, diagnostics, recordError, dialogText, adoptRecText };
+            } finally {
+                scope.dispose();
+                globalThis.document = prevDoc;
+                globalThis.window = prevWin;
+                dom.window.close();
+            }
+        };
+
+        // root-invalid
+        {
+            const res = await runCase({
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({ status: "root-invalid", strong: false, matchedActor: "", candidates: [] })),
+                },
+            });
+            expect(res.notifications.info).toHaveBeenCalledTimes(1);
+            const msg = res.notifications.info.mock.calls[0][0];
+            expect(msg).toContain("默认下载目录");
+            expect(msg).toContain("设置 → 云盘 → 演员文件夹匹配");
+        }
+
+        // empty + pathUnverified
+        {
+            const res = await runCase({
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({ status: "empty", strong: false, matchedActor: "", candidates: [], pathUnverified: true })),
+                },
+            });
+            expect(res.notifications.info).toHaveBeenCalledTimes(1);
+            const msg = res.notifications.info.mock.calls[0][0];
+            expect(msg).toContain("未能核验");
+            expect(msg).toContain("手动选择");
+        }
+
+        // combined pathUnverified + filteredOut fires exactly once and never leaks names/paths
+        {
+            const secretTitle = "三上悠亜-SSIS-001-C-私密标题";
+            const secretPath = "/云下载/私密路径";
+            const res = await runCase({
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({
+                        status: "empty",
+                        strong: false,
+                        matchedActor: "",
+                        candidates: [],
+                        pathUnverified: true,
+                        filteredOut: {
+                            selfOrExcluded: 1,
+                            codeFolder: 1,
+                            downloadFolder: 0,
+                            unverified: 1,
+                            total: 3,
+                            sampleName: secretTitle,
+                            samplePath: secretPath,
+                        },
+                    })),
+                },
+            });
+            expect(res.notifications.info).toHaveBeenCalledTimes(1);
+            const msg = res.notifications.info.mock.calls[0][0];
+            expect(msg).toContain("未能核验");
+            expect(msg).toContain("已自动拦截 3 条");
+            expect(msg).not.toContain(secretTitle);
+            expect(msg).not.toContain(secretPath);
+        }
+
+        // missing notifications service does not throw or record swallowed errors
+        {
+            const resPromise = runCase({
+                withNotifications: false,
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({ status: "root-invalid", strong: false, matchedActor: "", candidates: [] })),
+                },
+            });
+            await expect(resPromise).resolves.toBeDefined();
+            const res = await resPromise;
+            expect(res.recordError).not.toHaveBeenCalled();
+        }
+
+        // missing notifications or missing .info still preserves matched actorRecommendation without recording errors
+        for (const [label, opts] of [
+            ["missing notifications on matched", { withNotifications: false }],
+            ["notifications without info on matched", { notificationsValue: {} }],
+        ]) {
+            const resPromise = runCase({
+                ...opts,
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({
+                        status: "matched",
+                        strong: true,
+                        matchedActor: "三上悠亜",
+                        filteredOut: { total: 1 },
+                        candidates: [{ folderId: "501", name: "三上悠亜", path: "/演员/三上悠亜" }],
+                    })),
+                },
+            });
+            await expect(resPromise, label).resolves.toBeDefined();
+            const res = await resPromise;
+            expect(res.recordError, label).not.toHaveBeenCalled();
+            expect(res.adoptRecText, label).toContain("采纳推荐：三上悠亜");
+        }
+
+        // enable115ActorFolderMatch = false keeps offline actor matching disabled
+        {
+            const matchActors = vi.fn();
+            const res = await runCase({
+                enableMatch: false,
+                actorFolders: { matchActors },
+            });
+            expect(matchActors).not.toHaveBeenCalled();
+            expect(res.notifications.info).not.toHaveBeenCalled();
+        }
+
+        // real actor folder service filters out ${actor}-${code}${suffix}-${title} work folder
+        {
+            const workFolderName = "三上悠亜-SSIS-001-C-示例标题";
+            const service = new OneOneFiveActorFolderService({
+                offline: {
+                    getAccountIdentity: vi.fn(async () => ({ accountId: "acc-1" })),
+                    searchFolders: vi.fn(async () => ({
+                        items: [{ folderId: "901", parentFolderId: "0", name: workFolderName }],
+                        hasMore: false,
+                    })),
+                    ensureFolderPath: vi.fn(async () => ({ exists: false, folderId: "", path: "" })),
+                    listDirectory: vi.fn(async (_id, cid) => ({
+                        path: `/演员/${workFolderName}`,
+                        breadcrumbs: [{ folderId: String(cid), name: workFolderName }],
+                    })),
+                },
+            });
+            const res = await runCase({ actorFolders: service });
+            expect(res.dialogText).not.toContain(workFolderName);
+            expect(res.notifications.info).toHaveBeenCalledTimes(1);
+            const msg = res.notifications.info.mock.calls[0][0];
+            expect(msg).toContain("已自动拦截 1 条");
+            expect(msg).not.toContain(workFolderName);
+        }
+
+        // root-invalid + pathUnverified + filteredOut: dominant root-invalid notice, no stacked pathUnverified text
+        {
+            const res = await runCase({
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({
+                        status: "root-invalid",
+                        strong: false,
+                        matchedActor: "",
+                        candidates: [],
+                        pathUnverified: true,
+                        filteredOut: { total: 2 },
+                    })),
+                },
+            });
+            expect(res.notifications.info).toHaveBeenCalledTimes(1);
+            const msg = res.notifications.info.mock.calls[0][0];
+            expect(msg).toContain("默认下载目录");
+            expect(msg).toContain("已自动拦截 2 条");
+            expect(msg).not.toContain("未能核验");
+        }
+
+        // filteredOut.total negative boundaries: must ignore non-positive / non-integer / non-number values
+        const invalidTotals = [0, -1, Number.NaN, 0.5, 1.9, "3", "2.9", true, [3]];
+        for (const total of invalidTotals) {
+            const res = await runCase({
+                actorFolders: {
+                    matchActors: vi.fn(async () => ({
+                        status: "empty",
+                        strong: false,
+                        matchedActor: "",
+                        candidates: [],
+                        filteredOut: { total },
+                    })),
+                },
+            });
+            expect(res.notifications.info, `total=${String(total)}`).not.toHaveBeenCalled();
+        }
+    });
 });
