@@ -3,6 +3,7 @@ import { injectUserscriptRuntime } from "../harness/runtime.js";
 import { injectRealLayer } from "../harness/real-layer.js";
 import { ONE115_FOLDER_PICKER_STYLES } from "../../../src/ui/detail/one115-folder-picker.js";
 import { formatRateLimitNotice } from "../../../src/features/one115-web/info-card-controller.js";
+import { ONE115_WEB_SMART_ARCHIVE_STYLES } from "../../../src/features/one115-web/smart-actor-archive-dialog.js";
 
 test.beforeEach(({}, info) => {
     test.skip(!["desktop-wide", "mobile"].includes(info.project.name), "desktop-wide and mobile cover 115.com web enhancements");
@@ -210,7 +211,7 @@ function buildPublicMetaCacheSeed() {
     };
 }
 
-async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null, translateText = null, rateLimitMeta = null, failCoverUrls = [] } = {}) {
+async function boot115Page(page, context, { settingsSeed = null, cacheSeed = null, realFeedback = false, initialHtml = null, translateText = null, rateLimitMeta = null, failCoverUrls = [], mock115Api = false } = {}) {
     const pageErrors = [];
     const consoleErrors = [];
     const abortedUrls = new Set();
@@ -380,6 +381,40 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                             });
                             return { abort() { options.onabort?.(); } };
                         }
+                        if (mock115Api) {
+                            const replyJson = (data) => {
+                                queueMicrotask(() => {
+                                    options.onload?.({
+                                        status: 200,
+                                        finalUrl: rawUrl,
+                                        response: data,
+                                        responseText: JSON.stringify(data),
+                                        responseHeaders: "content-type: application/json",
+                                    });
+                                });
+                                return { abort() { options.onabort?.(); } };
+                            };
+                            if (rawUrl.includes("ct=offline&ac=space")) {
+                                return replyJson({ state: true, sign: "fixture-sign", uid: 123456 });
+                            }
+                            if (rawUrl.startsWith("https://webapi.115.com/files/getid")) {
+                                return replyJson({ state: true, id: "200" });
+                            }
+                            if (rawUrl.startsWith("https://webapi.115.com/files/search")) {
+                                return replyJson({ state: true, count: 0, data: [] });
+                            }
+                            if (rawUrl.startsWith("https://webapi.115.com/files")) {
+                                return replyJson({
+                                    state: true,
+                                    count: 0,
+                                    data: [],
+                                    path: [
+                                        { cid: "0", name: "根目录" },
+                                        { cid: "200", name: "演员库" },
+                                    ],
+                                });
+                            }
+                        }
                         return previousGmXhr?.(options);
                     };
                 },
@@ -392,6 +427,7 @@ async function boot115Page(page, context, { settingsSeed = null, cacheSeed = nul
                     translateText,
                     rateLimitMeta,
                     failCoverUrls,
+                    mock115Api,
                 },
             );
         },
@@ -1858,6 +1894,129 @@ test("inline PotPlayer mounts inside native hover action bar with play icon and 
         Boolean(btn.parentElement?.matches('[data-hover-ops="true"] > div.flex.items-center.bg-white') && btn.parentElement.firstElementChild === btn),
     );
     expect(isInsideInnerBar).toBe(true);
+
+    assertZeroErrors();
+});
+
+test("smart actor archive dialog keeps UI fixes, banners, and batch create cancel flow", async ({ page, context }, testInfo) => {
+    const { assertZeroErrors } = await boot115Page(page, context, {
+        realFeedback: true,
+        mock115Api: true,
+        settingsSeed: buildSettingsBridgeSeed(
+            {
+                enable115WebContextMenu: true,
+                enable115WebMenuSmartActor: true,
+            },
+            {
+                enable115ActorFolderMatch: false,
+                oneOneFiveActorFolderRoot: "/演员库",
+                oneOneFiveOfflineFolderId: "",
+                oneOneFiveActorAliases: "",
+            },
+        ),
+        cacheSeed: buildPublicMetaCacheSeed(),
+    });
+    await assertHostResetActive(page);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+
+    if (testInfo.project.name === "mobile") {
+        // Mobile viewport (<768px) intentionally unloads the desktop list context menu; probe stylesheet geometry directly.
+        const mobileProbe = await page.evaluate((cssText) => {
+            const style = document.createElement("style");
+            style.textContent = cssText;
+            document.head.append(style);
+            const host = document.createElement("div");
+            host.className = "jhs-115-sarch jhs-ui";
+            const sel = document.createElement("select");
+            const opt = document.createElement("option");
+            opt.value = "pending";
+            opt.textContent = "移至指定目录";
+            sel.append(opt);
+            const table = document.createElement("table");
+            table.className = "jhs-115-sarch__table";
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.className = "jhs-115-sarch__code";
+            td.textContent = "ABC-123";
+            tr.append(td);
+            table.append(tr);
+            host.append(sel, table);
+            document.body.append(host);
+            const sStyle = getComputedStyle(sel);
+            const cStyle = getComputedStyle(td);
+            const res = {
+                paddingRight: parseFloat(sStyle.paddingRight),
+                minWidth: parseFloat(sStyle.minWidth),
+                minHeight: parseFloat(sStyle.minHeight),
+                codeWhiteSpace: cStyle.whiteSpace,
+            };
+            host.remove();
+            style.remove();
+            return res;
+        }, ONE115_WEB_SMART_ARCHIVE_STYLES);
+        expect(mobileProbe.paddingRight).toBeGreaterThanOrEqual(24);
+        expect(mobileProbe.minWidth).toBeGreaterThanOrEqual(100);
+        expect(mobileProbe.minHeight).toBeGreaterThanOrEqual(44);
+        expect(mobileProbe.codeWhiteSpace).toBe("nowrap");
+        assertZeroErrors();
+        return;
+    }
+
+    await openMockContextMenu(page, 0);
+    const smartActorItem = page.locator('[data-jhs-menu-id="smartActor"]');
+    await expect(smartActorItem).toBeVisible();
+    await smartActorItem.click();
+
+    const archiveDialog = page.locator(".jhs-115-sarch");
+    await expect(archiveDialog).toBeVisible();
+
+    // No duplicate <h3> title inside dialog body
+    await expect(archiveDialog.locator("h3.jhs-115-sarch__title")).toHaveCount(0);
+
+    // <select> has right padding & minimum width; code cell does not wrap
+    const geometry = await archiveDialog.evaluate((root) => {
+        const select = root.querySelector("select");
+        const codeCell = root.querySelector(".jhs-115-sarch__code");
+        const sStyle = select ? getComputedStyle(select) : null;
+        const cStyle = codeCell ? getComputedStyle(codeCell) : null;
+        return {
+            selectPaddingRight: sStyle ? parseFloat(sStyle.paddingRight) : 0,
+            selectMinWidth: sStyle ? parseFloat(sStyle.minWidth) : 0,
+            codeWhiteSpace: cStyle ? cStyle.whiteSpace : "",
+        };
+    });
+    expect(geometry.selectPaddingRight).toBeGreaterThanOrEqual(24);
+    expect(geometry.selectMinWidth).toBeGreaterThanOrEqual(100);
+    expect(geometry.codeWhiteSpace).toBe("nowrap");
+
+    // Unmatched policy dropdown keeps only pending & skip
+    const unmatchedOptions = await archiveDialog.locator("[data-jhs-archive-unmatched-policy] option").evaluateAll((els) =>
+        els.map((el) => ({ value: el.value, text: el.textContent })),
+    );
+    expect(unmatchedOptions).toEqual([
+        { value: "pending", text: "移至指定目录" },
+        { value: "skip", text: "跳过" },
+    ]);
+
+    // Banner for disabled actor folder match opens main site settings via GM_openInTab
+    const banners = archiveDialog.locator(".jhs-115-sarch__banners");
+    await expect(banners).toContainText("未开启");
+    await archiveDialog.locator("[data-jhs-archive-open-settings]").click();
+    const openCalls = await page.evaluate(() => window.__jhs115Test.openInTabCalls);
+    expect(openCalls.length).toBeGreaterThanOrEqual(1);
+    expect(openCalls[openCalls.length - 1].url).toBe("https://javdb.com/");
+
+    // Default-checked unmatched actor row triggers batch create dialog; cancel preserves state with zero writes
+    const rowCheck = archiveDialog.locator('[data-jhs-archive-check="9000000000000000001"]');
+    await expect(rowCheck).toBeChecked();
+    await archiveDialog.locator("[data-jhs-archive-run]").click();
+
+    const createDialog = page.locator('[data-jhs-create-dialog="true"]');
+    await expect(createDialog).toBeVisible();
+    await createDialog.locator('[data-jhs-create-cancel="true"]').click();
+    await expect(createDialog).toHaveCount(0);
+    await expect(rowCheck).toBeChecked();
+    await expect(archiveDialog.locator(".jhs-115-sarch__status")).toContainText("已取消新建演员目录，未执行归档");
 
     assertZeroErrors();
 });

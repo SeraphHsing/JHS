@@ -874,7 +874,10 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
                 [PORT.host]: hostAdapter,
                 [PORT.style]: styles,
                 [SERVICE.offline]: {
-                    api: { listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0 })) },
+                    api: {
+                        listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, path: "/", breadcrumbs: [] })),
+                        ensureFolderPath: vi.fn(async (_id, p) => ({ exists: true, folderId: "200", path: String(p || "/Actors") })),
+                    },
                     match: { accountId: "acc-1", resolvePlayAction: vi.fn(async () => ({ ok: false })) },
                     scrape: { uploadCompanionCover: vi.fn(async () => ({ status: "skipped" })) },
                     actorFolders: { matchActors: vi.fn(async () => ({ matches: [] })) },
@@ -1337,6 +1340,182 @@ describe("one115-web manifest & dynamic frame role lifecycle", () => {
 
         result?.dispose?.();
         scope.dispose();
+    });
+
+    it("smartActor 冷启动取号失败拒开弹窗，且透传 4 投影键与 openInTab / 缺 ensureFolderPath 安全降级", async () => {
+        buildModernToolbarDom();
+        const gmOpen = vi.fn();
+        const origOpenInTab = window.GM_openInTab;
+        window.GM_openInTab = gmOpen;
+        try {
+            const { bridge } = createBridge(
+                { enable115WebContextMenu: true, enable115WebMenuSmartActor: true },
+                {
+                    projection: {
+                        enable115ActorFolderMatch: false,
+                        oneOneFiveOfflineFolderId: "888",
+                        oneOneFiveActorFolderRoot: "/Actors",
+                        oneOneFiveActorAliases: "A=B",
+                    },
+                },
+            );
+
+            // 1. 冷启动取号为空 -> 明确报错且不开弹窗
+            const { deps: emptyDeps } = createDeps(bridge);
+            emptyDeps[SERVICE.offline].match.accountId = "";
+            emptyDeps[SERVICE.offline].api.getAccountIdentity = vi.fn(async () => ({ accountId: "" }));
+            const scope1 = new LifecycleScope("smart-actor-empty-acct");
+            const r1 = await one115WebManifest.activate(emptyDeps, { scope: scope1, site: "one115", route: "other", executeCommand: vi.fn() });
+            const menu1 = appendModernContextMenu();
+            await Promise.resolve();
+            menu1.querySelector('[data-jhs-menu-id="smartActor"]').click();
+            await vi.waitFor(() => expect(emptyDeps[SERVICE.notifications].error).toHaveBeenCalledWith(expect.stringContaining("未能确认 115 账号")));
+            expect(emptyDeps[SERVICE.dialog].open).not.toHaveBeenCalled();
+            r1?.dispose?.();
+            scope1.dispose();
+
+            // 2. 冷启动取号成功 + 缺 ensureFolderPath 安全降级不阻塞打开 + 横幅按钮调用 GM_openInTab
+            document.body.innerHTML = "";
+            buildModernToolbarDom();
+            const { deps } = createDeps(bridge);
+            deps[SERVICE.offline].match.accountId = "";
+            deps[SERVICE.offline].api = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "live-9" })),
+                listDirectory: vi.fn(async () => ({ items: [], hasMore: false, nextOffset: 0, path: "/", breadcrumbs: [] })),
+            };
+            let openedRoot = null;
+            deps[SERVICE.domUi].jquery = (el) => ({ jquery: "test", 0: el, closest: () => null });
+            deps[SERVICE.dialog].open = vi.fn((opts) => {
+                openedRoot = opts.content?.[0] ?? opts.content;
+                opts.success?.(openedRoot, 1);
+                return 1;
+            });
+            const scope2 = new LifecycleScope("smart-actor-proj-test");
+            const r2 = await one115WebManifest.activate(deps, { scope: scope2, site: "one115", route: "other", executeCommand: vi.fn() });
+            const menu2 = appendModernContextMenu();
+            await Promise.resolve();
+            menu2.querySelector('[data-jhs-menu-id="smartActor"]').click();
+            await vi.waitFor(() => expect(openedRoot).not.toBeNull());
+            expect(deps[SERVICE.offline].api.getAccountIdentity).toHaveBeenCalled();
+            const banners = openedRoot.querySelector(".jhs-115-sarch__banners")?.textContent || "";
+            expect(banners).toContain("未开启");
+            expect(banners).toContain("未能核验");
+            openedRoot.querySelector("[data-jhs-archive-open-settings]")?.click();
+            expect(gmOpen).toHaveBeenCalledWith("https://javdb.com/", expect.objectContaining({ active: true }));
+            r2?.dispose?.();
+            scope2.dispose();
+
+            // 3. 含演员条目 + ensureFolderPath 可用 -> 完整锁定 4 个真实投影键映射
+            document.body.innerHTML = "";
+            buildModernToolbarDom();
+            const { deps: fullDeps } = createDeps(bridge);
+            fullDeps[SERVICE.offline].match.accountId = "acct-full";
+            fullDeps[SERVICE.offline].webSummary.getMovie = vi.fn(() => ({
+                code: "ABC-123",
+                title: "Sample Movie",
+                actors: ["Actor A"],
+            }));
+            const ensureSpy = vi.fn(async (_id, p) => ({ exists: true, folderId: "200", path: String(p) }));
+            const listSpy = vi.fn(async (_id, fid) => ({
+                items: [],
+                hasMore: false,
+                nextOffset: 0,
+                path: String(fid) === "888" ? "/CloudDownload" : "/Actors",
+                breadcrumbs: [{ folderId: String(fid), name: String(fid) === "888" ? "CloudDownload" : "Actors" }],
+            }));
+            const matchSpy = vi.fn(async () => ({ status: "empty", candidates: [] }));
+            fullDeps[SERVICE.offline].api = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "acct-full" })),
+                ensureFolderPath: ensureSpy,
+                listDirectory: listSpy,
+            };
+            fullDeps[SERVICE.offline].actorFolders = { matchActors: matchSpy };
+            let openedRootFull = null;
+            fullDeps[SERVICE.domUi].jquery = (el) => ({ jquery: "test", 0: el, closest: () => null });
+            fullDeps[SERVICE.dialog].open = vi.fn((opts) => {
+                openedRootFull = opts.content?.[0] ?? opts.content;
+                opts.success?.(openedRootFull, 2);
+                return 2;
+            });
+            const scope3 = new LifecycleScope("smart-actor-4-keys-test");
+            const r3 = await one115WebManifest.activate(fullDeps, { scope: scope3, site: "one115", route: "other", executeCommand: vi.fn() });
+            const menu3 = appendModernContextMenu();
+            await Promise.resolve();
+            menu3.querySelector('[data-jhs-menu-id="smartActor"]').click();
+            await vi.waitFor(() => expect(openedRootFull).not.toBeNull());
+            expect(ensureSpy).toHaveBeenCalledWith("one115", "/Actors", expect.objectContaining({ create: false, expectedAccountId: "acct-full" }));
+            expect(listSpy).toHaveBeenCalledWith("one115", "888", expect.objectContaining({ offset: 0, limit: 1 }));
+            expect(matchSpy).toHaveBeenCalledWith(["Actor A"], expect.objectContaining({
+                accountId: "acct-full",
+                rootPath: "/Actors",
+                aliasesText: "A=B",
+                defaultDownloadFolderId: "888",
+            }));
+            expect(openedRootFull.querySelector(".jhs-115-sarch__banners")?.textContent || "").toContain("未开启");
+            r3?.dispose?.();
+            scope3.dispose();
+
+            // 4. enable115ActorFolderMatch: true 正例 -> 不显示“未开启”横幅且无前往设置按钮
+            document.body.innerHTML = "";
+            buildModernToolbarDom();
+            const { bridge: enabledBridge } = createBridge(
+                { enable115WebContextMenu: true, enable115WebMenuSmartActor: true },
+                {
+                    projection: {
+                        enable115ActorFolderMatch: true,
+                        oneOneFiveOfflineFolderId: "888",
+                        oneOneFiveActorFolderRoot: "/Actors",
+                        oneOneFiveActorAliases: "A=B",
+                    },
+                },
+            );
+            const { deps: enabledDeps } = createDeps(enabledBridge);
+            enabledDeps[SERVICE.offline].match.accountId = "acct-enabled";
+            enabledDeps[SERVICE.offline].webSummary.getMovie = vi.fn(() => ({
+                code: "ABC-123",
+                title: "Sample Movie",
+                actors: ["Actor A"],
+            }));
+            const enabledMatchSpy = vi.fn(async () => ({ status: "empty", candidates: [] }));
+            enabledDeps[SERVICE.offline].api = {
+                getAccountIdentity: vi.fn(async () => ({ accountId: "acct-enabled" })),
+                ensureFolderPath: vi.fn(async (_id, p) => ({ exists: true, folderId: "200", path: String(p) })),
+                listDirectory: vi.fn(async (_id, fid) => ({
+                    items: [],
+                    hasMore: false,
+                    nextOffset: 0,
+                    path: String(fid) === "888" ? "/CloudDownload" : "/Actors",
+                    breadcrumbs: [{ folderId: String(fid), name: String(fid) === "888" ? "CloudDownload" : "Actors" }],
+                })),
+            };
+            enabledDeps[SERVICE.offline].actorFolders = { matchActors: enabledMatchSpy };
+            let openedRootEnabled = null;
+            enabledDeps[SERVICE.domUi].jquery = (el) => ({ jquery: "test", 0: el, closest: () => null });
+            enabledDeps[SERVICE.dialog].open = vi.fn((opts) => {
+                openedRootEnabled = opts.content?.[0] ?? opts.content;
+                opts.success?.(openedRootEnabled, 3);
+                return 3;
+            });
+            const scope4 = new LifecycleScope("smart-actor-match-enabled-test");
+            const r4 = await one115WebManifest.activate(enabledDeps, { scope: scope4, site: "one115", route: "other", executeCommand: vi.fn() });
+            const menu4 = appendModernContextMenu();
+            await Promise.resolve();
+            menu4.querySelector('[data-jhs-menu-id="smartActor"]').click();
+            await vi.waitFor(() => expect(openedRootEnabled).not.toBeNull());
+            expect(enabledMatchSpy).toHaveBeenCalledWith(["Actor A"], expect.objectContaining({
+                accountId: "acct-enabled",
+                rootPath: "/Actors",
+                aliasesText: "A=B",
+                defaultDownloadFolderId: "888",
+            }));
+            expect(openedRootEnabled.querySelector(".jhs-115-sarch__banners")?.textContent || "").not.toContain("未开启");
+            expect(openedRootEnabled.querySelector("[data-jhs-archive-open-settings]")).toBeNull();
+            r4?.dispose?.();
+            scope4.dispose();
+        } finally {
+            if (origOpenInTab === undefined) delete window.GM_openInTab;
+            else window.GM_openInTab = origOpenInTab;
+        }
     });
 
     it("activates, toggles spa-top <-> shell-top, and reopens dialogs safely with real BrowserStyleAdapter", async () => {
