@@ -6,6 +6,7 @@ import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { ACTOR_STRONG_MATCH_SCORE } from "../../core/one-one-five-actor-match.js";
 import { redactSensitiveXmlTags } from "../../core/one-one-five-diagnostic-redact.js";
 import {
+    ONE115_METADATA_TEMPLATE_VARS,
     normalizeCodeValue,
     templateUses115Variable,
 } from "../../core/one-one-five-file-identity.js";
@@ -43,9 +44,6 @@ export const ONE115_WEB_TEMPLATE_ORG_STYLE_ID = "jhs-115-web-template-org-style"
 export const DEFAULT_VERIFY_DELAYS_MS = Object.freeze([0, 800, 1600, 3200]);
 
 const DEFAULT_RENAME_TEMPLATE = "${code}${suffix}";
-const ORGANIZE_METADATA_TEMPLATE_VARS = Object.freeze([
-    "title", "titlezh", "actor", "actors", "maker", "series", "date", "year",
-]);
 const STRIP_TREE_MAX_DEPTH = ONE115_ORGANIZE_MAX_DEPTH;
 const STRIP_TREE_MAX_FOLDERS = ONE115_ORGANIZE_MAX_FOLDERS;
 const STRIP_TREE_MAX_PAGES_PER_DIR = 5;
@@ -1523,7 +1521,7 @@ export function open115TemplateOrganizeDialog(options) {
     let treeLoadAbort = null;
     /** @type {Promise<void> | null} */
     let activeTreeLoadPromise = null;
-    const usedMetaVars = ORGANIZE_METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(initial.renameTemplate, v));
+    const usedMetaVars = ONE115_METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(initial.renameTemplate, v));
     /** @type {Map<string, string>} */
     const rowStatuses = new Map();
     /** @type {number | undefined} */

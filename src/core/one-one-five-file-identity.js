@@ -83,6 +83,18 @@ export const SUFFIX_ORDER = Object.freeze([
     "C", "8K", "4K", "1440P", "1080P", "720P", "VR", "60FPS", "120FPS", "LTX", "破解", "流出",
 ]);
 
+/** Canonical template variable names requiring movie metadata lookup. @type {readonly string[]} */
+export const ONE115_METADATA_TEMPLATE_VARS = Object.freeze([
+    "title",
+    "titlezh",
+    "actor",
+    "actors",
+    "maker",
+    "series",
+    "date",
+    "year",
+]);
+
 const SUFFIX_ORDER_INDEX = new Map(SUFFIX_ORDER.map((tag, index) => [tag, index]));
 
 /** Canonical English artwork filename tokens shared across suffix detection and cleanup classification. */
@@ -95,7 +107,7 @@ export const ARTWORK_ENGLISH_TOKENS = new Set([
 export const ARTWORK_CJK_TOKENS = Object.freeze(["预览图", "剧照", "海报", "封面", "预览"]);
 
 /** Known media, subtitle, image, document, and archive extensions allowed for stem/ext splitting. */
-export const MEDIA_OR_ARCHIVE_EXTS = new Set([
+const MEDIA_OR_ARCHIVE_EXTS = new Set([
     ...ONE115_VIDEO_EXTENSIONS,
     ...ONE115_SUBTITLE_EXTENSIONS,
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "svg", "ico",
@@ -109,10 +121,10 @@ export const MEDIA_OR_ARCHIVE_EXTS = new Set([
 export const BARE_DISC_MAX_NUMBER = 15;
 
 /** Known intermediate suffix tokens allowed between a movie code and a trailing disc token. */
-export const ORGANIZE_INTERMEDIATE_TAGS = "(?:8K|4K|2160P|1440P|1080P|720P|UHD|FHD|HD|HQ|LQ|SD|VR|LTX|UC|CU|UNC|CHS|CHT|CH|C|U|破解|无码|無碼|流出|中字|中文|中文字幕)";
+const ORGANIZE_INTERMEDIATE_TAGS = "(?:8K|4K|2160P|1440P|1080P|720P|UHD|FHD|HD|HQ|LQ|SD|VR|LTX|UC|CU|UNC|CHS|CHT|CH|C|U|破解|无码|無碼|流出|中字|中文|中文字幕)";
 
 /** Trailing guard ensuring bare numeric or alpha disc tokens end at EOS or a recognized tag/quality/artwork token. */
-export const BARE_DISC_TRAILING_PATTERN = new RegExp(
+const BARE_DISC_TRAILING_PATTERN = new RegExp(
     "^(?:[\\s\\]】)）]*$|[-_.\\s\\[\\]()【】（）]+(?:"
     + "(?:中文字幕|中文版|中字|中文|硬字幕|内嵌字幕|字幕|简中|繁中|雙語|双语|內封|内封|內嵌|内嵌|外掛|外挂|破解|无码|無碼|流出|预览图|剧照|海报|封面|预览)(?=$|[^A-Za-z0-9\\p{Script=Han}])"
     + "|(?:(?:8K|4K|2160P|1440P|1080P|720P|UHD|FHD|HD)(?:(?:30|60|120)(?:FPS)?|(?:UC|CU|UNC|CHS|CHT|CH|C|U))?|3840[x×*]2160|1920[x×*]1080|1280[x×*]720)(?=$|[^A-Za-z0-9]|[\\u4e00-\\u9fff])"
@@ -617,7 +629,7 @@ export function sort115SuffixTags(tags) {
  * @param {string} code
  * @returns {RegExp | null}
  */
-export function buildCodeSearchRegex(code) {
+function buildCodeSearchRegex(code) {
     if (!code) return null;
     const fc2 = code.match(/^FC2[-_.\s]*(?:PPV[-_.\s]*)?0*(\d+)$/i);
     if (fc2) {
@@ -745,7 +757,7 @@ export function extractOrganizeDisc(cleaned, resolvedCode) {
  * @param {string} stem
  * @returns {string}
  */
-export function detectArtworkToken(stem) {
+function detectArtworkToken(stem) {
     const withoutDiscs = stem.replace(/(?:^|[^A-Za-z0-9])(?:disc|cd)[-_\s]*\d+/gi, " ");
     const english = withoutDiscs.toLowerCase().split(/[^a-z0-9]+/).find((token) => ARTWORK_ENGLISH_TOKENS.has(token));
     if (english) return english;
@@ -756,7 +768,7 @@ export function detectArtworkToken(stem) {
  * @param {unknown} rawDate
  * @returns {string}
  */
-export function normalizeDateString(rawDate) {
+function normalizeDateString(rawDate) {
     const str = String(rawDate ?? "").trim();
     if (!str) return "";
     const separated = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);

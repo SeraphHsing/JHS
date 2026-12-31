@@ -7,7 +7,7 @@ import { isAbortError } from "../../core/jhs-error.js";
 import { LifecycleScope } from "../../core/lifecycle-scope.js";
 import { createObjectUrlPool } from "../../core/object-url-pool.js";
 import { redactSensitiveXmlTags } from "../../core/one-one-five-diagnostic-redact.js";
-import { isAlreadyChineseTitle, templateUses115Variable } from "../../core/one-one-five-file-identity.js";
+import { ONE115_METADATA_TEMPLATE_VARS, isAlreadyChineseTitle, templateUses115Variable } from "../../core/one-one-five-file-identity.js";
 import {
     extractLocal115Code,
     extractUniqueParentFolderCode,
@@ -56,7 +56,6 @@ const FC2_CODE_PATTERN = /^FC2[-_\s]*PPV[-_\s]*(\d+)$/i;
 const SETTINGS_REFETCH_THROTTLE_MS = 300;
 const META_FETCH_CONCURRENCY = 2;
 const TRANSLATE_CONCURRENCY = 2;
-const METADATA_TEMPLATE_VARS = ["title", "titlezh", "actor", "actors", "maker", "series", "date", "year"];
 
 /**
  * Bounded concurrency runner stopping dispatch immediately once shouldStop() becomes true.
@@ -649,7 +648,7 @@ export default defineFeature({
                     const bridgeNeverSynced = !bridgeReadonlyLocked && bridgeSnap.epoch === 0 && bridgeSnap.seq === 0;
                     const metaCacheReadonlyLocked = Boolean(metaLoader.readPublicCacheSnapshot?.()?.readonlyLocked);
                     const effectiveTemplate = rawTemplate.trim() || "${code}${suffix}";
-                    const usedMetaVars = METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(effectiveTemplate, v));
+                    const usedMetaVars = ONE115_METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(effectiveTemplate, v));
                     const dialogScope = new LifecycleScope("one115-web:rename-compare");
 
                     /** @type {Record<string, string[]>} */

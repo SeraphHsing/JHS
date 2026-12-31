@@ -1,6 +1,6 @@
 // @ts-check
 import { isAbortError } from "../../core/jhs-error.js";
-import { isAlreadyChineseTitle, sanitize115Segment, strip115CodeFromTitle, templateUses115Variable } from "../../core/one-one-five-file-identity.js";
+import { ONE115_METADATA_TEMPLATE_VARS, isAlreadyChineseTitle, sanitize115Segment, strip115CodeFromTitle, templateUses115Variable } from "../../core/one-one-five-file-identity.js";
 import { redactSensitiveXmlTags } from "../../core/one-one-five-diagnostic-redact.js";
 import {
     build115TemplateFields,
@@ -31,8 +31,6 @@ import {
  * @property {NoticeItem[]} notices
  */
 /** @typedef {{ plan: RenameComparePlan, summaryText?: string, stoppedReason?: "rate_limited" | "error" | "aborted" }} FetchMetaResult */
-
-const METADATA_TEMPLATE_VARS = Object.freeze(["title", "titlezh", "actor", "actors", "maker", "series", "date", "year"]);
 
 export const ONE115_WEB_RENAME_DIALOG_STYLE_ID = "jhs-115-web-rename-dialog-style";
 export const RENAME_COMPARE_FILENAME = "Rename_Compare.txt";
@@ -205,7 +203,7 @@ export function buildRenameComparePlan(items, {
     const rawTemplate = String(templateMeta?.rawTemplate ?? template ?? "");
     const effectiveTemplate = rawTemplate.trim() || "${code}${suffix}";
     const safeTemplate = effectiveTemplate;
-    const usedMetaVars = METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(effectiveTemplate, v));
+    const usedMetaVars = ONE115_METADATA_TEMPLATE_VARS.filter((v) => templateUses115Variable(effectiveTemplate, v));
     const usesTitleZh = templateUses115Variable(effectiveTemplate, "titlezh");
     const safeMetaByCode = metaByCode && typeof metaByCode === "object" ? metaByCode : {};
     const safeSiblingsMap = siblingNamesByFolderId && typeof siblingNamesByFolderId === "object" ? siblingNamesByFolderId : {};
