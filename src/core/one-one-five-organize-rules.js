@@ -76,7 +76,6 @@ export function is115Fc2Code(value) {
 
 /**
  * Shared collector backing both extractLocal115Code (early return) and extractAllLocal115Codes (deduped full scan).
- * When a conventional media/software whole-string rejection guard is integrated, invoke it right before numericPrefixedPattern.
  * @param {unknown} fileName
  * @param {{ stopAfterFirst?: boolean }} [options]
  * @returns {string[]}
@@ -203,8 +202,6 @@ function collectLocal115Codes(fileName, { stopAfterFirst = true } = {}) {
         }
     }
 
-    // Integration seam: apply conventional media/software whole-string rejection guard here so Scene releases never fall through to generic patterns.
-
     const numericPrefixedPattern = /(?<![A-Z0-9])(\d{1,4})([A-Z]{2,10})[-_\s.]*(\d{2,6})(?=$|[^0-9])/g;
     for (const match of upper.matchAll(numericPrefixedPattern)) {
         const numPrefix = match[1];
@@ -266,7 +263,7 @@ export function isPureNumericDiscPart(fileName) {
     return num >= 1 && num <= BARE_DISC_MAX_NUMBER ? { isPart: true, discNumber: num } : null;
 }
 
-/** Extract a unique movie code from a parent folder name, rejecting generic folders and multi-code names.
+/** Extract a unique movie code from a parent folder name, rejecting generic folders, multi-code names, and Scene/software releases.
  * @param {unknown} parentFolderName
  * @returns {string}
  */
@@ -274,7 +271,9 @@ export function extractUniqueParentFolderCode(parentFolderName) {
     const trimmed = String(parentFolderName ?? "").trim();
     if (!trimmed || GENERIC_PARENT_FOLDER_NAMES.has(trimmed.toLowerCase())) return "";
     const codes = extractAllLocal115Codes(trimmed);
-    return codes.length === 1 ? codes[0] : "";
+    if (codes.length !== 1) return "";
+    const strictCode = extractAutoLookup115Code(trimmed, { isFolder: true });
+    return strictCode && strictCode === codes[0] ? codes[0] : "";
 }
 
 /** Detect normalized, mutually-exclusive, canonically ordered suffix tags from a filename.

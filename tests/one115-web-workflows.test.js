@@ -718,6 +718,24 @@ describe("one115-web rename-compare-dialog", () => {
         expect(multiCode.entries[0].skipped).toBe(true);
         expect(multiCode.notices.find((n) => n.code === "skipped-unverified")?.text).toContain("SSIS-001 ABP-123");
 
+        for (const rejectedParent of [
+            "Some.Movie.2021.1080p.BluRay.x264-GROUP",
+            "Photoshop.2024.v25.1.0",
+        ]) {
+            const rejectedPlan = buildRenameComparePlan(
+                [{ fileId: "1", name: "1.mp4", isFolder: false }],
+                {
+                    template: "${code}${suffix}",
+                    parentFolderName: rejectedParent,
+                    parentFolderLookupStatus: "ok",
+                },
+            );
+            expect(rejectedPlan.borrowedParentCount, rejectedParent).toBe(0);
+            expect(rejectedPlan.entries[0].skipped, rejectedParent).toBe(true);
+            expect(rejectedPlan.entries[0].targetName, rejectedParent).not.toMatch(/^(?:MOVIE|PHOTOSHOP)-202[14]-cd1\.mp4$/i);
+            expect(rejectedPlan.notices.map((n) => n.code), rejectedParent).not.toContain("parent-code-borrowed");
+        }
+
         const failedLookup = buildRenameComparePlan(
             [{ fileId: "1", name: "1.mp4", isFolder: false }],
             { parentFolderLookupStatus: "failed" },

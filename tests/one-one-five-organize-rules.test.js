@@ -1657,7 +1657,19 @@ describe("unified alpha disc disambiguation, numeric disc part borrowing, and na
         expect(extractUniqueParentFolderCode("云下载")).toBe("");
         expect(extractUniqueParentFolderCode("Downloads")).toBe("");
         expect(extractUniqueParentFolderCode("SSIS-001")).toBe("SSIS-001");
+        expect(extractUniqueParentFolderCode("SSIS-001 收藏")).toBe("SSIS-001");
+        expect(extractUniqueParentFolderCode("FC2-PPV-1234567")).toBe("FC2-PPV-1234567");
         expect(extractUniqueParentFolderCode("[4K] FC2-PPV-5019077")).toBe("FC2-PPV-5019077");
+        expect(extractUniqueParentFolderCode("FC2-123")).toBe("");
+        expect(extractUniqueParentFolderCode("123456-789-Carib")).toBe("123456-789-Carib");
+        for (const rejectedFolder of [
+            "Some.Movie.2021.1080p.BluRay.x264-GROUP",
+            "Dune 2021 2160p WEB-DL DDP5.1 H265-GROUP",
+            "Photoshop.2024.v25.1.0",
+            "Movie Name 2022 1080p WEB-DL x264",
+        ]) {
+            expect(extractUniqueParentFolderCode(rejectedFolder), rejectedFolder).toBe("");
+        }
     });
 
     it("deduplicates target names naturally by source name while strictly preserving input array order", () => {
